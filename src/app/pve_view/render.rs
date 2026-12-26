@@ -230,7 +230,7 @@ impl PveView {
                 self.filter_changed(cx);
             }
             "escape" | "down" if !self.visible_rows.is_empty() => {
-                self.inventory_focus.focus(window)
+                self.inventory_focus.focus(window, cx)
             }
             _ => return,
         }
@@ -243,7 +243,7 @@ impl PveView {
         self.state = None;
         self.search.update(cx, |input, cx| input.clear(cx));
         self.filter_changed(cx);
-        self.search.read(cx).focus(window);
+        self.search.read(cx).focus_handle().focus(window, cx);
     }
 
     fn empty_inventory(&self, screen: EmptyInventory, cx: &mut Context<Self>) -> Div {
@@ -336,7 +336,7 @@ impl PveView {
 #[cfg(all(test, target_os = "linux"))]
 #[gpui::test]
 fn resizing_keeps_the_guest_and_filter_menus_operable(app: &mut gpui::TestAppContext) {
-    let (view, cx) = inventory_test_view(app);
+    let (view, ref mut cx) = inventory_test_view(app);
     cx.update(|window, cx| {
         window.activate_window();
         view.update(cx, |view, cx| {

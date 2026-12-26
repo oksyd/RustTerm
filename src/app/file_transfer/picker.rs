@@ -261,7 +261,7 @@ impl FileTransferView {
         self.editor = None;
         self.error = None;
         self.drive_queue(cx);
-        self.focus(window, cx);
+        self.focus_handle(cx).focus(window, cx);
     }
 
     fn pick_transfer(

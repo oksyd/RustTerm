@@ -192,7 +192,7 @@ impl Render for RedisView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     cx.stop_propagation();
                 }),
             )

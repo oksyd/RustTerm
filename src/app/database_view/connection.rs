@@ -1,7 +1,6 @@
 use super::*;
 use crate::app::interaction::PromptPermit;
 use crate::app::ui::prompt::{SshHostContext, confirm_ssh_host};
-use gpui::Timer;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::session::HostKeyChallenge;
 use std::time::Duration;
@@ -125,7 +124,9 @@ impl DatabaseView {
                     }
                     // Only wait while an actual SSH handshake needs the exclusive
                     // window prompt. Dropping this task cancels this wait immediately.
-                    Timer::after(Duration::from_millis(100)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
                 }
             }
         }));

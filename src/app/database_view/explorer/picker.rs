@@ -104,7 +104,7 @@ impl DatabaseView {
         self.menu_return_focus = window.focused(cx);
         self.database_input.update(cx, |input, cx| {
             input.set_value("", cx);
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
         });
         self.filter_databases(cx);
         if let Some(index) = self.databases.iter().position(|db| db == self.database()) {
@@ -174,7 +174,10 @@ impl DatabaseView {
         picker
             .scroll
             .scroll_to_item(next, gpui::ScrollStrategy::Center);
-        self.database_input.read(cx).focus(window);
+        self.database_input
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -186,7 +189,7 @@ impl DatabaseView {
         self.menu_return_focus
             .take()
             .unwrap_or_else(|| self.focus.clone())
-            .focus(window);
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -322,7 +325,7 @@ impl DatabaseView {
                             )
                             .flex_1()
                             .min_h_0()
-                            .track_scroll(picker.scroll.clone())
+                            .track_scroll(&picker.scroll)
                             .map(ui::preserve_scroll_axes),
                         )
                         .child(ui::scrollbars("database-choice-bars", None, Some(scroll))),
@@ -338,7 +341,7 @@ impl DatabaseView {
                     window.prevent_default();
                     cx.stop_propagation();
                 }))
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(popup)
                 .into_any_element(),
         )
@@ -382,7 +385,7 @@ mod tests {
             view.databases = vec!["app".into(), "logs".into(), "AppTest".into()];
             view.database_input.update(cx, |input, cx| {
                 input.set_value("", cx);
-                input.focus(window);
+                input.focus_handle().focus(window, cx);
             });
             cx.notify();
         });

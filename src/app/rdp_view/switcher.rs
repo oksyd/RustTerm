@@ -167,7 +167,7 @@ impl RdpView {
         {
             self.toolbar_focus
                 .handle(fullscreen::ToolbarButton::Actions)
-                .focus(window);
+                .focus(window, cx);
         }
         cx.notify();
     }
@@ -369,7 +369,7 @@ fn fullscreen_desktop_labels_distinguish_same_named_groups_and_tunnels(
         groups: vec![east, west, prod, other, test],
         ..Default::default()
     };
-    let (_dir, ws, cx) = workspace(app, config);
+    let (_dir, ws, ref mut cx) = workspace(app, config);
     let current = ws.update_in(cx, |ws, window, cx| {
         window.activate_window();
         let views = profiles.each_ref().map(|profile| {

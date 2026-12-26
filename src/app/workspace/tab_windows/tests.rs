@@ -29,7 +29,7 @@ fn request_code(
 
 #[gpui::test]
 fn closing_the_focused_split_follows_its_replacement(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     cx.simulate_resize(size(px(1700.), px(1000.)));
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -53,7 +53,7 @@ fn closing_the_focused_split_follows_its_replacement(app: &mut gpui::TestAppCont
 fn a_challenge_in_one_split_keeps_the_neighboring_session_accessible(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     cx.simulate_resize(size(px(1580.), px(800.)));
     let (left, right, mut reply) = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -105,7 +105,7 @@ fn a_challenge_in_one_split_keeps_the_neighboring_session_accessible(
 fn tab_switch_restores_the_last_input_without_stealing_focus_from_the_shell(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     let pane = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.open_profile(
@@ -156,7 +156,7 @@ fn tab_switch_restores_the_last_input_without_stealing_focus_from_the_shell(
 fn returning_by_keyboard_to_a_split_recalls_the_input_left_by_mouse(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     cx.simulate_resize(size(px(1580.), px(760.)));
     let right = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -177,7 +177,7 @@ fn returning_by_keyboard_to_a_split_recalls_the_input_left_by_mouse(
 
 #[gpui::test]
 fn a_hidden_search_field_cannot_hold_keyboard_focus_after_return(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     let first = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.panes[&ws.primary.focused()].open_search(window, cx);
@@ -209,8 +209,8 @@ fn a_hidden_search_field_cannot_hold_keyboard_focus_after_return(app: &mut gpui:
 
 #[gpui::test]
 fn search_focus_survives_detaching_switching_and_merging_a_tab(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let tab = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let tab = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         window.activate_window();
         ws.panes[&ws.primary.focused()].open_search(window, cx);
         ws.primary.tabs[ws.primary.active].id
@@ -218,8 +218,11 @@ fn search_focus_survives_detaching_switching_and_merging_a_tab(app: &mut gpui::T
     cx.run_until_parked();
     cx.simulate_input("ready");
     let search = cx.update(|window, cx| window.focused(cx).unwrap());
-    let (main, other) = owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.move_dragged_tab(tab, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    let (main, other) = owner.read_with(cx, |ws, _| {
         (
             ws.primary.state.handle,
             ws.detached.values().next().unwrap().state.handle,
@@ -228,7 +231,7 @@ fn search_focus_survives_detaching_switching_and_merging_a_tab(app: &mut gpui::T
     let mut detached = gpui::VisualTestContext::from_window(other, cx);
     detached.run_until_parked();
     assert!(detached.update(|window, _| search.is_focused(window)));
-    owner.update_in(&mut detached, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut detached, |ws, window, cx| {
         ws.open_profile(
             Profile::local("other", LocalConfig::default()),
             None,
@@ -239,7 +242,7 @@ fn search_focus_survives_detaching_switching_and_merging_a_tab(app: &mut gpui::T
     detached.run_until_parked();
     press_ctrl_tab(&mut detached);
     assert!(detached.update(|window, _| search.is_focused(window)));
-    owner.update_in(&mut detached, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut detached, |ws, window, cx| {
         ws.move_dragged_tab(tab, Some(main.window_id()), None, window, cx);
     });
     cx.run_until_parked();
@@ -250,7 +253,7 @@ fn search_focus_survives_detaching_switching_and_merging_a_tab(app: &mut gpui::T
 fn switching_between_two_pending_logins_keeps_each_response_in_its_tab(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     let (mut first, mut second) = owner.update_in(cx, |ws, window, cx| {
         let a = ws.primary.focused();
         ws.open_profile(
@@ -303,7 +306,7 @@ fn switching_between_two_pending_logins_keeps_each_response_in_its_tab(
 fn replacing_a_transport_invalidates_the_previous_login_conversation(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     let (sender, mut result) = owner.update_in(cx, |ws, _, cx| {
         let sender = ws.start_authentication(ws.primary.focused(), cx);
         let result = request_code(&sender, AuthenticationService::Ssh);
@@ -341,7 +344,7 @@ fn replacing_a_transport_invalidates_the_previous_login_conversation(
 
 #[gpui::test]
 fn a_background_retry_does_not_refocus_its_previous_challenge(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     let (background, foreground, sender) = owner.update_in(cx, |ws, window, cx| {
         let id = ws.primary.focused();
         let sender = ws.start_authentication(id, cx);
@@ -388,8 +391,8 @@ fn a_background_retry_does_not_refocus_its_previous_challenge(app: &mut gpui::Te
 fn interactive_authentication_moves_with_the_session_and_closing_it_cancels_the_request(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (tab, pane, sender) = owner.update_in(cx, |ws, _, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let (tab, pane, sender) = Workspace::in_test_window(&owner, cx, |ws, _, cx| {
         (
             ws.primary.tabs[0].id,
             ws.primary.focused(),
@@ -408,7 +411,7 @@ fn interactive_authentication_moves_with_the_session_and_closing_it_cancels_the_
     );
     cx.simulate_mouse_move(outside, MouseButton::Left, Default::default());
     cx.simulate_mouse_up(outside, MouseButton::Left, Default::default());
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let handle = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let handle = ws.pane_window(pane).unwrap();
         assert!(ws.host_of_tab(tab) == Some(handle));
         assert!(handle != window.window_handle());
@@ -429,7 +432,7 @@ fn interactive_authentication_moves_with_the_session_and_closing_it_cancels_the_
     ));
     other.update(|window, _| window.activate_window());
     other.run_until_parked();
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         assert!(window.is_window_active());
         assert!(
             ws.active_authentication(window, cx)
@@ -444,7 +447,7 @@ fn interactive_authentication_moves_with_the_session_and_closing_it_cancels_the_
     assert_eq!(result.try_recv().unwrap()[0].expose(), "42");
     let mut result = request_code(&sender, AuthenticationService::Pve);
     other.run_until_parked();
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         assert!(ws.active_authentication(window, cx).is_some());
         ws.remove_hosted_panes(&[pane], window, cx);
     });
@@ -460,8 +463,8 @@ fn interactive_authentication_moves_with_the_session_and_closing_it_cancels_the_
 fn closing_an_empty_original_window_keeps_the_other_window_and_its_sessions(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 4);
-    let (host, active, panes, terminal) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 4);
+    let (active, panes, terminal) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let active = ws.primary.focused();
         let panes = ws.primary.tabs[0].layout.leaves();
         let Pane::Terminal(view) = &ws.panes[&active] else {
@@ -469,6 +472,10 @@ fn closing_an_empty_original_window_keeps_the_other_window_and_its_sessions(
         };
         let terminal = view.entity_id();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        (active, panes, terminal)
+    });
+    cx.run_until_parked();
+    let (host, active, panes, terminal) = owner.read_with(cx, |ws, _| {
         (ws.pane_window(active).unwrap(), active, panes, terminal)
     });
     let weak = owner.downgrade();
@@ -482,7 +489,7 @@ fn closing_an_empty_original_window_keeps_the_other_window_and_its_sessions(
     assert!(cx.cx.windows() == vec![host]);
     let owner = weak.upgrade().expect("remaining windows own the workspace");
     let mut other = gpui::VisualTestContext::from_window(host, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         assert!(!ws.closing);
         assert_eq!(ws.window_focus(window), active);
         assert!(ws.primary.state.handle == host);
@@ -509,10 +516,14 @@ fn closing_an_empty_original_window_keeps_the_other_window_and_its_sessions(
 
 #[gpui::test]
 fn quitting_from_a_secondary_window_includes_the_original_window(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let handle = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_profile(
             Profile::local("Primary", LocalConfig::default()),
             None,
@@ -523,7 +534,7 @@ fn quitting_from_a_secondary_window_includes_the_original_window(app: &mut gpui:
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
     other.run_until_parked();
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         ws.menu_action(crate::app::workspace::menus::MenuAction::Quit, window, cx);
     });
     other.run_until_parked();
@@ -549,7 +560,7 @@ fn quitting_from_a_secondary_window_includes_the_original_window(app: &mut gpui:
     other.run_until_parked();
     assert_eq!(other.cx.windows().len(), 2);
     // Exercise the last phase separately, without waiting for real processes.
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         assert!(!ws.confirming_close);
         assert!(ws.hosts().all(|host| !host.state.prompts.is_busy()));
         assert!(ws.try_finish_exit(false, window, cx));
@@ -560,11 +571,15 @@ fn quitting_from_a_secondary_window_includes_the_original_window(app: &mut gpui:
 
 #[gpui::test]
 fn cancelling_one_window_close_keeps_the_other_confirmation_open(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let pane = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         crate::app::ui::prompt::install(cx);
         let pane = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        pane
+    });
+    cx.run_until_parked();
+    let handle = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_profile(
             Profile::local("Primary", LocalConfig::default()),
             None,
@@ -599,10 +614,14 @@ fn cancelling_one_window_close_keeps_the_other_confirmation_open(app: &mut gpui:
 fn closing_one_live_window_confirms_only_its_sessions_and_can_be_cancelled(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (remaining, closing) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let (remaining, closing) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_profile(
             Profile::local("Only here", LocalConfig::default()),
             None,
@@ -634,14 +653,16 @@ fn closing_one_live_window_confirms_only_its_sessions_and_can_be_cancelled(
 #[gpui::test]
 fn session_actions_use_the_invoking_windows_overlay_and_split(app: &mut gpui::TestAppContext) {
     use crate::app::{layout::Axis, pane::PaneCommand, workspace::menus::MenuAction};
-    let (_dir, owner, cx) = workspace(app, 1);
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
-        ws.pane_window(first).unwrap()
+        first
     });
+    cx.run_until_parked();
+    let handle = owner.read_with(cx, |ws, _| ws.pane_window(first).unwrap());
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         let id = handle.window_id();
         ws.primary.dock.overlay = true;
         ws.menu_action(
@@ -665,8 +686,8 @@ fn session_actions_use_the_invoking_windows_overlay_and_split(app: &mut gpui::Te
 
 #[gpui::test]
 fn quick_open_prefers_a_matching_tab_in_the_invoking_window(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (handle, profile, matching) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let (profile, matching) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let profile = Profile::local("repeated", LocalConfig::default());
         ws.open_profile(profile.clone(), None, window, cx);
         let matching = ws.primary.focused();
@@ -677,11 +698,15 @@ fn quick_open_prefers_a_matching_tab_in_the_invoking_window(app: &mut gpui::Test
             window,
             cx,
         );
+        (profile, matching)
+    });
+    cx.run_until_parked();
+    let (handle, profile, matching) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_profile(profile.clone(), None, window, cx);
         (ws.pane_window(matching).unwrap(), profile, matching)
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         ws.open_profile(
             Profile::local("unrelated", LocalConfig::default()),
             None,
@@ -701,7 +726,7 @@ fn quick_open_prefers_a_matching_tab_in_the_invoking_window(app: &mut gpui::Test
 fn ssh_groups_fold_and_reorder_only_in_the_window_that_owns_the_tabs(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     let profile = Profile::ssh(
         "Build",
         rustterm::config::SshConfig {
@@ -720,18 +745,23 @@ fn ssh_groups_fold_and_reorder_only_in_the_window_that_owns_the_tabs(
         );
         ws.host(window).selected().unwrap().id
     };
-    let (handle, first, second, main_tabs) = owner.update_in(cx, |ws, window, cx| {
+    let (first, second) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.config.profiles.push(profile.clone());
         open(ws, window, cx);
         open(ws, window, cx);
         let first = open(ws, window, cx);
         let second = open(ws, window, cx);
         ws.move_dragged_tab(first, None, None, window, cx);
-        let handle = ws.host_of_tab(first).unwrap();
-        ws.move_dragged_tab(second, Some(handle.window_id()), None, window, cx);
-        let main_tabs = ws.primary.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
-        (handle, first, second, main_tabs)
+        (first, second)
     });
+    cx.run_until_parked();
+    let (handle, first, second, main_tabs) =
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+            let handle = ws.host_of_tab(first).unwrap();
+            ws.move_dragged_tab(second, Some(handle.window_id()), None, window, cx);
+            let main_tabs = ws.primary.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+            (handle, first, second, main_tabs)
+        });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
     other.update(|window, _| window.activate_window());
     other.run_until_parked();
@@ -761,7 +791,7 @@ fn ssh_groups_fold_and_reorder_only_in_the_window_that_owns_the_tabs(
     other.simulate_modifiers_change(Default::default());
     other.run_until_parked();
     assert!(other.debug_bounds("ssh-tab-group-collapsed").is_some());
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         assert_eq!(ws.host(window).history.preview(), None);
         assert!(ws.host(window).collapsed_tab_groups.contains(&profile.id));
         ws.reorder_tab(first, second, false, cx);
@@ -783,9 +813,12 @@ fn ssh_groups_fold_and_reorder_only_in_the_window_that_owns_the_tabs(
 
 #[gpui::test]
 fn pointer_activity_in_a_detached_window_prevents_an_idle_lock(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    let handle = owner.read_with(cx, |ws, _| {
         ws.detached.values().next().unwrap().state.handle
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
@@ -807,11 +840,15 @@ fn pointer_activity_in_a_detached_window_prevents_an_idle_lock(app: &mut gpui::T
 fn detached_lock_shortcut_also_locks_a_main_window_editing_settings(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.config.app_lock.password_hash = Some(rustterm::app_lock::create("test lock").unwrap());
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let handle = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_settings(crate::app::forms::SettingsSection::General, window, cx);
         ws.pane_window(first).unwrap()
     });
@@ -832,10 +869,14 @@ fn detached_lock_shortcut_also_locks_a_main_window_editing_settings(
 fn cross_window_selection_keeps_a_pending_popup_attached_to_its_pane(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (handle, first, second) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let (handle, first, second) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let host = ws.tab_host_for_pane(first).unwrap();
         ws.open_profile(
             Profile::local("two", LocalConfig::default()),
@@ -859,7 +900,9 @@ fn cross_window_selection_keeps_a_pending_popup_attached_to_its_pane(
     other.simulate_keystrokes("ctrl-shift-space");
     other.run_until_parked();
     let query = other.update(|window, cx| window.focused(cx).unwrap());
-    owner.update_in(cx, |ws, window, cx| ws.focus_pane(first, window, cx));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        ws.focus_pane(first, window, cx)
+    });
     other.run_until_parked();
     other.update(|window, cx| {
         let ws = owner.read(cx);
@@ -869,7 +912,9 @@ fn cross_window_selection_keeps_a_pending_popup_attached_to_its_pane(
     });
     other.simulate_keystrokes("escape");
     other.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| ws.focus_pane(first, window, cx));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        ws.focus_pane(first, window, cx)
+    });
     other.run_until_parked();
     other.update(|window, cx| {
         let ws = owner.read(cx);
@@ -882,10 +927,14 @@ fn cross_window_selection_keeps_a_pending_popup_attached_to_its_pane(
 fn detached_tab_menu_pins_only_its_own_tab_while_main_settings_are_open(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (handle, tab) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let (handle, tab) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let host = ws.tab_host_for_pane(first).unwrap();
         ws.open_profile(
             Profile::local("two", LocalConfig::default()),
@@ -932,10 +981,14 @@ fn detached_tab_menu_pins_only_its_own_tab_while_main_settings_are_open(
 fn moving_tabs_between_two_detached_windows_ignores_an_unrelated_main_dialog(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.tabs[0].id;
         ws.move_dragged_tab(first, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let second = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_profile(
             Profile::local("two", LocalConfig::default()),
             None,
@@ -944,6 +997,10 @@ fn moving_tabs_between_two_detached_windows_ignores_an_unrelated_main_dialog(
         );
         let second = ws.primary.tabs[0].id;
         ws.move_dragged_tab(second, None, None, window, cx);
+        second
+    });
+    cx.run_until_parked();
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let destination = ws.host_of_tab(second).unwrap().window_id();
         ws.open_profile(
             Profile::local("main", LocalConfig::default()),
@@ -971,8 +1028,8 @@ fn moving_tabs_between_two_detached_windows_ignores_an_unrelated_main_dialog(
 fn dragging_the_active_tab_out_restores_recent_focus_in_the_source_window(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let (first, third) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.config.settings.tab_switch_order = rustterm::config::TabSwitchOrder::RecentlyUsed;
         let first = ws.window_focus(window);
         for name in ["second", "third"] {
@@ -987,6 +1044,10 @@ fn dragging_the_active_tab_out_restores_recent_focus_in_the_source_window(
         ws.focus_pane(first, window, cx);
         ws.focus_pane(third, window, cx);
         ws.move_dragged_tab(ws.primary.tabs[2].id, None, None, window, cx);
+        (first, third)
+    });
+    cx.run_until_parked();
+    Workspace::in_test_window(&owner, cx, |ws, window, _| {
         assert_eq!(ws.window_focus(window), first);
         assert_eq!(ws.detached.values().next().unwrap().focused(), third);
     });
@@ -995,13 +1056,16 @@ fn dragging_the_active_tab_out_restores_recent_focus_in_the_source_window(
 #[gpui::test]
 fn closing_a_detached_tab_respects_the_selected_switch_order(app: &mut gpui::TestAppContext) {
     use rustterm::config::TabSwitchOrder;
-    let (_dir, owner, cx) = workspace(app, 1);
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    let handle = owner.read_with(cx, |ws, _| {
         ws.detached.values().next().unwrap().state.handle
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         let first = ws.window_focus(window);
         for order in [TabSwitchOrder::RecentlyUsed, TabSwitchOrder::TabBar] {
             ws.config.settings.tab_switch_order = order;
@@ -1035,10 +1099,14 @@ fn closing_a_detached_tab_respects_the_selected_switch_order(app: &mut gpui::Tes
 fn a_prompt_limits_dragging_to_unblocked_windows_and_blocks_application_exit(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.tabs[0].id;
         ws.move_dragged_tab(first, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let other = ws.host_of_tab(first).unwrap().window_id();
         ws.open_profile(
             Profile::local("second", LocalConfig::default()),
@@ -1065,9 +1133,12 @@ fn a_prompt_limits_dragging_to_unblocked_windows_and_blocks_application_exit(
 
 #[gpui::test]
 fn a_main_window_prompt_does_not_block_detached_quick_open(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (handle, _permit) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    let (handle, _permit) = Workspace::in_test_window(&owner, cx, |ws, window, _| {
         (
             ws.detached.values().next().unwrap().state.handle,
             ws.host_state(window).prompts.acquire().unwrap(),
@@ -1082,10 +1153,14 @@ fn a_main_window_prompt_does_not_block_detached_quick_open(app: &mut gpui::TestA
 
 #[gpui::test]
 fn main_settings_do_not_block_switching_detached_tabs(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (handle, first) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let (handle, first) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let host = ws.tab_host_for_pane(first).unwrap();
         ws.open_profile(
             Profile::local("two", LocalConfig::default()),
@@ -1120,10 +1195,14 @@ fn main_settings_do_not_block_switching_detached_tabs(app: &mut gpui::TestAppCon
 
 #[gpui::test]
 fn cancelling_a_detached_login_keeps_the_main_settings_open(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let handle = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_profile(
             Profile::local("main", LocalConfig::default()),
             None,
@@ -1134,7 +1213,7 @@ fn cancelling_a_detached_login_keeps_the_main_settings_open(app: &mut gpui::Test
         ws.pane_window(first).unwrap()
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         window.activate_window();
         ws.open_or_focus_profile(
             Profile::rdp(
@@ -1157,7 +1236,7 @@ fn cancelling_a_detached_login_keeps_the_main_settings_open(app: &mut gpui::Test
         assert!(ws.modal_in(window).is_some());
         assert!(ws.ui_for(window).dialog.focus.contains_focused(window, cx));
     });
-    owner.update_in(cx, |ws, _, _| ws.modal_saving = true);
+    Workspace::in_test_window(&owner, cx, |ws, _, _| ws.modal_saving = true);
     other.simulate_keystrokes("escape");
     other.run_until_parked();
     other.update(|window, cx| {
@@ -1179,10 +1258,14 @@ fn cancelling_a_detached_login_keeps_the_main_settings_open(app: &mut gpui::Test
 
 #[gpui::test]
 fn a_detached_transfer_menu_keeps_its_own_focus_and_selection(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (handle, first) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let (handle, first) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_profile(
             Profile::local("main", LocalConfig::default()),
             None,
@@ -1195,13 +1278,13 @@ fn a_detached_transfer_menu_keeps_its_own_focus_and_selection(app: &mut gpui::Te
     cx.run_until_parked();
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         assert!(window.is_window_active());
         ws.toggle_menu(Menu::View, window, cx);
     });
     cx.run_until_parked();
     cx.update(|window, cx| assert_eq!(owner.read(cx).menu_in(window), Some(Menu::View)));
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         ws.toggle_menu(Menu::Transfers(handle.window_id()), window, cx);
         assert_eq!(
             ws.menu_in(window),
@@ -1215,7 +1298,7 @@ fn a_detached_transfer_menu_keeps_its_own_focus_and_selection(app: &mut gpui::Te
 
 #[gpui::test]
 fn overflow_keeps_the_keyboard_target_when_another_tab_moves(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     let (first, last) = open_tab_list(&owner, cx);
     cx.simulate_keystrokes("home");
     owner.update(cx, |ws, cx| ws.set_tab_pinned(last, true, cx));
@@ -1228,7 +1311,7 @@ fn overflow_keeps_the_keyboard_target_when_another_tab_moves(app: &mut gpui::Tes
 
 #[gpui::test]
 fn overflow_never_activates_a_replacement_under_the_pointer(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     let (_, last) = open_tab_list(&owner, cx);
     let row = owner.read_with(cx, |ws, _| {
         let scroll = &ws.primary.ui.menu.scroll;
@@ -1274,7 +1357,7 @@ fn open_tab_list(
 fn navigation_overflow_starts_at_the_current_tab_and_keeps_it_visible(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         for i in 1..8 {
@@ -1298,7 +1381,10 @@ fn navigation_overflow_starts_at_the_current_tab_and_keeps_it_visible(
         let row = menu.scroll.bounds_for_item(6).unwrap();
         let offset = menu.scroll.offset();
         assert!(offset.y < px(0.));
-        assert!((row + offset).is_contained_within(&menu.scroll.bounds()));
+        assert!(crate::app::ui::fully_visible(
+            row + offset,
+            menu.scroll.bounds()
+        ));
     });
     cx.simulate_keystrokes("enter");
     assert_eq!(owner.read_with(cx, |ws, _| ws.primary.active), 6);
@@ -1312,8 +1398,8 @@ fn navigation_overflow_starts_at_the_current_tab_and_keeps_it_visible(
 fn navigation_compact_switcher_follows_pane_and_width_changes_but_allows_manual_scroll(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, main) = workspace(app, 4);
-    let handle = owner.update_in(main, |ws, window, cx| {
+    let (_dir, owner, ref mut main) = workspace(app, 4);
+    let panes = Workspace::in_test_window(&owner, main, |ws, window, cx| {
         let panes = ws.primary.tabs[0].layout.leaves();
         for &id in &panes {
             let mut profile = ws.pane_profiles.get(&id).unwrap().clone();
@@ -1322,8 +1408,10 @@ fn navigation_compact_switcher_follows_pane_and_width_changes_but_allows_manual_
         }
         ws.focus_pane(panes[0], window, cx);
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
-        ws.pane_window(panes[0]).unwrap()
+        panes
     });
+    main.run_until_parked();
+    let handle = owner.read_with(main, |ws, _| ws.pane_window(panes[0]).unwrap());
     let mut cx = gpui::VisualTestContext::from_window(handle, main);
     cx.update(|window, _| window.activate_window());
     cx.simulate_resize(size(px(480.), px(300.)));
@@ -1340,13 +1428,13 @@ fn navigation_compact_switcher_follows_pane_and_width_changes_but_allows_manual_
         assert!(visible(&mut cx, selector), "{selector} should be visible");
     }
     let strip = cx.debug_bounds("compact-pane-switcher").unwrap();
-    cx.simulate_event(gpui::ScrollWheelEvent {
+    cx.simulate_event(gpui::ScrollEvent {
         position: strip.center(),
         delta: gpui::ScrollDelta::Pixels(point(px(270.), px(0.))),
         ..Default::default()
     });
     cx.run_until_parked();
-    owner.update_in(&mut cx, |_, _, cx| cx.notify());
+    owner.update(&mut cx, |_, cx| cx.notify());
     cx.run_until_parked();
     assert!(
         !visible(&mut cx, "compact-pane-3"),
@@ -1370,12 +1458,14 @@ fn navigation_compact_switcher_follows_pane_and_width_changes_but_allows_manual_
 fn shrinking_a_detached_split_shows_a_pane_switcher_and_preserves_the_tree(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, main) = workspace(app, 4);
-    let (handle, panes) = owner.update_in(main, |ws, window, cx| {
+    let (_dir, owner, ref mut main) = workspace(app, 4);
+    let panes = Workspace::in_test_window(&owner, main, |ws, window, cx| {
         let panes = ws.primary.tabs[0].layout.leaves();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
-        (ws.pane_window(panes[0]).unwrap(), panes)
+        panes
     });
+    main.run_until_parked();
+    let (handle, panes) = owner.read_with(main, |ws, _| (ws.pane_window(panes[0]).unwrap(), panes));
     let mut other = gpui::VisualTestContext::from_window(handle, main);
     other.update(|window, _| window.activate_window());
     other.simulate_resize(size(px(410.), px(300.)));
@@ -1412,15 +1502,17 @@ fn shrinking_a_detached_split_shows_a_pane_switcher_and_preserves_the_tree(
 
 #[gpui::test]
 fn detached_tool_resize_persists_and_limits_a_pending_split(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (id, host) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let id = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let id = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
-        (id, ws.pane_window(id).unwrap())
+        id
     });
+    cx.run_until_parked();
+    let (id, host) = owner.read_with(cx, |ws, _| (id, ws.pane_window(id).unwrap()));
     let mut other = gpui::VisualTestContext::from_window(host, cx);
     other.simulate_resize(size(px(1110.), px(760.)));
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         window.activate_window();
         ws.open_session_tool(SessionTool::Commands, window, cx);
     });
@@ -1432,7 +1524,7 @@ fn detached_tool_resize_persists_and_limits_a_pending_split(app: &mut gpui::Test
     other.simulate_mouse_move(end, MouseButton::Left, Default::default());
     other.simulate_mouse_up(end, MouseButton::Left, Default::default());
     other.run_until_parked();
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         let width = ws.session_layout(window, false, cx).dock_width().unwrap();
         assert!(
             width > 650.,
@@ -1485,8 +1577,8 @@ fn escape_commands(owner: &gpui::Entity<Workspace>, cx: &mut gpui::VisualTestCon
 #[gpui::test]
 fn detached_tools_open_in_place_without_disturbing_the_main_window(app: &mut gpui::TestAppContext) {
     use crate::app::pane::PaneEvent;
-    let (_directory, owner, cx) = workspace(app, 1);
-    let (id, terminal, host) = owner.update_in(cx, |ws, window, cx| {
+    let (_directory, owner, ref mut cx) = workspace(app, 1);
+    let (id, terminal) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let tab = ws.primary.tabs[0].id;
         let id = ws.primary.tabs[0].focused;
         let Pane::Terminal(terminal) = &ws.panes[&id] else {
@@ -1494,8 +1586,11 @@ fn detached_tools_open_in_place_without_disturbing_the_main_window(app: &mut gpu
         };
         let terminal = terminal.clone();
         ws.move_dragged_tab(tab, None, None, window, cx);
-        (id, terminal, ws.pane_window(id).unwrap())
+        (id, terminal)
     });
+    cx.run_until_parked();
+    let (id, terminal, host) =
+        owner.read_with(cx, |ws, _| (id, terminal, ws.pane_window(id).unwrap()));
     cx.update(|_, cx| {
         terminal.update(cx, |_, cx| {
             cx.emit(PaneEvent::RevealRemotePath {
@@ -1543,7 +1638,7 @@ fn detached_tools_open_in_place_without_disturbing_the_main_window(app: &mut gpu
     assert!(cx.read(|cx| owner.read(cx).pane_window(id) == Some(host)));
 
     // A jump from another window may focus a tool after selecting the session.
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.in_pane_window(id, window, cx, move |ws, window, cx| {
             ws.focus_pane(id, window, cx);
             ws.open_session_tool(SessionTool::Commands, window, cx);
@@ -1571,7 +1666,7 @@ fn detached_tools_open_in_place_without_disturbing_the_main_window(app: &mut gpu
 fn opening_a_desktop_after_a_gateway_edit_does_not_reuse_an_obsolete_dialog(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_directory, owner, cx) = workspace(app, 1);
+    let (_directory, owner, ref mut cx) = workspace(app, 1);
     let mut gateway = Profile::ssh(
         "Gateway",
         rustterm::config::SshConfig {
@@ -1589,17 +1684,20 @@ fn opening_a_desktop_after_a_gateway_edit_does_not_reuse_an_obsolete_dialog(
             ..Default::default()
         },
     );
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.config.profiles = vec![gateway.clone(), desktop.clone()];
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    let handle = owner.read_with(cx, |ws, _| {
         ws.detached.values().next().unwrap().state.handle
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         ws.open_or_focus_profile(desktop.clone(), window, cx);
         assert!(matches!(ws.modal_in(window), Some(Modal::Auth { .. })));
     });
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         if let rustterm::config::Connection::Ssh(route) = &mut gateway.connection {
             route.host = "second.example.org".into();
         }
@@ -1627,20 +1725,23 @@ fn new_connections_return_to_the_requesting_window_after_authentication(
             ..Default::default()
         },
     );
-    let (_directory, owner, cx) = workspace(app, 1);
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let (_directory, owner, ref mut cx) = workspace(app, 1);
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    let handle = owner.read_with(cx, |ws, _| {
         ws.detached.values().next().unwrap().state.handle
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         window.activate_window();
         ws.open_or_focus_profile(desktop.clone(), window, cx);
     });
     other.run_until_parked();
     assert!(other.debug_bounds("connection-auth-dialog").is_some());
     assert!(cx.debug_bounds("connection-auth-dialog").is_none());
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_or_focus_profile(desktop.clone(), window, cx);
     });
     cx.run_until_parked();
@@ -1650,13 +1751,18 @@ fn new_connections_return_to_the_requesting_window_after_authentication(
     );
     assert!(other.debug_bounds("connection-auth-dialog").is_some());
     other.simulate_input("example");
+    // Rendering the main window must not move the detached form's submit event there.
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
     other.simulate_keystrokes("enter");
     other.run_until_parked();
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         let pane = ws.window_focus(window);
         assert_eq!(ws.pane_profiles.get(&pane).unwrap().id, desktop.id);
         assert_eq!(ws.detached[&handle.window_id()].tabs.len(), 2);
         assert!(ws.primary.tabs.is_empty());
+        // The listener keeps the handshake pending. A running session ignores reconnect.
+        ws.panes[&pane].close(cx);
         ws.pane_event(&crate::app::pane::PaneEvent::Reconnect(pane), window, cx);
     });
     other.run_until_parked();
@@ -1664,7 +1770,7 @@ fn new_connections_return_to_the_requesting_window_after_authentication(
     assert!(cx.debug_bounds("connection-auth-dialog").is_none());
     other.simulate_keystrokes("escape");
     other.run_until_parked();
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         assert!(ws.ui_for(window).dialog.modal.is_none());
         ws.open_or_focus_profile(
             Profile::local(
@@ -1686,9 +1792,9 @@ fn new_connections_return_to_the_requesting_window_after_authentication(
 fn dock_selection_and_input_follow_the_session_but_width_stays_with_the_window(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     cx.simulate_resize(size(px(1480.), px(800.)));
-    let first = owner.update_in(cx, |ws, window, cx| {
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         window.activate_window();
         ws.open_session_tool(SessionTool::Commands, window, cx);
         ws.primary.focused()
@@ -1696,7 +1802,7 @@ fn dock_selection_and_input_follow_the_session_but_width_stays_with_the_window(
     cx.run_until_parked();
     let commands = cx.update(|window, cx| window.focused(cx).unwrap());
     let initial = cx.debug_bounds("session-utility").unwrap();
-    let second = owner.update_in(cx, |ws, window, cx| {
+    let second = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_profile(
             Profile::local("other", LocalConfig::default()),
             None,
@@ -1712,7 +1818,7 @@ fn dock_selection_and_input_follow_the_session_but_width_stays_with_the_window(
         assert_eq!(ws.active_tool(second), None);
         assert!(!ws.primary.ui.root.contains(&ws.primary.dock.focus, window));
     });
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.open_session_tool(SessionTool::Ports, window, cx);
     });
     cx.run_until_parked();
@@ -1722,7 +1828,7 @@ fn dock_selection_and_input_follow_the_session_but_width_stays_with_the_window(
         initial.size.width
     );
     assert!(cx.update(|window, _| commands.is_focused(window)));
-    let detached = owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         assert_eq!(ws.active_tool(first), Some(SessionTool::Commands));
         assert_eq!(ws.active_tool(second), None);
         ws.move_dragged_tab(
@@ -1732,6 +1838,9 @@ fn dock_selection_and_input_follow_the_session_but_width_stays_with_the_window(
             window,
             cx,
         );
+    });
+    cx.run_until_parked();
+    let detached = owner.read_with(cx, |ws, _| {
         ws.detached.values().next().unwrap().state.handle
     });
     let mut other = gpui::VisualTestContext::from_window(detached, cx);
@@ -1761,7 +1870,7 @@ fn dock_selection_and_input_follow_the_session_but_width_stays_with_the_window(
 fn moving_an_open_ports_panel_shows_the_same_connection_without_waiting_for_poll(
     app: &mut gpui::TestAppContext,
 ) {
-    let (dir, ws, cx) = workspace(app, 1);
+    let (dir, ws, ref mut cx) = workspace(app, 1);
     let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
     let id = Uuid::new_v4();
     let (_server, config, [session]) =
@@ -1770,7 +1879,7 @@ fn moving_an_open_ports_panel_shows_the_same_connection_without_waiting_for_poll
         });
     let mut profile = Profile::ssh("Forwarding", config);
     profile.id = id;
-    let tab = ws.update_in(cx, |ws, window, cx| {
+    let tab = Workspace::in_test_window(&ws, cx, |ws, window, cx| {
         ws.config.profiles.push(profile.clone());
         let slot = ws.reserve_pane(None, None);
         ws.add_session(profile, Ok(session), slot, window, cx);
@@ -1779,8 +1888,11 @@ fn moving_an_open_ports_panel_shows_the_same_connection_without_waiting_for_poll
         ws.primary.tabs[ws.primary.active].id
     });
     cx.run_until_parked();
-    let handle = ws.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&ws, cx, |ws, window, cx| {
         ws.move_dragged_tab(tab, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    let handle = ws.read_with(cx, |ws, _| {
         ws.detached.values().next().unwrap().state.handle
     });
     let mut detached = gpui::VisualTestContext::from_window(handle, cx);
@@ -1797,7 +1909,7 @@ fn moving_an_open_ports_panel_shows_the_same_connection_without_waiting_for_poll
 
 #[gpui::test]
 fn temporary_tool_overlay_never_hides_a_returning_session(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     cx.simulate_resize(size(px(480.), px(620.)));
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -1831,11 +1943,15 @@ fn temporary_tool_overlay_never_hides_a_returning_session(app: &mut gpui::TestAp
 fn switching_a_narrow_detached_tab_reveals_it_without_closing_main_tools(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (handle, first, second) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let (local, first) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let local = || Profile::local("local", LocalConfig::default());
         let first = ws.primary.focused();
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        (local, first)
+    });
+    cx.run_until_parked();
+    let (handle, first, second) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let host = ws.tab_host_for_pane(first).unwrap();
         ws.open_profile(local(), None, window, cx);
         let second = ws.primary.focused();
@@ -1879,7 +1995,9 @@ fn switching_a_narrow_detached_tab_reveals_it_without_closing_main_tools(
     other.simulate_click(button.center(), Default::default());
     other.run_until_parked();
     assert!(other.update(|window, cx| owner.read(cx).window_dock(window).overlay));
-    owner.update_in(cx, |ws, window, cx| ws.focus_pane(second, window, cx));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        ws.focus_pane(second, window, cx)
+    });
     other.run_until_parked();
     other.update(|window, cx| {
         let ws = owner.read(cx);
@@ -1900,9 +2018,12 @@ fn rendering_a_detached_terminal_releases_its_previous_monitor_layout(
     app: &mut gpui::TestAppContext,
 ) {
     use rustterm::rdp::monitors::{Display, PhysicalLayout};
-    let (_dir, owner, cx) = workspace(app, 1);
-    let (handle, visibility) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    let (handle, visibility) = owner.read_with(cx, |ws, _| {
         let host = ws.detached.values().next().unwrap();
         (host.state.handle, host.state.visibility.clone())
     });
@@ -1934,12 +2055,13 @@ fn workspace(
 ) -> (
     tempfile::TempDir,
     Entity<Workspace>,
-    &mut gpui::VisualTestContext,
+    gpui::VisualTestContext,
 ) {
     let directory = tempfile::tempdir().unwrap();
     let paths = AppPaths::discover(Some(directory.path().join("config"))).unwrap();
     let lock = ConfigLock::acquire(&paths.config).unwrap();
-    let (workspace, cx) = app.add_window_view(|window, cx| {
+    app.background_executor.allow_parking();
+    let (workspace, cx) = crate::app::test_window(app, |window, cx| {
         Workspace::new(
             AppConfig::default(),
             paths,
@@ -1964,15 +2086,19 @@ fn a_pending_file_result_follows_the_session_when_its_window_is_closed(
     app: &mut gpui::TestAppContext,
 ) {
     use crate::app::terminal_view::TerminalView;
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     let result = std::rc::Rc::new(std::cell::Cell::new(None));
     let destination = result.clone();
     let (reply, wait) = tokio::sync::oneshot::channel();
-    let (main, _pending) = owner.update_in(cx, |ws, window, cx| {
+    let (tab, pane, main) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let tab = ws.primary.tabs[0].id;
         let pane = ws.primary.focused();
         let main = window.window_handle().window_id();
         ws.move_dragged_tab(tab, None, None, window, cx);
+        (tab, pane, main)
+    });
+    cx.run_until_parked();
+    let (main, _pending) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let Pane::Terminal(terminal) = &ws.panes[&pane] else {
             panic!("expected terminal")
         };
@@ -1993,17 +2119,18 @@ fn a_pending_file_result_follows_the_session_when_its_window_is_closed(
 
 #[gpui::test]
 fn holding_a_pane_shortcut_cannot_repeat_zoom_split_or_new_tab(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 1);
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
     cx.simulate_resize(size(px(1760.), px(980.)));
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.split(Axis::Horizontal, window, cx);
     });
     cx.run_until_parked();
-    let press = |cx: &mut gpui::VisualTestContext, key: &str, is_held: bool| {
+    let press = |cx: &mut gpui::VisualTestContext, key: &'static str, is_held: bool| {
         cx.simulate_event(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse(key).unwrap(),
             is_held,
+            prefer_character_input: false,
         });
         cx.run_until_parked();
     };
@@ -2038,9 +2165,9 @@ fn holding_a_pane_shortcut_cannot_repeat_zoom_split_or_new_tab(app: &mut gpui::T
 
 #[gpui::test]
 fn split_zoom_follows_its_tab_until_the_focused_pane_closes(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, 4);
+    let (_dir, owner, ref mut cx) = workspace(app, 4);
     cx.simulate_resize(size(px(1580.), px(900.)));
-    owner.update_in(cx, |ws, window, cx| {
+    let (panes, tab, main, other) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let panes = ws.primary.tabs[0].layout.leaves();
         let tab = ws.primary.tabs[0].id;
         let main = window.window_handle().window_id();
@@ -2063,6 +2190,10 @@ fn split_zoom_follows_its_tab_until_the_focused_pane_closes(app: &mut gpui::Test
         ws.set_active(0, window, cx);
         assert_eq!(ws.primary.visible_ids().collect::<Vec<_>>(), [panes[2]]);
         ws.move_dragged_tab(tab, None, None, window, cx);
+        (panes, tab, main, other)
+    });
+    cx.run_until_parked();
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let detached = ws.tab_host_for_pane(panes[2]).unwrap();
         assert_eq!(
             ws.detached[&detached].visible_ids().collect::<Vec<_>>(),
@@ -2083,7 +2214,7 @@ fn split_zoom_follows_its_tab_until_the_focused_pane_closes(app: &mut gpui::Test
 fn split_title_tracks_the_focused_session_and_keeps_the_full_tooltip(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, 4);
+    let (_dir, owner, ref mut cx) = workspace(app, 4);
     owner.update_in(cx, |ws, window, cx| {
         let profile = Profile::ssh("Build", Default::default());
         let panes = ws.primary.tabs[0].layout.leaves();
@@ -2119,21 +2250,26 @@ fn split_title_tracks_the_focused_session_and_keeps_the_full_tooltip(
 
 #[gpui::test]
 fn moving_a_split_tab_between_windows_preserves_its_live_panes(app: &mut gpui::TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, 4);
-    workspace.update_in(cx, |ws, window, cx| {
-        let initial = &ws.primary.tabs[0];
-        let tab = initial.id;
-        let leaves = initial.layout.leaves();
-        assert_eq!(leaves.len(), 4);
-        let sessions: Vec<_> = leaves
-            .iter()
-            .map(|id| match &ws.panes[id] {
-                Pane::Terminal(view) => view.clone(),
-                _ => panic!("expected a terminal"),
-            })
-            .collect();
-        let main = window.window_handle().window_id();
-        ws.move_dragged_tab(tab, None, None, window, cx);
+    let (_directory, workspace, ref mut cx) = workspace(app, 4);
+    let (tab, leaves, sessions, main) =
+        Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
+            let initial = &ws.primary.tabs[0];
+            let tab = initial.id;
+            let leaves = initial.layout.leaves();
+            assert_eq!(leaves.len(), 4);
+            let sessions: Vec<_> = leaves
+                .iter()
+                .map(|id| match &ws.panes[id] {
+                    Pane::Terminal(view) => view.clone(),
+                    _ => panic!("expected a terminal"),
+                })
+                .collect();
+            let main = window.window_handle().window_id();
+            ws.move_dragged_tab(tab, None, None, window, cx);
+            (tab, leaves, sessions, main)
+        });
+    cx.run_until_parked();
+    Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
         assert!(ws.primary.tabs.is_empty());
         let secondary = ws.tab_host_for_pane(leaves[0]).unwrap();
         assert_ne!(secondary, main);
@@ -2151,8 +2287,8 @@ fn moving_a_split_tab_between_windows_preserves_its_live_panes(app: &mut gpui::T
 fn detached_windows_can_merge_before_an_existing_tab_and_focus_independently(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_directory, workspace, cx) = workspace(app, 1);
-    workspace.update_in(cx, |ws, window, cx| {
+    let (_directory, workspace, ref mut cx) = workspace(app, 1);
+    let (main, a, b, c) = Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
         let main = window.window_handle().window_id();
         let a = ws.primary.tabs[0].id;
         for name in ["B", "C"] {
@@ -2167,6 +2303,10 @@ fn detached_windows_can_merge_before_an_existing_tab_and_focus_independently(
         let c = ws.primary.tabs[2].id;
         ws.move_dragged_tab(a, None, None, window, cx);
         ws.move_dragged_tab(b, None, None, window, cx);
+        (main, a, b, c)
+    });
+    cx.run_until_parked();
+    Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
         let left = ws.host_of_tab(a).unwrap().window_id();
         let right = ws.host_of_tab(b).unwrap().window_id();
         assert_eq!(ws.detached.len(), 2);
@@ -2192,12 +2332,13 @@ fn detached_windows_can_merge_before_an_existing_tab_and_focus_independently(
 #[cfg(target_os = "linux")]
 #[gpui::test]
 fn overflow_selects_only_tabs_in_its_own_window(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, main) = super::super::test_support::workspace(app, Default::default());
-    let (other, first_pane, main_pane) = owner.update_in(main, |ws, window, cx| {
-        let main_pane = ws.primary.focused();
-        let mut detached = None;
-        let mut first = None;
-        for i in 0..5 {
+    let (_dir, owner, ref mut main) =
+        super::super::test_support::workspace(app, Default::default());
+    let main_pane = owner.read_with(main, |ws, _| ws.primary.focused());
+    let mut detached = None;
+    let mut first = None;
+    for i in 0..5 {
+        let tab = Workspace::in_test_window(&owner, main, |ws, window, cx| {
             ws.open_profile(
                 Profile::local(
                     format!("server {i}"),
@@ -2213,14 +2354,13 @@ fn overflow_selects_only_tabs_in_its_own_window(app: &mut gpui::TestAppContext) 
             let tab = ws.primary.tabs[ws.primary.active].id;
             first.get_or_insert(ws.primary.focused());
             ws.move_dragged_tab(tab, detached, None, window, cx);
-            detached = Some(ws.host_of_tab(tab).unwrap().window_id());
-        }
-        (
-            ws.detached[&detached.unwrap()].state.handle,
-            first.unwrap(),
-            main_pane,
-        )
-    });
+            tab
+        });
+        main.run_until_parked();
+        detached = Some(owner.read_with(main, |ws, _| ws.host_of_tab(tab).unwrap().window_id()));
+    }
+    let other = owner.read_with(main, |ws, _| ws.detached[&detached.unwrap()].state.handle);
+    let first_pane = first.unwrap();
     let mut other = gpui::VisualTestContext::from_window(other, main);
     other.update(|window, _| window.activate_window());
     other.simulate_resize(size(px(500.), px(460.)));

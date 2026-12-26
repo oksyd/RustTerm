@@ -113,7 +113,7 @@ impl DatabaseView {
                                         this.selected_table =
                                             this.table_workspace().map(|table| table.info.clone());
                                         this.table_action(TableAction::Data, cx);
-                                        this.focus.focus(window);
+                                        this.focus.focus(window, cx);
                                     }
                                 },
                             )),
@@ -229,9 +229,9 @@ impl DatabaseView {
                     table.filter_open = !table.filter_open;
                     table.picker = None;
                     if table.filter_open && table.filter_operator.needs_value() {
-                        table.filter_input.read(cx).focus(window);
+                        table.filter_input.read(cx).focus_handle().focus(window, cx);
                     } else {
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                     }
                     cx.notify();
                 }

@@ -64,7 +64,7 @@ impl TerminalView {
         }
         self.paste_preview = None;
         if self.visible && !self.window_state.is_locked() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -152,7 +152,7 @@ impl TerminalView {
                     {
                         preview.input.update(cx, |input, cx| {
                             input.truncate(end, cx);
-                            input.focus(window);
+                            input.focus_handle().focus(window, cx);
                         });
                     }
                 })),
@@ -237,7 +237,7 @@ impl TerminalView {
                 .p(px(12.))
                 .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                 .on_mouse_move(|_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .capture_key_down(cx.listener(Self::paste_preview_key))
                 .capture_key_up(cx.listener(Self::paste_preview_key_up))
                 .child(ui::scrollable(card, None))
@@ -260,12 +260,13 @@ mod tests {
         tempfile::TempDir,
         tokio::runtime::Runtime,
         Entity<TerminalView>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
     ) {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let (server, _, [first]) = crate::app::test_ssh::with_output::<1>(dir.path(), "Ready\r\n");
-        let (pane, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (pane, mut cx) = crate::app::test_window(app, |window, cx| {
             TerminalView::new(
                 2,
                 "Build".into(),
@@ -276,7 +277,7 @@ mod tests {
                 cx,
             )
         });
-        pane.update_in(cx, |view, window, cx| {
+        pane.update_in(&mut cx, |view, window, cx| {
             window.activate_window();
             view.paste_text("first\nsecond\n".into(), window, cx);
         });
@@ -289,7 +290,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::clipboard;
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         cx.simulate_keystrokes("escape");
         let start_paste = |cx: &mut gpui::VisualTestContext| {
             let copy = cx.update(|window, cx| {
@@ -301,9 +302,9 @@ mod tests {
         };
 
         let copy = start_paste(cx);
-        cx.update(|window, _| window.blur());
+        cx.update(|window, cx| window.blur(cx));
         cx.run_until_parked();
-        cx.update(|window, cx| pane.read(cx).focus.focus(window));
+        cx.update(|window, cx| pane.read(cx).focus.clone().focus(window, cx));
         cx.update(|_, cx| copy.publish("after\nblur".into(), cx));
         cx.run_until_parked();
         pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
@@ -324,7 +325,7 @@ mod tests {
     #[gpui::test]
     fn pending_paste_ignores_an_intervening_clipboard_write(app: &mut gpui::TestAppContext) {
         use crate::app::clipboard;
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         cx.simulate_keystrokes("escape");
         let copy = cx.update(|_, cx| clipboard::SelectionBuffer::Clipboard.request(cx));
         cx.simulate_keystrokes("ctrl-shift-v");
@@ -343,7 +344,7 @@ mod tests {
 
     #[gpui::test]
     fn paste_confirmation_requires_a_fresh_exact_ctrl_enter(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         for (chord, is_held) in [
             ("ctrl-shift-enter", false),
             ("ctrl-alt-enter", false),
@@ -352,6 +353,7 @@ mod tests {
             cx.simulate_event(KeyDownEvent {
                 keystroke: gpui::Keystroke::parse(chord).unwrap(),
                 is_held,
+                prefer_character_input: false,
             });
             pane.read_with(cx, |view, cx| {
                 let preview = view.paste_preview.as_ref().expect("paste must stay open");
@@ -375,7 +377,7 @@ mod tests {
 
     #[gpui::test]
     fn reviewing_a_script_starts_at_the_first_command(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         cx.simulate_keystrokes("escape");
         let script = format!("{}echo 完成  ", "echo step\n".repeat(80));
         let input = pane.update_in(cx, |view, window, cx| {
@@ -393,7 +395,7 @@ mod tests {
 
     #[gpui::test]
     fn trimming_a_script_preserves_the_review_selection(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         let input = pane.read_with(cx, |view, _| {
             view.paste_preview.as_ref().unwrap().input.clone()
         });
@@ -411,7 +413,7 @@ mod tests {
 
     #[gpui::test]
     fn paste_warning_tracks_newlines_during_review(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         let warning = |cx: &mut gpui::VisualTestContext| {
             pane.read_with(cx, |view, cx| {
                 view.paste_preview.as_ref().unwrap().newline_warning(cx)
@@ -433,7 +435,7 @@ mod tests {
 
     #[gpui::test]
     fn trim_removes_only_terminal_blank_lines(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         let input = pane.read_with(cx, |view, _| {
             view.paste_preview.as_ref().unwrap().input.clone()
         });
@@ -449,7 +451,7 @@ mod tests {
 
     #[gpui::test]
     fn trimming_a_paste_returns_focus_for_a_fresh_confirmation(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         cx.simulate_keystrokes("ctrl-enter");
         let trim = cx.debug_bounds("paste-trim-newline").unwrap();
         cx.simulate_click(trim.center(), Default::default());
@@ -472,16 +474,16 @@ mod tests {
     fn paste_release_after_blur_or_edit_does_not_approve_the_preview(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         let input = pane.read_with(cx, |view, _| {
             view.paste_preview.as_ref().unwrap().input.clone()
         });
         for change in ["blur", "edit"] {
             cx.simulate_keystrokes("ctrl-enter");
             if change == "blur" {
-                cx.update(|window, _| window.blur());
+                cx.update(|window, cx| window.blur(cx));
                 cx.run_until_parked();
-                cx.update(|window, cx| input.read(cx).focus(window));
+                cx.update(|window, cx| input.read(cx).focus_handle().focus(window, cx));
             } else {
                 cx.simulate_input("x");
             }
@@ -499,7 +501,7 @@ mod tests {
 
     #[gpui::test]
     fn rejected_paste_survives_cancelled_ime_preedit(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         let input = pane.read_with(cx, |view, _| {
             view.paste_preview.as_ref().unwrap().input.clone()
         });
@@ -533,7 +535,7 @@ mod tests {
 
     #[gpui::test]
     fn rejected_paste_survives_noop_delete(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("bad\x1b".into())));
         cx.simulate_keystrokes("ctrl-end ctrl-v delete");
         confirm(cx);
@@ -542,7 +544,7 @@ mod tests {
 
     #[gpui::test]
     fn a_rejected_edit_blocks_both_submit_paths_until_replaced(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, pane, cx) = open_preview(app);
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
         for invalid in ["bad\x1btext".to_owned(), "x".repeat(MAX_INPUT_BYTES + 1)] {
             cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(invalid)));
             cx.simulate_keystrokes("ctrl-a ctrl-v");

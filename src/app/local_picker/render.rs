@@ -502,7 +502,7 @@ impl Picker {
                         }),
                     )
                     .map(ui::preserve_scroll_axes)
-                    .track_scroll(self.scroll.clone())
+                    .track_scroll(&self.scroll)
                     .size_full(),
                 )
                 .child(ui::scrollbars(
@@ -819,7 +819,7 @@ impl Render for Picker {
             .on_key_up(|_, _, cx| cx.stop_propagation())
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(cx.listener(|this, _, _, cx| {
+            .on_scroll(cx.listener(|this, _, _, cx| {
                 this.clear_hint(cx);
                 cx.stop_propagation();
             }))
@@ -833,9 +833,9 @@ impl Render for Picker {
                         gpui::anchored()
                             .position(cursor)
                             .anchor(if above {
-                                gpui::Corner::BottomLeft
+                                gpui::Anchor::BottomLeft
                             } else {
-                                gpui::Corner::TopLeft
+                                gpui::Anchor::TopLeft
                             })
                             .offset(gpui::point(px(0.), px(if above { -12. } else { 20. })))
                             .snap_to_window_with_margin(px(6.))

@@ -9,7 +9,7 @@ fn vertical_selection_recovers_its_column_after_empty_and_short_lines(
         input.set_terminal_paste(cx);
         input.set_value("a中e\u{301}\n\nx\n123456", cx);
         window.activate_window();
-        input.focus(window);
+        input.focus_handle().focus(window, cx);
         input
     });
     cx.run_until_parked();
@@ -37,7 +37,7 @@ fn word_keys_edit_a_path_component_and_preserve_the_selection_anchor(
         let mut input = TextInput::new("", false, cx);
         input.set_value("/srv/logs/e\u{301}quipe", cx);
         window.activate_window();
-        input.focus(window);
+        input.focus_handle().focus(window, cx);
         input
     });
     cx.run_until_parked();
@@ -63,7 +63,7 @@ fn word_deletion_stops_at_line_breaks_and_respects_read_only_and_preedit(
     let (input, cx) = app.add_window_view(|window, cx| {
         let input = TextInput::read_only_preview("alpha   beta\n下一行", cx);
         window.activate_window();
-        input.focus(window);
+        input.focus_handle().focus(window, cx);
         input
     });
     cx.run_until_parked();
@@ -92,7 +92,7 @@ fn repeated_clicks_and_drags_select_whole_words_or_lines(app: &mut gpui::TestApp
     let (input, cx) = app.add_window_view(|window, cx| {
         let input = TextInput::read_only_preview("first\none two three\nlast", cx);
         window.activate_window();
-        input.focus(window);
+        input.focus_handle().focus(window, cx);
         input
     });
     cx.run_until_parked();
@@ -161,7 +161,7 @@ fn secret_fields_are_a_single_opaque_word(app: &mut gpui::TestAppContext) {
         let mut input = TextInput::new("", true, cx);
         input.set_value("a word/123", cx);
         window.activate_window();
-        input.focus(window);
+        input.focus_handle().focus(window, cx);
         input
     });
     cx.run_until_parked();

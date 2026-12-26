@@ -60,7 +60,7 @@ impl SettingsForm {
                     this.sync.configuring_lock = true;
                     this.lock.enabled = true;
                     this.select_section(SettingsSection::Security, window, cx);
-                    this.lock.password.read(cx).focus(window);
+                    this.lock.password.read(cx).focus_handle().focus(window, cx);
                 })),
             ),
         )
@@ -177,7 +177,7 @@ impl SettingsForm {
                     if needed_password != this.sync.needs_password() {
                         this.sync.clear_secrets(cx);
                         if needed_password {
-                            this.section_focus[SettingsSection::Sync as usize].focus(window);
+                            this.section_focus[SettingsSection::Sync as usize].focus(window, cx);
                         }
                     }
                     cx.notify();
@@ -247,12 +247,16 @@ impl SettingsForm {
                         }
                         this.sync.restore = !this.sync.restore;
                         if this.sync.restore {
-                            this.sync.remote_secret.read(cx).focus(window);
+                            this.sync
+                                .remote_secret
+                                .read(cx)
+                                .focus_handle()
+                                .focus(window, cx);
                         } else {
                             this.sync
                                 .remote_secret
                                 .update(cx, |field, cx| field.clear(cx));
-                            this.sync.password.read(cx).focus(window);
+                            this.sync.password.read(cx).focus_handle().focus(window, cx);
                         }
                         cx.notify();
                     })),
@@ -284,7 +288,7 @@ impl SettingsForm {
                         .debug_selector(|| "reset-sync-options".into())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.sync.set_binding(this.sync.saved.clone(), cx);
-                            this.section_focus[SettingsSection::Sync as usize].focus(window);
+                            this.section_focus[SettingsSection::Sync as usize].focus(window, cx);
                             cx.notify();
                         })),
                     )
@@ -308,10 +312,10 @@ impl SettingsForm {
                 }
                 this.sync.clear_secrets(cx);
                 if open {
-                    this.section_focus[SettingsSection::Sync as usize].focus(window);
+                    this.section_focus[SettingsSection::Sync as usize].focus(window, cx);
                 } else {
                     this.sync.recovery = Recovery::Verify;
-                    this.sync.password.read(cx).focus(window);
+                    this.sync.password.read(cx).focus_handle().focus(window, cx);
                 }
                 cx.notify();
             }));

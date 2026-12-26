@@ -75,8 +75,12 @@ impl Workspace {
         )
     }
 
-    pub(in crate::app::workspace) fn focus_library(&self, window: &mut Window, cx: &App) {
-        self.library_search.query.read(cx).focus(window);
+    pub(in crate::app::workspace) fn focus_library(&self, window: &mut Window, cx: &mut App) {
+        self.library_search
+            .query
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
     }
 
     pub(super) fn cancel_library_search(&mut self, cx: &mut Context<Self>) {

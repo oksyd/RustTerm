@@ -146,7 +146,7 @@ rdp-desktop-effects = 桌面效果
 rdp-effects-changed = 已修改 { $count } 项
 rdp-display-quality = 显示质量
 rdp-smoothness = 流畅
-rdp-smoothness-description = 允许有损图像压缩，最高 60 FPS。实际流畅度取决于服务器和连接状况。
+rdp-smoothness-description = 允许有损图像压缩以提升流畅度。实际效果取决于服务器和连接状况。
 
 rdp-domain-optional = 域（可选）
 
@@ -183,7 +183,7 @@ rdp-invalid-wayland-surface = 原生 Wayland 窗口无效
 
 rdp-keyboard-capture-already-requested = 此窗口已请求键盘控制
 
-rdp-limits-local-presentation-the-remote-server-controls-its-own-update = 仅限制本地画面的刷新频率，远端更新频率由服务器决定。
+rdp-limits-local-presentation-the-remote-server-controls-its-own-update = 自动模式跟随显示器刷新率，远端帧率由服务器决定。
 
 rdp-local-refresh-limit = 本地刷新上限
 
@@ -242,7 +242,7 @@ rdp-rdp-is-disconnected = RDP 已断开连接
 
 rdp-rdp-keyboard-shortcuts = RDP 键盘快捷键
 
-rdp-rdp-local-refresh-limit-must-be-30-or-60-fps = RDP 本地刷新上限必须为 30 或 60 FPS
+rdp-rdp-local-refresh-limit-must-be-30-or-60-fps = RDP 本地刷新上限请选择自动、30 FPS 或 60 FPS
 
 rdp-rdp-password = RDP 密码
 

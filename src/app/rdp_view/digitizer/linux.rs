@@ -366,7 +366,7 @@ impl TouchHook {
             wayland::Listener::new(window, self.input.clone())
                 .map(|v| Backend::Wayland(Box::new(v)))
         } else {
-            x11::Listener::new(self.input.clone()).map(|v| Backend::X11(Box::new(v)))
+            x11::Listener::new(window, self.input.clone()).map(|v| Backend::X11(Box::new(v)))
         };
         if let Some(listener) = listener {
             *self.backend.borrow_mut() = Some(listener);

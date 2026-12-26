@@ -401,7 +401,7 @@ impl DatabaseView {
                     }),
                 )
                 .map(ui::preserve_scroll_axes)
-                .track_scroll(monitor.scroll.clone())
+                .track_scroll(&monitor.scroll)
                 .w(px(width))
                 .flex_1()
                 .min_h_0(),
@@ -513,7 +513,7 @@ impl DatabaseView {
                         return;
                     };
                     monitor.select_visible(index);
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
                 }),
@@ -540,7 +540,7 @@ impl DatabaseView {
         let mut panel = div()
             .h(px((self.viewport_size.1 * 0.25).clamp(64., 220.)))
             .min_h(px(35.))
-            .flex_shrink()
+            .flex_shrink(1.)
             .flex()
             .flex_col()
             .border_t_1()

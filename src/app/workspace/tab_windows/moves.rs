@@ -252,54 +252,59 @@ mod tests {
     fn moving_subtrees_and_one_leaf_between_hosts_keeps_tab_focus_pins_and_live_views(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         cx.simulate_resize(size(px(1900.), px(1000.)));
-        ws.update_in(cx, |ws, window, cx| {
-            let main = ws.primary.state.handle.window_id();
-            let a = ws.primary.focused();
-            let original = ws.primary.tabs[0].id;
-            let config = LocalConfig {
-                #[cfg(unix)]
-                shell: "/bin/true".into(),
-                ..Default::default()
-            };
-            for name in ["B", "C"] {
-                let slot = ws.reserve_pane(None, None);
-                ws.add_session(
-                    Profile::local(name, config.clone()),
-                    ws.local_session(&config),
-                    slot,
+        let (main, a, b, c, middle, last, target) =
+            Workspace::in_test_window(&ws, cx, |ws, window, cx| {
+                let main = ws.primary.state.handle.window_id();
+                let a = ws.primary.focused();
+                let original = ws.primary.tabs[0].id;
+                let config = LocalConfig {
+                    #[cfg(unix)]
+                    shell: "/bin/true".into(),
+                    ..Default::default()
+                };
+                for name in ["B", "C"] {
+                    let slot = ws.reserve_pane(None, None);
+                    ws.add_session(
+                        Profile::local(name, config.clone()),
+                        ws.local_session(&config),
+                        slot,
+                        window,
+                        cx,
+                    );
+                }
+                let b = ws.primary.tabs[1].focused;
+                let c = ws.primary.tabs[2].focused;
+                let middle = ws.primary.tabs[1].id;
+                let last = ws.primary.tabs[2].id;
+                let target = |pane, edge| Destination::Edge { pane, edge };
+                let area = ws.primary.ui.area;
+                ws.primary.ui.area = (120., 80.);
+                ws.move_content(
+                    Dragged::Tab(original),
+                    Some(main),
+                    target(c, Edge::Right),
                     window,
                     cx,
                 );
-            }
-            let b = ws.primary.tabs[1].focused;
-            let c = ws.primary.tabs[2].focused;
-            let middle = ws.primary.tabs[1].id;
-            let last = ws.primary.tabs[2].id;
-            let target = |pane, edge| Destination::Edge { pane, edge };
-            let area = ws.primary.ui.area;
-            ws.primary.ui.area = (120., 80.);
-            ws.move_content(
-                Dragged::Tab(original),
-                Some(main),
-                target(c, Edge::Right),
-                window,
-                cx,
-            );
-            assert_eq!(ws.primary.tabs.len(), 3);
-            ws.primary.ui.area = area;
-            ws.primary.tabs[0].pinned = true;
-            ws.move_content(
-                Dragged::Tab(original),
-                Some(main),
-                target(c, Edge::Right),
-                window,
-                cx,
-            );
-            assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, a]);
-            assert!(ws.primary.tabs[0].pinned);
-            ws.move_dragged_tab(last, None, None, window, cx);
+                assert_eq!(ws.primary.tabs.len(), 3);
+                ws.primary.ui.area = area;
+                ws.primary.tabs[0].pinned = true;
+                ws.move_content(
+                    Dragged::Tab(original),
+                    Some(main),
+                    target(c, Edge::Right),
+                    window,
+                    cx,
+                );
+                assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, a]);
+                assert!(ws.primary.tabs[0].pinned);
+                ws.move_dragged_tab(last, None, None, window, cx);
+                (main, a, b, c, middle, last, target)
+            });
+        cx.run_until_parked();
+        Workspace::in_test_window(&ws, cx, |ws, window, cx| {
             let other = ws.tab_host_for_pane(a).unwrap();
             assert_eq!(ws.primary.focused(), b);
             ws.move_content(
@@ -329,6 +334,9 @@ mod tests {
             ws.move_content(single, Some(main), target(b, Edge::Bottom), window, cx);
             assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, b, a]);
             ws.move_content(single, None, Destination::Strip(None), window, cx);
+        });
+        cx.run_until_parked();
+        Workspace::in_test_window(&ws, cx, |ws, window, cx| {
             assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, b]);
             assert_eq!(
                 ws.primary.focused(),

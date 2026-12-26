@@ -11,6 +11,7 @@ const BAR_GAP: f32 = 6.;
 const TRIGGER_WIDTH: f32 = 48.;
 const TRIGGER_HEIGHT: f32 = 3.;
 const TOUCH_TARGET: f32 = 40.;
+pub(super) const MAX_BAR_HEIGHT: f32 = TOUCH_TARGET + 1.;
 const METRICS_WIDTH: f32 = 138.;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -363,7 +364,7 @@ impl RdpView {
 
     pub(super) fn return_from_toolbar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let resume = self.toolbar_focus.resume_remote.take();
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         if let Some(previous) = resume {
             self.resume_control(previous, window, cx);
         }
@@ -410,7 +411,7 @@ impl RdpView {
             _ => return false,
         };
         if let Some(next) = next {
-            self.toolbar_focus.handle(next).focus(window);
+            self.toolbar_focus.handle(next).focus(window, cx);
         }
         window.prevent_default();
         cx.stop_propagation();
@@ -472,7 +473,9 @@ impl RdpView {
             return;
         }
         self.toolbar_task = Some(cx.spawn(async move |this, cx| {
-            gpui::Timer::after(Duration::from_millis(1200)).await;
+            cx.background_executor()
+                .timer(Duration::from_millis(1200))
+                .await;
             let _ = this.update(cx, |this, cx| {
                 if this.fullscreen
                     && !this.toolbar_pinned
@@ -558,7 +561,7 @@ impl RdpView {
             .w(px(BAR_WIDTH))
             .max_w_full()
             .h(px(ui::PANE_HEADER_HEIGHT))
-            .when(touch, |bar| bar.h(px(TOUCH_TARGET + 1.)))
+            .when(touch, |bar| bar.h(px(MAX_BAR_HEIGHT)))
             .px(px(BAR_PADDING))
             .flex()
             .items_center()
@@ -611,7 +614,7 @@ impl RdpView {
                         #[cfg(target_os = "linux")]
                         this.minimize_monitor_windows();
                         this.release_control(cx);
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                         cx.emit(PaneEvent::MinimizeWindow);
                     })),
                 )
@@ -643,7 +646,7 @@ impl RdpView {
             .w(px(BAR_WIDTH))
             .occlude()
             .cursor(CursorStyle::Arrow)
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .on_hover(cx.listener(|this, hovered, _, cx| {
                 this.toolbar_hovered = *hovered;
                 if *hovered {
@@ -1084,8 +1087,8 @@ mod tests {
     fn changing_display_mode_keeps_the_current_keyboard_owner(app: &mut gpui::TestAppContext) {
         let (view, cx, _session) = super::super::test_support::connected_desktop(app);
         cx.update(|window, cx| {
-            view.update(cx, |view, _| {
-                view.focus.focus(window);
+            view.update(cx, |view, cx| {
+                view.focus.focus(window, cx);
                 view.control = control::KeyboardControl::Limited(Message::new(
                     i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
                 ));

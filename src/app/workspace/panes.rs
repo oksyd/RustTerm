@@ -912,7 +912,7 @@ impl Workspace {
             // Update the old selection in this window without activating it when
             // automatic recovery completes while the user works elsewhere.
             let _ = super::tab_windows::with_window(handle, window, cx, |window, cx| {
-                pane.focus_handle(cx).focus(window);
+                pane.focus_handle(cx).clone().focus(window, cx);
             });
         }
         for tab in self
@@ -950,7 +950,7 @@ impl Workspace {
                 match refocus {
                     ReconnectFocus::Pane => self.restore_focus(window, cx),
                     ReconnectFocus::Tool if self.utility_is_open() => {
-                        self.primary.dock.focus.focus(window)
+                        self.primary.dock.focus.focus(window, cx)
                     }
                     _ => {}
                 }
@@ -1172,7 +1172,7 @@ impl Workspace {
                     }
                     self.acknowledge_command(*id);
                     if let Some(prompt) = self.active_authentication(window, cx) {
-                        prompt.read(cx).focus(window, cx);
+                        prompt.update(cx, |prompt, cx| prompt.focus(window, cx));
                     }
                 }
             }
@@ -1509,7 +1509,8 @@ mod tests {
     fn fullscreen_reconnect_and_new_desktops_keep_the_dragged_connection_bar_in_place(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let profile = Profile::rdp(
             "Desktop",
@@ -1586,7 +1587,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (workspace, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (workspace, ref mut cx) = crate::app::test_window(app, |window, cx| {
             Workspace::new(
                 AppConfig::default(),
                 paths,
@@ -1691,7 +1693,7 @@ mod tests {
         cx.update(|_, cx| assert_eq!(workspace.read(cx).primary.focused(), second_pane));
 
         let (_, replacement) = open("replacement", Some(first_pane), cx);
-        let detached = workspace.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
             let id = ws
                 .primary
                 .tabs
@@ -1700,6 +1702,9 @@ mod tests {
                 .unwrap()
                 .id;
             ws.move_dragged_tab(id, None, None, window, cx);
+        });
+        cx.run_until_parked();
+        let detached = Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
             let host = ws.tab_host_for_pane(first_pane).unwrap();
             let local = ws
                 .primary
@@ -1747,7 +1752,7 @@ mod tests {
             })
             .unwrap();
         let mut other = gpui::VisualTestContext::from_window(detached, cx);
-        workspace.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&workspace, &mut other, |ws, window, cx| {
             window.toggle_fullscreen();
             ws.notices.report(
                 NoticeSource::Session(first_pane),
@@ -1770,7 +1775,7 @@ mod tests {
             other.read(|cx| workspace.read(cx).notices.latest().is_none()),
             "click on {dismiss:?} in {viewport:?} did not dismiss the error"
         );
-        workspace.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
             window.activate_window();
             assert!(window.is_fullscreen());
             // Restore the local target for the stale-instance and lock checks below.
@@ -1811,7 +1816,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::discover(Some(dir.path().join("config"))).unwrap();
         let lock = ConfigLock::acquire(&paths.config).unwrap();
-        let (ws, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (ws, ref mut cx) = crate::app::test_window(app, |window, cx| {
             Workspace::new(
                 AppConfig::default(),
                 paths,
@@ -1828,10 +1834,14 @@ mod tests {
                 cx,
             )
         });
-        let (id, pane, host) = ws.update_in(cx, |ws, window, cx| {
+        let id = Workspace::in_test_window(&ws, cx, |ws, window, cx| {
             let id = ws.primary.focused();
             let tab = ws.primary.tabs[ws.primary.active].id;
             ws.move_dragged_tab(tab, None, None, window, cx);
+            id
+        });
+        cx.run_until_parked();
+        let (id, pane, host) = ws.read_with(cx, |ws, _| {
             let Pane::Terminal(pane) = &ws.panes[&id] else {
                 panic!("expected terminal")
             };
@@ -1865,7 +1875,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::discover(Some(dir.path().join("config"))).unwrap();
         let lock = ConfigLock::acquire(&paths.config).unwrap();
-        let (ws, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (ws, ref mut cx) = crate::app::test_window(app, |window, cx| {
             Workspace::new(
                 AppConfig::default(),
                 paths,
@@ -1890,7 +1901,7 @@ mod tests {
             ..Default::default()
         };
         let profile = Profile::rdp("Desktop", config.clone());
-        let id = ws.update_in(cx, |ws, window, cx| {
+        let id = Workspace::in_test_window(&ws, cx, |ws, window, cx| {
             let slot = ws.reserve_pane(None, None);
             ws.add_rdp(
                 profile.clone(),
@@ -1917,11 +1928,11 @@ mod tests {
                 panic!("expected desktop")
             };
             let view = view.clone();
-            view.read(cx).focus_handle().focus(window);
+            view.read(cx).focus_handle().clone().focus(window, cx);
             view.update(cx, |view, cx| view.set_fullscreen_bar_position(0.25, cx));
         })
         .unwrap();
-        ws.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&ws, cx, |ws, window, cx| {
             ws.panes[&id].close(cx);
             assert_eq!(
                 ws.profile_open_action(&profile, window, cx),
@@ -1949,7 +1960,7 @@ mod tests {
             );
         })
         .unwrap();
-        ws.update_in(cx, |ws, _, cx| {
+        Workspace::in_test_window(&ws, cx, |ws, _, cx| {
             assert!(ws.tab_host_for_pane(id).is_some());
             assert!(
                 ws.notices.latest().is_none(),
@@ -2082,7 +2093,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ssh_recovery_preserves_the_search_input_focus(app: &mut gpui::TestAppContext) {
-        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
         let profile = Profile::ssh("Build", config);
         let pane = ws.update_in(cx, |ws, window, cx| {
@@ -2108,7 +2119,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ssh_file_path_draft_and_its_caret_survive_a_tab_switch(app: &mut gpui::TestAppContext) {
-        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let (_server, _files) = super::super::test_support::open_files(&ws, dir.path(), cx);
         let list = cx.update(|window, cx| window.focused(cx).unwrap());
         cx.simulate_keystrokes("ctrl-l");
@@ -2150,7 +2161,7 @@ mod tests {
     fn splitting_ssh_offers_the_source_directory_without_running_a_command(
         app: &mut gpui::TestAppContext,
     ) {
-        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let (_server, config, [first, second]) = crate::app::test_ssh::with_session_outputs(
             dir.path(),
             [("/srv/build", "Ready"), ("/home/test", "Ready")],
@@ -2207,7 +2218,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
         let profile = Profile::ssh("Build", config);
         ws.update_in(cx, |ws, window, cx| {

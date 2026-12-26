@@ -7,7 +7,7 @@ use super::{
 };
 use gpui::{
     App, ClipboardItem, Context, Entity, FocusHandle, Render, RenderImage, Subscription, Task,
-    Timer, Window, div, img, prelude::*, px, rgb,
+    Window, div, img, prelude::*, px, rgb,
 };
 use rustterm::{
     config::{
@@ -86,6 +86,15 @@ pub struct TunnelPanel {
     focus: FocusHandle,
     _poll: Task<()>,
 }
+impl gpui::Focusable for TunnelPanel {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.editor
+            .as_ref()
+            .and_then(|editor| editor.read(cx).initial_focus(cx))
+            .unwrap_or_else(|| self.list_focus.clone())
+    }
+}
+
 impl TunnelPanel {
     pub(super) fn new(
         connections: Vec<PortSource>,
@@ -102,7 +111,9 @@ impl TunnelPanel {
         let discovery = controller.discovery();
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(500)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
                 if this
                     .update(cx, |this, cx| {
                         if this.state.is_locked() {
@@ -233,7 +244,7 @@ impl TunnelPanel {
     fn choose_source(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.manual_source = true;
         self.switch_connection(index);
-        self.focus_rules(window);
+        self.focus_rules(window, cx);
         cx.notify();
     }
 
@@ -274,8 +285,8 @@ impl TunnelPanel {
         self.statuses = statuses;
     }
 
-    fn focus_rules(&self, window: &mut Window) {
-        self.list_focus.focus(window);
+    fn focus_rules(&self, window: &mut Window, cx: &mut App) {
+        self.list_focus.focus(window, cx);
         if let Some(index) = self
             .statuses
             .iter()
@@ -292,7 +303,7 @@ impl TunnelPanel {
         self.rule_cursor = Some(id);
         self.expanded = (self.expanded != Some(id)).then_some(id);
         self.detail = None;
-        self.focus_rules(window);
+        self.focus_rules(window, cx);
         cx.notify();
     }
 
@@ -358,13 +369,6 @@ impl TunnelPanel {
         self.editor
             .as_ref()
             .is_some_and(|editor| editor.read(cx).input_composing(cx))
-    }
-    pub fn focus(&self, window: &mut Window, cx: &App) {
-        if let Some(editor) = &self.editor {
-            editor.read(cx).focus(window, cx);
-        } else {
-            self.list_focus.focus(window);
-        }
     }
     fn apply(&mut self, settings: ForwardSettings, cx: &mut Context<Self>) {
         if self.state.is_locked() {
@@ -444,12 +448,12 @@ impl TunnelPanel {
                     if !matches!(event, EditorEvent::Changed) {
                         this.editor = None;
                         this.editor_subscription = None;
-                        this.focus_rules(window);
+                        this.focus_rules(window, cx);
                     }
                     cx.notify();
                 }),
             );
-        editor.read(cx).focus(window, cx);
+        editor.update(cx, |editor, cx| editor.focus(window, cx));
         self.error = None;
         self.editor = Some(editor);
         self.detail = None;
@@ -492,7 +496,7 @@ impl TunnelPanel {
             rule: rule.clone(),
             epoch: self.state.prompts.lock_epoch(),
         });
-        self.focus_rules(window);
+        self.focus_rules(window, cx);
         cx.notify();
     }
 
@@ -500,7 +504,7 @@ impl TunnelPanel {
         let Some(RuleDetail::Remove { rule, epoch }) = self.detail.take() else {
             return;
         };
-        self.focus_rules(window);
+        self.focus_rules(window, cx);
         cx.notify();
         if !confirm || self.state.is_locked() || self.state.prompts.lock_epoch() != epoch {
             return;

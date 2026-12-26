@@ -5,6 +5,7 @@ use super::persistence::profile_reference;
 use super::{CredentialState, LeaveAction, Modal, NoticeSource, Workspace};
 use crate::app::forms::{ProfileForm, ProfileKind, SettingsAction, SettingsForm, SettingsSection};
 use crate::app::text_input::{InputEvent, TextInput};
+use gpui::Focusable;
 use gpui::prelude::*;
 use gpui::{App, Context, Entity, PromptLevel, WeakFocusHandle, Window};
 use rustterm::config::{AppConfig, Connection, Group, Profile, Uuid};
@@ -101,7 +102,7 @@ impl Workspace {
             ) {
                 form.update(cx, |form, cx| form.select_section(section, window, cx));
             } else {
-                form.read(cx).focus(window, cx);
+                form.focus_handle(cx).focus(window, cx);
             }
             return;
         }
@@ -121,27 +122,30 @@ impl Workspace {
         });
         self.bind_sync_settings(&form, cx);
         form.update(cx, |form, cx| form.select_section(section, window, cx));
-        self.modal_action_subscription = Some(cx.subscribe_in(
+        let owner = cx.weak_entity();
+        self.modal_action_subscription = Some(window.subscribe(
             &form,
-            window,
-            |this, form, action: &SettingsAction, window, cx| {
-                if let SettingsAction::Sync(action) = action {
-                    this.git_sync_action(form.clone(), *action, cx);
-                    return;
-                }
-                if !matches!(
-                    this.updates.read(cx).status,
-                    crate::app::updates::Status::Installed | crate::app::updates::Status::Ready
-                ) {
-                    return;
-                }
-                if this.modal_dirty(cx) {
-                    this.primary.ui.dialog.error =
-                        Some(i18n_key::UPDATES_SAVE_BEFORE_RESTART.into());
-                    cx.notify();
-                    return;
-                }
-                this.confirm_exit(true, window, cx);
+            cx,
+            move |form, action: &SettingsAction, window, cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    if let SettingsAction::Sync(action) = action {
+                        this.git_sync_action(form, *action, cx);
+                        return;
+                    }
+                    if !matches!(
+                        this.updates.read(cx).status,
+                        crate::app::updates::Status::Installed | crate::app::updates::Status::Ready
+                    ) {
+                        return;
+                    }
+                    if this.modal_dirty(cx) {
+                        this.primary.ui.dialog.error =
+                            Some(i18n_key::UPDATES_SAVE_BEFORE_RESTART.into());
+                        cx.notify();
+                        return;
+                    }
+                    this.confirm_exit(true, window, cx);
+                });
             },
         ));
         self.primary.ui.dialog.modal = Some(Modal::Settings(form));
@@ -309,7 +313,7 @@ impl Workspace {
         dialog.subscriptions.clear();
         if matches!(&dialog.modal, Some(Modal::Profile { form, .. }) if form.read(cx).deleting_vpn())
         {
-            dialog.cancel.focus(window);
+            dialog.cancel.focus(window, cx);
         }
         let scroll = match &dialog.modal {
             Some(Modal::Settings(form)) => form.read(cx).scroll_handle(),
@@ -321,59 +325,75 @@ impl Workspace {
         };
         for input in &inputs {
             input.update(cx, |input, _| input.set_scroll_container(scroll.clone()));
-            let subscription = cx.subscribe_in(
-                input,
-                window,
-                |this, input, event, window, cx| {
-                    if matches!(event, InputEvent::Changed) {
-                        if matches!(this.modal_in(window),Some(Modal::SessionAlias{..})) {
-                            let invalid=!super::session_names::SessionNames::valid_alias(input.read(cx).value());
-                            this.ui_for_mut(window).dialog.error=invalid.then(||i18n_key::WORKSPACE_ALIAS_INVALID.into());
-                        }
-                        if matches!(&this.ui_for(window).dialog.modal, Some(Modal::Profile { form, .. }) if form.read(cx).test_affected_by_edit(Some(input))) {
-                            this.cancel_profile_test(cx);
-                        }
-                        // Manual edits revoke autofill, including typing and
-                        // then clearing a credential while the vault is loading.
-                        if let Some(Modal::Auth { credentials, .. }) = &mut this.ui_for_mut(window).dialog.modal {
-                            credentials.remove(&input.entity_id());
-                        }
-                        cx.notify();
-                        return;
-                    }
-                    if !matches!(event, InputEvent::Submit)
-                        || this.primary.state.is_locked()
-                        || this.ui_for(window).dialog.composing(cx)
-                        || this.closing
-                        || this.modal_saving
-                    {
-                        return;
-                    }
-                    if let Some(Modal::Settings(form)) = &this.ui_for(window).dialog.modal
-                        && form.read(cx).git_sync_selected()
-                    {
-                        let action = form.read(cx).sync.submit_action();
-                        this.git_sync_action(form.clone(), action, cx);
-                    } else if matches!(this.ui_for(window).dialog.modal, Some(Modal::Auth { .. })) {
-                        if !this.modal_submit_enabled(window, cx) {
-                            return;
-                        }
-                        if let Some(missing) = this.ui_for(window).dialog.missing_auth_input(cx) && missing != input {
-                            missing.read(cx).focus(window);
-                        } else {
-                            this.authenticate(window, cx);
-                        }
-                    } else {
-                        this.save_modal(window, cx);
-                    }
-                },
-            );
+            // A workspace may have rendered into another window since this
+            // dialog opened. Deliver its events to the window that owns the input.
+            let owner = cx.weak_entity();
+            let subscription = window.subscribe(input, cx, move |input, event, window, cx| {
+                let _ = owner.update(cx, |ws, cx| ws.modal_input(&input, event, window, cx));
+            });
             dialog.subscriptions.push(subscription);
         }
         if newly_opened && !inputs.is_empty() {
             self.restore_focus(window, cx);
         }
     }
+
+    fn modal_input(
+        &mut self,
+        input: &Entity<TextInput>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Changed) {
+            if matches!(self.modal_in(window), Some(Modal::SessionAlias { .. })) {
+                let invalid =
+                    !super::session_names::SessionNames::valid_alias(input.read(cx).value());
+                self.ui_for_mut(window).dialog.error =
+                    invalid.then(|| i18n_key::WORKSPACE_ALIAS_INVALID.into());
+            }
+            if matches!(&self.ui_for(window).dialog.modal, Some(Modal::Profile { form, .. }) if form.read(cx).test_affected_by_edit(Some(input)))
+            {
+                self.cancel_profile_test(cx);
+            }
+            // Manual edits revoke autofill, including typing and
+            // then clearing a credential while the vault is loading.
+            if let Some(Modal::Auth { credentials, .. }) = &mut self.ui_for_mut(window).dialog.modal
+            {
+                credentials.remove(&input.entity_id());
+            }
+            cx.notify();
+            return;
+        }
+        if !matches!(event, InputEvent::Submit)
+            || self.primary.state.is_locked()
+            || self.ui_for(window).dialog.composing(cx)
+            || self.closing
+            || self.modal_saving
+        {
+            return;
+        }
+        if let Some(Modal::Settings(form)) = &self.ui_for(window).dialog.modal
+            && form.read(cx).git_sync_selected()
+        {
+            let action = form.read(cx).sync.submit_action();
+            self.git_sync_action(form.clone(), action, cx);
+        } else if matches!(self.ui_for(window).dialog.modal, Some(Modal::Auth { .. })) {
+            if !self.modal_submit_enabled(window, cx) {
+                return;
+            }
+            if let Some(missing) = self.ui_for(window).dialog.missing_auth_input(cx)
+                && missing != input
+            {
+                missing.read(cx).focus_handle().focus(window, cx);
+            } else {
+                self.authenticate(window, cx);
+            }
+        } else {
+            self.save_modal(window, cx);
+        }
+    }
+
     pub(super) fn modal_submit_enabled(&self, window: &Window, cx: &App) -> bool {
         if self.modal_saving {
             return false;
@@ -390,11 +410,11 @@ impl Workspace {
             _ => false,
         }
     }
-    pub(super) fn cycle_modal_focus(&self, backwards: bool, window: &mut Window, cx: &App) {
+    pub(super) fn cycle_modal_focus(&self, backwards: bool, window: &mut Window, cx: &mut App) {
         if backwards {
-            window.focus_prev();
+            window.focus_prev(cx);
         } else {
-            window.focus_next();
+            window.focus_next(cx);
         }
         if !self
             .ui_for(window)
@@ -404,13 +424,13 @@ impl Workspace {
         {
             if backwards {
                 if self.modal_submit_enabled(window, cx) {
-                    self.ui_for(window).dialog.save.focus(window);
+                    self.ui_for(window).dialog.save.focus(window, cx);
                 } else {
-                    self.ui_for(window).dialog.cancel.focus(window);
+                    self.ui_for(window).dialog.cancel.focus(window, cx);
                 }
             } else {
-                self.ui_for(window).dialog.focus.focus(window);
-                window.focus_next();
+                self.ui_for(window).dialog.focus.focus(window, cx);
+                window.focus_next(cx);
             }
         }
     }
@@ -450,20 +470,21 @@ impl Workspace {
             form.set_key_storage(&self.path, self.config.app_lock.password_hash.clone());
             form
         });
-        self.modal_action_subscription = Some(cx.subscribe_in(
+        let owner = cx.weak_entity();
+        self.modal_action_subscription = Some(window.subscribe(
             &form,
-            window,
-            |this, _, scope: &crate::app::forms::ProbeScope, window, cx| {
-                this.test_profile(*scope, window, cx)
+            cx,
+            move |_, scope: &crate::app::forms::ProbeScope, window, cx| {
+                let _ = owner.update(cx, |ws, cx| ws.test_profile(*scope, window, cx));
             },
         ));
-        form.read(cx).focus(window, cx);
+        form.update(cx, |form, cx| form.focus(window, cx));
         self.primary.ui.dialog.modal = Some(Modal::Profile { form, retry: None });
         cx.notify();
     }
     // The existing input owns the selection and its page owns the scroll offset.
     // Keep both intact when dismissing a prompt or returning from a failed save.
-    fn resume_editor(&self, previous: Option<WeakFocusHandle>, window: &mut Window, cx: &App) {
+    fn resume_editor(&self, previous: Option<WeakFocusHandle>, window: &mut Window, cx: &mut App) {
         let dialog = &self.ui_for(window).dialog;
         if self.primary.state.is_locked() {
             self.focus_lock_password(window, cx);
@@ -474,7 +495,7 @@ impl Workspace {
                     .iter()
                     .any(|input| input.read(cx).focus_handle() == focus))
         {
-            focus.focus(window);
+            focus.focus(window, cx);
         } else {
             self.restore_focus(window, cx);
         }
@@ -558,28 +579,26 @@ impl Workspace {
         );
         cx.spawn_in(window, async move |this, cx| {
             let response = response.await;
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    let valid = permit.is_valid();
-                    drop(permit);
-                    if !valid || generation != this.modal_generation {
-                        return;
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
+                let valid = permit.is_valid();
+                drop(permit);
+                if !valid || generation != this.modal_generation {
+                    return;
+                }
+                if response == Ok(1) {
+                    this.finish_leaving_modal(action, DraftOutcome::Discarded, window, cx);
+                } else {
+                    this.resume_editor(previous, window, cx);
+                    if response == Ok(2) && !only_sync {
+                        let next = if sync_pending {
+                            LeaveAction::ContinueSync
+                        } else {
+                            action
+                        };
+                        this.save_modal_then(next, window, cx);
                     }
-                    if response == Ok(1) {
-                        this.finish_leaving_modal(action, DraftOutcome::Discarded, window, cx);
-                    } else {
-                        this.resume_editor(previous, window, cx);
-                        if response == Ok(2) && !only_sync {
-                            let next = if sync_pending {
-                                LeaveAction::ContinueSync
-                            } else {
-                                action
-                            };
-                            this.save_modal_then(next, window, cx);
-                        }
-                    }
-                    cx.notify();
-                })
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -819,7 +838,7 @@ impl Workspace {
         let generation = self.modal_generation;
         let previous = window.focused(cx).map(|handle| handle.downgrade());
         // The captured secrets survive an idle lock. Keep the draft intact for write retries.
-        self.primary.ui.dialog.focus.focus(window);
+        self.primary.ui.dialog.focus.focus(window, cx);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             // Only saves and current credential writes can change the commit snapshot.
@@ -831,7 +850,9 @@ impl Workspace {
                 })
                 .unwrap_or(false)
             {
-                gpui::Timer::after(Duration::from_millis(20)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(20))
+                    .await;
             }
             let candidate = this.update(cx, |this, cx| {
                 let candidate = this.edited_config(cx)?;
@@ -841,7 +862,7 @@ impl Workspace {
             let (mut candidate, path) = match candidate {
                 Ok(Ok(candidate)) => candidate,
                 Ok(Err(error)) => {
-                    let _ = this.update_in(cx, |this, window, cx| {
+                    let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
                         this.modal_saving = false;
                         this.primary.ui.dialog.error = Some(Message::from_error(error));
                         this.resume_editor(previous, window, cx);
@@ -874,34 +895,32 @@ impl Workspace {
                     Ok::<_, locking::LockChangeError>((saved, binding))
                 })
                 .await;
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    this.modal_saving = false;
-                    this.saving = false;
-                    let (saved, binding) = match prepared {
-                        Ok(prepared) => prepared,
-                        Err(error) => {
-                            this.save_again = false;
-                            this.reject_lock_change(
-                                generation,
-                                error,
-                                i18n_key::SETTINGS_CURRENT_LOCK_PASSWORD,
-                                window,
-                                cx,
-                            );
-                            cx.notify();
-                            return;
-                        }
-                    };
-                    let sync_error = this.apply_git_lock_change(binding, cx);
-                    this.finish_form_save(saved, changing_lock, action, previous, window, cx);
-                    if let Some(error) = sync_error {
-                        this.notices.report(NoticeSource::Sync, error);
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
+                this.modal_saving = false;
+                this.saving = false;
+                let (saved, binding) = match prepared {
+                    Ok(prepared) => prepared,
+                    Err(error) => {
+                        this.save_again = false;
+                        this.reject_lock_change(
+                            generation,
+                            error,
+                            i18n_key::SETTINGS_CURRENT_LOCK_PASSWORD,
+                            window,
+                            cx,
+                        );
+                        cx.notify();
+                        return;
                     }
-                    // No automatic writes can supersede an uncertain form commit.
-                    this.save_again = false;
-                    cx.notify();
-                })
+                };
+                let sync_error = this.apply_git_lock_change(binding, cx);
+                this.finish_form_save(saved, changing_lock, action, previous, window, cx);
+                if let Some(error) = sync_error {
+                    this.notices.report(NoticeSource::Sync, error);
+                }
+                // No automatic writes can supersede an uncertain form commit.
+                this.save_again = false;
+                cx.notify();
             });
         })
         .detach();
@@ -944,7 +963,7 @@ impl Workspace {
                 self.clear_save_failure();
                 self.cleanup_credentials(cx);
                 self.save_confirmation = Some(cx.spawn(async move |this, cx| {
-                    gpui::Timer::after(Duration::from_secs(3)).await;
+                    cx.background_executor().timer(Duration::from_secs(3)).await;
                     let _ = this.update(cx, |this, cx| {
                         this.save_confirmation = None;
                         cx.notify();
@@ -1131,7 +1150,7 @@ mod tests {
             .set_credential(Some(CredentialRef::new()));
         config.resolve_vpn_profiles().unwrap();
         let profile = config.profiles[0].clone();
-        let (_dir, owner, cx) = workspace(app, config);
+        let (_dir, owner, ref mut cx) = workspace(app, config);
         owner.update_in(cx, |ws, window, cx| {
             ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
             let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
@@ -1170,7 +1189,7 @@ mod tests {
             profiles: vec![profile.clone()],
             ..Default::default()
         };
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
         let desktop = owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
             let view = ws.open_test_desktop(&profile, None, window, cx);
@@ -1216,7 +1235,7 @@ mod tests {
             profiles: vec![profile.clone()],
             ..Default::default()
         };
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
         owner.update_in(cx, |ws, window, cx| {
             let pane = ws.primary.focused();
             ws.pane_profiles

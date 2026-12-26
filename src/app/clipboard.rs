@@ -56,12 +56,21 @@ impl SelectionBuffer {
     }
 
     pub(super) fn read_text(self, cx: &App) -> Option<String> {
-        match self {
+        let item = match self {
             Self::Clipboard => cx.read_from_clipboard(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::Primary => cx.read_from_primary(),
-        }?
-        .text()
+        }?;
+        // ClipboardItem::text also converts files to paths and drops empty text.
+        item.into_entries()
+            .filter_map(|entry| match entry {
+                gpui::ClipboardEntry::String(text) => Some(text.into_text()),
+                _ => None,
+            })
+            .reduce(|mut joined, text| {
+                joined.push_str(&text);
+                joined
+            })
     }
 }
 
@@ -124,6 +133,37 @@ pub(super) fn write(cx: &mut App, item: ClipboardItem) {
 #[cfg(test)]
 mod copy_tests {
     use super::*;
+
+    #[gpui::test]
+    fn text_paste_preserves_empty_text_and_never_converts_files_to_paths(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{ClipboardEntry, ExternalPaths};
+        app.update(|cx| {
+            let file = ClipboardEntry::ExternalPaths(ExternalPaths(
+                [std::path::PathBuf::from("document.pdf")]
+                    .into_iter()
+                    .collect(),
+            ));
+            write(cx, file.clone().into());
+            assert_eq!(SelectionBuffer::Clipboard.read_text(cx), None);
+            write(cx, ClipboardItem::new_string(String::new()));
+            assert_eq!(
+                SelectionBuffer::Clipboard.read_text(cx).as_deref(),
+                Some("")
+            );
+            write(
+                cx,
+                ClipboardItem {
+                    entries: vec![String::from("a").into(), file, String::from("b").into()],
+                },
+            );
+            assert_eq!(
+                SelectionBuffer::Clipboard.read_text(cx).as_deref(),
+                Some("ab")
+            );
+        });
+    }
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     #[gpui::test]

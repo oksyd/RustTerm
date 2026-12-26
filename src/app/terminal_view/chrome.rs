@@ -151,7 +151,7 @@ impl TerminalView {
             pressed: None,
         });
         cx.emit(PaneEvent::Focused(self.index));
-        self.menu_focus.focus(window);
+        self.menu_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -184,7 +184,7 @@ impl TerminalView {
             && !self.window_state.is_locked()
         {
             self.dismiss_menu();
-            self.search_input.read(cx).focus(window);
+            self.search_input.read(cx).focus_handle().focus(window, cx);
             cx.notify();
         } else {
             self.close_menu(window, cx);
@@ -194,7 +194,7 @@ impl TerminalView {
     pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menu();
         if !self.window_state.is_locked() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -948,7 +948,7 @@ impl TerminalView {
                 .w(px(width))
                 .h(px(height))
                 .occlude()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                     this.cancel_menu(window, cx);
                     window.prevent_default();
@@ -1036,7 +1036,7 @@ mod menu_tests {
     use super::super::test_support::{captured_input, connected_pair, terminal};
     use super::*;
 
-    fn release(cx: &mut gpui::VisualTestContext, chord: &str) {
+    fn release(cx: &mut gpui::VisualTestContext, chord: &'static str) {
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse(chord).unwrap(),
         });
@@ -1055,6 +1055,7 @@ mod menu_tests {
                 cx.simulate_event(KeyDownEvent {
                     keystroke: gpui::Keystroke::parse("enter").unwrap(),
                     is_held: true,
+                    prefer_character_input: false,
                 });
             }
             release(cx, "enter");
@@ -1085,6 +1086,7 @@ mod menu_tests {
                 cx.simulate_event(KeyDownEvent {
                     keystroke: gpui::Keystroke::parse(key).unwrap(),
                     is_held: true,
+                    prefer_character_input: false,
                 });
                 release(cx, key);
             }
@@ -1099,7 +1101,7 @@ mod menu_tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
-        let (pane, cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         let mut events = cx.cx.events(&pane);
         let mut close_requested = || {
             std::iter::from_fn(|| events.try_recv().ok())
@@ -1143,7 +1145,7 @@ mod menu_tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
-        let (pane, cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         pane.update_in(cx, |pane, window, cx| {
             window.activate_window();
             pane.open_search(window, cx);
@@ -1196,7 +1198,7 @@ mod menu_tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
-        let (pane, cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         pane.update_in(cx, |pane, window, cx| {
             window.activate_window();
             pane.open_search(window, cx);
@@ -1217,7 +1219,7 @@ mod menu_tests {
         });
 
         // The bar may also be visible while the terminal itself had focus.
-        pane.update_in(cx, |pane, window, _| pane.focus.focus(window));
+        pane.update_in(cx, |pane, window, cx| pane.focus.focus(window, cx));
         cx.run_until_parked();
         cx.simulate_click(trigger, Default::default());
         cx.run_until_parked();
@@ -1230,7 +1232,7 @@ mod menu_tests {
     fn pane_menu_release_never_activates_a_different_row(app: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
-        let (pane, cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         let mut events = cx.cx.events(&pane);
         let mut close_requested = || {
             std::iter::from_fn(|| events.try_recv().ok())
@@ -1289,7 +1291,7 @@ mod recovery_tests {
         let (_server, config, [previous, current]) =
             crate::app::test_ssh::sessions(directory.path());
         let live = current.id();
-        let (pane, cx) = app.add_window_view(|window, cx| {
+        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
             let mut pane = TerminalView::new(
                 2,
                 "Build".into(),

@@ -70,25 +70,6 @@ pub struct WindowVisibility {
 
 impl WindowVisibility {
     pub fn new(_window: &gpui::Window) -> Self {
-        Self::observe(_window, None)
-    }
-
-    pub fn detached(window: &mut gpui::Window) -> Self {
-        #[cfg(target_os = "linux")]
-        if gpui::guess_compositor() == "X11" {
-            // GPUI has no public XID. Give this window an identifiable instance
-            // before the worker binds to it and restores the shared application class.
-            let instance = format!(
-                "io.rustterm.RustTerm.tab-{}",
-                window.window_handle().window_id().as_u64()
-            );
-            window.set_app_id(&instance);
-            return Self::observe(window, Some(instance));
-        }
-        Self::new(window)
-    }
-
-    fn observe(_window: &gpui::Window, _x11_instance: Option<String>) -> Self {
         let state = Arc::new(State::new());
         // GPUI's synthetic test windows have no native handle. Native tests
         // exercise the same observer on real top-level HWNDs.
@@ -97,14 +78,14 @@ impl WindowVisibility {
             windows::observe(hwnd, &state);
         }
         #[cfg(target_os = "linux")]
-        if gpui::guess_compositor() == "X11" {
+        if let Some(window) = super::window_controls::x11_handle(_window) {
             let worker_state = state.clone();
             // Failure is conservative: a working window must never become permanently
             // frozen because its optional visibility observer could not connect.
             let spawned = std::thread::Builder::new()
                 .name("rustterm-x11-visibility".into())
                 .spawn(move || {
-                    if x11::observe(&worker_state, _x11_instance.as_deref()).is_err() {
+                    if x11::observe(&worker_state, window).is_err() {
                         worker_state.set_visible(true);
                         worker_state
                             .fullscreen_observer_failed
@@ -174,17 +155,28 @@ impl WindowVisibility {
     pub fn subscribe_displays(&self) -> watch::Receiver<()> {
         self.monitor.state.displays_changed.subscribe()
     }
+
+    /// Add GPUI's topology events to the native layout watch. GPUI does not
+    /// report all connector, orientation or DPI changes on every backend.
+    pub fn observe_topology(&self, cx: &gpui::App) -> gpui::Subscription {
+        let changes = self.monitor.state.displays_changed.clone();
+        cx.observe_displays(move |event, _| {
+            if let gpui::DisplayEvent::Changed { changes, .. } = event
+                && !changes.contains(gpui::DisplayChanges::BOUNDS)
+            {
+                return;
+            }
+            changes.send_replace(());
+        })
+    }
 }
 
 #[cfg(target_os = "linux")]
 mod x11 {
     use super::{Ordering, State};
-    use crate::app::x11_connection::{
-        self, CANCEL_INTERVAL, CancellableStream, IO_TIMEOUT, check_stopped,
-    };
-    use anyhow::{Context as _, Result, bail};
+    use crate::app::x11_connection::{self, CancellableStream, IO_TIMEOUT};
+    use anyhow::{Result, bail};
     use std::{
-        collections::HashSet,
         sync::Arc,
         time::{Duration, Instant},
     };
@@ -196,85 +188,6 @@ mod x11 {
         },
         rust_connection::RustConnection,
     };
-    const MAX_CLIENTS: u32 = 1024;
-    const APP_CLASS: &str = "io.rustterm.RustTerm";
-
-    fn matches_class(value: &[u8], instance: &str) -> bool {
-        // GPUI 0.2.2 writes instance\0class without the optional trailing NUL.
-        let pair = value.strip_suffix(b"\0").unwrap_or(value);
-        let Some(at) = pair.iter().position(|byte| *byte == 0) else {
-            return false;
-        };
-        let class = &pair[at + 1..];
-        &pair[..at] == instance.as_bytes()
-            && (class == instance.as_bytes() || class == APP_CLASS.as_bytes())
-    }
-
-    fn find_window(
-        connection: &RustConnection<CancellableStream>,
-        clients_atom: u32,
-        pid_atom: u32,
-        state: &State,
-        instance: &str,
-    ) -> Result<Option<u32>> {
-        let mut clients = HashSet::new();
-        for screen in &connection.setup().roots {
-            check_stopped(&state.stopped)?;
-            let property = connection
-                .get_property(
-                    false,
-                    screen.root,
-                    clients_atom,
-                    AtomEnum::WINDOW,
-                    0,
-                    MAX_CLIENTS,
-                )?
-                .reply()?;
-            if property.type_ == u32::from(AtomEnum::NONE) {
-                continue;
-            }
-            if property.bytes_after != 0
-                || property.format != 32
-                || property.type_ != u32::from(AtomEnum::WINDOW)
-            {
-                bail!("invalid X11 client list");
-            }
-            clients.extend(property.value32().context("invalid X11 client list")?);
-            if clients.len() > MAX_CLIENTS as usize {
-                bail!("X11 client list exceeds discovery limit");
-            }
-        }
-        let mut found = None;
-        for window in clients {
-            check_stopped(&state.stopped)?;
-            let pid = connection
-                .get_property(false, window, pid_atom, AtomEnum::CARDINAL, 0, 2)?
-                .reply()?;
-            // GPUI writes std::process::id(), including inside a PID namespace.
-            if pid.bytes_after != 0
-                || pid.type_ != u32::from(AtomEnum::CARDINAL)
-                || pid.format != 32
-                || !pid.value32().is_some_and(|mut values| {
-                    values.next() == Some(std::process::id()) && values.next().is_none()
-                })
-            {
-                continue;
-            }
-            let class = connection
-                .get_property(false, window, AtomEnum::WM_CLASS, AtomEnum::STRING, 0, 64)?
-                .reply()?;
-            if class.bytes_after == 0
-                && class.type_ == u32::from(AtomEnum::STRING)
-                && class.format == 8
-                && matches_class(&class.value, instance)
-                && found.replace(window).is_some()
-            {
-                bail!("multiple RustTerm windows share this process identity");
-            }
-        }
-        Ok(found)
-    }
-
     fn refresh(
         connection: &RustConnection<CancellableStream>,
         window: u32,
@@ -305,16 +218,8 @@ mod x11 {
         Ok(())
     }
 
-    pub(super) fn observe(state: &Arc<State>, instance: Option<&str>) -> Result<()> {
+    pub(super) fn observe(state: &Arc<State>, window: u32) -> Result<()> {
         let connection = x11_connection::connect(&state.stopped)?;
-        let clients_atom = connection
-            .intern_atom(false, b"_NET_CLIENT_LIST")?
-            .reply()?
-            .atom;
-        let pid_atom = connection.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
-        // X11Window::window_handle is unimplemented in GPUI 0.2.2. Discover only
-        // this application's unique window on the worker, without native handles
-        // or synchronous X11 requests on the UI thread.
         for screen in &connection.setup().roots {
             use x11rb::protocol::randr::{ConnectionExt as _, NotifyMask};
             // Monitor selection can now change without ever entering fullscreen.
@@ -324,42 +229,6 @@ mod x11 {
             ) {
                 let _ = request.check();
             }
-            connection
-                .change_window_attributes(
-                    screen.root,
-                    &ChangeWindowAttributesAux::new().event_mask(EventMask::PROPERTY_CHANGE),
-                )?
-                .check()?;
-        }
-        let deadline = Instant::now() + IO_TIMEOUT;
-        let window = loop {
-            if let Some(window) = find_window(
-                &connection,
-                clients_atom,
-                pid_atom,
-                state,
-                instance.unwrap_or(APP_CLASS),
-            )? {
-                break window;
-            }
-            if Instant::now() >= deadline {
-                bail!("RustTerm window is not available for visibility observation");
-            }
-            // The window manager may register the new client after Workspace::new.
-            check_stopped(&state.stopped)?;
-            std::thread::sleep(CANCEL_INTERVAL);
-        };
-        if let Some(instance) = instance {
-            use x11rb::{protocol::xproto::PropMode, wrapper::ConnectionExt as _};
-            connection
-                .change_property8(
-                    PropMode::REPLACE,
-                    window,
-                    AtomEnum::WM_CLASS,
-                    AtomEnum::STRING,
-                    format!("{instance}\0{APP_CLASS}\0").as_bytes(),
-                )?
-                .check()?;
         }
         // Subscribe before the initial read so a transition between them cannot be lost.
         connection
@@ -384,7 +253,6 @@ mod x11 {
         let mut verify_placement = None;
         while !state.stopped.load(Ordering::Acquire) {
             let mut changed = false;
-            let mut identity_changed = false;
             let mut topology_changed = false;
             // Bound a burst so continuous property traffic cannot starve cancellation.
             for _ in 0..256 {
@@ -400,19 +268,6 @@ mod x11 {
                     {
                         changed = true
                     }
-                    Event::PropertyNotify(event)
-                        if (event.atom == clients_atom
-                            && connection
-                                .setup()
-                                .roots
-                                .iter()
-                                .any(|screen| screen.root == event.window))
-                            || (event.window == window
-                                && (event.atom == pid_atom
-                                    || event.atom == u32::from(AtomEnum::WM_CLASS))) =>
-                    {
-                        identity_changed = true;
-                    }
                     Event::MapNotify(event) if event.window == window => changed = true,
                     Event::UnmapNotify(event) if event.window == window => changed = true,
                     Event::ReparentNotify(event) if event.window == window => changed = true,
@@ -422,17 +277,6 @@ mod x11 {
                     }
                     _ => {}
                 }
-            }
-            if identity_changed
-                && find_window(
-                    &connection,
-                    clients_atom,
-                    pid_atom,
-                    state,
-                    instance.unwrap_or(APP_CLASS),
-                )? != Some(window)
-            {
-                bail!("RustTerm visibility window identity changed");
             }
             if changed {
                 refresh(&connection, window, state_atom, hidden_atom, state)?;
@@ -485,35 +329,38 @@ mod x11 {
         }
         Ok(())
     }
-    #[cfg(test)]
-    mod tests {
-        use super::{APP_CLASS, matches_class};
-
-        #[test]
-        fn primary_and_detached_windows_match_only_their_own_x11_instance() {
-            let second = "io.rustterm.RustTerm.tab-7";
-            let third = "io.rustterm.RustTerm.tab-8";
-            for (instance, class) in [
-                (APP_CLASS, APP_CLASS),
-                (second, second),
-                (second, APP_CLASS),
-            ] {
-                let property = format!("{instance}\0{class}");
-                assert!(matches_class(property.as_bytes(), instance));
-                assert!(matches_class(format!("{property}\0").as_bytes(), instance));
-                assert_eq!(
-                    matches_class(property.as_bytes(), APP_CLASS),
-                    instance == APP_CLASS
-                );
-                assert!(!matches_class(property.as_bytes(), third));
-            }
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn rdp_topology_watch_wakes_on_hotplug_but_not_refresh_rate_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let cx = app.add_empty_window();
+        let (visibility, mut changes, subscription) = cx.update(|window, cx| {
+            let visibility = WindowVisibility::new(window);
+            let changes = visibility.subscribe_displays();
+            let subscription = visibility.observe_topology(cx);
+            (visibility, changes, subscription)
+        });
+        let external = gpui::DisplayId::new(2);
+        cx.simulate_display_added(external, gpui::refresh_interval_from_hz(60.));
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        cx.simulate_display_refresh_interval_change(external, gpui::refresh_interval_from_hz(144.));
+        assert!(!changes.has_changed().unwrap());
+        cx.simulate_display_removed(external);
+        assert!(changes.has_changed().unwrap());
+        changes.borrow_and_update();
+        drop(subscription);
+        cx.simulate_display_added(external, None);
+        assert!(!changes.has_changed().unwrap());
+        drop(visibility);
+    }
+
     #[test]
     fn last_monitor_clone_requests_stop_without_a_display() {
         let state = Arc::new(State::new());

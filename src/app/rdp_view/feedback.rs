@@ -249,7 +249,7 @@ impl RdpView {
             };
             row = row.child(button.on_click(cx.listener(move |this, _, window, cx| {
                 if window.is_window_active() && this.active_item().as_ref() == Some(&expected) {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     match action {
                         FeedbackAction::RetryCopy => this.copy_clipboard(cx),
                         FeedbackAction::ShareFolder => this.choose_session_folder(window, cx),
@@ -267,7 +267,7 @@ impl RdpView {
                 .debug_selector(|| "rdp-dismiss".into())
                 .size(px(22.))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     this.dismiss_item(&item, cx);
                 })),
             );
@@ -565,6 +565,7 @@ mod tests {
         for dismiss in [true, false] {
             let revision = desktop.update_in(cx, |view, window, cx| {
                 view.fullscreen = true;
+                view.toolbar_pinned = true;
                 offer_files(view, window, cx, true, RdpClipboardEvent::PasteSent)
             });
             cx.run_until_parked();
@@ -684,6 +685,9 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("rdp-active-transfer").is_some());
         cx.simulate_keystrokes("escape");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("escape").unwrap(),
+        });
         cx.run_until_parked();
         assert!(cx.debug_bounds("rdp-transfer-progress").is_some());
         view.read_with(cx, |v, _| assert!(v.clipboard.files_ready()));

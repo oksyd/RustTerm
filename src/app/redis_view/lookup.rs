@@ -29,7 +29,7 @@ impl KeyLookup {
 
     fn select_all(&self, window: &mut Window, cx: &mut Context<RedisView>) {
         self.input.update(cx, |input, cx| {
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
             input.select_all(cx);
         });
         cx.notify();
@@ -105,7 +105,7 @@ impl RedisView {
         }
         self.lookup.input.update(cx, |input, cx| {
             input.clear(cx);
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
         });
         if reset_type && self.scan.kind.is_some() {
             self.filter_by_type(None, cx);

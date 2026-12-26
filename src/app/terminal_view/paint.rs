@@ -184,7 +184,7 @@ impl TerminalView {
                 // once; subsequent retries already follow the frame cadence.
                 self.poll_wake.notify_one();
             }
-            self.flush_resize();
+            self.flush_resize(window, cx);
         }
         if self.visible
             && self.window_state.visibility.is_visible()
@@ -341,6 +341,8 @@ pub(super) fn paint_terminal(
                             origin.y + view.line_height * row as f32,
                         ),
                         view.line_height,
+                        gpui::TextAlign::Left,
+                        None,
                         window,
                         cx,
                     );
@@ -437,7 +439,14 @@ pub(super) fn paint_terminal(
             let line = window
                 .text_system()
                 .shape_line(text, px(view.font_size), &[run], None);
-            let _ = line.paint(cursor.origin, view.line_height, window, cx);
+            let _ = line.paint(
+                cursor.origin,
+                view.line_height,
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
         }
     });
 }
@@ -614,7 +623,7 @@ mod tests {
         use crate::app::interaction::WindowState;
         let dir = tempfile::tempdir().unwrap();
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
-        let (pane, cx) = app.add_window_view(|window, cx| {
+        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
             TerminalView::new(
                 1,
                 "Terminal".into(),
@@ -629,18 +638,25 @@ mod tests {
             let mut term = Terminal::new(100, 10, 100);
             let bounds = Bounds::new(point(px(4.), px(7.)), size(px(960.), px(272.)));
             let first = bounds.origin + point(px(PADDING + 1.), px(PADDING + 1.));
+            let interval = ui::frame_interval(window, cx);
             for numbers in [true, false] {
                 view.settings.line_numbers = numbers;
                 term.feed(b"\r");
                 view.snapshot = Some(Arc::new(term.snapshot()));
                 view.layout_canvas(bounds, window, cx);
-                let before = view.resize.next(std::time::Instant::now()).unwrap();
+                let before = view
+                    .resize
+                    .next(std::time::Instant::now(), interval)
+                    .unwrap();
                 let initial = view.cursor_bounds().unwrap();
                 assert_eq!(view.mouse_position(first), None);
                 term.feed(b"\x1b[?1049h\x1b[H");
                 view.snapshot = Some(Arc::new(term.snapshot()));
                 view.layout_canvas(bounds, window, cx);
-                let alt = view.resize.next(std::time::Instant::now()).unwrap();
+                let alt = view
+                    .resize
+                    .next(std::time::Instant::now(), interval)
+                    .unwrap();
                 assert!(
                     alt.0 > before.0 && alt.1 == before.1,
                     "{before:?} -> {alt:?}"
@@ -654,7 +670,10 @@ mod tests {
                 term.feed(b"\x1b[?1049l");
                 view.snapshot = Some(Arc::new(term.snapshot()));
                 view.layout_canvas(bounds, window, cx);
-                assert_eq!(view.resize.next(std::time::Instant::now()), Some(before));
+                assert_eq!(
+                    view.resize.next(std::time::Instant::now(), interval),
+                    Some(before)
+                );
                 assert_eq!(view.cursor_bounds().unwrap().left(), initial.left());
                 assert_eq!(view.mouse_position(first), None);
                 term.resize(before.0, before.1);

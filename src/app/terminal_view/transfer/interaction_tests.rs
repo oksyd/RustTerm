@@ -46,7 +46,7 @@ fn open_details_follow_progress_and_cancellation(app: &mut gpui::TestAppContext)
         .accept_zmodem(request.id, ZmodemSelection::UploadFiles(files.into()))
         .unwrap();
     wait_for_transfer(&session, |s| s.progress.total_bytes == Some(8));
-    let (view, cx) = terminal(app, session, &directory);
+    let (view, ref mut cx) = terminal(app, session, &directory);
     let details = |cx: &mut gpui::VisualTestContext| {
         cx.run_until_parked();
         cx.update(|window, cx| ui::prompt::open_detail(window, cx).unwrap())
@@ -98,7 +98,7 @@ fn browsing_an_archive_keeps_the_live_upload_discoverable_without_opening_the_pi
     let previous = archived.id();
     let (session, _peer, status) = upload_request();
     let run = session.id();
-    let (view, cx) = terminal(app, archived, &directory);
+    let (view, ref mut cx) = terminal(app, archived, &directory);
     view.update_in(cx, |view, window, cx| {
         view.reconnect(session, cx);
         view.choose_run(0, window, cx);
@@ -129,7 +129,7 @@ fn cancelling_the_rz_file_picker_cancels_the_transfer(app: &mut gpui::TestAppCon
     let directory = tempfile::tempdir().unwrap();
     let (session, _peer, request) = upload_request();
     let run_id = session.id();
-    let (view, cx) = terminal(app, session, &directory);
+    let (view, ref mut cx) = terminal(app, session, &directory);
     cx.update(|window, cx| {
         view.update(cx, |view, cx| {
             view.choose_transfer_files(run_id, request.id, window, cx)
@@ -163,7 +163,7 @@ fn narrow_terminal_keeps_the_transfer_above_output_and_cancel_clickable(
         .accept_zmodem(request.id, ZmodemSelection::UploadFiles(vec![file]))
         .unwrap();
     wait_for_transfer(&session, |s| s.progress.total_bytes == Some(4));
-    let (view, cx) = terminal(app, session, &directory);
+    let (view, ref mut cx) = terminal(app, session, &directory);
     cx.simulate_resize(size(px(256.), px(320.)));
     cx.run_until_parked();
     let row = cx.debug_bounds("zmodem-bar").unwrap();

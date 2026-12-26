@@ -1,7 +1,7 @@
 # cstp
 
 [![crates.io version](https://img.shields.io/crates/v/cstp)](https://crates.io/crates/cstp)
-[![Rust 1.100.0+](https://img.shields.io/badge/rust-1.100.0%2B-orange.svg)](Cargo.toml)
+[![Rust 1.101.0+](https://img.shields.io/badge/rust-1.101.0%2B-orange.svg)](Cargo.toml)
 [![Apache-2.0 license](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 
 A Rust client for the TLS tunnel used by Cisco AnyConnect-compatible VPN gateways. Each session provides asynchronous TCP streams over a userspace IPv4 stack. The session owns its network interface, routes and resolver in process memory and runs with ordinary user permissions.

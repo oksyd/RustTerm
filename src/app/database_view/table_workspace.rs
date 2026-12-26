@@ -241,7 +241,7 @@ impl DatabaseView {
             }
             self.documents[self.active_document].error = None;
             self.documents[self.active_document].filter_rows(cx);
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
             cx.notify();
         }
         dismissed

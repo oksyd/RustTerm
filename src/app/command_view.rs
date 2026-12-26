@@ -151,9 +151,6 @@ impl CommandHistoryView {
         self._window_events = Self::window_events(&self.focus, &self.menu_focus, window, cx);
     }
 
-    pub fn focus(&self, window: &mut Window, _: &App) {
-        self.focus.focus(window);
-    }
     fn sync(&mut self, cx: &mut Context<Self>) {
         let terminal = self.terminal.read(cx);
         let run = terminal.history_run();
@@ -507,7 +504,7 @@ impl Render for CommandHistoryView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync(cx);
         if self.menu.is_none() && self.menu_focus.is_focused(window) {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         let mut list = div()
             .id("command-history-list")
@@ -558,7 +555,7 @@ impl Render for CommandHistoryView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     if !window.default_prevented() {
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                     }
                     cx.stop_propagation();
                 }),
@@ -594,14 +591,16 @@ mod tests {
     use rustterm::terminal::Terminal;
 
     #[cfg(target_os = "linux")]
-    fn open_history<'a>(
-        app: &'a mut gpui::TestAppContext,
+    fn open_history(
+        app: &mut gpui::TestAppContext,
         session: rustterm::session::Session,
         paths: &rustterm::config::AppPaths,
-    ) -> (Entity<CommandHistoryView>, &'a mut gpui::VisualTestContext) {
+    ) -> (Entity<CommandHistoryView>, gpui::VisualTestContext) {
         use crate::app::interaction::WindowState;
         use rustterm::config::Settings;
-        app.add_window_view(|window, cx| {
+        // This fixture receives SSH events from the real session runtime.
+        app.background_executor.allow_parking();
+        crate::app::test_window(app, |window, cx| {
             let terminal = cx.new(|cx| {
                 TerminalView::new(
                     1,
@@ -637,18 +636,18 @@ mod tests {
         let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), output);
         let run = session.id();
         let records = session.command_history();
-        let (history, cx) = open_history(app, session, &paths);
+        let (history, ref mut cx) = open_history(app, session, &paths);
         cx.simulate_resize(gpui::size(px(275.), px(390.)));
         cx.update(|window, cx| {
             window.activate_window();
-            history.read(cx).focus(window, cx);
+            history.focus_handle(cx).focus(window, cx);
         });
         cx.run_until_parked();
         test(history, cx, run, &records);
     }
 
     #[cfg(target_os = "linux")]
-    fn release(cx: &mut gpui::VisualTestContext, key: &str) {
+    fn release(cx: &mut gpui::VisualTestContext, key: &'static str) {
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse(key).unwrap(),
         });
@@ -695,6 +694,7 @@ mod tests {
                 cx.simulate_event(KeyDownEvent {
                     keystroke: gpui::Keystroke::parse(key).unwrap(),
                     is_held: true,
+                    prefer_character_input: false,
                 });
                 assert!(
                     events.try_recv().is_err(),
@@ -763,9 +763,9 @@ mod tests {
             let mut events = cx.cx.events(&history);
             for key in ["enter", "escape"] {
                 cx.simulate_keystrokes(key);
-                cx.update(|window, _| window.blur());
+                cx.update(|window, cx| window.blur(cx));
                 cx.run_until_parked();
-                cx.update(|window, cx| history.read(cx).focus(window, cx));
+                cx.update(|window, cx| history.focus_handle(cx).focus(window, cx));
                 release(cx, key);
                 assert!(events.try_recv().is_err(), "stale {key}");
             }
@@ -789,6 +789,7 @@ mod tests {
             cx.simulate_event(KeyDownEvent {
                 keystroke: gpui::Keystroke::parse("escape").unwrap(),
                 is_held: true,
+                prefer_character_input: false,
             });
             release(cx, "escape");
             assert!(events.try_recv().is_err());
@@ -836,12 +837,12 @@ mod tests {
         let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), output);
         let run = session.id();
         assert!(session.alternate_screen());
-        let (history, cx) = open_history(app, session, &paths);
+        let (history, ref mut cx) = open_history(app, session, &paths);
         let mut events = cx.cx.events(&history);
         cx.simulate_resize(gpui::size(px(275.), px(390.)));
         cx.update(|window, cx| {
             window.activate_window();
-            history.read(cx).focus(window, cx);
+            history.focus_handle(cx).focus(window, cx);
         });
         cx.run_until_parked();
         cx.update(|window, _| assert!(window.is_window_active()));
@@ -900,10 +901,10 @@ mod tests {
             .unwrap();
         }
         let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), &output);
-        let (history, cx) = open_history(app, session, &paths);
+        let (history, ref mut cx) = open_history(app, session, &paths);
         cx.simulate_resize(gpui::size(px(310.), px(410.)));
         cx.run_until_parked();
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: history.read_with(cx, |v, _| v.scroll.bounds().center()),
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-257.))),
             ..Default::default()
@@ -945,7 +946,7 @@ mod tests {
         let records = session.command_history();
         assert_eq!(records.len(), 2);
         assert_eq!(records[1].command, long);
-        let (history, cx) = open_history(app, session, &paths);
+        let (history, ref mut cx) = open_history(app, session, &paths);
         cx.simulate_resize(gpui::size(px(275.), px(390.)));
         history.update_in(cx, |view, _, cx| {
             // Replay the panel's previous frame before the second command completed.
@@ -960,7 +961,7 @@ mod tests {
         });
         cx.update(|window, cx| {
             window.activate_window();
-            history.read(cx).focus(window, cx);
+            history.focus_handle(cx).focus(window, cx);
         });
         cx.run_until_parked();
         let preview = cx
@@ -983,7 +984,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(copied(cx).as_deref(), records[1].output.as_deref());
         let expanded = cx.debug_bounds("history-command-selected").unwrap();
-        cx.update(|window, cx| history.read(cx).focus(window, cx));
+        cx.update(|window, cx| history.focus_handle(cx).focus(window, cx));
         cx.simulate_keystrokes("down");
         cx.run_until_parked();
         assert!(
@@ -1013,7 +1014,7 @@ mod tests {
             assert!(view.selected_id().is_none());
             assert!(view.selection == Selection::Expired);
             view.sync(cx);
-            view.focus(window, cx);
+            view.focus.focus(window, cx);
         });
         cx.simulate_keystrokes("home");
         cx.run_until_parked();

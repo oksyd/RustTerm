@@ -4,7 +4,7 @@ use crate::app::text_input::alt_gr_text;
 use gpui::{
     ClipboardEntry, ClipboardItem, DispatchPhase, EntityInputHandler, KeyDownEvent, KeyUpEvent,
     Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseMoveEvent, ScrollDelta,
-    ScrollWheelEvent, UTF16Selection, point, px, size,
+    ScrollEvent, UTF16Selection, point, px, size,
 };
 use rustterm::i18n::messages as i18n_key;
 
@@ -193,7 +193,7 @@ pub(super) fn modifier_changes(
 }
 
 pub(super) fn window_wheel_deltas(
-    event: &ScrollWheelEvent,
+    event: &ScrollEvent,
     remainder: &mut (f32, f32),
     _window: &Window,
 ) -> [(bool, i16); 2] {
@@ -483,7 +483,7 @@ impl RdpView {
                 } else {
                     fullscreen::ToolbarButton::Actions
                 })
-                .focus(window);
+                .focus(window, cx);
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -751,7 +751,7 @@ impl RdpView {
         });
     }
 
-    fn pan_desktop(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn pan_desktop(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         if self.zoom != Zoom::Actual
             || !self.has_desktop()
             || !self.input_enabled()
@@ -787,7 +787,7 @@ impl RdpView {
 
     pub(super) fn scroll(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -974,102 +974,98 @@ impl RdpView {
         let native_keys = self.native_key_generation();
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = pending.await;
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    if completion_cancel.load(Ordering::Relaxed)
-                        || this.clipboard.revision() != revision
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
+                if completion_cancel.load(Ordering::Relaxed)
+                    || this.clipboard.revision() != revision
+                {
+                    return;
+                }
+                if input.is_cancelled()
+                    || !this.input_enabled()
+                    || !this.preedit.is_empty()
+                    || this.applications.active != application
+                    || if application.is_none() {
+                        !this.desktop_clipboard_focused(window)
+                    } else {
+                        !window.is_window_active()
+                    }
+                {
+                    this.cancel_file_clipboard_read();
+                    return;
+                }
+                // Native Win shortcuts can switch the remote destination
+                // while a slow clipboard owner is still serving the paste.
+                #[cfg(windows)]
+                if native_keys != this.native_key_generation() {
+                    this.cancel_file_clipboard_read();
+                    cx.emit(PaneEvent::Activity);
+                    cx.notify();
+                    return;
+                }
+                this.file_clipboard_read = None;
+                let result = result.and_then(|(data, observed)| {
+                    if this
+                        .clipboard
+                        .accept_read_sequence(observed, file_clipboard::sequence())
                     {
-                        return;
+                        Ok(data)
+                    } else {
+                        Err(file_clipboard::ReadError::Changed)
                     }
-                    if input.is_cancelled()
-                        || !this.input_enabled()
-                        || !this.preedit.is_empty()
-                        || this.applications.active != application
-                        || if application.is_none() {
-                            !this.desktop_clipboard_focused(window)
-                        } else {
-                            !window.is_window_active()
-                        }
-                    {
-                        this.cancel_file_clipboard_read();
-                        return;
-                    }
-                    // Native Win shortcuts can switch the remote destination
-                    // while a slow clipboard owner is still serving the paste.
-                    #[cfg(windows)]
-                    if native_keys != this.native_key_generation() {
-                        this.cancel_file_clipboard_read();
-                        cx.emit(PaneEvent::Activity);
-                        cx.notify();
-                        return;
-                    }
-                    this.file_clipboard_read = None;
-                    let result = result.and_then(|(data, observed)| {
-                        if this
-                            .clipboard
-                            .accept_read_sequence(observed, file_clipboard::sequence())
-                        {
-                            Ok(data)
-                        } else {
-                            Err(file_clipboard::ReadError::Changed)
-                        }
-                    });
-                    let check_local_text = matches!(result, Ok(None));
-                    #[cfg(not(windows))]
-                    let check_local_text = check_local_text
-                        || matches!(result, Err(file_clipboard::ReadError::Unavailable));
-                    if !auxiliary && check_local_text && this.read_clipboard(cx) != local {
+                });
+                let check_local_text = matches!(result, Ok(None));
+                #[cfg(not(windows))]
+                let check_local_text = check_local_text
+                    || matches!(result, Err(file_clipboard::ReadError::Unavailable));
+                if !auxiliary && check_local_text && this.read_clipboard(cx) != local {
+                    this.clipboard.pending_paste = None;
+                    this.clipboard.feedback = Some(Feedback::Message(
+                        file_clipboard::ReadError::Changed.message(),
+                    ));
+                    cx.emit(PaneEvent::Activity);
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    #[cfg(any(target_os = "linux", windows))]
+                    Ok(Some(file_clipboard::SelectionData::Files(files))) => {
                         this.clipboard.pending_paste = None;
-                        this.clipboard.feedback = Some(Feedback::Message(
-                            file_clipboard::ReadError::Changed.message(),
-                        ));
+                        this.publish_files(revision, files, paste, false, cx)
+                    }
+                    Ok(Some(file_clipboard::SelectionData::Content(content))) => {
+                        if content.text.is_none() {
+                            this.clipboard.pending_paste = None;
+                        }
+                        this.publish_content(revision, content, paste, cx)
+                    }
+                    Ok(None) if auxiliary => this.publish_clipboard(revision, Ok(None), paste, cx),
+                    Ok(None) => this.finish_text_paste(revision, local, paste, cx),
+                    // A missing Xwayland bridge must not disable ordinary text paste.
+                    #[cfg(not(windows))]
+                    Err(file_clipboard::ReadError::Unavailable)
+                        if !auxiliary && matches!(local, Ok(Some(_))) =>
+                    {
+                        this.finish_text_paste(revision, local, paste, cx);
+                    }
+                    Err(error) => {
+                        this.clipboard.pending_paste = None;
+                        let message = error.message();
+                        #[cfg(target_os = "linux")]
+                        let message = if auxiliary
+                            && matches!(
+                                error,
+                                file_clipboard::ReadError::Unavailable
+                                    | file_clipboard::ReadError::Failed
+                            ) {
+                            i18n_key::RDP_AUXILIARY_CLIPBOARD_UNAVAILABLE
+                        } else {
+                            message
+                        };
+                        this.clipboard.feedback = Some(Feedback::Message(message));
                         cx.emit(PaneEvent::Activity);
                         cx.notify();
-                        return;
                     }
-                    match result {
-                        #[cfg(any(target_os = "linux", windows))]
-                        Ok(Some(file_clipboard::SelectionData::Files(files))) => {
-                            this.clipboard.pending_paste = None;
-                            this.publish_files(revision, files, paste, false, cx)
-                        }
-                        Ok(Some(file_clipboard::SelectionData::Content(content))) => {
-                            if content.text.is_none() {
-                                this.clipboard.pending_paste = None;
-                            }
-                            this.publish_content(revision, content, paste, cx)
-                        }
-                        Ok(None) if auxiliary => {
-                            this.publish_clipboard(revision, Ok(None), paste, cx)
-                        }
-                        Ok(None) => this.finish_text_paste(revision, local, paste, cx),
-                        // A missing Xwayland bridge must not disable ordinary text paste.
-                        #[cfg(not(windows))]
-                        Err(file_clipboard::ReadError::Unavailable)
-                            if !auxiliary && matches!(local, Ok(Some(_))) =>
-                        {
-                            this.finish_text_paste(revision, local, paste, cx);
-                        }
-                        Err(error) => {
-                            this.clipboard.pending_paste = None;
-                            let message = error.message();
-                            #[cfg(target_os = "linux")]
-                            let message = if auxiliary
-                                && matches!(
-                                    error,
-                                    file_clipboard::ReadError::Unavailable
-                                        | file_clipboard::ReadError::Failed
-                                ) {
-                                i18n_key::RDP_AUXILIARY_CLIPBOARD_UNAVAILABLE
-                            } else {
-                                message
-                            };
-                            this.clipboard.feedback = Some(Feedback::Message(message));
-                            cx.emit(PaneEvent::Activity);
-                            cx.notify();
-                        }
-                    }
-                })
+                }
             });
         });
         self.file_clipboard_read = Some(FileClipboardRead {
@@ -1993,6 +1989,7 @@ mod tests {
                 modifiers: chord,
             },
             is_held: false,
+            prefer_character_input: false,
         };
         assert!(toolbar_shortcut(&event, true, &BTreeSet::new()));
         assert!(!toolbar_shortcut(&event, false, &BTreeSet::new()));
@@ -2023,6 +2020,7 @@ mod tests {
                 modifiers,
             },
             is_held,
+            prefer_character_input: false,
         };
         let mut consumed = false;
         let held = BTreeSet::new();

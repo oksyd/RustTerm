@@ -60,7 +60,7 @@ impl RedisView {
             Area::Tool(Section::Server | Section::SlowLog) => {
                 if let Some(filter) = self.active_report_filter() {
                     filter.update(cx, |input, cx| {
-                        input.focus(window);
+                        input.focus_handle().focus(window, cx);
                         input.select_all(cx);
                     });
                 }
@@ -88,12 +88,12 @@ impl RedisView {
                     .is_some_and(|input| input.read(cx).focus_handle().is_focused(window)) =>
             {
                 self.clear_report_filter(cx);
-                self.tool_focus.focus(window);
+                self.tool_focus.focus(window, cx);
             }
             Area::Tool(_) => self.select_section(Section::Keys, window, cx),
             Area::Browser if self.lookup.editing_exact_key(window, cx) => {
                 self.finish_jump(cx);
-                self.focus.focus(window);
+                self.focus.focus(window, cx);
             }
             Area::Document if self.doc.entry_filter.is_some() => {
                 self.close_entry_filter(window, cx)

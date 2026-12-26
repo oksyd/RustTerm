@@ -47,7 +47,7 @@ impl DatabaseView {
                 input.set_value(text, cx);
                 input.set_placeholder(i18n_key::DATABASE_CELL_VALUE, cx);
             });
-            edit.input.read(cx).focus(window);
+            edit.input.read(cx).focus_handle().focus(window, cx);
             self.documents[self.active_document].error = None;
             cx.notify();
         }
@@ -268,9 +268,9 @@ impl DatabaseView {
         };
         let subscription = edit.bind(document.id, cx);
         if !expanded || mode == CellMode::Value {
-            edit.input.read(cx).focus(window);
+            edit.input.read(cx).focus_handle().focus(window, cx);
         } else {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         let Some(table) = self.table_workspace_mut() else {
             return;
@@ -318,7 +318,7 @@ impl DatabaseView {
                     .table_workspace()
                     .is_some_and(|table| table.focus_edit(window, cx))
                 {
-                    self.focus.focus(window);
+                    self.focus.focus(window, cx);
                 }
                 return true;
             }
@@ -330,7 +330,7 @@ impl DatabaseView {
             }
         }
         self.documents[self.active_document].selected_cell = Some((row, column));
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
         true
     }
@@ -355,7 +355,7 @@ impl DatabaseView {
             table.edit_subscription = None;
             self.documents[self.active_document].error = None;
             self.documents[self.active_document].filter_rows(cx);
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -382,9 +382,9 @@ impl DatabaseView {
         edit.input
             .update(cx, |input, cx| input.set_literal(true, cx));
         if edit.mode == CellMode::Value {
-            edit.input.read(cx).focus(window);
+            edit.input.read(cx).focus_handle().focus(window, cx);
         } else {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -432,9 +432,9 @@ impl DatabaseView {
             input.clear_validation_error(cx);
         });
         if !edit.expanded || mode == CellMode::Value {
-            edit.input.read(cx).focus(window);
+            edit.input.read(cx).focus_handle().focus(window, cx);
         } else {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         self.documents[self.active_document].error = None;
         cx.notify();
@@ -471,7 +471,7 @@ impl DatabaseView {
                 document.error = Some(i18n_key::DATABASE_THIS_COLUMN_DOES_NOT_ALLOW_NULL.into());
                 edit.input
                     .update(cx, |input, cx| input.set_invalid(true, cx));
-                edit.input.read(cx).focus(window);
+                edit.input.read(cx).focus_handle().focus(window, cx);
                 cx.notify();
                 return false;
             }
@@ -492,7 +492,7 @@ impl DatabaseView {
                 document.error = Some(Message::from_error(error));
                 edit.input
                     .update(cx, |input, cx| input.set_invalid(true, cx));
-                edit.input.read(cx).focus(window);
+                edit.input.read(cx).focus_handle().focus(window, cx);
                 cx.notify();
                 return false;
             }
@@ -509,7 +509,7 @@ impl DatabaseView {
             document.error = Some(Message::from_error(error));
             edit.input
                 .update(cx, |input, cx| input.set_invalid(true, cx));
-            edit.input.read(cx).focus(window);
+            edit.input.read(cx).focus_handle().focus(window, cx);
             cx.notify();
             return false;
         }
@@ -521,7 +521,7 @@ impl DatabaseView {
         document.error = None;
         document.result_revision += 1;
         document.filter_rows(cx);
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
         true
     }

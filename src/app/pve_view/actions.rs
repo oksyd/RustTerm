@@ -359,8 +359,8 @@ mod tests {
     use super::*;
     use gpui::{Entity, TestAppContext, VisualTestContext, size};
 
-    fn running_guest(app: &mut TestAppContext) -> (Entity<PveView>, &mut VisualTestContext) {
-        let (view, cx) = inventory_test_view(app);
+    fn running_guest(app: &mut TestAppContext) -> (Entity<PveView>, VisualTestContext) {
+        let (view, mut cx) = inventory_test_view(app);
         let ssh = Uuid::new_v4();
         view.update(&mut cx.cx, |view, cx| {
             let mut config = PveConfig::default();
@@ -389,7 +389,7 @@ mod tests {
 
     #[gpui::test]
     fn stale_inventory_explains_why_a_new_link_cannot_be_chosen(app: &mut TestAppContext) {
-        let (view, cx) = running_guest(app);
+        let (view, ref mut cx) = running_guest(app);
         view.update(&mut cx.cx, |view, cx| {
             view.sync_links(
                 Some(&PveConfig::default()),
@@ -413,7 +413,7 @@ mod tests {
 
     #[gpui::test]
     fn a_saved_guest_link_can_be_changed_without_opening_a_power_menu(app: &mut TestAppContext) {
-        let (view, cx) = running_guest(app);
+        let (view, ref mut cx) = running_guest(app);
         let change = cx
             .debug_bounds("pve-change-link")
             .expect("change linked connection next to the open action");
@@ -447,7 +447,7 @@ mod tests {
     fn force_stop_requires_power_permission_and_confirms_the_selected_guest(
         app: &mut TestAppContext,
     ) {
-        let (view, cx) = running_guest(app);
+        let (view, ref mut cx) = running_guest(app);
         view.update(&mut cx.cx, |view, cx| {
             view.rights = Some(VmPermissions {
                 console: true,

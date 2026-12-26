@@ -189,7 +189,7 @@ impl Find {
             if point.y < bounds.top() || point.y + px(20.) > bounds.bottom() {
                 let mut offset = scroll.offset();
                 offset.y = (offset.y + bounds.center().y - point.y - px(10.))
-                    .clamp(-scroll.max_offset().height, px(0.));
+                    .clamp(-scroll.max_offset().y, px(0.));
                 scroll.set_offset(offset);
                 window.request_animation_frame();
             }
@@ -205,7 +205,7 @@ impl RedisView {
     ) {
         let find = self.console.find.get_or_insert_with(|| Find::new(cx));
         find.query.update(cx, |input, cx| {
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
             input.select_all(cx);
         });
         cx.notify();
@@ -219,7 +219,7 @@ impl RedisView {
         if self.console.find.take().is_none() {
             return false;
         }
-        self.console.input.read(cx).focus(window);
+        self.console.input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
         true
     }
@@ -238,7 +238,7 @@ impl RedisView {
             (find.active + 1) % count
         };
         find.reveal.set(true);
-        find.query.read(cx).focus(window);
+        find.query.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
 }

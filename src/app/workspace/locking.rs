@@ -16,7 +16,7 @@ use rustterm::i18n::{Message, tr};
 use std::time::Duration;
 
 use crate::app::forms::LockChange;
-use gpui::{DispatchPhase, ScrollWheelEvent, Task, Timer};
+use gpui::{DispatchPhase, ScrollEvent, Task};
 use rustterm::{app_lock, config::AppLockConfig};
 use std::time::Instant;
 
@@ -135,8 +135,12 @@ impl Workspace {
         self.schedule_idle_lock(cx);
     }
 
-    pub(super) fn focus_lock_password(&self, window: &mut Window, cx: &App) {
-        self.lock_screen.password.read(cx).focus(window);
+    pub(super) fn focus_lock_password(&self, window: &mut Window, cx: &mut App) {
+        self.lock_screen
+            .password
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
     }
 
     fn set_lock_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
@@ -166,7 +170,9 @@ impl Workspace {
             self.set_lock_busy(true, cx);
             cx.spawn_in(window, async move |this, cx| {
                 loop {
-                    Timer::after(Duration::from_millis(100)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(100))
+                        .await;
                     let waiting = this
                         .update(cx, |this, _| this.saving || this.workspace_saving())
                         .unwrap_or(false);
@@ -174,7 +180,7 @@ impl Workspace {
                         break;
                     }
                 }
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
                     this.confirming_close = false;
                     this.set_lock_busy(false, cx);
                     this.close_locked(window, cx);
@@ -203,7 +209,11 @@ impl Workspace {
             self.primary.state.set_locked(true);
             self.lock_screen.pending_initial = Some(startup);
             window.set_window_title(&format!("RustTerm — {}", tr(i18n_key::SETTINGS_LOCKED)));
-            self.lock_screen.password.read(cx).focus(window);
+            self.lock_screen
+                .password
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
         } else {
             self.open_initial(startup, window, cx);
             self.schedule_idle_lock(cx);
@@ -278,7 +288,7 @@ impl Workspace {
                     let _ = Self::update_primary(&this, cx, Self::lock_workspace);
                     return;
                 }
-                Timer::after(remaining).await;
+                cx.background_executor().timer(remaining).await;
             }
         }));
     }
@@ -323,10 +333,13 @@ impl Workspace {
         }
         if crate::app::ui::prompt::dismiss(window, cx) {
             // GPUI restores the focus that preceded a prompt when it closes.
-            cx.defer_in(window, |this, window, cx| {
-                if this.lock_screen.locked {
-                    this.lock_screen.password.read(cx).focus(window);
-                }
+            let owner = cx.weak_entity();
+            window.defer(cx, move |window, cx| {
+                let _ = owner.update(cx, |ws, cx| {
+                    if ws.lock_screen.locked {
+                        ws.focus_lock_password(window, cx);
+                    }
+                });
             });
         }
         self.cancel_profile_test(cx);
@@ -346,7 +359,11 @@ impl Workspace {
             host.ui.suspend();
         }
         window.set_window_title(&format!("RustTerm — {}", tr(i18n_key::SETTINGS_LOCKED)));
-        self.lock_screen.password.read(cx).focus(window);
+        self.lock_screen
+            .password
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
         self.refresh_lock_retry(cx);
         cx.notify();
     }
@@ -382,7 +399,9 @@ impl Workspace {
                 if remaining.is_zero() {
                     break;
                 }
-                Timer::after(remaining.min(Duration::from_secs(1))).await;
+                cx.background_executor()
+                    .timer(remaining.min(Duration::from_secs(1)))
+                    .await;
                 let locked = this.update(cx, |this, cx| {
                     cx.notify();
                     this.lock_screen.locked
@@ -415,7 +434,7 @@ impl Workspace {
             .spawn(async move { (app_lock::verify(password.expose(), &hash), password) });
         self.lock_screen.operation = Some(cx.spawn_in(window, async move |this, cx| {
             let (result, password) = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
                 this.lock_screen
                     .password
                     .update(cx, |input, cx| input.clear(cx));
@@ -451,7 +470,11 @@ impl Workspace {
                     Err(error) => this.lock_screen.error = Some(Message::from_error(error)),
                 }
                 if this.lock_screen.locked {
-                    this.lock_screen.password.read(cx).focus(window);
+                    this.lock_screen
+                        .password
+                        .read(cx)
+                        .focus_handle()
+                        .focus(window, cx);
                 }
                 cx.notify();
             });
@@ -604,9 +627,9 @@ impl Workspace {
                     && !this.lock_screen.password.read(cx).is_composing()
                 {
                     if modifiers.shift {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
                     if !this.primary.ui.root.contains_focused(window, cx) {
                         this.focus_lock_password(window, cx);
@@ -688,7 +711,7 @@ impl Workspace {
                     }
                 });
                 let scroll = weak.clone();
-                window.on_mouse_event(move |_: &ScrollWheelEvent, phase, _, cx| {
+                window.on_mouse_event(move |_: &ScrollEvent, phase, _, cx| {
                     if phase == DispatchPhase::Capture {
                         let _ = scroll.update(cx, |this, _| this.note_activity());
                     }
@@ -751,8 +774,9 @@ mod tests {
         use rustterm::config::{Profile, RdpConfig};
 
         const PASSWORD: &str = "fixture-password";
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
-        let (desktop, publish, host) = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        let (desktop, publish, id) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.config.app_lock.password_hash = Some(app_lock::create(PASSWORD).unwrap());
             let config = RdpConfig::default();
             let slot = ws.reserve_pane(Some(ws.primary.focused()), None);
@@ -770,6 +794,12 @@ mod tests {
                 cx,
             );
             let id = ws.primary.focused();
+            let Pane::Rdp(view) = &ws.panes[&id] else {
+                panic!("expected desktop")
+            };
+            let desktop = view.clone();
+            let publish = desktop.update(cx, |view, _| view.simulate_desktop());
+            publish(1, 255);
             ws.move_dragged_tab(
                 ws.primary.tabs[ws.primary.active].id,
                 None,
@@ -777,13 +807,12 @@ mod tests {
                 window,
                 cx,
             );
+            (desktop, publish, id)
+        });
+        cx.run_until_parked();
+        let host = owner.read_with(cx, |ws, _| {
             assert!(ws.primary.tabs.is_empty());
-            let Pane::Rdp(view) = &ws.panes[&id] else {
-                panic!("expected desktop")
-            };
-            let publish = view.update(cx, |view, _| view.simulate_desktop());
-            publish(1, 255);
-            (view.clone(), publish, ws.pane_window(id).unwrap())
+            ws.pane_window(id).unwrap()
         });
         let mut other = gpui::VisualTestContext::from_window(host, cx);
         other.update(|window, _| window.activate_window());
@@ -795,7 +824,7 @@ mod tests {
         };
         assert!(painted(&other));
 
-        owner.update_in(cx, |ws, window, cx| ws.lock_workspace(window, cx));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| ws.lock_workspace(window, cx));
         cx.run_until_parked();
         let unlock = cx.debug_bounds("unlock-workspace").unwrap();
         cx.background_executor
@@ -839,7 +868,8 @@ mod tests {
     fn empty_password_explains_unlock_without_starting_verification(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         owner.update_in(cx, |ws, window, cx| {
             ws.config.app_lock.password_hash = Some(app_lock::create("fixture password").unwrap());
             ws.lock_workspace(window, cx);

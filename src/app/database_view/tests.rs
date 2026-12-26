@@ -5,6 +5,7 @@ use rustterm::config::SqliteConfig;
 pub(super) fn database_pane(
     app: &mut gpui::TestAppContext,
 ) -> (Entity<DatabaseView>, &mut gpui::VisualTestContext) {
+    app.background_executor.allow_parking();
     let directory = tempfile::tempdir().unwrap();
     let paths =
         rustterm::config::AppPaths::discover(Some(directory.path().join("config"))).unwrap();
@@ -159,7 +160,7 @@ fn grid_copy_preserves_the_selected_cell_and_leaves_text_input_alone(
         view.documents[0].sql_input.update(cx, |input, cx| {
             input.set_value("SELECT 42", cx);
             input.select_all(cx);
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
         });
     });
     cx.simulate_keystrokes("ctrl-c");
@@ -197,7 +198,7 @@ fn escape_leaves_a_local_search_and_restores_loaded_rows(app: &mut gpui::TestApp
         view.documents[0].search_open = true;
         view.documents[0].result_filter.update(cx, |input, cx| {
             input.set_value("none", cx);
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
         });
         view.filter_rows(cx);
         assert!(view.documents[0].visible_rows.is_empty());
@@ -262,7 +263,7 @@ fn ctrl_enter_can_only_submit_sql_from_a_visible_query_editor(app: &mut gpui::Te
             .sql_input
             .update(cx, |input, cx| input.set_value("SELECT 1", cx));
         view.documents[0].editor_open = false;
-        view.focus.focus(window);
+        view.focus.focus(window, cx);
         cx.notify();
     });
     cx.simulate_keystrokes("ctrl-enter");
@@ -272,13 +273,21 @@ fn ctrl_enter_can_only_submit_sql_from_a_visible_query_editor(app: &mut gpui::Te
             "hidden editor executed"
         );
         view.documents[0].editor_open = true;
-        view.documents[0].row_limit.read(cx).focus(window);
+        view.documents[0]
+            .row_limit
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
         cx.notify();
     });
     cx.simulate_keystrokes("ctrl-enter");
     view.update_in(cx, |view, window, cx| {
         assert!(view.documents[0].history.is_empty(), "row limit ran SQL");
-        view.documents[0].sql_input.read(cx).focus(window);
+        view.documents[0]
+            .sql_input
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
     });
     cx.simulate_keystrokes("ctrl-enter");
     view.update_in(cx, |view, _, cx| {
@@ -423,7 +432,7 @@ fn paste_does_not_replace_the_sql_draft_behind_results_values_or_a_compact_brows
         view.paste_sql(window, cx);
         assert_eq!(input.read(cx).value(), "SELECT 1");
         view.set_browser_open(false);
-        input.read(cx).focus(window);
+        input.read(cx).focus_handle().focus(window, cx);
         view.paste_sql(window, cx);
         assert_eq!(input.read(cx).value(), "SELECT 2");
     });

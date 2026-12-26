@@ -54,7 +54,7 @@ impl RedisView {
                     }),
                 )
                 .map(ui::preserve_scroll_axes)
-                .track_scroll(self.doc.row_scroll.clone())
+                .track_scroll(&self.doc.row_scroll)
                 .flex_1()
                 .min_h_0(),
             )
@@ -144,7 +144,7 @@ impl RedisView {
         self.doc.selected_row = Some(index);
         self.workspace.prefer_key();
         self.doc.navigation = Navigation::Values;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         self.doc
             .row_scroll
             .scroll_to_item(position, ScrollStrategy::Center);

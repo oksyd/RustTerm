@@ -160,14 +160,14 @@ impl Document {
         }
     }
 
-    fn focus(&self, window: &mut Window, cx: &App) -> bool {
+    fn focus(&self, window: &mut Window, cx: &mut App) -> bool {
         if self.value_view.is_some() {
             return false;
         }
         if let Some(table) = &self.table {
             table.focus_edit(window, cx)
         } else if self.editor_open {
-            self.sql_input.read(cx).focus(window);
+            self.sql_input.read(cx).focus_handle().focus(window, cx);
             true
         } else {
             false
@@ -392,7 +392,7 @@ impl DatabaseView {
         self.notice = None;
         self.sidebar.show_document();
         if !document.focus(window, cx) {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         let unloaded = document
             .table
@@ -461,7 +461,7 @@ impl DatabaseView {
         );
         cx.spawn_in(window, async move |this, cx| {
             let discard = answer.await == Ok(1);
-            let _ = this.update_in(cx, |this, window, cx| {
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
                 let valid = permit.is_valid();
                 drop(permit);
                 this.native_pending = false;
@@ -478,14 +478,14 @@ impl DatabaseView {
                         let background = index != this.active_document;
                         this.remove_document(index, window, cx);
                         if background && let Some(focus) = focus {
-                            focus.focus(window);
+                            focus.focus(window, cx);
                         }
                     } else if this.active_document == index {
                         this.discard_table_changes(cx);
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                     }
                 } else if let Some(focus) = focus {
-                    focus.focus(window);
+                    focus.focus(window, cx);
                 }
                 cx.notify();
             });

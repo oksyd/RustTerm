@@ -143,11 +143,12 @@ impl Peer {
 }
 
 struct Fixture {
+    // The cursor borrows the display. Drop it first, including on assertion failure.
+    cursor: Option<Cursor>,
     peer: Peer,
     original: Connection,
     queue: EventQueue<Original>,
     target: wl_surface::WlSurface,
-    cursor: Option<Cursor>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -263,6 +264,20 @@ fn pointer_motion_needs_no_frames_uploads_or_repeated_cursor_requests() {
             .contains(&("surface", f.peer.cursor_surface))
     );
     assert!(!f.peer.destroyed.contains(&("surface", f.peer.target)));
+}
+
+#[test]
+fn a_hidden_pointer_needs_no_previous_image_and_is_not_reapplied_on_motion() {
+    let mut f = Fixture::new();
+    f.setup();
+    for _ in 0..3 {
+        f.cursor.as_mut().unwrap().hide(true).unwrap();
+        f.pump();
+    }
+    assert_eq!(f.peer.sets, [(42, 0, 0, 0)]);
+    assert!(f.cursor.as_mut().unwrap().show(true).unwrap());
+    f.pump();
+    assert_eq!(f.peer.sets.last(), Some(&(42, f.peer.cursor_surface, 1, 1)));
 }
 
 #[test]

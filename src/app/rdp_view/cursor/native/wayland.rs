@@ -10,6 +10,9 @@ use wayland_client::{
         wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
     },
 };
+use wayland_protocols::wp::cursor_shape::v1::client::{
+    wp_cursor_shape_device_v1 as device, wp_cursor_shape_manager_v1 as manager,
+};
 
 pub(super) struct Cursor {
     connection: Connection,
@@ -22,12 +25,20 @@ struct Seat {
     proxy: wl_seat::WlSeat,
     pointer: Option<wl_pointer::WlPointer>,
     serial: Option<u32>,
-    installed: bool,
+    installed: Installed,
+}
+
+#[derive(PartialEq)]
+enum Installed {
+    Local,
+    Remote,
+    Hidden,
 }
 
 struct State {
     target: wl_surface::WlSurface,
     compositor: Option<wl_compositor::WlCompositor>,
+    manager: Option<manager::WpCursorShapeManagerV1>,
     shm: Option<wl_shm::WlShm>,
     surface: Option<wl_surface::WlSurface>,
     buffer: Option<wl_buffer::WlBuffer>,
@@ -94,6 +105,7 @@ impl Cursor {
             state: State {
                 target,
                 compositor: None,
+                manager: None,
                 shm: None,
                 surface: None,
                 buffer: None,
@@ -135,7 +147,7 @@ impl Cursor {
         }
         self.state.hotspot = image.hotspot;
         for seat in self.state.seats.values_mut() {
-            seat.installed = false;
+            seat.installed = Installed::Local;
         }
         self.flush()?;
         Ok(true)
@@ -146,6 +158,10 @@ impl Cursor {
     }
 
     pub fn show(&mut self, hovered: bool) -> Result<bool> {
+        if !hovered {
+            self.suspend();
+            return Ok(false);
+        }
         let mut active = false;
         for seat in self.state.seats.values_mut() {
             let (Some(pointer), Some(serial), Some(surface)) =
@@ -153,49 +169,62 @@ impl Cursor {
             else {
                 continue;
             };
-            if hovered {
-                if !seat.installed {
-                    pointer.set_cursor(
-                        serial,
-                        Some(surface),
-                        self.state.hotspot.0,
-                        self.state.hotspot.1,
-                    );
-                    seat.installed = true;
-                }
-                active = true;
-            } else {
-                seat.installed = false;
+            if seat.installed != Installed::Remote {
+                pointer.set_cursor(
+                    serial,
+                    Some(surface),
+                    self.state.hotspot.0,
+                    self.state.hotspot.1,
+                );
+                seat.installed = Installed::Remote;
             }
+            active = true;
         }
         self.flush()?;
         Ok(active)
     }
 
     pub fn hide(&mut self, hovered: bool) -> Result<()> {
+        if !hovered {
+            self.suspend();
+            return Ok(());
+        }
         for seat in self.state.seats.values_mut() {
-            if seat.installed
-                && hovered
+            if seat.installed != Installed::Hidden
                 && let (Some(pointer), Some(serial)) = (&seat.pointer, seat.serial)
             {
                 pointer.set_cursor(serial, None, 0, 0);
+                seat.installed = Installed::Hidden;
             }
-            seat.installed = false;
         }
         self.flush()
     }
 
     pub fn suspend(&mut self) {
         self.state.bounds = None;
-        // GPUI restores the hit-tested local cursor when remote control ends.
+        // GPUI caches the last local style. Releasing remote input over the
+        // same hitbox can leave that style unchanged and the pointer hidden.
         for seat in self.state.seats.values_mut() {
-            seat.installed = false;
+            if seat.installed != Installed::Local
+                && let (Some(pointer), Some(serial), Some(manager)) =
+                    (&seat.pointer, seat.serial, &self.state.manager)
+            {
+                let device = manager.get_pointer(pointer, &self.queue.handle(), ());
+                device.set_shape(serial, device::Shape::Default);
+                device.destroy();
+            }
+            seat.installed = Installed::Local;
         }
+        let _ = self.flush();
     }
 }
 
 impl Drop for Cursor {
     fn drop(&mut self) {
+        self.suspend();
+        if let Some(manager) = self.state.manager.take() {
+            manager.destroy();
+        }
         for (_, seat) in std::mem::take(&mut self.state.seats) {
             if let Some(pointer) = seat.pointer {
                 pointer.release();
@@ -243,6 +272,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                     state.compositor = Some(registry.bind(name, 4, qh, ()))
                 }
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
+                "wp_cursor_shape_manager_v1" => {
+                    state.manager = Some(registry.bind(name, 1, qh, ()))
+                }
                 "wl_seat" if version >= 5 => {
                     state.seats.insert(
                         name,
@@ -250,7 +282,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                             proxy: registry.bind(name, 5, qh, name),
                             pointer: None,
                             serial: None,
-                            installed: false,
+                            installed: Installed::Local,
                         },
                     );
                 }
@@ -290,7 +322,7 @@ impl Dispatch<wl_seat::WlSeat, u32> for State {
             } else if let Some(pointer) = seat.pointer.take() {
                 pointer.release();
                 seat.serial = None;
-                seat.installed = false;
+                seat.installed = Installed::Local;
             }
         }
     }
@@ -313,11 +345,11 @@ impl Dispatch<wl_pointer::WlPointer, u32> for State {
                 serial, surface, ..
             } => {
                 seat.serial = (surface.id() == state.target.id()).then_some(serial);
-                seat.installed = false;
+                seat.installed = Installed::Local;
             }
             wl_pointer::Event::Leave { .. } => {
                 seat.serial = None;
-                seat.installed = false;
+                seat.installed = Installed::Local;
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -327,7 +359,7 @@ impl Dispatch<wl_pointer::WlPointer, u32> for State {
                 bounds.contains(&point(px(surface_x as f32), px(surface_y as f32)))
             }) =>
             {
-                seat.installed = false;
+                seat.installed = Installed::Local;
             }
             _ => {}
         }
@@ -339,6 +371,8 @@ wayland_client::delegate_noop!(State: ignore wl_shm::WlShm);
 wayland_client::delegate_noop!(State: ignore wl_shm_pool::WlShmPool);
 wayland_client::delegate_noop!(State: ignore wl_surface::WlSurface);
 wayland_client::delegate_noop!(State: ignore wl_buffer::WlBuffer);
+wayland_client::delegate_noop!(State: ignore manager::WpCursorShapeManagerV1);
+wayland_client::delegate_noop!(State: ignore device::WpCursorShapeDeviceV1);
 
 #[cfg(test)]
 mod tests;

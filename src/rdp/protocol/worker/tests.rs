@@ -588,7 +588,7 @@ fn redirection(
         physical_layout: None,
         local_devices: Default::default(),
         tunnel: None,
-        display_updates: watch::channel(true).1,
+        display_updates: watch::channel(DisplayUpdates::default()).1,
         pointer,
         directories: Default::default(),
         presentation: Arc::default(),
@@ -1375,7 +1375,7 @@ async fn hidden_desktops_remote_apps_and_legacy_receipts_keep_the_published_fram
             },
         };
         let mut ready = ready(surface_session(legacy), socket);
-        ready.config.max_fps = 30;
+        ready.config.max_fps = Some(30);
         ready.config.remote_app = remote_app.then(Default::default);
         let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
         worker
@@ -1929,7 +1929,9 @@ async fn hidden_desktop_finishes_in_flight_graphics_and_resumes_the_current_outp
     let (frames, _displayed) = watch::channel(None);
     let (_presented_sender, mut presented) = watch::channel(None);
     let (pointer, _) = watch::channel(None);
-    let (visibility, display_updates) = watch::channel(false);
+    let (renderer, _input) = crate::rdp::tests::sender();
+    let display_updates = renderer.display_updates.subscribe();
+    renderer.set_display_updates(false);
     let mut sequence = 0;
     let frontend = Frontend {
         events: &events,
@@ -1967,7 +1969,7 @@ async fn hidden_desktop_finishes_in_flight_graphics_and_resumes_the_current_outp
     worker.output(outputs, None, None, true).await.unwrap();
     assert!(worker.session.graphics_frame_in_progress());
     worker.duration = Duration::from_millis(20);
-    visibility.send(true).unwrap();
+    renderer.set_display_updates(true);
     assert!(
         receive(&mut worker, &mut peer)
             .await
@@ -2311,6 +2313,44 @@ async fn runtime_preserves_early_pixels_input_and_fragmented_server_disconnect()
         })
         .await
         .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn desktop_refresh_changes_retime_frames_without_suppressing_output() {
+    use futures_util::FutureExt;
+
+    let (socket, _peer) = tokio::io::duplex(4096);
+    let (renderer, mut commands) = crate::rdp::tests::sender();
+    let (events, _received) = mpsc::channel(8);
+    let (frames, _displayed) = watch::channel(None);
+    let (_presented, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: RedirectionState {
+            display_updates: renderer.display_updates.subscribe(),
+            ..redirection(watch::channel(None).0)
+        },
+    };
+    let ready = ready(crate::rdp::input_worker::test_session(), socket);
+    let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
+    worker.session.set_display_updates(true).unwrap();
+    let slot = Instant::now() + Duration::from_secs(60);
+    worker.graphics.clock.graphics_dirty(slot);
+    worker.graphics.clock.published(slot);
+    worker.graphics.clock.graphics_dirty(slot);
+    let mut budget = InteractionBudget::new();
+    for hz in [144, 30, 60] {
+        let interval = Duration::from_secs(1) / hz;
+        renderer.set_display_interval(interval);
+        assert!(worker.next(&mut budget).now_or_never().is_none());
+        assert_eq!(worker.graphics.clock.deadline(), Some(slot + interval));
+        renderer.set_display_interval(interval);
+        assert!(!worker.graphics.display_updates.has_changed().unwrap());
     }
 }
 

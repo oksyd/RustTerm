@@ -98,11 +98,14 @@ fn failed_targets<const N: usize>(
 fn detached_diagnosis_defers_automatic_retry_until_the_editor_closes(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app);
+    let (_dir, owner, ref mut cx) = workspace(app);
     let (_sockets, [id]) = failed_targets(&owner, cx);
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let tab = ws.primary.selected().unwrap().id;
         ws.move_dragged_tab(tab, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.review_connection(id, window, cx);
         assert!(ws.retry_on_save(cx).is_some());
         ws.config.settings.auto_reconnect = true;
@@ -125,7 +128,7 @@ fn detached_diagnosis_defers_automatic_retry_until_the_editor_closes(
 fn independent_retries_prioritize_the_active_pane_within_a_bounded_batch(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app);
+    let (_dir, owner, ref mut cx) = workspace(app);
     let (_sockets, ids) = failed_targets::<5>(&owner, cx);
     owner.update_in(cx, |ws, window, cx| {
         ws.config.settings.auto_reconnect = true;
@@ -188,7 +191,7 @@ fn vpn_with_ssh_hop() -> [Profile; 2] {
 
 #[gpui::test]
 fn pending_login_cannot_follow_a_vpn_rebind(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app);
+    let (_dir, owner, ref mut cx) = workspace(app);
     owner.update_in(cx, |ws, window, cx| {
         for index in [0, 1] {
             let profiles = vpn_with_ssh_hop();
@@ -264,7 +267,7 @@ fn shared_proxy_failure_reviews_the_proxy_for_direct_and_ssh_routes(
 
 fn check_shared_gateway(app: &mut gpui::TestAppContext, route: VpnGateway, expected: Step) {
     use rustterm::config::{TelnetConfig, VpnProfile};
-    let (_dir, owner, cx) = workspace(app);
+    let (_dir, owner, ref mut cx) = workspace(app);
     let [direct, other, via_ssh] = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.config.settings.auto_reconnect = false;
@@ -394,7 +397,7 @@ fn sign_in(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>)
 fn an_unreachable_gateway_uses_one_retry_budget_across_its_sessions(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app);
+    let (_dir, owner, ref mut cx) = workspace(app);
     let (_socket, ids) = failed_pair(&owner, cx, AuthMethod::Agent { socket: None });
     owner.update_in(cx, |ws, window, cx| {
         ws.config.settings.auto_reconnect = true;
@@ -442,7 +445,7 @@ fn click_retry(cx: &mut gpui::VisualTestContext) {
 
 #[gpui::test]
 fn cancelling_the_gateway_login_ends_the_batch_immediately(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app);
+    let (_dir, owner, ref mut cx) = workspace(app);
     let (_socket, _) = failed_pair(&owner, cx, AuthMethod::default());
     click_retry(cx);
     assert!(owner.read_with(cx, |ws, _| matches!(
@@ -465,7 +468,7 @@ fn cancelling_the_gateway_login_ends_the_batch_immediately(app: &mut gpui::TestA
 fn a_recovered_gateway_continues_the_batch_even_if_the_target_refuses_the_channel(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app);
+    let (_dir, owner, ref mut cx) = workspace(app);
     let (socket, [first, second]) = failed_pair(&owner, cx, AuthMethod::default());
     let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));
     let _server = crate::app::test_ssh::recover_gateway(socket, &path);

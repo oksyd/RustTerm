@@ -1,6 +1,8 @@
 use super::*;
 use crate::app::tunnel_panel::{PortSource, TunnelPanel};
-use gpui::{Task, Timer};
+#[cfg(test)]
+use gpui::Focusable;
+use gpui::Task;
 use rustterm::{
     config::Connection,
     session::{ForwardRegistry, ForwardSettings},
@@ -49,7 +51,7 @@ impl Workspace {
     pub(super) fn start_port_sync(&mut self, cx: &mut Context<Self>) {
         self.ports.poll = Some(cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_secs(1)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 if this
                     .update(cx, |this, cx| {
                         if this.closing {
@@ -283,7 +285,7 @@ mod tests {
     #[gpui::test]
     fn ports_distinguish_same_name_hosts_in_different_projects(app: &mut gpui::TestAppContext) {
         use rustterm::config::{Group, Profile};
-        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
         let ids = [Uuid::new_v4(), Uuid::new_v4()];
         let next_id = std::cell::RefCell::new(ids.into_iter());
@@ -358,11 +360,11 @@ mod tests {
         tokio::runtime::Runtime,
         Entity<Workspace>,
         rustterm::session::ForwardController,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
     ) {
         use rustterm::config::Profile;
-        let (dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
-        let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
+        let (dir, ws, mut cx) = super::super::test_support::workspace(app, Default::default());
+        let registry = ws.read_with(&cx, |ws, _| ws.ports.registry.clone());
         let id = Uuid::new_v4();
         let rules = saved_rules();
         let (_server, mut config, [session]) =
@@ -372,7 +374,7 @@ mod tests {
             });
         config.forwards = rules.clone();
         cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(780.)));
-        ws.update_in(cx, |ws, window, cx| {
+        ws.update_in(&mut cx, |ws, window, cx| {
             window.activate_window();
             let mut profile = Profile::ssh("Build", config);
             profile.id = id;
@@ -380,7 +382,10 @@ mod tests {
             let slot = ws.reserve_pane(None, None);
             ws.add_session(profile, Ok(session), slot, window, cx);
             ws.open_all_ports(window, cx);
-            ws.active_ports(window).unwrap().read(cx).focus(window, cx);
+            ws.active_ports(window)
+                .unwrap()
+                .focus_handle(cx)
+                .focus(window, cx);
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
@@ -392,7 +397,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ports_keep_the_draft_when_the_ssh_source_is_removed(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, ws, controller, cx) = open_saved_rule(app);
+        let (_dir, _server, ws, controller, ref mut cx) = open_saved_rule(app);
         let rules = controller.settings();
         click(cx, "port-edit");
         cx.simulate_input("Proxy");
@@ -442,7 +447,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ports_saving_preserves_other_rules_from_another_window(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, _ws, controller, cx) = open_saved_rule(app);
+        let (_dir, _server, _ws, controller, ref mut cx) = open_saved_rule(app);
         click(cx, "port-edit");
         cx.simulate_input("Proxy");
         let mut latest = controller.settings();
@@ -458,7 +463,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ports_saving_does_not_recreate_a_rule_removed_elsewhere(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, _ws, controller, cx) = open_saved_rule(app);
+        let (_dir, _server, _ws, controller, ref mut cx) = open_saved_rule(app);
         click(cx, "port-edit");
         cx.simulate_input("Proxy");
         controller.configure(ForwardSettings::default()).unwrap();
@@ -481,7 +486,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ports_saving_does_not_overwrite_a_retargeted_rule(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, _ws, controller, cx) = open_saved_rule(app);
+        let (_dir, _server, _ws, controller, ref mut cx) = open_saved_rule(app);
         click(cx, "port-edit");
         cx.simulate_input("Proxy");
         let mut latest = controller.settings();
@@ -495,7 +500,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ports_toggling_does_not_restore_a_removed_rule(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, _ws, controller, cx) = open_saved_rule(app);
+        let (_dir, _server, _ws, controller, ref mut cx) = open_saved_rule(app);
         controller.configure(ForwardSettings::default()).unwrap();
         click(cx, "port-toggle");
         assert!(controller.settings().rules.is_empty());
@@ -504,7 +509,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ports_removing_a_saved_rule_requires_confirmation(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, ws, controller, cx) = open_saved_rule(app);
+        let (_dir, _server, ws, controller, ref mut cx) = open_saved_rule(app);
         let rules = controller.settings().rules;
         click(cx, "port-remove");
         assert_eq!(controller.settings().rules, rules);
@@ -525,7 +530,8 @@ mod tests {
     #[gpui::test]
     fn ports_open_on_the_active_ssh_and_keep_a_manual_selection(app: &mut gpui::TestAppContext) {
         use rustterm::config::{AppConfig, Profile};
-        let (dir, ws, cx) = super::super::test_support::workspace(app, AppConfig::default());
+        let (dir, ws, ref mut cx) =
+            super::super::test_support::workspace(app, AppConfig::default());
         let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
         let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
         let next_id = std::cell::RefCell::new(ids.into_iter());

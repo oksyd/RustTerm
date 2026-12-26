@@ -43,7 +43,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
             completed_frame,
         } = ready;
         let duration = Duration::from_secs(config.timeout_secs);
-        let frame_interval = Duration::from_secs(1) / u32::from(config.max_fps);
+        let frame_interval = config.frame_interval(display_updates.borrow().interval);
         let clipboard_revision = 0;
         if frame_snapshot.separate_pointer() {
             pointer.send_replace(Some(session.graphics().pointer()));

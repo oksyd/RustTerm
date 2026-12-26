@@ -573,7 +573,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ending_sync_only_clears_its_own_conflict_banner(app: &mut gpui::TestAppContext) {
-        let (_directory, workspace, cx) =
+        let (_directory, workspace, ref mut cx) =
             super::super::test_support::workspace(app, AppConfig::default());
         workspace.update_in(cx, |ws, _, _| {
             ws.git_sync.conflicts.push("Desktop".into());

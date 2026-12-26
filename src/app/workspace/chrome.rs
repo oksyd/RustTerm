@@ -1278,7 +1278,7 @@ mod strip_tests {
     ) {
         use super::super::test_support::workspace;
         use rustterm::config::{LocalConfig, Profile};
-        let (_dir, owner, cx) = workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
         owner.update_in(cx, |ws, window, cx| {
             for i in 0..2 {
                 ws.open_profile(

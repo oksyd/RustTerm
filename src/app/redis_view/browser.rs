@@ -184,7 +184,7 @@ impl RedisView {
             .on_click(cx.listener(|this, _, window, cx| {
                 this.scan.switch_layout();
                 this.doc.navigation = Navigation::Keys;
-                this.focus.focus(window);
+                this.focus.focus(window, cx);
                 if let Some(index) = this.focused_key_row() {
                     this.scan
                         .scroll
@@ -247,7 +247,7 @@ impl RedisView {
             self.workspace.set_browser(true);
         }
         self.doc.navigation = Navigation::Keys;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -331,7 +331,7 @@ impl RedisView {
                         if this.tool_visible() {
                             this.focus_tool(window, cx);
                         } else {
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                         }
                         cx.notify();
                     })),
@@ -439,7 +439,7 @@ impl RedisView {
             }),
         )
         .map(ui::preserve_scroll_axes)
-        .track_scroll(self.scan.scroll.clone())
+        .track_scroll(&self.scan.scroll)
         .w_full()
         .min_w_0()
         .flex_1()
@@ -564,7 +564,7 @@ impl RedisView {
                     "up" | "down" | "home" | "end" | "left" | "right" | "enter" | "f2" | "delete"
                 ) {
                     this.doc.navigation = Navigation::Keys;
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     this.key_down(event, window, cx);
                 }
             }));
@@ -960,7 +960,7 @@ mod tests {
                 next_cursor: 0,
             });
             view.complete(loaded_string(b"a:1"), cx);
-            view.focus.focus(window);
+            view.focus.focus(window, cx);
             cx.notify();
         });
         cx.run_until_parked();

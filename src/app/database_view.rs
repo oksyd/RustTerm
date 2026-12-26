@@ -534,11 +534,11 @@ impl DatabaseView {
             return;
         }
         if self.query_editor_visible()
-            && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+            && let Some(text) = crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx)
         {
             let input = &self.documents[self.active_document].sql_input;
             input.update(cx, |input, cx| input.insert_text(&text, cx));
-            input.read(cx).focus(window);
+            input.read(cx).focus_handle().focus(window, cx);
             cx.notify();
         }
     }
@@ -549,7 +549,9 @@ impl DatabaseView {
         }
         self.success_notice = Some(message.into());
         self.success_task = Some(cx.spawn(async move |this, cx| {
-            gpui::Timer::after(std::time::Duration::from_secs(3)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
             let _ = this.update(cx, |this, cx| {
                 this.success_notice = None;
                 cx.notify();

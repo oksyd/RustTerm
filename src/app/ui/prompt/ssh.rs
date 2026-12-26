@@ -164,7 +164,9 @@ pub fn tunnel_trust<V: 'static>(
                 match result {
                     Some(Some(permit)) => break permit,
                     Some(None) => {
-                        gpui::Timer::after(std::time::Duration::from_millis(100)).await;
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(100))
+                            .await;
                     }
                     None => return,
                 }

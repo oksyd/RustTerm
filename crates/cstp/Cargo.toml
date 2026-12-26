@@ -2,7 +2,7 @@
 name = "cstp"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.101.0"
 license = "Apache-2.0"
 description = "Async TCP tunnels through Cisco AnyConnect-compatible SSL VPN gateways using CSTP"
 repository = "https://github.com/oksyd/RustTerm"

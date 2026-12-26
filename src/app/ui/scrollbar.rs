@@ -2,7 +2,7 @@ use gpui::{
     AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Element, ElementId,
     Entity, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    RenderOnce, ScrollHandle, ScrollWheelEvent, Subscription, Window, canvas, div, fill, point,
+    RenderOnce, ScrollEvent, ScrollHandle, Subscription, Window, canvas, div, fill, point,
     prelude::*, px, rgb, size,
 };
 use std::rc::Rc;
@@ -67,14 +67,10 @@ impl Source {
         match self {
             Self::Handle(handle) => {
                 let viewport = axis.extent(handle.bounds());
-                let maximum = handle.max_offset();
-                let maximum = match axis {
-                    ScrollAxis::Horizontal => maximum.width,
-                    ScrollAxis::Vertical => maximum.height,
-                };
+                let maximum = axis.coordinate(handle.max_offset());
                 ScrollMetrics {
                     viewport,
-                    content: viewport + f32::from(maximum),
+                    content: viewport + maximum,
                     offset: -axis.coordinate(handle.offset()),
                 }
             }
@@ -82,7 +78,7 @@ impl Source {
                 let viewport = f32::from(list.viewport_bounds().size.height);
                 ScrollMetrics {
                     viewport,
-                    content: viewport + f32::from(list.max_offset_for_scrollbar().height),
+                    content: viewport + f32::from(list.max_offset_for_scrollbar().y),
                     offset: -f32::from(list.scroll_px_offset_for_scrollbar().y),
                 }
             }
@@ -190,14 +186,6 @@ pub struct DecoratedScrollArea {
     id: ElementId,
     content: AnyElement,
     overlay: Option<AnyElement>,
-}
-
-impl IntoElement for DecoratedScrollArea {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for DecoratedScrollArea {
@@ -669,7 +657,7 @@ fn bind_mouse(bars: Vec<Bar>, state: Entity<State>, window: &mut Window) {
         }
     });
 
-    window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+    window.on_mouse_event(move |event: &ScrollEvent, phase, window, cx| {
         if phase != DispatchPhase::Capture {
             return;
         }

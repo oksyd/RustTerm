@@ -46,39 +46,43 @@ impl ProfileForm {
             .spawn(async move { OpenSshSettings::read(&path, &alias, &user, port) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let review = this.update_in(cx, |form, window, cx| {
-                form.native_pending = false;
-                cx.notify();
-                if !permit.is_valid() {
-                    return None;
-                }
-                if stamp != (form.change_stamp(cx), form.credential_dirty(cx)) {
-                    form.ssh_import_error = Some(Message::new(key::CONNECTIONS_SSH_IMPORT_RETRY));
-                    return None;
-                }
-                let changes = match result.and_then(|settings| Changes::new(settings, form, cx)) {
-                    Ok(changes) => changes,
-                    Err(error) => {
-                        form.ssh_import_error = Some(Message::from_error(error));
+            let review = cx.update(|window, cx| {
+                this.upgrade()?.update(cx, |form, cx| {
+                    form.native_pending = false;
+                    cx.notify();
+                    if !permit.is_valid() {
                         return None;
                     }
-                };
-                if !changes.confirm {
-                    changes.apply(form, cx);
-                    return None;
-                }
-                form.native_pending = true;
-                let answer = window.prompt(
-                    PromptLevel::Warning,
-                    tr(key::CONNECTIONS_SSH_IMPORT_REVIEW),
-                    Some(&changes.summary.join("\n")),
-                    &[
-                        tr(key::COMMON_CANCEL),
-                        tr(key::CONNECTIONS_SSH_IMPORT_APPLY),
-                    ],
-                    cx,
-                );
-                Some((answer, changes))
+                    if stamp != (form.change_stamp(cx), form.credential_dirty(cx)) {
+                        form.ssh_import_error =
+                            Some(Message::new(key::CONNECTIONS_SSH_IMPORT_RETRY));
+                        return None;
+                    }
+                    let changes = match result.and_then(|settings| Changes::new(settings, form, cx))
+                    {
+                        Ok(changes) => changes,
+                        Err(error) => {
+                            form.ssh_import_error = Some(Message::from_error(error));
+                            return None;
+                        }
+                    };
+                    if !changes.confirm {
+                        changes.apply(form, cx);
+                        return None;
+                    }
+                    form.native_pending = true;
+                    let answer = window.prompt(
+                        PromptLevel::Warning,
+                        tr(key::CONNECTIONS_SSH_IMPORT_REVIEW),
+                        Some(&changes.summary.join("\n")),
+                        &[
+                            tr(key::COMMON_CANCEL),
+                            tr(key::CONNECTIONS_SSH_IMPORT_APPLY),
+                        ],
+                        cx,
+                    );
+                    Some((answer, changes))
+                })
             });
             let Ok(Some((answer, changes))) = review else {
                 return;

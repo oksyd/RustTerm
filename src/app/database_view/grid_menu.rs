@@ -68,7 +68,7 @@ impl DatabaseView {
             cell,
             selected: 0,
         });
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -190,7 +190,7 @@ impl DatabaseView {
                     cx.stop_propagation();
                     cx.notify();
                 }))
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(ui::scrollable(popup, None))
                 .into_any_element(),
         )

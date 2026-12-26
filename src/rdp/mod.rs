@@ -950,10 +950,25 @@ impl Drop for Control {
     }
 }
 
+#[derive(Clone, Copy)]
+struct DisplayUpdates {
+    allowed: bool,
+    interval: Option<std::time::Duration>,
+}
+
+impl Default for DisplayUpdates {
+    fn default() -> Self {
+        Self {
+            allowed: true,
+            interval: None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RdpSender {
     commands: commands::Sender,
-    display_updates: watch::Sender<bool>,
+    display_updates: watch::Sender<DisplayUpdates>,
     presented: watch::Sender<Option<rustrdp::FrameToken>>,
     control: Arc<Control>,
 }
@@ -973,7 +988,22 @@ impl RdpSender {
 
     pub fn set_display_updates(&self, allow: bool) {
         self.display_updates
-            .send_if_modified(|current| std::mem::replace(current, allow) != allow);
+            .send_if_modified(|current| std::mem::replace(&mut current.allowed, allow) != allow);
+    }
+
+    /// Change only local presentation pacing, keeping input, ACKs and output
+    /// suppression independent of the renderer's refresh rate.
+    pub fn set_display_interval(&self, interval: std::time::Duration) {
+        use std::time::Duration;
+
+        let interval = Some(interval.clamp(Duration::from_millis(1), Duration::from_secs(1)));
+        self.display_updates.send_if_modified(|current| {
+            std::mem::replace(&mut current.interval, interval) != interval
+        });
+    }
+
+    pub fn display_interval(&self) -> Option<std::time::Duration> {
+        self.display_updates.borrow().interval
     }
 
     /// Reports a complete desktop snapshot consumed by the renderer, without
@@ -1349,7 +1379,7 @@ impl RdpClient {
         let (frames_tx, frames) = watch::channel(None);
         let (pointer_tx, pointer) = watch::channel(None);
         let (presented_tx, presented) = watch::channel(None);
-        let (display_tx, display_updates) = watch::channel(true);
+        let (display_tx, display_updates) = watch::channel(DisplayUpdates::default());
         let (latency_tx, ssh_latency) = (config.remote_app.is_none()
             && matches!(route, crate::connection_route::Route::Ssh(_)))
         .then(|| watch::channel(Default::default()))
@@ -1656,7 +1686,7 @@ mod tests {
             RdpSender {
                 commands,
                 presented: watch::channel(None).0,
-                display_updates: watch::channel(true).0,
+                display_updates: watch::channel(DisplayUpdates::default()).0,
                 control: Arc::new(Control {
                     stop: CancellationToken::new(),
                     presentation: Arc::default(),

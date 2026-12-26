@@ -49,7 +49,7 @@ fn exact_destination_beats_a_partial_session_match_when_opening_a_connection(
 ) {
     let config = servers(["192.0.2.80", "192.0.2.8"]);
     let exact = config.profiles[1].id;
-    let (_dir, owner, cx) = workspace(app, config);
+    let (_dir, owner, ref mut cx) = workspace(app, config);
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.pane_profiles.bind(
@@ -76,11 +76,11 @@ fn exact_destination_is_preselected_in_the_filter_without_reordering_the_tree(
     let config = servers(["192.0.2.80", "192.0.2.8"]);
     let backup = config.profiles[0].id;
     let exact = config.profiles[1].id;
-    let (_dir, owner, cx) = workspace(app, config);
+    let (_dir, owner, ref mut cx) = workspace(app, config);
     cx.simulate_resize(gpui::size(px(1260.), px(780.)));
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
-        ws.session_filter.read(cx).focus(window);
+        ws.session_filter.read(cx).focus_handle().focus(window, cx);
     });
     cx.run_until_parked();
     for query in ["192.0.2.8", "api"] {
@@ -119,12 +119,12 @@ fn sidebar_and_quick_open_find_the_same_route_without_exposing_gateway_credentia
     assert!(items[0].detail.contains("East VPN → Bastion"));
     assert!(!items[0].detail.contains("jump-user"));
     assert!(!items[0].detail.contains("relay.example"));
-    let (_dir, owner, cx) = workspace(app, config);
+    let (_dir, owner, ref mut cx) = workspace(app, config);
     cx.simulate_resize(gpui::size(px(1260.), px(780.)));
     cx.run_until_parked();
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
-        ws.session_filter.read(cx).focus(window);
+        ws.session_filter.read(cx).focus_handle().focus(window, cx);
     });
     cx.run_until_parked();
     cx.simulate_input(query);
@@ -147,7 +147,7 @@ fn matching_sidebar_names_show_the_route_without_renaming_the_profile(
     ] {
         config.profiles[1].name = other.into();
         config.settings.sidebar_connection_details = show_details;
-        let (_dir, owner, cx) = workspace(app, config.clone());
+        let (_dir, owner, ref mut cx) = workspace(app, config.clone());
         cx.simulate_resize(gpui::size(px(1260.), px(780.)));
         cx.run_until_parked();
         let suffix = cx.debug_bounds("profile-route-3");
@@ -166,7 +166,7 @@ fn matching_sidebar_names_show_the_route_without_renaming_the_profile(
 fn live_desktop_search_and_tooltip_never_claim_a_reassigned_route(app: &mut gpui::TestAppContext) {
     let config = routed_desktops();
     let profile = config.profiles[3].clone();
-    let (_dir, owner, cx) = workspace(app, config);
+    let (_dir, owner, ref mut cx) = workspace(app, config);
     owner.update_in(cx, |ws, window, cx| {
         let desktop = ws.open_test_desktop(&profile, None, window, cx);
         let _frames = desktop.update(cx, |v, _| v.simulate_desktop());
@@ -199,7 +199,7 @@ fn a_stale_tunnel_reference_cannot_launch_or_edit_the_reassigned_connection(
     let config = routed_desktops();
     let old = config.profiles[2].id;
     let new = config.profiles[0].id;
-    let (_dir, owner, cx) = workspace(app, config);
+    let (_dir, owner, ref mut cx) = workspace(app, config);
     owner.update_in(cx, |ws, window, cx| {
         ws.delete_profile(old, window, cx);
         let stale = ws.palette_items(window, cx).get(0).unwrap().action.clone();
@@ -228,7 +228,7 @@ fn in_use_ssh_tunnel_leads_to_the_exact_dependent_editor_without_connecting(
     let config = routed_desktops();
     let hop = config.profiles[2].id;
     let target = config.profiles[3].id;
-    let (_dir, owner, cx) = workspace(app, config);
+    let (_dir, owner, ref mut cx) = workspace(app, config);
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.delete_profile(hop, window, cx);

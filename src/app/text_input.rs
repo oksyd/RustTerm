@@ -439,9 +439,6 @@ impl TextInput {
         }
     }
 
-    pub fn focus(&self, window: &mut Window) {
-        self.focus.focus(window);
-    }
     pub fn set_scroll_container(&mut self, scroll: gpui::ScrollHandle) {
         self.scroll_container = Some(scroll);
     }
@@ -653,7 +650,8 @@ impl TextInput {
                 }
                 "v" => {
                     if !self.read_only
-                        && let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                        && let Some(text) =
+                            crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx)
                         && self.replace(selected, &text, cx)
                     {
                         cx.emit(InputEvent::Changed);
@@ -928,7 +926,7 @@ impl TextInput {
         (width + px(3.) - bounds.size.width).max(px(0.))
     }
 
-    fn scroll(&mut self, event: &gpui::ScrollWheelEvent, cx: &mut Context<Self>) {
+    fn scroll(&mut self, event: &gpui::ScrollEvent, cx: &mut Context<Self>) {
         let Some(bounds) = self.bounds else { return };
         let delta = event.delta.pixel_delta(px(20.));
         let x = scrolled_offset(self.scroll_x, delta.x, self.horizontal_scroll_limit(bounds));
@@ -1033,7 +1031,9 @@ impl TextInput {
                         rgb(ui::colors().selected),
                     ));
                 }
-                let _ = line.shaped.paint(origin, height, window, cx);
+                let _ = line
+                    .shaped
+                    .paint(origin, height, gpui::TextAlign::Left, None, window, cx);
                 if self.terminal_paste
                     && self.multiline
                     && self.content.as_bytes().get(line.range.end) == Some(&b'\n')
@@ -1053,6 +1053,8 @@ impl TextInput {
                     let _ = marker.paint(
                         point(origin.x + line.shaped.width, origin.y),
                         height,
+                        gpui::TextAlign::Left,
+                        None,
                         window,
                         cx,
                     );
@@ -1189,11 +1191,11 @@ impl Render for TextInput {
             })
             .when(caps_lock, |field| field.flex().items_center().gap_1())
             .on_key_down(cx.listener(Self::key_down))
-            .on_scroll_wheel(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
+            .on_scroll(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     this.cancel_composition();
                     this.start_selection(event, cx);
                     cx.stop_propagation();
@@ -1315,7 +1317,7 @@ impl Render for TextInput {
                         this.layout.clear();
                         this.reveal_cursor = true;
                         if matches!(event, gpui::ClickEvent::Mouse(_)) {
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                         }
                         cx.stop_propagation();
                         cx.notify();
@@ -1635,7 +1637,7 @@ mod tests {
         let (input, cx) = app.add_window_view(|_, cx| TextInput::new("", true, cx));
         cx.update(|window, cx| {
             window.activate_window();
-            input.read(cx).focus(window);
+            input.read(cx).focus_handle().focus(window, cx);
         });
         cx.run_until_parked();
         cx.simulate_input("abc");
@@ -1666,7 +1668,7 @@ mod tests {
         cx.simulate_resize(size(px(180.), px(52.)));
         cx.update(|window, cx| {
             window.activate_window();
-            password.read(cx).focus(window);
+            password.read(cx).focus_handle().focus(window, cx);
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("password-caps-lock").is_none());
@@ -1684,10 +1686,10 @@ mod tests {
             assert!(caret < text.size.width);
             assert!(field.password_masked());
         });
-        cx.update(|window, _| window.blur());
+        cx.update(|window, cx| window.blur(cx));
         cx.run_until_parked();
         password.read_with(cx, |field, _| assert_eq!(field.bounds, Some(normal)));
-        cx.update(|window, cx| password.read(cx).focus(window));
+        cx.update(|window, cx| password.read(cx).focus_handle().focus(window, cx));
         cx.run_until_parked();
         password.read_with(cx, |field, _| {
             assert!(field.bounds.unwrap().right() <= hint.left())
@@ -1715,7 +1717,7 @@ mod tests {
             let fields =
                 [true, true, false].map(|secret| cx.new(|cx| TextInput::new("", secret, cx)));
             window.activate_window();
-            fields[0].read(cx).focus(window);
+            fields[0].read(cx).focus_handle().focus(window, cx);
             Fields(fields.into())
         });
         let fields = form.read_with(cx, |form, _| form.0.clone());
@@ -1732,13 +1734,13 @@ mod tests {
             });
         };
         check(cx, [true, false, false]);
-        cx.update(|window, cx| fields[1].read(cx).focus(window));
+        cx.update(|window, cx| fields[1].read(cx).focus_handle().focus(window, cx));
         check(cx, [false, true, false]);
         cx.deactivate_window();
         check(cx, [false; 3]);
         cx.update(|window, _| window.activate_window());
         check(cx, [false, true, false]);
-        cx.update(|window, cx| fields[0].read(cx).focus(window));
+        cx.update(|window, cx| fields[0].read(cx).focus_handle().focus(window, cx));
         check(cx, [true, false, false]);
         // A dismissed dialog can retain its inputs without rendering them.
         form.update_in(cx, |form, _, cx| {
@@ -1749,7 +1751,7 @@ mod tests {
         cx.deactivate_window();
         cx.update(|window, _| window.activate_window());
         check(cx, [false; 3]);
-        cx.update(|window, cx| fields[2].read(cx).focus(window));
+        cx.update(|window, cx| fields[2].read(cx).focus_handle().focus(window, cx));
         check(cx, [false; 3]);
         fields[2].update_in(cx, |field, window, cx| {
             field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
@@ -1767,7 +1769,7 @@ mod tests {
         let (input, cx) = app.add_window_view(|_, cx| TextInput::read_only_preview(source, cx));
         cx.update(|window, cx| {
             window.activate_window();
-            input.read(cx).focus(window);
+            input.read(cx).focus_handle().focus(window, cx);
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("ctrl-a ctrl-c");
@@ -1800,11 +1802,11 @@ mod tests {
         });
         cx.update(|window, cx| {
             window.activate_window();
-            input.read(cx).focus(window);
+            input.read(cx).focus_handle().focus(window, cx);
         });
         cx.run_until_parked();
         let position = input.read_with(cx, |input, _| input.bounds.unwrap().center());
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position,
             delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-350.))),
             ..Default::default()
@@ -1815,9 +1817,9 @@ mod tests {
         input.update_in(cx, |input, _, cx| input.set_multiline_height(110., cx));
         cx.run_until_parked();
         input.read_with(cx, |input, _| assert_eq!(input.scroll_y, offset, "resize"));
-        cx.update(|window, _| window.blur());
+        cx.update(|window, cx| window.blur(cx));
         cx.run_until_parked();
-        cx.update(|window, cx| input.read(cx).focus(window));
+        cx.update(|window, cx| input.read(cx).focus_handle().focus(window, cx));
         cx.run_until_parked();
         input.read_with(cx, |input, _| {
             assert_eq!(input.scroll_y, offset, "refocus");

@@ -79,14 +79,14 @@ impl CommandHistoryView {
         menu.index = index;
         self.menu = Some(menu);
         self.menu_scroll.scroll_to_item(index);
-        self.menu_focus.focus(window);
+        self.menu_focus.focus(window, cx);
         cx.notify();
     }
 
     fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
         self.pressed = None;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -167,7 +167,7 @@ impl CommandHistoryView {
     ) -> bool {
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        let copy = key == "c" && mods == gpui::Modifiers::secondary_key();
+        let copy = key == "c" && mods == gpui::Modifiers::secondary_key(cx);
         let enter = matches!(key, "enter" | "return") && !mods.modified();
         let space = key == "space" && !mods.modified() && self.menu.is_some();
         if self.menu.is_none()

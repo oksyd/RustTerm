@@ -606,7 +606,7 @@ mod tests {
     fn notice_list_copies_and_dismisses_one_error_and_can_reveal_an_older_session(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
         cx.simulate_resize(gpui::size(px(940.), px(610.)));
         let first = owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
@@ -676,7 +676,7 @@ mod tests {
     fn notice_list_keeps_the_selected_session_when_a_newer_error_arrives(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
         let first = owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
             let first = ws.primary.focused();
@@ -717,7 +717,7 @@ mod tests {
 
     #[gpui::test]
     fn resolving_notices_closes_the_list_when_its_trigger_is_gone(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
         owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
             ws.notices
@@ -749,7 +749,7 @@ mod tests {
 
     #[gpui::test]
     fn fullscreen_shows_only_errors_for_the_visible_desktop(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
         owner.update_in(cx, |ws, window, cx| {
             let id = ws.primary.focused();
             ws.open_profile(
@@ -780,10 +780,14 @@ mod tests {
     fn detached_notice_list_is_anchored_in_its_window_and_excludes_application_errors(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = workspace(app, Default::default());
-        let handle = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        let pane = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let pane = ws.primary.focused();
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            pane
+        });
+        cx.run_until_parked();
+        let handle = Workspace::in_test_window(&owner, cx, |ws, _, _| {
             ws.notices
                 .report(NoticeSource::Session(pane), "offline".to_owned().into());
             ws.notices
@@ -792,7 +796,7 @@ mod tests {
         });
         let mut detached = gpui::VisualTestContext::from_window(handle, cx);
         detached.simulate_resize(gpui::size(px(480.), px(510.)));
-        owner.update_in(&mut detached, |ws, window, cx| {
+        Workspace::in_test_window(&owner, &mut detached, |ws, window, cx| {
             window.activate_window();
             ws.notices
                 .report_in(window, NoticeSource::Layout, "too small".to_owned().into());
@@ -834,10 +838,14 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use rustterm::i18n::Message;
-        let (_dir, owner, cx) = workspace(app, Default::default());
-        let handle = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        let pane = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let pane = ws.primary.focused();
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            pane
+        });
+        cx.run_until_parked();
+        let handle = Workspace::in_test_window(&owner, cx, |ws, _, cx| {
             ws.notices
                 .report(NoticeSource::Session(pane), Message::from_error("offline"));
             ws.notices
@@ -863,24 +871,28 @@ mod tests {
     fn opening_a_profile_only_clears_its_error_in_the_originating_window(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
         let profile = rustterm::config::Profile::local("Retry", Default::default());
         let source = NoticeSource::Profile(profile.id);
-        let handle = owner.update_in(cx, |ws, window, cx| {
+        let pane = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let pane = ws.primary.focused();
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            pane
+        });
+        cx.run_until_parked();
+        let handle = Workspace::in_test_window(&owner, cx, |ws, window, _| {
             ws.notices
                 .report_in(window, source, "First error".to_string().into());
             ws.pane_window(pane).unwrap()
         });
         let mut other = gpui::VisualTestContext::from_window(handle, cx);
-        owner.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             ws.notices
                 .report_in(window, source, "Second error".to_string().into());
             ws.open_profile(profile, None, window, cx);
             assert!(ws.current_notice(window, false).is_none());
         });
-        owner.update_in(cx, |ws, window, _| {
+        Workspace::in_test_window(&owner, cx, |ws, window, _| {
             let (notice, count) = ws
                 .current_notice(window, false)
                 .expect("another window's retry must not dismiss this error");
@@ -893,7 +905,7 @@ mod tests {
     fn background_error_leaves_session_and_tools_visible_and_preserves_focus(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, ws, cx) = workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = workspace(app, Default::default());
         cx.simulate_resize(gpui::size(px(700.), px(540.)));
         cx.run_until_parked();
         let focus = cx.update(|window, cx| window.focused(cx));
@@ -918,7 +930,7 @@ mod tests {
     fn clicking_a_session_error_exposes_the_terminal_behind_a_narrow_tool_overlay(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
         cx.simulate_resize(gpui::size(px(480.), px(540.)));
         owner.update_in(cx, |ws, window, cx| {
             ws.open_session_tool(super::super::SessionTool::Commands, window, cx);
@@ -953,7 +965,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use rustterm::i18n::Message;
-        let (_dir, ws, cx) = workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = workspace(app, Default::default());
         ws.update_in(cx, |ws, window, cx| {
             for _ in 0..3 {
                 ws.notices.report(
@@ -986,7 +998,7 @@ mod tests {
 
     #[gpui::test]
     fn save_feedback_keeps_connection_and_dock_bounds_stable(app: &mut gpui::TestAppContext) {
-        let (_dir, ws, cx) = workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = workspace(app, Default::default());
         let positions = |cx: &mut gpui::VisualTestContext| {
             [
                 "focused-pane-status",

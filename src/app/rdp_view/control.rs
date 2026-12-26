@@ -236,7 +236,7 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         if self.captures_keyboard() {
             return true;
         }
@@ -313,7 +313,7 @@ impl RdpView {
             cx.notify();
             return;
         }
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         self.hide_fullscreen_bar_later(cx);
         self.clipboard.begin_control();
         self.physical_modifiers = window.modifiers();
@@ -654,6 +654,7 @@ mod tests {
         cx.simulate_event(gpui::KeyDownEvent {
             keystroke: key.clone(),
             is_held: false,
+            prefer_character_input: false,
         });
         view.update(&mut cx.cx, |view, cx| {
             assert!(view.pressed_keys.contains(&0x1e));

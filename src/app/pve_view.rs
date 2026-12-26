@@ -7,7 +7,7 @@ mod render;
 use super::{interaction::WindowState, pane::PaneEvent, text_input::TextInput, ui};
 use gpui::{
     App, AppContext, Context, Entity, EventEmitter, FocusHandle, PromptButton, PromptLevel,
-    Subscription, Task, Timer, Window,
+    Subscription, Task, Window,
 };
 use rustterm::{
     config::{PveConfig, Secret, Uuid},
@@ -158,7 +158,7 @@ impl PveView {
                 |this, _, event, window, cx| match event {
                     super::text_input::InputEvent::Changed => this.filter_changed(cx),
                     super::text_input::InputEvent::Submit if !this.visible_rows.is_empty() => {
-                        this.inventory_focus.focus(window);
+                        this.inventory_focus.focus(window, cx);
                     }
                     _ => {}
                 },
@@ -166,10 +166,10 @@ impl PveView {
         ];
     }
 
-    pub fn new(
+    fn new_inventory(
         index: usize,
         title: String,
-        launch: PveLaunch,
+        config: PveConfig,
         window_state: WindowState,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -179,7 +179,7 @@ impl PveView {
         let mut view = Self {
             index,
             title,
-            config: launch.config.clone(),
+            config,
             links_editable: true,
             focus,
             inventory_focus: cx.focus_handle().tab_stop(true),
@@ -213,6 +213,25 @@ impl PveView {
             _subscriptions: Vec::new(),
         };
         view.bind_window(window, cx);
+        view
+    }
+
+    pub fn new(
+        index: usize,
+        title: String,
+        launch: PveLaunch,
+        window_state: WindowState,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::new_inventory(
+            index,
+            title,
+            launch.config.clone(),
+            window_state,
+            window,
+            cx,
+        );
         let ssh = launch.ssh.map(|options| {
             let (sender, task) = ui::prompt::tunnel_trust(
                 ui::prompt::SshHostContext::Pve,
@@ -304,11 +323,11 @@ impl PveView {
     pub fn input_composing(&self, cx: &App) -> bool {
         self.search.read(cx).is_composing()
     }
-    pub fn focus_filter(&self, window: &mut Window, cx: &App) {
+    pub fn focus_filter(&self, window: &mut Window, cx: &mut App) {
         if self.vms.is_empty() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         } else {
-            self.search.read(cx).focus(window);
+            self.search.read(cx).focus_handle().focus(window, cx);
         }
     }
     pub fn set_layout_width(&mut self, width: f32, cx: &mut Context<Self>) {
@@ -395,7 +414,9 @@ impl PveView {
         }
         self.poll = Some(cx.spawn(async move |view, cx| {
             loop {
-                Timer::after(Duration::from_secs(15)).await;
+                cx.background_executor()
+                    .timer(Duration::from_secs(15))
+                    .await;
                 if view
                     .update(cx, |view, cx| {
                         if view.window_state.content_visible() {
@@ -766,7 +787,7 @@ fn filtering_moves_actions_to_a_visible_vm_and_read_only_users_get_no_power_butt
     app: &mut gpui::TestAppContext,
 ) {
     use gpui::{px, size};
-    let (view, cx) = inventory_test_view(app);
+    let (view, ref mut cx) = inventory_test_view(app);
     view.update(&mut cx.cx, |view, cx| {
         let guests = [
             (101, "linux", "pve-a", VmStatus::Running),
@@ -827,7 +848,7 @@ fn expired_session_or_changed_certificate_can_reconnect_from_the_toolbar_in_one_
     app: &mut gpui::TestAppContext,
 ) {
     for reason in [PveError::SessionExpired, PveError::CertificateChanged] {
-        let (view, cx) = inventory_test_view(app);
+        let (view, ref mut cx) = inventory_test_view(app);
         view.update(&mut cx.cx, |view, cx| {
             // A refresh may still be in flight when another request detects the disconnection.
             view.loading = Some(cx.spawn(async |_, _| std::future::pending().await));
@@ -848,26 +869,19 @@ fn expired_session_or_changed_certificate_can_reconnect_from_the_toolbar_in_one_
 #[cfg(all(test, target_os = "linux"))]
 fn inventory_test_view(
     app: &mut gpui::TestAppContext,
-) -> (Entity<PveView>, &mut gpui::VisualTestContext) {
-    app.add_window_view(|window, cx| {
+) -> (Entity<PveView>, gpui::VisualTestContext) {
+    crate::app::test_window(app, |window, cx| {
         let dir = tempfile::tempdir().unwrap();
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().join("config"))).unwrap();
         cx.on_release(move |_, _| drop(dir)).detach();
-        let mut view = PveView::new(
+        PveView::new_inventory(
             7,
             "Lab".into(),
-            PveLaunch {
-                authentication: None,
-                config: PveConfig::default(),
-                secret: Secret::new(String::new()),
-                ssh: None,
-            },
+            PveConfig::default(),
             WindowState::new(window, &paths),
             window,
             cx,
-        );
-        view.loading = None;
-        view
+        )
     })
 }
 
@@ -876,7 +890,7 @@ fn inventory_test_view(
 fn a_refresh_failure_keeps_the_selected_guest_until_a_new_snapshot_or_access_revocation(
     app: &mut gpui::TestAppContext,
 ) {
-    let (view, cx) = inventory_test_view(app);
+    let (view, ref mut cx) = inventory_test_view(app);
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let guests = [101, 102].map(|id| Vm {
@@ -937,7 +951,7 @@ fn a_refresh_failure_keeps_the_selected_guest_until_a_new_snapshot_or_access_rev
 fn disconnect_during_power_control_keeps_the_unconfirmed_operation_until_acknowledged(
     app: &mut gpui::TestAppContext,
 ) {
-    let (view, cx) = inventory_test_view(app);
+    let (view, ref mut cx) = inventory_test_view(app);
     view.update(&mut cx.cx, |view, cx| {
         let vm = Vm {
             id: 105,
@@ -993,7 +1007,7 @@ fn disconnect_during_power_control_keeps_the_unconfirmed_operation_until_acknowl
 #[gpui::test]
 fn reconnect_carries_only_the_warning_for_the_same_pve_identity(app: &mut gpui::TestAppContext) {
     let (previous, _) = inventory_test_view(app);
-    let (current, cx) = inventory_test_view(app);
+    let (current, ref mut cx) = inventory_test_view(app);
     previous.update(&mut cx.cx, |previous, cx| {
         previous.power = Some(PowerTask {
             description: rustterm::msg!(
@@ -1029,7 +1043,7 @@ fn reconnect_carries_only_the_warning_for_the_same_pve_identity(app: &mut gpui::
 fn switching_selection_preserves_the_identity_of_an_unconfirmed_power_command(
     app: &mut gpui::TestAppContext,
 ) {
-    let (view, cx) = inventory_test_view(app);
+    let (view, ref mut cx) = inventory_test_view(app);
     cx.update(|_, cx| {
         view.update(cx, |view, cx| {
             let guests = [101, 102].map(|id| Vm {

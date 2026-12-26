@@ -61,11 +61,15 @@ impl TableWorkspace {
         !self.changes.is_empty() || self.edit.is_some()
     }
 
-    pub(in crate::app::database_view) fn focus_edit(&self, window: &mut Window, cx: &App) -> bool {
+    pub(in crate::app::database_view) fn focus_edit(
+        &self,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
         if let Some(edit) = &self.edit
             && (!edit.expanded || edit.mode == CellMode::Value)
         {
-            edit.input.read(cx).focus(window);
+            edit.input.read(cx).focus_handle().focus(window, cx);
             true
         } else {
             false

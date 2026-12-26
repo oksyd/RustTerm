@@ -291,7 +291,7 @@ impl Workspace {
         );
         cx.spawn_in(window, async move |this, cx| {
             if response.await == Ok(1) {
-                let _ = this.update_in(cx, |ws, window, cx| {
+                let _ = Self::update_host(&this, cx.window_handle(), cx, |ws, window, cx| {
                     if permit.is_valid() {
                         drop(permit);
                         ws.reopen_with_consent(id, Some(&indices), window, cx);

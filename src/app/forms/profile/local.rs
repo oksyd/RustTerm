@@ -54,7 +54,7 @@ impl ProfileForm {
             return;
         }
         let value = input(i18n_key::CONNECTIONS_ARGUMENT, "", cx);
-        value.read(cx).focus(window);
+        value.read(cx).focus_handle().focus(window, cx);
         self.arguments.push(ArgumentRow {
             id: self.next_row,
             value,
@@ -69,7 +69,7 @@ impl ProfileForm {
             return;
         }
         let key = input(i18n_key::CONNECTIONS_VARIABLE_NAME, "", cx);
-        key.read(cx).focus(window);
+        key.read(cx).focus_handle().focus(window, cx);
         self.environment.push(EnvironmentRow {
             id: self.next_row,
             key,
@@ -131,9 +131,9 @@ impl ProfileForm {
                                             .arguments
                                             .get(index.min(this.arguments.len().saturating_sub(1)))
                                         {
-                                            row.value.read(cx).focus(window);
+                                            row.value.read(cx).focus_handle().focus(window, cx);
                                         } else {
-                                            this.page_focus[1].focus(window);
+                                            this.page_focus[1].focus(window, cx);
                                         }
                                         cx.notify();
                                     },
@@ -192,9 +192,9 @@ impl ProfileForm {
                                         if let Some(row) = this.environment.get(
                                             index.min(this.environment.len().saturating_sub(1)),
                                         ) {
-                                            row.key.read(cx).focus(window);
+                                            row.key.read(cx).focus_handle().focus(window, cx);
                                         } else {
-                                            this.page_focus[1].focus(window);
+                                            this.page_focus[1].focus(window, cx);
                                         }
                                         cx.notify();
                                     },

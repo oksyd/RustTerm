@@ -32,7 +32,7 @@ enum Incoming {
     DesktopActivity,
     Presented(Option<rustrdp::FrameToken>),
     InputActivity,
-    VisibilityChanged,
+    DisplayChanged,
     Progress,
     Download(Option<DownloadCompleted>),
     ReadRemoteFile(RemoteFileRead),
@@ -92,7 +92,7 @@ pub(super) struct Worker<'a, R> {
     media: Media,
 }
 pub(super) struct Graphics<'a> {
-    display_updates: watch::Receiver<bool>,
+    display_updates: watch::Receiver<DisplayUpdates>,
     clock: FrameClock,
     snapshot: FrameSnapshot,
     completed: Option<CompletedFrame>,
@@ -179,7 +179,10 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
         &mut self,
         interaction_budget: &mut InteractionBudget,
     ) -> Result<Option<Incoming>> {
-        let allow_updates = *self.graphics.display_updates.borrow_and_update();
+        let display = *self.graphics.display_updates.borrow_and_update();
+        self.graphics
+            .clock
+            .set_interval(self.config.frame_interval(display.interval));
         // Each iteration adds at most one receipt. Reap completions first and
         // apply backpressure before accepting work when all slots are occupied.
         let incoming = if let Some(delivered) = self.deliveries.try_join_next() {
@@ -211,7 +214,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 tunnel: Some(protocol),
             }
         } else if self.config.remote_app.is_none()
-            && let Some(packet) = self.session.set_display_updates(allow_updates)?
+            && let Some(packet) = self.session.set_display_updates(display.allowed)?
         {
             Incoming::Outputs(vec![Event::Send(packet)])
         } else if self
@@ -245,7 +248,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                     if changed.is_err() { return self.input_worker.failures.try_recv().map_or(Ok(None), Err); }
                     Incoming::InputActivity
                 },
-                Ok(()) = self.graphics.display_updates.changed(), if self.config.remote_app.is_none() => Incoming::VisibilityChanged,
+                Ok(()) = self.graphics.display_updates.changed(), if self.config.remote_app.is_none() => Incoming::DisplayChanged,
                 result = self.framed.read_pdu() => Incoming::Pdu { packet: result?, tunnel: None },
                 Some(update) = self.sidebands.next() => match update {
                     sidebands::Update::Connected { request_id, result } => Incoming::TunnelConnected(request_id, result),
@@ -303,7 +306,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             self.session.sync_input_pointer()?;
         }
         let outputs = match incoming {
-            Incoming::VisibilityChanged => return Ok(Step::Skip),
+            Incoming::DisplayChanged => return Ok(Step::Skip),
             Incoming::InputActivity => {
                 if let Some(at) = *self.input_worker.activity.borrow_and_update() {
                     self.desktop_activity.input_at(at);

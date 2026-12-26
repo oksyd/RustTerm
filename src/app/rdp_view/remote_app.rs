@@ -22,6 +22,7 @@ pub(super) struct Applications {
     windows: BTreeMap<u32, RemoteWindow>,
     pub(super) shell: shell::Shell,
     native: BTreeMap<u32, WindowHandle<ApplicationWindow>>,
+    opening: BTreeMap<u32, Task<()>>,
     limits: BTreeMap<u32, SizeLimits>,
     pub(super) active: Option<u32>,
     pub(super) parent: Option<gpui::AnyWindowHandle>,
@@ -93,6 +94,7 @@ impl RdpView {
                         .replace_window(window, id, overlay, None);
                 }
                 self.applications.limits.remove(&id);
+                self.applications.opening.remove(&id);
                 if let Some(handle) = self.applications.native.remove(&id) {
                     let _ = handle.update(cx, |view, window, _| view.remove(window));
                 }
@@ -186,6 +188,7 @@ impl RdpView {
         }
         for remote in self.applications.windows.values() {
             if !remote.is_visible() {
+                self.applications.opening.remove(&remote.id);
                 if let Some(handle) = self.applications.native.remove(&remote.id) {
                     let _ = handle.update(cx, |view, window, _| view.remove(window));
                 }
@@ -197,6 +200,9 @@ impl RdpView {
                         view.update_remote(remote.clone(), window, cx);
                     }
                 });
+                continue;
+            }
+            if self.applications.opening.contains_key(&remote.id) {
                 continue;
             }
             let Some(sender) = self.sender.clone() else {
@@ -270,30 +276,52 @@ impl RdpView {
             let remote = remote.clone();
             let id = remote.id;
             let clipboard = self.config.clipboard;
-            let limits = self
-                .applications
-                .limits
-                .get(&id)
-                .copied()
-                .unwrap_or(((1, 1), (32767, 32767)));
-            match cx.open_window(options, |window, cx| {
-                cx.new(|cx| {
-                    ApplicationWindow::new(remote, owner, sender, state, clipboard, window, cx)
-                })
-            }) {
-                Ok(handle) => {
-                    let _ = handle.update(cx, |view, _, _| {
+            let open = cx.open_window(options, move |window, cx| {
+                let view = cx.new(|cx| {
+                    ApplicationWindow::new(
+                        remote,
+                        owner.clone(),
+                        sender,
+                        state,
+                        clipboard,
+                        window,
+                        cx,
+                    )
+                });
+                // Register during creation so a server deletion before the task
+                // resumes can still close the newly created native window.
+                let handle = WindowHandle::new(window.window_handle().window_id());
+                let _ = owner.update(cx, |owner, _| {
+                    owner.applications.native.insert(id, handle);
+                });
+                view
+            });
+            let task = cx.spawn(async move |this, cx| {
+                let result = open.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.applications.opening.remove(&id);
+                    let Ok(handle) = result else {
+                        this.error = Some(Message::new(i18n_key::RDP_REMOTE_APP_WINDOW_FAILED));
+                        cx.notify();
+                        return;
+                    };
+                    let _ = handle.update(cx, |view, window, cx| {
                         view.follow_layout =
-                            self.config.session.keyboard == rustterm::config::RdpKeyboard::Local;
-                        view.limits = limits;
-                        view.desktop_size = self.desktop_size;
+                            this.config.session.keyboard == rustterm::config::RdpKeyboard::Local;
+                        if let Some(limits) = this.applications.limits.get(&id) {
+                            view.limits = *limits;
+                        }
+                        view.desktop_size = this.desktop_size;
+                        if let Some(remote) = this.applications.windows.get(&id)
+                            && &view.remote != remote
+                        {
+                            view.update_remote(remote.clone(), window, cx);
+                        }
                     });
-                    self.applications.native.insert(id, handle);
-                }
-                Err(_) => {
-                    self.error = Some(Message::new(i18n_key::RDP_REMOTE_APP_WINDOW_FAILED));
-                }
-            }
+                    this.refresh_application_frames(cx);
+                });
+            });
+            self.applications.opening.insert(id, task);
         }
     }
 
@@ -331,12 +359,16 @@ impl RdpView {
 
     pub(super) fn close_application_windows(&mut self, cx: &mut App) {
         self.applications.active = None;
+        self.applications.opening.clear();
         for (_, handle) in std::mem::take(&mut self.applications.native) {
             let _ = handle.update(cx, |view, window, _| view.remove(window));
         }
     }
 
     pub(super) fn notify_application_lock(&mut self, locked: bool, cx: &mut Context<Self>) {
+        if locked {
+            self.applications.opening.clear();
+        }
         for handle in self.applications.native.values() {
             let _ = handle.update(cx, |view, window, cx| {
                 if locked {

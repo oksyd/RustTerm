@@ -39,11 +39,11 @@ impl DatabaseView {
         let doc = &mut self.documents[self.active_document];
         doc.search_open = !doc.search_open;
         if doc.search_open {
-            doc.result_filter.read(cx).focus(window);
+            doc.result_filter.read(cx).focus_handle().focus(window, cx);
         } else {
             doc.result_filter.update(cx, |input, cx| input.clear(cx));
             doc.filter_rows(cx);
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }

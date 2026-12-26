@@ -3,6 +3,18 @@ use crate::app::Startup;
 use gpui::{Entity, TestAppContext, VisualTestContext};
 use rustterm::config::{AppConfig, AppPaths, ConfigLock, LocalConfig, Profile};
 
+impl Workspace {
+    // Every window renders the same workspace. Its most recent render can
+    // belong to a different host from the one issuing the action.
+    pub(super) fn in_test_window<R>(
+        owner: &Entity<Self>,
+        cx: &mut VisualTestContext,
+        f: impl FnOnce(&mut Self, &mut gpui::Window, &mut gpui::Context<Self>) -> R,
+    ) -> R {
+        cx.update(|window, cx| owner.update(cx, |ws, cx| f(ws, window, cx)))
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub(in crate::app) fn open_files(
     owner: &Entity<Workspace>,
@@ -38,11 +50,12 @@ pub(super) fn press_ctrl_tab(cx: &mut VisualTestContext) {
 pub(in crate::app) fn workspace(
     app: &mut TestAppContext,
     config: AppConfig,
-) -> (tempfile::TempDir, Entity<Workspace>, &mut VisualTestContext) {
+) -> (tempfile::TempDir, Entity<Workspace>, VisualTestContext) {
     let directory = tempfile::tempdir().unwrap();
     let paths = AppPaths::discover(Some(directory.path().join("config"))).unwrap();
     let lock = ConfigLock::acquire(&paths.config).unwrap();
-    let (workspace, cx) = app.add_window_view(|window, cx| {
+    app.background_executor.allow_parking();
+    let (workspace, cx) = crate::app::test_window(app, |window, cx| {
         Workspace::new(
             config,
             paths,

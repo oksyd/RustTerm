@@ -428,31 +428,29 @@ impl Workspace {
         let response = prompt.ask_batch(&batch, window, cx);
         cx.spawn_in(window, async move |this, cx| {
             let choice = response.await;
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    let valid = permit.is_valid();
-                    drop(permit);
-                    if !valid || this.closing {
-                        return;
-                    }
-                    match choice {
-                        CloseChoice::Cancel => {}
-                        CloseChoice::Unprotected => {
-                            let remaining = this.still_unprotected(batch, window, cx);
-                            if !remaining.is_empty() {
-                                this.remove_hosted_panes(&remaining, window, cx);
-                            }
-                        }
-                        CloseChoice::All => {
-                            if this.new_close_risks(&ids, &panes, cx) {
-                                this.confirm_pane_loss(ids, target, window, cx);
-                            } else {
-                                this.finish_close(ids, target, window, cx);
-                            }
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
+                let valid = permit.is_valid();
+                drop(permit);
+                if !valid || this.closing {
+                    return;
+                }
+                match choice {
+                    CloseChoice::Cancel => {}
+                    CloseChoice::Unprotected => {
+                        let remaining = this.still_unprotected(batch, window, cx);
+                        if !remaining.is_empty() {
+                            this.remove_hosted_panes(&remaining, window, cx);
                         }
                     }
-                    cx.notify();
-                })
+                    CloseChoice::All => {
+                        if this.new_close_risks(&ids, &panes, cx) {
+                            this.confirm_pane_loss(ids, target, window, cx);
+                        } else {
+                            this.finish_close(ids, target, window, cx);
+                        }
+                    }
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -514,7 +512,7 @@ mod tests {
     fn bulk_close_protects_a_whole_split_with_an_upload(app: &mut gpui::TestAppContext) {
         use crate::app::layout::Axis;
         use rustterm::config::Profile;
-        let (_dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let (upload, _peer, _request) = crate::app::terminal_view::upload_request();
         let (first, split) = ws.update_in(cx, |ws, window, cx| {
             let first = ws.primary.focused();
@@ -566,7 +564,7 @@ mod tests {
     #[gpui::test]
     fn partial_close_skips_work_that_started_after_the_prompt(app: &mut gpui::TestAppContext) {
         use rustterm::config::Profile;
-        let (_dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let (upload, _peer, _request) = crate::app::terminal_view::upload_request();
         let (next, _other_peer, _other_request) = crate::app::terminal_view::upload_request();
         let (first, busy, later) = ws.update_in(cx, |ws, window, cx| {
@@ -621,7 +619,7 @@ mod tests {
         use super::super::menus::MenuAction;
         use rustterm::config::{LocalConfig, Profile};
 
-        let (_dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let (session, _peer, _request) = crate::app::terminal_view::upload_request();
         let id = ws.update_in(cx, |ws, window, cx| {
             let slot = ws.reserve_pane(None, None);

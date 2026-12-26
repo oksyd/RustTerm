@@ -238,7 +238,7 @@ fn field_label(label: impl IntoElement, input: Entity<TextInput>) -> Div {
                 .child(label)
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     window.prevent_default();
-                    target.read(cx).focus(window);
+                    target.read(cx).focus_handle().focus(window, cx);
                 }),
         )
         .child(input)

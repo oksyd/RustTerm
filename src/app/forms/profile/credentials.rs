@@ -279,7 +279,11 @@ impl ProfileForm {
                                         return;
                                     }
                                     this.credentials.mode = Mode::Replace;
-                                    this.credentials.input.read(cx).focus(window);
+                                    this.credentials
+                                        .input
+                                        .read(cx)
+                                        .focus_handle()
+                                        .focus(window, cx);
                                     cx.notify();
                                 },
                             )),

@@ -633,7 +633,7 @@ impl Render for Dialog {
             .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+            .on_scroll(|_, _, cx| cx.stop_propagation())
             .child(
                 super::dialog_surface(super::RenderPolicy::for_window(window, cx))
                     .w(px(width))

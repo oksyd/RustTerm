@@ -230,7 +230,7 @@ impl TerminalView {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                             window.prevent_default();
                             cx.stop_propagation();
                         }),
@@ -393,7 +393,7 @@ impl TerminalView {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.focus.focus(window);
+                this.focus.focus(window, cx);
                 if event.click_count() == 1 && marker.output_rows > 0 {
                     this.send(Command::ToggleCommandFold { id: marker.id }, cx);
                 }

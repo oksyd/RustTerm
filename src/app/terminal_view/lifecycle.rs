@@ -8,11 +8,11 @@ use crate::app::{
     ui,
 };
 use futures_util::FutureExt;
-use gpui::{Context, PromptLevel, ScrollHandle, Timer, Window, prelude::*};
+use gpui::{Context, PromptLevel, ScrollHandle, Window, prelude::*};
 use rustterm::config::Settings;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
-use rustterm::session::{Command, FailureKind, ResizeReceipt, Session, SessionState};
+use rustterm::session::{Command, FailureKind, ResizeReceipt, Session, SessionState, ZmodemPhase};
 use rustterm::terminal::{ShellInteraction, Snapshot};
 use std::time::{Duration, Instant};
 
@@ -71,6 +71,32 @@ async fn session_changed(changes: &mut SessionChanges) {
         let _ = receiver.changed().await;
     } else {
         std::future::pending::<()>().await;
+    }
+}
+
+const MAINTENANCE: Duration = Duration::from_millis(250);
+
+enum NextPoll {
+    // An idle live session needs no timer.
+    Change,
+    // Archive eviction, deferred prompts and transfer expiry can be silent.
+    Maintenance,
+    Frame,
+    Coalesce(Duration),
+}
+
+impl NextPoll {
+    fn watch_session(&self) -> bool {
+        matches!(self, Self::Change | Self::Maintenance)
+    }
+
+    async fn timeout(&self, executor: &gpui::BackgroundExecutor) {
+        let delay = match self {
+            Self::Change => return std::future::pending().await,
+            Self::Frame | Self::Maintenance => MAINTENANCE,
+            Self::Coalesce(delay) => *delay,
+        };
+        executor.timer(delay).await;
     }
 }
 
@@ -286,9 +312,8 @@ impl TerminalView {
             let frame_pending = std::rc::Rc::new(std::cell::Cell::new(false));
             let frame_ready = std::sync::Arc::new(tokio::sync::Notify::new());
             loop {
-                let Ok(Ok((visible, await_frame))) = cx.update(|window, cx| {
+                let Ok(Ok(next)) = cx.update(|window, cx| {
                     this.update(cx, |this, cx| {
-                        this.prune_evicted(window, cx);
                         let viewed = this.runs.get(this.viewed_run);
                         observe_session(&mut viewed_changes, viewed);
                         observe_session(
@@ -297,15 +322,11 @@ impl TerminalView {
                                 viewed.is_none_or(|viewed| viewed.id() != live.id())
                             }),
                         );
-                        let revision = this.observed_view_revision;
-                        this.poll(window, cx);
-                        let await_frame = this.surface_visible
-                            && (revision != this.observed_view_revision
-                                || this.selection_scroll_distance() != 0.
-                                || (!this.show_final_alternate
-                                    && this.runs.get(this.viewed_run).is_some()
-                                    && this.resize.is_pending()));
-                        if await_frame && !frame_pending.replace(true) {
+                        // An eviction is a session change too. Subscribe before
+                        // checking it so a concurrent eviction cannot be missed.
+                        this.prune_evicted(window, cx);
+                        let next = this.poll(window, cx);
+                        if matches!(next, NextPoll::Frame) && !frame_pending.replace(true) {
                             let pending = frame_pending.clone();
                             let ready = frame_ready.clone();
                             window.on_next_frame(move |_, _| {
@@ -313,7 +334,7 @@ impl TerminalView {
                                 ready.notify_one();
                             });
                         }
-                        (this.surface_visible, await_frame)
+                        next
                     })
                 }) else {
                     break;
@@ -322,18 +343,59 @@ impl TerminalView {
                 // coalesce at the window's actual frame cadence, including high Hz.
                 // Keep one callback if an occluded window stops delivering frames.
                 tokio::select! {
-                    _ = session_changed(&mut viewed_changes), if visible && !await_frame => {},
-                    _ = session_changed(&mut live_changes), if visible && !await_frame => {},
-                    _ = frame_ready.notified(), if await_frame => {},
+                    _ = session_changed(&mut viewed_changes), if next.watch_session() => {},
+                    _ = session_changed(&mut live_changes), if next.watch_session() => {},
+                    _ = frame_ready.notified(), if matches!(next, NextPoll::Frame) => {},
                     _ = visibility.changed() => {},
                     _ = wake.notified() => {},
-                    _ = Timer::after(Duration::from_millis(250)) => {},
+                    _ = next.timeout(cx.background_executor()) => {},
                 }
             }
         });
         WindowBindings {
             _poll: poll,
             _subscriptions: [on_focus, on_blur, activation, menu_blur],
+        }
+    }
+
+    fn next_poll(
+        &self,
+        view_changed: bool,
+        background_output: bool,
+        waiting_for_key: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> NextPoll {
+        if self.surface_visible {
+            if self.selection_scroll_distance() != 0.
+                || (!self.show_final_alternate && self.resize.is_pending())
+            {
+                return NextPoll::Frame;
+            }
+            if view_changed {
+                if !window.is_window_active() && ui::power_saving(cx) {
+                    return NextPoll::Coalesce(ui::frame_interval(window, cx));
+                }
+                return NextPoll::Frame;
+            }
+        } else if background_output {
+            // Update unread state immediately, then batch sustained hidden output.
+            return NextPoll::Coalesce(if ui::power_saving(cx) {
+                MAINTENANCE * 2
+            } else {
+                MAINTENANCE
+            });
+        }
+        if self.runs.len() > 1
+            || self.surface_visible
+                && (waiting_for_key
+                    || self.zmodem.as_ref().is_some_and(|(_, status)| {
+                        matches!(status.phase, ZmodemPhase::Waiting | ZmodemPhase::Completed)
+                    }))
+        {
+            NextPoll::Maintenance
+        } else {
+            NextPoll::Change
         }
     }
 
@@ -929,7 +991,7 @@ impl TerminalView {
         }
         if !previous.is_empty() {
             cx.emit(PaneEvent::Focused(self.index));
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         let generation = self.generation;
         self.trust_prompt = Some(review_id);
@@ -965,8 +1027,9 @@ impl TerminalView {
         };
         cx.spawn_in(window, async move |this, cx| {
             let confirmed = answer.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
                 let accept = confirmed
+                    && this.window_state.handle == window.window_handle()
                     && permit.is_valid()
                     && this.visible
                     && this.window_state.visibility.is_visible()
@@ -982,17 +1045,19 @@ impl TerminalView {
         .detach();
     }
 
-    fn observe_output(&mut self, cx: &mut Context<Self>) {
+    fn observe_output(&mut self, cx: &mut Context<Self>) -> bool {
         let output = self
             .current_run()
             .map(|run| (run.id(), run.output_revision()));
-        if self.output_activity.observe(output, self.surface_visible) && !self.unread {
+        let background_output = self.output_activity.observe(output, self.surface_visible);
+        if background_output && !self.unread {
             self.unread = true;
             cx.emit(PaneEvent::Activity);
         }
+        background_output
     }
 
-    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) -> NextPoll {
         if self.awaiting_reconnect
             && self.current_run().is_some_and(|run| {
                 matches!(
@@ -1040,11 +1105,11 @@ impl TerminalView {
             self.poll_history_search(window, cx);
         }
         self.poll_transfer(window, cx);
-        self.observe_output(cx);
+        let background_output = self.observe_output(cx);
         let (Some(session), Some(session_state)) =
             (self.runs.get(self.viewed_run), self.connection_state())
         else {
-            return;
+            return NextPoll::Change;
         };
         let previous_status = self.status_text();
         let state = state_label(session_state.clone());
@@ -1075,6 +1140,7 @@ impl TerminalView {
         self.observed_insert_ready = insert_ready;
         self.observed_alternate_screen = alternate_screen;
         self.state = state;
+        let previous_revision = self.observed_view_revision;
         if surface_visible && !self.show_final_alternate {
             let revision = session.revision();
             // Ask GPUI for a frame; only actual canvas prepaint requests grid data.
@@ -1093,6 +1159,7 @@ impl TerminalView {
         if state_changed || previous_status != self.status_text() {
             cx.emit(PaneEvent::Activity);
         }
+        let waiting_for_key = matches!(session_state, SessionState::WaitingHostKey { .. });
         if let SessionState::WaitingHostKey {
             review_id,
             previous,
@@ -1121,7 +1188,14 @@ impl TerminalView {
                 self.send(Command::UpdateSelectionAt(point), cx);
             }
         }
-        self.flush_resize();
+        self.flush_resize(window, cx);
+        self.next_poll(
+            self.observed_view_revision != previous_revision,
+            background_output,
+            waiting_for_key,
+            window,
+            cx,
+        )
     }
 
     pub(super) fn selection_scroll_distance(&self) -> f32 {
@@ -1146,7 +1220,7 @@ impl TerminalView {
         }
     }
 
-    pub(super) fn flush_resize(&mut self) {
+    pub(super) fn flush_resize(&mut self, window: &Window, cx: &Context<Self>) {
         if self
             .resize_receipt
             .as_ref()
@@ -1155,7 +1229,10 @@ impl TerminalView {
             self.resize_receipt = None;
             self.resize.complete();
         }
-        if !self.visible || !self.window_state.visibility.is_visible() || self.show_final_alternate
+        if !self.resize.is_pending()
+            || !self.visible
+            || !self.window_state.content_visible()
+            || self.show_final_alternate
         {
             return;
         }
@@ -1163,7 +1240,7 @@ impl TerminalView {
         let Some(session) = self.runs.get(self.viewed_run) else {
             return;
         };
-        if let Some((columns, rows)) = self.resize.next(now)
+        if let Some((columns, rows)) = self.resize.next(now, ui::frame_interval(window, cx))
             && let Ok(receipt) = session.resize(columns, rows)
         {
             self.resize.sent((columns, rows), now);
@@ -1371,6 +1448,32 @@ pub(super) fn state_label(state: SessionState) -> String {
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    fn an_idle_hidden_terminal_signals_first_output_without_waiting_for_maintenance(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{connected_pair, terminal};
+        use std::io::Write;
+        let directory = tempfile::tempdir().unwrap();
+        let (session, mut peer) = connected_pair();
+        let (pane, ref mut cx) = terminal(app, session, &directory);
+        cx.run_until_parked();
+        pane.update(&mut cx.cx, |pane, cx| pane.set_visible(false, cx));
+        cx.run_until_parked();
+        assert!(!pane.read_with(cx, |pane, _| pane.has_unread()));
+        // Leave the UI clock parked. Only the transport can wake the pane.
+        peer.write_all(b"new output\r\n").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !pane.read_with(cx, |pane, _| pane.has_unread()) {
+            cx.run_until_parked();
+            assert!(Instant::now() < deadline, "missing background activity");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        pane.update(&mut cx.cx, |pane, cx| pane.set_visible(true, cx));
+        assert!(!pane.read_with(cx, |pane, _| pane.has_unread()));
+        pane.update(&mut cx.cx, |pane, cx| pane.close(cx));
+    }
+
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn link_hover_tracks_ctrl_under_a_stationary_pointer(app: &mut gpui::TestAppContext) {
@@ -1383,7 +1486,8 @@ mod tests {
         let url = "https://example.org";
         let (_server, _, [session]) =
             crate::app::test_ssh::with_output(dir.path(), &format!("{url}\r\n"));
-        let (pane, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
             TerminalView::new(
                 1,
                 "Build".into(),
@@ -1396,7 +1500,7 @@ mod tests {
         });
         cx.update(|window, cx| {
             window.activate_window();
-            pane.read(cx).focus.focus(window);
+            pane.read(cx).focus.clone().focus(window, cx);
         });
         let deadline = Instant::now() + Duration::from_secs(4);
         let pointer = loop {
@@ -1441,7 +1545,8 @@ mod tests {
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let (_server, _, [session]) = crate::app::test_ssh::with_output::<1>(dir.path(), "Ready");
         let mut settings = Settings::default();
-        let (pane, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
             TerminalView::new(
                 1,
                 "Build".into(),
@@ -1452,12 +1557,12 @@ mod tests {
                 cx,
             )
         });
-        pane.update_in(cx, |view, window, _| {
+        pane.update_in(cx, |view, window, cx| {
             window.activate_window();
-            view.focus.focus(window);
+            view.focus.focus(window, cx);
         });
         cx.run_until_parked();
-        cx.simulate_event(gpui::ScrollWheelEvent {
+        cx.simulate_event(gpui::ScrollEvent {
             position: gpui::point(gpui::px(100.), gpui::px(120.)),
             modifiers: gpui::Modifiers::control(),
             delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
@@ -1489,7 +1594,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
         let original = first.id();
-        let (pane, cx) = super::super::test_support::terminal(app, first, &dir);
+        let (pane, ref mut cx) = super::super::test_support::terminal(app, first, &dir);
         pane.update_in(cx, |view, _, cx| {
             view.set_profile(&rustterm::config::Profile::ssh("Build", config), cx);
             view.reconnect(second, cx);
@@ -1526,7 +1631,8 @@ mod tests {
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let (_server, _, [first, interrupted, second, third]) =
             crate::app::test_ssh::with_output::<4>(dir.path(), "Ready\r\n");
-        let (pane, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
             TerminalView::new(
                 2,
                 "Build".into(),
@@ -1566,7 +1672,8 @@ mod tests {
         let (_server, config, [first, second]) =
             crate::app::test_ssh::with_output::<2>(dir.path(), &output);
         let original = first.id();
-        let (pane, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
             let mut view = TerminalView::new(
                 2,
                 "Build".into(),
@@ -1715,7 +1822,8 @@ mod tests {
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let output = format!("match\r\nmatch\r\nmatch\r\n{}", "line\r\n".repeat(80));
         let (_server, config, [session]) = crate::app::test_ssh::with_output(dir.path(), &output);
-        let (pane, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
             let mut view = TerminalView::new(
                 0,
                 "Build".into(),
@@ -1796,7 +1904,8 @@ mod tests {
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let (_server, _, [first, second]) = crate::app::test_ssh::sessions(dir.path());
         let destination = second.id();
-        let (pane, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
             TerminalView::new(
                 2,
                 "Build".into(),
@@ -1827,7 +1936,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn moving_a_terminal_preserves_its_run_and_rebinds_focus(app: &mut gpui::TestAppContext) {
+    async fn moving_a_terminal_preserves_its_run_and_rebinds_focus(app: &mut gpui::TestAppContext) {
         use std::net::{Ipv4Addr, TcpListener};
         let dir = tempfile::tempdir().unwrap();
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
@@ -1845,6 +1954,7 @@ mod tests {
         .unwrap();
         let (_peer, _) = listener.accept().unwrap();
         let id = session.id();
+        app.background_executor.allow_parking();
         let source = app.add_window(|window, cx| {
             TerminalView::new(
                 2,
@@ -1866,23 +1976,25 @@ mod tests {
                 }
             })
         });
-        let target = app.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                pane.update(cx, |view, cx| {
-                    view.rehost(&WindowState::new(window, &paths), window, cx)
-                });
-                pane.clone()
+        let target = app
+            .update(|cx| {
+                cx.open_window(Default::default(), move |window, cx| {
+                    pane.update(cx, |view, cx| {
+                        view.rehost(&WindowState::new(window, &paths), window, cx)
+                    });
+                    pane.clone()
+                })
             })
-            .unwrap()
-        });
+            .await
+            .unwrap();
         source
             .update(app, |_, window, _| window.remove_window())
             .unwrap();
         app.run_until_parked();
         target
-            .update(app, |view, window, _| {
+            .update(app, |view, window, cx| {
                 window.activate_window();
-                view.focus.focus(window);
+                view.focus.focus(window, cx);
                 window.refresh();
             })
             .unwrap();

@@ -57,7 +57,7 @@ impl Workspace {
             .right_0()
             .bottom_0()
             .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            .on_scroll(|_, _, cx| cx.stop_propagation());
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
             backdrop = backdrop
                 .on_mouse_down(

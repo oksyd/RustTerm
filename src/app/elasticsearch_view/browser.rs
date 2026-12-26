@@ -209,7 +209,7 @@ impl ElasticsearchView {
             self.browser_cursor = None;
             if self.browser_filter().read(cx).value().is_empty() {
                 self.sidebar.show_document();
-                self.focus.focus(window);
+                self.focus.focus(window, cx);
             } else {
                 self.browser_filter()
                     .update(cx, |filter, cx| filter.clear(cx));
@@ -236,9 +236,9 @@ impl ElasticsearchView {
             {
                 self.select_index(Some(entry.index.clone()), cx);
                 if self.results.target == Target::Search && self.editor_open {
-                    self.query.read(cx).focus(window);
+                    self.query.read(cx).focus_handle().focus(window, cx);
                 } else {
-                    self.focus.focus(window);
+                    self.focus.focus(window, cx);
                 }
             }
             return;
@@ -551,7 +551,7 @@ fn browser_list(handle: &UniformListScrollHandle, list: gpui::UniformList) -> Di
         .flex_1()
         .pr(px(ui::SCROLLBAR_WIDTH))
         .child(
-            list.track_scroll(handle.clone())
+            list.track_scroll(handle)
                 .w_full()
                 .min_w_0()
                 .min_h_0()

@@ -3,7 +3,7 @@ use crate::i18n::messages as i18n_key;
 use super::credentials::{CredentialRef, validate_reference};
 use super::{Result, invalid, known_hosts, validate_path, validate_text};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::Duration};
 mod security;
 mod session;
 pub use security::{
@@ -88,7 +88,9 @@ pub struct RdpConfig {
     pub color_depth: u16,
     /// None follows the local display scale when the connection is opened.
     pub desktop_scale: Option<u32>,
-    pub max_fps: u16,
+    /// None follows the local display. Explicit rates cap local presentation only.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_fps: Option<u16>,
     pub allow_lossy_bitmaps: bool,
     pub compression: bool,
     pub clipboard: bool,
@@ -158,7 +160,7 @@ impl Default for RdpConfig {
             dynamic_resolution: true,
             color_depth: 32,
             desktop_scale: None,
-            max_fps: 60,
+            max_fps: None,
             allow_lossy_bitmaps: false,
             compression: true,
             clipboard: true,
@@ -230,6 +232,14 @@ impl RdpConfig {
         locked || manually_muted || (self.mute_audio_in_background && !pane_visible)
     }
 
+    pub fn frame_interval(&self, display: Option<Duration>) -> Duration {
+        let second = Duration::from_secs(1);
+        let display = display.unwrap_or(second / 60);
+        self.max_fps
+            .and_then(|fps| second.checked_div(u32::from(fps)))
+            .map_or(display, |limit| display.max(limit))
+    }
+
     pub fn quality(&self) -> RdpQuality {
         match (
             self.color_depth,
@@ -237,18 +247,18 @@ impl RdpConfig {
             self.allow_lossy_bitmaps,
             self.compression,
         ) {
-            (32, 60, false, true) => RdpQuality::Clear,
-            (32, 60, true, true) => RdpQuality::Smooth,
-            (32, 30, true, true) => RdpQuality::Bandwidth,
+            (32, None, false, true) => RdpQuality::Clear,
+            (32, None, true, true) => RdpQuality::Smooth,
+            (32, Some(30), true, true) => RdpQuality::Bandwidth,
             _ => RdpQuality::Custom,
         }
     }
 
     pub fn apply_quality(&mut self, quality: RdpQuality) {
         let (max_fps, allow_lossy_bitmaps) = match quality {
-            RdpQuality::Clear => (60, false),
-            RdpQuality::Smooth => (60, true),
-            RdpQuality::Bandwidth => (30, true),
+            RdpQuality::Clear => (None, false),
+            RdpQuality::Smooth => (None, true),
+            RdpQuality::Bandwidth => (Some(30), true),
             RdpQuality::Custom => return,
         };
         self.color_depth = 32;
@@ -492,7 +502,7 @@ impl RdpConfig {
                     .at_field(i18n_key::RDP_REMOTE_DESKTOP_SCALING),
             );
         }
-        if !matches!(self.max_fps, 30 | 60) {
+        if !matches!(self.max_fps, None | Some(30 | 60)) {
             return Err(
                 invalid(i18n_key::RDP_RDP_LOCAL_REFRESH_LIMIT_MUST_BE_30_OR_60_FPS)
                     .at_field(i18n_key::RDP_LOCAL_REFRESH_LIMIT),
@@ -868,6 +878,46 @@ mod tests {
     }
 
     #[test]
+    fn automatic_desktop_refresh_preserves_explicit_limits_across_profile_saves() {
+        for limit in [30, 60] {
+            let mut config: RdpConfig =
+                toml::from_str(&format!("username = 'operator'\nmax_fps = {limit}")).unwrap();
+            config.validate().unwrap();
+            let saved = toml::to_string(&config).unwrap();
+            assert!(saved.contains(&format!("max_fps = {limit}")));
+            assert_eq!(toml::from_str::<RdpConfig>(&saved).unwrap(), config);
+            for quality in [RdpQuality::Clear, RdpQuality::Smooth] {
+                config.apply_quality(quality);
+                let saved = toml::to_string(&config).unwrap();
+                assert!(
+                    !saved.contains("max_fps"),
+                    "the preset should follow the display"
+                );
+                let restored: RdpConfig = toml::from_str(&saved).unwrap();
+                assert_eq!(restored.quality(), quality);
+            }
+        }
+    }
+
+    #[test]
+    fn automatic_refresh_follows_the_display_and_manual_limits_only_reduce_it() {
+        let mut config = RdpConfig::default();
+        let frame = |hz| std::time::Duration::from_secs(1) / hz;
+        assert_eq!(config.frame_interval(None), frame(60));
+        for hz in [30, 60, 120, 144] {
+            assert_eq!(config.frame_interval(Some(frame(hz))), frame(hz));
+        }
+        for cap in [30, 60] {
+            config.max_fps = Some(cap);
+            assert_eq!(
+                config.frame_interval(Some(frame(144))),
+                frame(u32::from(cap))
+            );
+            assert_eq!(config.frame_interval(Some(frame(15))), frame(15));
+        }
+    }
+
+    #[test]
     fn older_profiles_keep_clear_defaults_and_round_trip_custom_preferences() {
         let mut config: RdpConfig = toml::from_str("username = 'operator'").unwrap();
         config.validate().unwrap();
@@ -878,7 +928,7 @@ mod tests {
         assert!(config.uses_dynamic_resolution());
         config.color_depth = 16;
         config.desktop_scale = Some(175);
-        config.max_fps = 30;
+        config.max_fps = Some(30);
         config.allow_lossy_bitmaps = true;
         config.compression = false;
         config.keepalive_secs = 45;
@@ -938,7 +988,7 @@ mod tests {
         config.apply_quality(RdpQuality::Bandwidth);
         assert_eq!(config.quality(), RdpQuality::Bandwidth);
         assert_eq!(config.color_depth, 32);
-        assert_eq!(config.max_fps, 30);
+        assert_eq!(config.max_fps, Some(30));
         assert!(config.allow_lossy_bitmaps);
         assert!(config.compression);
         assert_eq!((config.width, config.height), (1920, 1080));
@@ -946,7 +996,7 @@ mod tests {
         assert_eq!(config.monitor_count, 2);
         config.apply_quality(RdpQuality::Smooth);
         assert_eq!(config.quality(), RdpQuality::Smooth);
-        assert_eq!(config.max_fps, 60);
+        assert_eq!(config.max_fps, None);
         assert!(config.allow_lossy_bitmaps);
         assert_eq!((config.width, config.height), (1920, 1080));
         assert_eq!(config.desktop_scale, Some(150));
@@ -959,7 +1009,7 @@ mod tests {
         config.apply_quality(RdpQuality::Clear);
         assert_eq!(config.quality(), RdpQuality::Clear);
         assert!(!config.allow_lossy_bitmaps);
-        assert_eq!(config.max_fps, 60);
+        assert_eq!(config.max_fps, None);
         config.compression = false;
         assert_eq!(config.quality(), RdpQuality::Custom);
     }
@@ -998,7 +1048,7 @@ mod tests {
         }
         for max_fps in [0, 29, 31, 59, 61] {
             let error = RdpConfig {
-                max_fps,
+                max_fps: Some(max_fps),
                 ..valid.clone()
             }
             .validate()
@@ -1009,7 +1059,7 @@ mod tests {
             RdpConfig {
                 desktop_scale,
                 color_depth: 16,
-                max_fps: 30,
+                max_fps: Some(30),
                 ..valid.clone()
             }
             .validate()

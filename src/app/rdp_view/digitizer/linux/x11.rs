@@ -173,9 +173,9 @@ pub(super) struct Listener {
     promoted: VecDeque<((i32, i32), Option<bool>)>,
 }
 impl Listener {
-    pub(super) fn new(input: Rc<Input>) -> Option<Self> {
+    pub(super) fn new(window: &gpui::Window, input: Rc<Input>) -> Option<Self> {
         let (connection, _) = x11rb::connect(None).ok()?;
-        let window = crate::app::rdp_view::x11::focused_window(&connection)?;
+        let window = crate::app::window_controls::x11_handle(window)?;
         let sources = Sources::query(&connection)?;
         let mut mask = XIEventMask::default();
         if !sources.touch.is_empty() {

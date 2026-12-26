@@ -210,13 +210,15 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let confirmed = answer.await == Ok(1) && permit.is_valid() && review.can_clean();
             drop(permit);
-            let Ok(Some(task)) = this.update_in(cx, |ws, window, cx| {
-                if ws.lock_screen.locked || ws.closing {
-                    return None;
-                }
-                ws.restore_focus(window, cx);
-                confirmed.then(|| review.clean(cx))
-            }) else {
+            let Ok(Some(task)) =
+                Self::update_host(&this, cx.window_handle(), cx, |ws, window, cx| {
+                    if ws.lock_screen.locked || ws.closing {
+                        return None;
+                    }
+                    ws.restore_focus(window, cx);
+                    confirmed.then(|| review.clean(cx))
+                })
+            else {
                 return;
             };
             let result = task.await;
@@ -344,9 +346,26 @@ mod tests {
     fn transfer_status_follows_a_detached_tab_and_ignores_a_stale_click(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        // Keep the waiting upload in the background. Focusing it during
+        // asynchronous window creation would open the upload picker.
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+            ws.open_profile(
+                Profile::local("second", LocalConfig::default()),
+                None,
+                window,
+                cx,
+            );
+            ws.move_dragged_tab(ws.primary.selected().unwrap().id, None, None, window, cx);
+        });
+        cx.run_until_parked();
+        let handle = owner.read_with(cx, |ws, _| {
+            ws.detached.values().next().unwrap().state.handle
+        });
+        let mut other = gpui::VisualTestContext::from_window(handle, cx);
         let (session, _peer, _request) = crate::app::terminal_view::upload_request();
-        let tab = owner.update_in(cx, |ws, window, cx| {
+        let tab = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let home = ws.primary.focused();
             let slot = ws.reserve_pane(None, None);
             ws.add_session(
@@ -361,33 +380,21 @@ mod tests {
             tab
         });
         cx.run_until_parked();
-        let (handle, target) = owner.update_in(cx, |ws, window, cx| {
+        let target = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let target = ws
                 .background_transfers(window.window_handle().window_id(), cx)
                 .first()
                 .expect("active upload")
                 .target;
-            ws.move_dragged_tab(tab, None, None, window, cx);
-            let handle = ws.host_of_tab(tab).unwrap();
-            assert!(handle != window.window_handle());
-            ws.open_profile(
-                Profile::local("second", LocalConfig::default()),
-                None,
-                window,
-                cx,
-            );
-            ws.move_dragged_tab(
-                ws.primary.tabs[ws.primary.active].id,
-                Some(handle.window_id()),
-                None,
-                window,
-                cx,
-            );
-            (handle, target)
+            ws.move_dragged_tab(tab, Some(handle.window_id()), None, window, cx);
+            assert_eq!(ws.host_of_tab(tab), Some(handle));
+            target
         });
-        let mut other = gpui::VisualTestContext::from_window(handle, cx);
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
+            ws.set_active(0, window, cx)
+        });
         other.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(ws.render_transfer_status(120., window, cx).is_none());
             ws.show_transfers(target, window, cx);
         });
@@ -403,7 +410,8 @@ mod tests {
     fn transfer_menu_survives_a_notice_and_never_activates_a_removed_job(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, workspace, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, workspace, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let (first, _peer1, _) = crate::app::terminal_view::upload_request();
         let (second, _peer2, _) = crate::app::terminal_view::upload_request();
         let (home, one, two) = workspace.update_in(cx, |ws, window, cx| {
@@ -486,7 +494,7 @@ mod tests {
     fn background_rz_transfer_links_to_the_terminal_without_opening_sftp(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, ws, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let (session, _peer, _request) = crate::app::terminal_view::upload_request();
         let id = ws.update_in(cx, |ws, window, cx| {
             let first = ws.primary.focused();

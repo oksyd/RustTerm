@@ -18,7 +18,7 @@ fn edit_ssh(
     owner: &gpui::Entity<Workspace>,
     cx: &mut VisualTestContext,
 ) -> gpui::Entity<crate::app::forms::ProfileForm> {
-    let form = owner.update_in(cx, |ws, window, cx| {
+    let form = Workspace::in_test_window(owner, cx, |ws, window, cx| {
         window.activate_window();
         let profile = Profile::ssh(
             "Server",
@@ -42,7 +42,7 @@ fn edit_ssh(
 
 #[gpui::test]
 fn pending_forward_returns_save_test_and_enter_to_the_rule(app: &mut TestAppContext) {
-    let (_directory, owner, cx) = workspace(app, AppConfig::default());
+    let (_directory, owner, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(930.), px(650.)));
     let form = edit_ssh(&owner, cx);
     click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
@@ -98,7 +98,7 @@ fn ssh_editor_draft_keeps_probes_across_organization_changes(app: &mut TestAppCo
         groups: vec![group.clone()],
         ..Default::default()
     };
-    let (_directory, owner, cx) = workspace(app, config);
+    let (_directory, owner, ref mut cx) = workspace(app, config);
     cx.simulate_resize(size(px(1024.), px(780.)));
     let form = edit_ssh(&owner, cx);
     let start = |cx: &mut VisualTestContext| {
@@ -117,7 +117,14 @@ fn ssh_editor_draft_keeps_probes_across_organization_changes(app: &mut TestAppCo
     };
     let token = start(cx);
     let inputs = form.read_with(cx, |form, cx| form.inputs(cx));
-    cx.update(|window, cx| inputs.last().unwrap().read(cx).focus(window));
+    cx.update(|window, cx| {
+        inputs
+            .last()
+            .unwrap()
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx)
+    });
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Renamed");
     cx.run_until_parked();
@@ -152,7 +159,7 @@ fn ssh_editor_draft_keeps_probes_across_organization_changes(app: &mut TestAppCo
                 .is_some_and(|test| !test.is_running() && !test.failed())
         );
     });
-    cx.update(|window, cx| inputs[0].read(cx).focus(window));
+    cx.update(|window, cx| inputs[0].read(cx).focus_handle().focus(window, cx));
     cx.simulate_input("x");
     cx.run_until_parked();
     assert!(
@@ -160,7 +167,7 @@ fn ssh_editor_draft_keeps_probes_across_organization_changes(app: &mut TestAppCo
         "host edits must invalidate the result"
     );
     let token = start(cx);
-    cx.update(|window, cx| inputs[3].read(cx).focus(window));
+    cx.update(|window, cx| inputs[3].read(cx).focus_handle().focus(window, cx));
     cx.simulate_input("x");
     cx.run_until_parked();
     assert!(token.is_cancelled(), "password edits must cancel the probe");
@@ -177,12 +184,12 @@ fn ssh_editor_draft_keeps_position_after_write_failure(app: &mut TestAppContext)
 }
 
 fn check_resume_editing(app: &mut TestAppContext, fail_save: bool) {
-    let (directory, owner, cx) = workspace(app, AppConfig::default());
+    let (directory, owner, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(760.), px(430.)));
     let form = edit_ssh(&owner, cx);
     let (name, scroll) = form.update_in(cx, |form, window, cx| {
         let name = form.inputs(cx).pop().unwrap();
-        name.read(cx).focus(window);
+        name.read(cx).focus_handle().focus(window, cx);
         (name, form.scroll_handle().unwrap())
     });
     cx.simulate_keystrokes("ctrl-a");
@@ -220,7 +227,7 @@ fn check_resume_editing(app: &mut TestAppContext, fail_save: bool) {
 #[gpui::test]
 fn about_dialog_fits_a_small_window_without_scrolling(app: &mut TestAppContext) {
     use crate::app::workspace::menus::MenuAction;
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(480.), px(360.)));
     owner.update_in(cx, |ws, window, cx| {
         ws.menu_action(MenuAction::Help, window, cx)
@@ -228,7 +235,7 @@ fn about_dialog_fits_a_small_window_without_scrolling(app: &mut TestAppContext) 
     cx.run_until_parked();
     owner.update_in(cx, |ws, window, _| {
         assert!(matches!(ws.modal_in(window), Some(Modal::Help)));
-        assert_eq!(ws.ui_for(window).dialog.scroll.max_offset().height, px(0.));
+        assert_eq!(ws.ui_for(window).dialog.scroll.max_offset().y, px(0.));
     });
     cx.simulate_keystrokes("escape");
     owner.update_in(cx, |ws, window, _| assert!(ws.modal_in(window).is_none()));
@@ -236,7 +243,7 @@ fn about_dialog_fits_a_small_window_without_scrolling(app: &mut TestAppContext) 
 
 #[gpui::test]
 fn workspace_notice_does_not_become_an_authentication_error(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     let message = rustterm::i18n::Message::new(i18n_key::UPDATES_BUSY_EXIT);
     workspace.update_in(cx, |ws, window, cx| {
         ws.notices.report(NoticeSource::Workspace, message.clone());
@@ -257,7 +264,7 @@ fn workspace_notice_does_not_become_an_authentication_error(app: &mut TestAppCon
 
 #[gpui::test]
 fn showing_and_dismissing_a_global_error_never_resizes_the_session(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(760.), px(520.)));
     cx.run_until_parked();
     let size = workspace.read_with(cx, |ws, _| ws.primary.ui.area);
@@ -282,7 +289,7 @@ fn showing_and_dismissing_a_global_error_never_resizes_the_session(app: &mut Tes
 
 #[gpui::test]
 fn dismissing_the_workspace_banner_keeps_the_failed_save_retry(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     let failure = rustterm::i18n::Message::from_error("write failed");
     workspace.update_in(cx, |ws, _, cx| {
         ws.save_failed = true;
@@ -302,7 +309,7 @@ fn dismissing_the_workspace_banner_keeps_the_failed_save_retry(app: &mut TestApp
 
 #[gpui::test]
 fn a_late_lock_password_failure_does_not_reach_a_reopened_dialog(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     workspace.update_in(cx, |ws, window, cx| {
         ws.open_settings(SettingsSection::Sync, window, cx);
         let generation = ws.modal_generation;
@@ -321,7 +328,7 @@ fn a_late_lock_password_failure_does_not_reach_a_reopened_dialog(app: &mut TestA
 
 #[gpui::test]
 fn successful_save_only_clears_its_own_errors(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     workspace.update_in(cx, |ws, _, _| {
         let failure = rustterm::i18n::Message::from_error("write failed");
         ws.last_save_error = Some(failure.clone());
@@ -339,7 +346,7 @@ fn successful_save_only_clears_its_own_errors(app: &mut TestAppContext) {
 
 #[gpui::test]
 fn group_validation_stays_in_the_editor(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     workspace.update_in(cx, |ws, window, cx| {
         ws.edit_group(None, None, window, cx);
         ws.save_modal(window, cx);
@@ -352,7 +359,7 @@ fn group_validation_stays_in_the_editor(app: &mut TestAppContext) {
 fn closing_a_pending_repository_draft_does_not_silently_discard_or_connect(
     app: &mut TestAppContext,
 ) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     let repository = workspace.update_in(cx, |ws, window, cx| {
         ws.config.app_lock.password_hash = Some("configured".into());
         ws.open_settings(SettingsSection::Sync, window, cx);
@@ -389,7 +396,7 @@ fn closing_a_pending_repository_draft_does_not_silently_discard_or_connect(
 
 #[gpui::test]
 fn an_incorrect_current_password_returns_to_its_input(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     workspace.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.config.app_lock.password_hash =
@@ -420,7 +427,7 @@ fn an_incorrect_current_password_returns_to_its_input(app: &mut TestAppContext) 
 fn sync_rejects_a_wrong_device_password_in_place_and_keeps_the_repository(
     app: &mut TestAppContext,
 ) {
-    let (directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(1080.), px(840.)));
     let address = directory.path().join("repository").display().to_string();
     let (repository, password) = workspace.update_in(cx, |ws, window, cx| {
@@ -461,7 +468,7 @@ fn sync_rejects_a_wrong_device_password_in_place_and_keeps_the_repository(
 
 #[gpui::test]
 fn setting_up_a_lock_from_sync_returns_to_an_empty_repository_form(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     workspace.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.open_settings(SettingsSection::Sync, window, cx);
@@ -501,7 +508,7 @@ fn setting_up_a_lock_from_sync_returns_to_an_empty_repository_form(app: &mut Tes
 
 #[gpui::test]
 fn saving_preferences_from_sync_returns_to_the_sync_page(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     workspace.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.open_settings(SettingsSection::General, window, cx);
@@ -537,7 +544,7 @@ fn connection_footer_distinguishes_renaming_from_changes_to_a_live_desktop(
         ..Default::default()
     };
     let profile = Profile::rdp("Desktop", config.clone());
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(1024.), px(700.)));
     workspace.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -578,7 +585,7 @@ fn connection_footer_distinguishes_renaming_from_changes_to_a_live_desktop(
 
 #[gpui::test]
 fn shortcut_search_enter_and_escape_stay_inside_the_settings_dialog(app: &mut TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(560.), px(440.)));
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -608,7 +615,7 @@ fn shortcut_search_enter_and_escape_stay_inside_the_settings_dialog(app: &mut Te
 
 #[gpui::test]
 fn settings_footer_tracks_edits_and_keeps_save_retries_available(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(1024.), px(700.)));
     workspace.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -642,7 +649,7 @@ fn settings_footer_tracks_edits_and_keeps_save_retries_available(app: &mut TestA
 
 #[gpui::test]
 fn saving_from_another_page_reveals_and_focuses_the_invalid_setting(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(740.), px(520.)));
     let budget = workspace.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -664,7 +671,7 @@ fn saving_from_another_page_reveals_and_focuses_the_invalid_setting(app: &mut Te
         let page = scroll.bounds();
         assert!(budget.read(cx).focus_handle().is_focused(window));
         assert!(error.top() >= page.top() && error.bottom() <= page.bottom());
-        scroll.max_offset().height
+        scroll.max_offset().y
     });
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("512");
@@ -675,14 +682,14 @@ fn saving_from_another_page_reveals_and_focuses_the_invalid_setting(app: &mut Te
         };
         assert_eq!(budget.read(cx).value(), "512");
         assert!(budget.read(cx).validation_message().is_none());
-        assert!(form.read(cx).scroll_handle().max_offset().height < previous_height);
+        assert!(form.read(cx).scroll_handle().max_offset().y < previous_height);
         assert!(!workspace.read(cx).modal_dirty(cx));
     });
 }
 
 #[gpui::test]
 fn settings_drag_stays_in_the_window_and_resets_on_reopen(app: &mut TestAppContext) {
-    let (_directory, workspace, cx) = workspace(app, AppConfig::default());
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     let viewport = size(px(1320.), px(900.));
     cx.simulate_resize(viewport);
     let open = |cx: &mut VisualTestContext| {
@@ -757,7 +764,7 @@ fn password_prompt_fits_the_window_and_keeps_actions_within_reach(app: &mut Test
     );
     let mut config = AppConfig::default();
     config.profiles.push(profile.clone());
-    let (_directory, workspace, cx) = workspace(app, config);
+    let (_directory, workspace, ref mut cx) = workspace(app, config);
     cx.simulate_resize(size(px(1000.), px(700.)));
     workspace.update_in(cx, |ws, window, cx| {
         ws.open_profile(profile, None, window, cx)
@@ -791,7 +798,7 @@ fn password_prompt_fits_the_window_and_keeps_actions_within_reach(app: &mut Test
                 && label.bottom() <= remember.bottom(),
             "the label should sit beside its checkbox: {remember:?} {indicator:?} {label:?}"
         );
-        assert!(body.contains(&remember.origin) && body.contains(&remember.bottom_right()));
+        assert!(crate::app::ui::fully_visible(remember, body));
         assert!(
             remember.right() <= label.right() + px(8.),
             "blank space after the label should not toggle saving: {remember:?} {label:?}"
@@ -827,8 +834,8 @@ fn password_prompt_fits_the_window_and_keeps_actions_within_reach(app: &mut Test
     let body = cx.debug_bounds("connection-auth-body").unwrap();
     let submit = cx.debug_bounds("connection-auth-submit").unwrap();
     let scroll = cx.update(|_, cx| workspace.read(cx).primary.ui.dialog.scroll.clone());
-    assert!(scroll.max_offset().height > px(0.));
-    cx.simulate_event(gpui::ScrollWheelEvent {
+    assert!(scroll.max_offset().y > px(0.));
+    cx.simulate_event(gpui::ScrollEvent {
         position: body.center(),
         delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-200.))),
         ..Default::default()
@@ -843,7 +850,7 @@ fn edit_office_gateway(
 ) -> (
     tempfile::TempDir,
     gpui::Entity<Workspace>,
-    &mut VisualTestContext,
+    VisualTestContext,
     gpui::Entity<crate::app::forms::ProfileForm>,
     rustterm::config::VpnProfile,
 ) {
@@ -861,15 +868,15 @@ fn edit_office_gateway(
         vpn_gateways: vec![gateway.clone()],
         ..Default::default()
     };
-    let (_directory, owner, cx) = workspace(app, config);
+    let (_directory, owner, mut cx) = workspace(app, config);
     cx.simulate_resize(size(px(960.), px(720.)));
-    let form = edit_ssh(&owner, cx);
-    click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
-    click(cx, "ssh-tunnel");
+    let form = edit_ssh(&owner, &mut cx);
+    click(&mut cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+    click(&mut cx, "ssh-tunnel");
     cx.simulate_input("Office");
     cx.simulate_keystrokes("enter");
     cx.run_until_parked();
-    click(cx, "manage-vpn");
+    click(&mut cx, "manage-vpn");
     (_directory, owner, cx, form, gateway)
 }
 
@@ -877,7 +884,7 @@ fn edit_office_gateway(
 fn gateway_cancel_protects_only_the_active_draft_and_resumes_the_same_field(
     app: &mut TestAppContext,
 ) {
-    let (_directory, owner, cx, form, gateway) = edit_office_gateway(app);
+    let (_directory, owner, ref mut cx, form, gateway) = edit_office_gateway(app);
     let name = form.read_with(cx, |form, cx| form.inputs(cx)[0].clone());
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Renamed");
@@ -917,10 +924,11 @@ fn gateway_cancel_protects_only_the_active_draft_and_resumes_the_same_field(
 
 #[gpui::test]
 fn gateway_held_escape_never_closes_a_second_layer(app: &mut TestAppContext) {
-    let (_directory, _owner, cx, form, _) = edit_office_gateway(app);
+    let (_directory, _owner, ref mut cx, form, _) = edit_office_gateway(app);
     cx.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse("escape").unwrap(),
         is_held: true,
+        prefer_character_input: false,
     });
     cx.run_until_parked();
     assert!(form.read_with(cx, |form, _| form.editing_vpn()));
@@ -931,7 +939,7 @@ fn gateway_held_escape_never_closes_a_second_layer(app: &mut TestAppContext) {
 
 #[gpui::test]
 fn gateway_cancel_delete_returns_to_the_unsaved_gateway(app: &mut TestAppContext) {
-    let (_directory, owner, cx, form, gateway) = edit_office_gateway(app);
+    let (_directory, owner, ref mut cx, form, gateway) = edit_office_gateway(app);
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("In progress");
     click(cx, "delete-vpn");
@@ -950,7 +958,7 @@ fn gateway_cancel_delete_returns_to_the_unsaved_gateway(app: &mut TestAppContext
 
 #[gpui::test]
 fn gateway_save_during_lock_keeps_the_password_field_focused(app: &mut TestAppContext) {
-    let (_dir, owner, cx, form, _) = edit_office_gateway(app);
+    let (_dir, owner, ref mut cx, form, _) = edit_office_gateway(app);
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Updated");
     let password = owner.update_in(cx, |ws, window, cx| {
@@ -975,14 +983,16 @@ fn gateway_save_during_lock_keeps_the_password_field_focused(app: &mut TestAppCo
 
 #[gpui::test]
 fn detached_quit_asks_the_window_that_owns_the_unsaved_connection(app: &mut TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, Default::default());
-    let other = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    let pane = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         window.activate_window();
         let pane = ws.primary.focused();
         ws.open_profile(Profile::local("Main", Default::default()), None, window, cx);
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
-        ws.pane_window(pane).unwrap()
+        pane
     });
+    cx.run_until_parked();
+    let other = owner.read_with(cx, |ws, _| ws.pane_window(pane).unwrap());
     let form = edit_ssh(&owner, cx);
     cx.simulate_input("draft");
     let before = owner.read_with(cx, |ws, cx| {
@@ -990,7 +1000,7 @@ fn detached_quit_asks_the_window_that_owns_the_unsaved_connection(app: &mut Test
         form.read(cx).inputs(cx)[0].read(cx).value().to_owned()
     });
     let mut detached = gpui::VisualTestContext::from_window(other, cx);
-    owner.update_in(&mut detached, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut detached, |ws, window, cx| {
         window.activate_window();
         ws.menu_action(crate::app::workspace::menus::MenuAction::Quit, window, cx);
     });
@@ -1012,7 +1022,7 @@ fn detached_quit_asks_the_window_that_owns_the_unsaved_connection(app: &mut Test
 
 #[gpui::test]
 fn gateway_quit_saves_the_gateway_then_checks_the_connection_separately(app: &mut TestAppContext) {
-    let (_directory, owner, cx, form, _) = edit_office_gateway(app);
+    let (_directory, owner, ref mut cx, form, _) = edit_office_gateway(app);
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Edited");
     owner.update_in(cx, |ws, window, cx| assert!(!ws.request_exit(window, cx)));
@@ -1037,7 +1047,7 @@ fn gateway_quit_saves_the_gateway_then_checks_the_connection_separately(app: &mu
 
 #[gpui::test]
 fn vpn_edits_commit_independently_and_used_gateways_cannot_be_deleted(app: &mut TestAppContext) {
-    let (_directory, owner, cx, form, gateway) = edit_office_gateway(app);
+    let (_directory, owner, ref mut cx, form, gateway) = edit_office_gateway(app);
     let delete_at = cx.debug_bounds("delete-vpn").unwrap().center();
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Shared");
@@ -1084,7 +1094,7 @@ fn vpn_edits_commit_independently_and_used_gateways_cannot_be_deleted(app: &mut 
 
 #[gpui::test]
 fn cancelling_save_as_gateway_restores_the_private_route_draft(app: &mut TestAppContext) {
-    let (_directory, owner, cx) = workspace(app, AppConfig::default());
+    let (_directory, owner, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(960.), px(720.)));
     let form = edit_ssh(&owner, cx);
     click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);

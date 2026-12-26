@@ -266,6 +266,66 @@ impl SoftSync {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct State {
+    pending: std::collections::BTreeMap<u32, Request>,
+    ready: std::collections::BTreeSet<TransportProtocol>,
+    pub(crate) buffered: std::collections::VecDeque<(TransportProtocol, Vec<u8>)>,
+    pub(crate) buffered_bytes: usize,
+}
+
+impl State {
+    pub(crate) fn request(&mut self, data: &[u8], flags: u32) -> Result<Request> {
+        let request = Request::decode(data)?;
+        let capability = match request.protocol {
+            TransportProtocol::Reliable => 1,
+            TransportProtocol::Lossy => 4,
+        };
+        if flags & capability == 0 {
+            return Err(Error::Invalid("unnegotiated multitransport request"));
+        }
+        if self.pending.len() >= 2
+            || self.pending.contains_key(&request.id)
+            || self
+                .pending
+                .values()
+                .any(|prior| prior.protocol == request.protocol)
+            || self.ready.contains(&request.protocol)
+        {
+            return Err(Error::Invalid("duplicate multitransport request"));
+        }
+        self.pending.insert(request.id, request.clone());
+        Ok(request)
+    }
+
+    pub(crate) fn complete(&mut self, id: u32, status: u32) -> Result<Request> {
+        let request = self
+            .pending
+            .remove(&id)
+            .ok_or(Error::Invalid("unknown multitransport request"))?;
+        if status & 0x8000_0000 == 0 {
+            self.ready.insert(request.protocol);
+        }
+        Ok(request)
+    }
+    pub(crate) fn ready(&self, protocol: TransportProtocol) -> bool {
+        self.ready.contains(&protocol)
+    }
+    pub(crate) fn close(&mut self, protocol: TransportProtocol) {
+        self.ready.remove(&protocol);
+        self.pending
+            .retain(|_, request| request.protocol != protocol);
+        self.buffered.retain(|(transport, bytes)| {
+            if *transport == protocol {
+                self.buffered_bytes -= bytes.len();
+                false
+            } else {
+                true
+            }
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,65 +389,5 @@ mod tests {
             SoftSync::response(&[TransportProtocol::Reliable]).unwrap(),
             [0x90, 0, 1, 0, 0, 0, 1, 0, 0, 0]
         );
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct State {
-    pending: std::collections::BTreeMap<u32, Request>,
-    ready: std::collections::BTreeSet<TransportProtocol>,
-    pub(crate) buffered: std::collections::VecDeque<(TransportProtocol, Vec<u8>)>,
-    pub(crate) buffered_bytes: usize,
-}
-
-impl State {
-    pub(crate) fn request(&mut self, data: &[u8], flags: u32) -> Result<Request> {
-        let request = Request::decode(data)?;
-        let capability = match request.protocol {
-            TransportProtocol::Reliable => 1,
-            TransportProtocol::Lossy => 4,
-        };
-        if flags & capability == 0 {
-            return Err(Error::Invalid("unnegotiated multitransport request"));
-        }
-        if self.pending.len() >= 2
-            || self.pending.contains_key(&request.id)
-            || self
-                .pending
-                .values()
-                .any(|prior| prior.protocol == request.protocol)
-            || self.ready.contains(&request.protocol)
-        {
-            return Err(Error::Invalid("duplicate multitransport request"));
-        }
-        self.pending.insert(request.id, request.clone());
-        Ok(request)
-    }
-
-    pub(crate) fn complete(&mut self, id: u32, status: u32) -> Result<Request> {
-        let request = self
-            .pending
-            .remove(&id)
-            .ok_or(Error::Invalid("unknown multitransport request"))?;
-        if status & 0x8000_0000 == 0 {
-            self.ready.insert(request.protocol);
-        }
-        Ok(request)
-    }
-    pub(crate) fn ready(&self, protocol: TransportProtocol) -> bool {
-        self.ready.contains(&protocol)
-    }
-    pub(crate) fn close(&mut self, protocol: TransportProtocol) {
-        self.ready.remove(&protocol);
-        self.pending
-            .retain(|_, request| request.protocol != protocol);
-        self.buffered.retain(|(transport, bytes)| {
-            if *transport == protocol {
-                self.buffered_bytes -= bytes.len();
-                false
-            } else {
-                true
-            }
-        });
     }
 }

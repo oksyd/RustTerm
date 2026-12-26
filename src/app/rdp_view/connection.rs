@@ -1,10 +1,18 @@
 use super::*;
-use gpui::{PromptLevel, Timer};
+use gpui::PromptLevel;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::rdp::{CertificateDecision, RdpError};
 use std::time::Duration;
 
 impl RdpView {
+    pub(super) fn sync_frame_interval(&self, window: &Window, cx: &App) {
+        if self.config.remote_app.is_none()
+            && let Some(sender) = &self.sender
+        {
+            sender.set_display_interval(ui::frame_interval(window, cx));
+        }
+    }
+
     pub(super) fn connect_after_layout(
         &mut self,
         secret: RdpSecrets,
@@ -144,6 +152,7 @@ impl RdpView {
             self.desktop_scale = layout.primary_scale();
         }
         self.sender = Some(handle.sender());
+        self.sync_frame_interval(window, cx);
         self.ssh_latency = handle.ssh_latency;
         self.sync_display_updates();
         if self.window_state.is_locked() {
@@ -577,7 +586,9 @@ impl RdpView {
                             Some((true, false)) => {}
                             _ => return,
                         }
-                        Timer::after(Duration::from_millis(100)).await;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
                     };
                     let response = prompt_window.get().update(cx, |_, window, cx| {
                         ui::prompt::confirm_ssh_host(
@@ -645,7 +656,9 @@ impl RdpView {
                             Some((true, false)) => {}
                             _ => return,
                         }
-                        Timer::after(Duration::from_millis(100)).await;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
                     };
                     let (title, detail) = ui::prompt::rdp_trust(
                         &host,
@@ -1024,6 +1037,7 @@ mod tests {
         cx.simulate_event(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse("ctrl-a").unwrap(),
             is_held: false,
+            prefer_character_input: false,
         });
         cx.update(|window, cx| {
             view.update(cx, |view, cx| {
@@ -1099,6 +1113,7 @@ mod tests {
                 cx.simulate_event(gpui::KeyDownEvent {
                     keystroke: keystroke.clone(),
                     is_held,
+                    prefer_character_input: false,
                 });
             }
             cx.simulate_event(gpui::KeyUpEvent { keystroke });
@@ -1193,6 +1208,7 @@ mod tests {
             cx.simulate_event(gpui::KeyDownEvent {
                 keystroke: keystroke.clone(),
                 is_held: false,
+                prefer_character_input: false,
             });
             cx.update(|_, cx| {
                 let view = view.read(cx);

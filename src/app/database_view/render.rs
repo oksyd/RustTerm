@@ -86,7 +86,7 @@ impl Render for DatabaseView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.object_menu = None;
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -524,7 +524,7 @@ impl DatabaseView {
                     }),
                 )
                 .map(ui::preserve_scroll_axes)
-                .track_scroll(self.documents[self.active_document].result_scroll.clone())
+                .track_scroll(&self.documents[self.active_document].result_scroll)
                 .w(px(width))
                 .flex_1()
                 .min_h_0(),

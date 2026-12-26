@@ -351,14 +351,14 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         navigation::finish_listing(&files, cx);
         files.update_in(cx, |view, window, cx| {
             let mut link = entry("link", false, 0, None);
             link.is_symlink = true;
             view.entries = vec![link, entry("report.txt", false, 10, None)];
-            view.focus(window, cx);
+            view.focus_handle(cx).focus(window, cx);
             cx.notify();
         });
         cx.run_until_parked();
@@ -379,14 +379,14 @@ mod tests {
     #[gpui::test]
     fn file_search_pages_preserve_the_original_sftp_selection(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         navigation::finish_listing(&files, cx);
         files.update_in(cx, |view, window, cx| {
             view.entries = (0..100)
                 .map(|i| entry(&format!("file-{i:02}.log"), false, 1, None))
                 .collect();
-            view.focus(window, cx);
+            view.focus_handle(cx).focus(window, cx);
             cx.notify();
         });
         cx.run_until_parked();
@@ -413,10 +413,12 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (server, files) = test_support::open_files(&ws, dir.path(), cx);
         navigation::finish_listing(&files, cx);
-        files.update_in(cx, |view, window, cx| view.focus(window, cx));
+        files.update_in(cx, |view, window, cx| {
+            view.focus_handle(cx).focus(window, cx)
+        });
         cx.simulate_input("new-folder");
         let client = files.read_with(cx, |view, _| view.client.clone());
         server
@@ -442,14 +444,14 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         navigation::finish_listing(&files, cx);
         files.update_in(cx, |view, window, cx| {
             view.entries = (0..100)
                 .map(|i| entry(&format!("file-{i:02}.log"), false, 1, None))
                 .collect();
-            view.focus(window, cx);
+            view.focus_handle(cx).focus(window, cx);
             cx.notify();
         });
         cx.run_until_parked();
@@ -475,9 +477,11 @@ mod tests {
                 assert_eq!((view.cursor, view.anchor), (Some(97), Some(99)));
             });
             if cancel == "blur" {
-                cx.update(|window, _| window.blur());
+                cx.update(|window, cx| window.blur(cx));
                 cx.run_until_parked();
-                files.update_in(cx, |view, window, cx| view.focus(window, cx));
+                files.update_in(cx, |view, window, cx| {
+                    view.focus_handle(cx).focus(window, cx)
+                });
             } else {
                 cx.simulate_keystrokes(cancel);
             }
@@ -500,14 +504,14 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         navigation::finish_listing(&files, cx);
         files.update_in(cx, |view, window, cx| {
             view.entries = ["alpha", "beta", "gamma", "log-1", "log-2"]
                 .map(|name| entry(name, false, 1, None))
                 .to_vec();
-            view.focus(window, cx);
+            view.focus_handle(cx).focus(window, cx);
             cx.notify();
         });
         cx.run_until_parked();
@@ -537,7 +541,7 @@ mod tests {
         cx.simulate_input("alpha");
         files.update_in(cx, |view, window, cx| {
             view.rehost(&Default::default(), window, cx);
-            view.focus(window, cx);
+            view.focus_handle(cx).focus(window, cx);
             assert_eq!(view.selected, BTreeSet::from([1, 2, 3, 4]));
             assert!(view.search.current().is_none());
             cx.notify();
@@ -557,7 +561,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         navigation::finish_listing(&files, cx);
         files.update_in(cx, |view, _, cx| {

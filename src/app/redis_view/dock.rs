@@ -133,11 +133,11 @@ impl RedisView {
             })
     }
 
-    pub(super) fn focus_tool(&self, window: &mut Window, cx: &App) {
+    pub(super) fn focus_tool(&self, window: &mut Window, cx: &mut App) {
         if self.workspace.selected() == Section::Console {
-            self.console.input.read(cx).focus(window);
+            self.console.input.read(cx).focus_handle().focus(window, cx);
         } else {
-            self.tool_focus.focus(window);
+            self.tool_focus.focus(window, cx);
         }
     }
 

@@ -47,9 +47,7 @@ mod workspace;
 use rustterm::x11_connection;
 
 use anyhow::{Context as _, Result, bail};
-use gpui::{
-    App, AppContext, Application, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size,
-};
+use gpui::{App, AppContext, Bounds, TitlebarOptions, WindowBounds, WindowOptions, px, size};
 use rustterm::config::{AppPaths, ConfigLock, Connection, LocalConfig, Profile};
 use rustterm::i18n::{set_language, tr};
 use rustterm::trf;
@@ -215,6 +213,24 @@ fn workspace_window_options(bounds: Bounds<gpui::Pixels>) -> WindowOptions {
     }
 }
 
+fn desktop_application() -> (gpui::Application, Option<gpui::WindowingRequest>) {
+    // GPUI panics if initial display attachment fails. Its asynchronous
+    // windowing request returns that error to our startup dialog instead.
+    // An inherited Wayland socket can only be consumed at initialization.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("WAYLAND_SOCKET").is_none() && std::env::var_os("GPUI_HEADLESS").is_none() {
+        let display = gpui::GraphicalEnvironment {
+            activation_token: std::env::var("XDG_ACTIVATION_TOKEN").ok(),
+            ..gpui::GraphicalEnvironment::detect()
+        };
+        return (
+            gpui_platform::application().with_windowing(gpui::WindowingRequest::Headless),
+            Some(gpui::WindowingRequest::Windowed(display)),
+        );
+    }
+    (gpui_platform::application(), None)
+}
+
 fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
     if std::env::args().skip(1).eq(["--version"]) {
         println!("RustTerm {}", env!("CARGO_PKG_VERSION"));
@@ -321,40 +337,54 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
     );
     let startup_error = Rc::new(RefCell::new(None));
     let window_error = startup_error.clone();
-    Application::new()
-        .with_assets(ui::Assets)
-        .run(move |cx: &mut App| {
-            ui::set_theme(config.settings.app_theme, cx);
-            ui::set_file_icon_theme(config.settings.sftp_icon_theme, cx);
-            ui::prompt::install(cx);
-            cx.on_window_closed(|cx| {
-                if cx.windows().is_empty() {
-                    cx.quit()
-                }
-            })
-            .detach();
-            let bounds = Bounds::centered(
-                None,
-                size(
-                    px(config.settings.window_width),
-                    px(config.settings.window_height),
-                ),
-                cx,
-            );
-            let options = window_placement::options(bounds, saved_window.as_ref(), cx);
-            let result = cx.open_window(options, |window, cx| {
-                #[cfg(windows)]
-                if let Some(placement) = saved_window {
-                    window_placement::restore(placement, window, cx);
-                }
-                cx.new(|cx| workspace::Workspace::new(config, paths, lock, startup, window, cx))
-            });
-            if let Err(error) = result {
-                *window_error.borrow_mut() = Some(error.to_string());
-                cx.quit();
+    let open_window = move |cx: &mut App| {
+        ui::set_theme(config.settings.app_theme, cx);
+        ui::set_file_icon_theme(config.settings.sftp_icon_theme, cx);
+        ui::prompt::install(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit()
             }
-            cx.activate(true);
-        });
+        })
+        .detach();
+        let bounds = Bounds::centered(
+            None,
+            size(
+                px(config.settings.window_width),
+                px(config.settings.window_height),
+            ),
+            cx,
+        );
+        let options = window_placement::options(bounds, saved_window.as_ref(), cx);
+        cx.open_window(options, move |window, cx| {
+            #[cfg(windows)]
+            if let Some(placement) = saved_window {
+                window_placement::restore(placement, window, cx);
+            }
+            cx.new(|cx| workspace::Workspace::new(config, paths, lock, startup, window, cx))
+        })
+    };
+    let (application, display) = desktop_application();
+    application.with_assets(ui::Assets).run(move |cx| {
+        let attach = display.map(|request| cx.request_windowing(request));
+        cx.spawn(async move |cx| {
+            let result = async {
+                if let Some(attach) = attach {
+                    attach.await?;
+                }
+                cx.update(open_window).await
+            }
+            .await;
+            match result {
+                Ok(_) => cx.update(|cx| cx.activate(true)),
+                Err(error) => {
+                    *window_error.borrow_mut() = Some(error.to_string());
+                    cx.update(|cx| cx.quit());
+                }
+            }
+        })
+        .detach();
+    });
     if let Some(error) = startup_error.borrow_mut().take() {
         bail!(trf!(
             i18n_key::COMMON_COULD_NOT_CREATE_WINDOW_ERROR,
@@ -387,6 +417,20 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
     }
     Ok(())
 }
+// Own the test context. GPUI's borrowed add_window_view keeps the app
+// alive until TestAppContext::quit, leaving old sessions in the history budget.
+#[cfg(test)]
+fn test_window<V: gpui::Render + 'static>(
+    app: &mut gpui::TestAppContext,
+    build: impl FnOnce(&mut gpui::Window, &mut gpui::Context<V>) -> V,
+) -> (gpui::Entity<V>, gpui::VisualTestContext) {
+    let handle = app.add_window(build);
+    let view = handle.root(app).unwrap();
+    let cx = gpui::VisualTestContext::from_window(handle.into(), app);
+    cx.run_until_parked();
+    (view, cx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,6 +1,6 @@
 use super::{CopyField, prompt_with_fields};
 use crate::app::interaction::WindowState;
-use gpui::{App, Context, PromptButton, PromptLevel, Timer, Window};
+use gpui::{App, Context, PromptButton, PromptLevel, Window};
 use rustterm::{
     i18n::{messages as key, tr},
     pve::CertificateChallenge,
@@ -118,7 +118,7 @@ pub(crate) fn pve_certificate_prompt<V: 'static>(
             }
             tokio::select! {
                 _ = challenge.cancelled.cancelled() => return,
-                _ = Timer::after(Duration::from_millis(100)) => {}
+                _ = cx.background_executor().timer(Duration::from_millis(100)) => {}
             }
         };
         let endpoint = rustterm::config::ssh::endpoint(&challenge.host, challenge.port);

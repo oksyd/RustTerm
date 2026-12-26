@@ -29,6 +29,7 @@ use windows_sys::Win32::{
 pub(super) struct Cursor {
     // Rc confines native handles and subclass registration to the UI thread.
     state: Rc<State>,
+    transparent: bool,
 }
 
 struct State {
@@ -62,7 +63,10 @@ impl Cursor {
             unsafe { drop(Rc::from_raw(reference as *const State)) };
             bail!("could not install native cursor handler");
         }
-        Ok(Self { state })
+        Ok(Self {
+            state,
+            transparent: false,
+        })
     }
 
     pub fn poll(&mut self) -> Result<()> {
@@ -85,7 +89,8 @@ impl Cursor {
         Ok(true)
     }
 
-    fn replace(&self, next: NativeImage) {
+    fn replace(&mut self, next: NativeImage) {
+        self.transparent = false;
         let handle = next.0;
         let previous = self.state.image.replace(Some(next));
         // Switch before freeing the old image; never destroy an in-use cursor.
@@ -115,16 +120,19 @@ impl Cursor {
     }
 
     pub fn hide(&mut self, hovered: bool) -> Result<()> {
-        self.state.enabled.set(false);
-        if hovered && self.state.over_desktop() {
-            // Only retire our own image. GPUI may already have restored a local
-            // control's cursor after a tab switch or a pointer Default update.
-            if unsafe { GetCursor() } == self.state.handle() {
-                unsafe { SetCursor(ptr::null_mut()) };
-            }
-        } else {
-            self.state.restore_local();
+        // A real HCURSOR keeps WM_SETCURSOR scoped to this window and lets
+        // restore_local distinguish our invisible cursor from another app's.
+        if hovered && !self.transparent {
+            self.prepare(&Image {
+                width: 1,
+                height: 1,
+                hotspot: (0, 0),
+                scale: 1,
+                pixels: vec![0; 4],
+            })?;
+            self.transparent = true;
         }
+        self.show(hovered)?;
         Ok(())
     }
 
@@ -246,11 +254,11 @@ unsafe extern "system" fn subclass(
     }
     // SAFETY: preserve GPUI's message chain, including caption/resize controls.
     let result = unsafe { DefSubclassProc(window, message, wparam, lparam) };
-    // GPUI queues cursor-style changes. Reapply after a queued None, without
+    // GPUI queues cursor-style changes. Reapply over its default arrow without
     // depending on private GPUI message numbers or replacing local I-beams.
     if message >= WM_USER
         && state.enabled.get()
-        && unsafe { GetCursor() }.is_null()
+        && unsafe { GetCursor() == LoadCursorW(ptr::null_mut(), IDC_ARROW) }
         && state.over_desktop()
     {
         state.install();

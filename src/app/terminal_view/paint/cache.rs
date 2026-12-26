@@ -263,7 +263,14 @@ impl PaintedRow {
                 bounds: Bounds::new(position, size(cell_width * glyph.width as f32, line_height)),
             });
             window.with_content_mask(mask, |window| {
-                let _ = glyph.line.paint(position, line_height, window, cx);
+                let _ = glyph.line.paint(
+                    position,
+                    line_height,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
             });
             if let Some(color) = glyph.strikeout {
                 window.paint_quad(fill(

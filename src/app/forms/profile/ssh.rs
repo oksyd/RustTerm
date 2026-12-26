@@ -124,14 +124,14 @@ impl ProfileForm {
             return false;
         };
         self.advanced = true;
-        let editor = editor.read(cx);
         if !editor
+            .read(cx)
             .inputs()
             .iter()
             .any(|input| input.read(cx).focus_handle().is_focused(window))
         {
             self.page_scroll[1].scroll_to_bottom();
-            editor.focus(window, cx);
+            editor.update(cx, |editor, cx| editor.focus(window, cx));
         }
         cx.notify();
         true
@@ -174,13 +174,13 @@ impl ProfileForm {
                             this.forward_editor = None;
                             this.forward_subscription = None;
                             this.forward_error = None;
-                            this.page_focus[1].focus(window);
+                            this.page_focus[1].focus(window, cx);
                         }
                         crate::app::port_editor::EditorEvent::Cancel => {
                             this.forward_editor = None;
                             this.forward_subscription = None;
                             this.forward_error = None;
-                            this.page_focus[1].focus(window);
+                            this.page_focus[1].focus(window, cx);
                         }
                         crate::app::port_editor::EditorEvent::Changed => {
                             this.forward_error = None;
@@ -189,7 +189,7 @@ impl ProfileForm {
                     cx.notify();
                 }),
             );
-        editor.read(cx).focus(window, cx);
+        editor.update(cx, |editor, cx| editor.focus(window, cx));
         self.forward_editor = Some(editor);
         cx.notify();
     }
@@ -551,12 +551,14 @@ impl ProfileForm {
                                     this.fields
                                         .field(i18n_key::CONNECTIONS_PRIVATE_KEY_PATH)
                                         .read(cx)
-                                        .focus(window);
+                                        .focus_handle()
+                                        .focus(window, cx);
                                 } else {
                                     this.fields
                                         .field(i18n_key::WORKSPACE_USERNAME)
                                         .read(cx)
-                                        .focus(window);
+                                        .focus_handle()
+                                        .focus(window, cx);
                                 }
                                 cx.notify();
                             }))

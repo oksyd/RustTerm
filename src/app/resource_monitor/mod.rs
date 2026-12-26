@@ -102,8 +102,7 @@ pub struct ResourceSummary {
 }
 impl ResourceSummary {
     pub fn memory_percent(&self) -> Option<f64> {
-        let (used, total) = (self.memory_used?, self.memory_total?);
-        (total > 0).then(|| used as f64 * 100. / total as f64)
+        memory_usage_percent(self.memory_used?, self.memory_total?)
     }
 }
 
@@ -295,6 +294,10 @@ fn freshness(state: ResourceState, sampled_at: Option<Instant>, now: Instant) ->
     }
 }
 pub(super) fn memory_percent(snapshot: &ResourceSnapshot) -> Option<f64> {
-    (snapshot.memory.total_bytes > 0)
-        .then(|| snapshot.memory.used_bytes as f64 * 100. / snapshot.memory.total_bytes as f64)
+    memory_usage_percent(snapshot.memory.used_bytes, snapshot.memory.total_bytes)
+}
+
+fn memory_usage_percent(used: u64, total: u64) -> Option<f64> {
+    let total = std::num::NonZeroU64::new(total)?;
+    Some(used as f64 * 100. / total.get() as f64)
 }

@@ -3,6 +3,13 @@ use super::*;
 use crate::app::workspace::NoticeSource;
 use rustterm::config::SavedWindow;
 
+struct PendingWindow {
+    tabs: Vec<Tab>,
+    active: usize,
+    saved: SavedWindow,
+    preferred: bool,
+}
+
 impl Tab {
     pub(super) fn saved(&self, positions: &HashMap<usize, usize>) -> Option<SavedTab> {
         let layout = save_layout(&self.layout, positions)?;
@@ -75,8 +82,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut main = Vec::new();
-        let mut active = 0;
+        let mut pending = std::collections::VecDeque::new();
         // Some window managers give the last mapped window focus. Map the
         // preferred one last without relying on a delayed activation.
         let mut windows = snapshot.windows;
@@ -88,34 +94,103 @@ impl Workspace {
         }
         let last = windows.len().saturating_sub(1);
         for (index, mut saved) in windows.into_iter().enumerate() {
-            let (mut tabs, selected) =
+            let (tabs, selected) =
                 self.rebuild_tabs(std::mem::take(&mut saved.tabs), saved.active, mapping);
             if index == 0 {
-                main = tabs;
-                active = selected;
+                self.primary.tabs = tabs;
+                self.primary.active = selected;
                 self.primary.collapsed_tab_groups =
                     saved.collapsed_ssh_tab_groups.into_iter().collect();
-            } else if let Err(error) = self.restore_tab_window(
-                &mut tabs,
-                selected,
-                saved,
-                preferred.is_some() && index == last,
-                window,
-                cx,
-            ) {
-                main.append(&mut tabs);
-                self.notices
-                    .report(NoticeSource::Workspace, Message::from_error(error));
+            } else if !tabs.is_empty() {
+                pending.push_back(PendingWindow {
+                    tabs,
+                    active: selected,
+                    saved,
+                    preferred: preferred.is_some() && index == last,
+                });
             }
         }
-        self.primary.tabs = main;
         self.primary
             .history
             .sync_open(self.primary.tabs.iter().map(|tab| tab.id));
-        self.primary.active = active;
-        self.set_active(active, window, cx);
-        self.schedule_workspace_persistence(cx);
-        cx.notify();
+        self.set_active(self.primary.active, window, cx);
+        self.restore_next_window(pending, window, cx);
+    }
+
+    fn restore_next_window(
+        &mut self,
+        mut pending: std::collections::VecDeque<PendingWindow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(PendingWindow {
+            mut tabs,
+            active,
+            saved,
+            preferred,
+        }) = pending.pop_front()
+        else {
+            let panes = self
+                .all_tabs()
+                .flat_map(|tab| tab.layout.pane_ids())
+                .collect();
+            self.enqueue_restore(panes, cx);
+            self.schedule_workspace_persistence(cx);
+            cx.notify();
+            return;
+        };
+        let source = window.window_handle();
+        let mut options =
+            crate::app::window_placement::options(window.bounds(), saved.placement.as_ref(), cx);
+        let focus = preferred && cx.active_window() == Some(source);
+        options.focus = focus;
+        self.open_tab_window(
+            source,
+            options,
+            saved.placement.clone(),
+            cx,
+            move |ws, opened, window, cx| {
+                let result = opened.and_then(|mut host| {
+                    let selected = &tabs[active];
+                    host.state.handle.update(cx, |_, destination, cx| {
+                        #[cfg(windows)]
+                        if let Some(placement) = saved.placement {
+                            crate::app::window_placement::restore(placement, destination, cx);
+                        }
+                        if let Some(pane) = ws.panes.get(&selected.focused) {
+                            pane.focus_handle(cx).clone().focus(destination, cx);
+                        }
+                        if focus && cx.active_window() == Some(source) {
+                            destination.activate_window();
+                        }
+                    })?;
+                    if let Some(panels) = saved.panels {
+                        host.ui.panels = panels;
+                    }
+                    host.state
+                        .rdp_toolbar_position
+                        .set(saved.rdp_toolbar_position);
+                    host.collapsed_tab_groups =
+                        saved.collapsed_ssh_tab_groups.into_iter().collect();
+                    host.history.sync_open(tabs.iter().map(|tab| tab.id));
+                    host.history.visit(selected.id);
+                    host.active = active;
+                    host.tabs = std::mem::take(&mut tabs);
+                    host.regroup(&ws.pane_profiles, false);
+                    ws.detached.insert(host.state.handle.window_id(), host);
+                    Ok(())
+                });
+                if let Err(error) = result {
+                    ws.primary.tabs.append(&mut tabs);
+                    ws.primary
+                        .history
+                        .sync_open(ws.primary.tabs.iter().map(|tab| tab.id));
+                    ws.notices
+                        .report(NoticeSource::Workspace, Message::from_error(error));
+                }
+                ws.restore_next_window(pending, window, cx);
+            },
+        );
     }
 
     fn rebuild_tabs(

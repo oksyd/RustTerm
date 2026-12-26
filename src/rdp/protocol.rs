@@ -219,7 +219,7 @@ pub(super) struct RedirectionState {
     pub physical_layout: Option<Arc<monitors::PhysicalLayout>>,
     pub local_devices: RdpLocalDevices,
     pub tunnel: Option<Tunnel>,
-    pub display_updates: watch::Receiver<bool>,
+    pub display_updates: watch::Receiver<DisplayUpdates>,
     pub pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
     pub directories: RdpDirectories,
     pub presentation: Arc<Mutex<Presentation>>,

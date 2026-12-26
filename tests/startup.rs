@@ -1,4 +1,4 @@
-//! Test failures before GPUI initialization with desktop utilities that record
+//! Test startup failures with desktop utilities that record
 //! argv. No display or real user configuration is required.
 #![cfg(target_os = "linux")]
 
@@ -98,6 +98,29 @@ fn bounded_output(command: &mut Command) -> Output {
         thread::sleep(Duration::from_millis(10));
     }
     child.wait_with_output().unwrap()
+}
+
+#[test]
+fn unavailable_display_reports_a_startup_error_without_panicking() {
+    let fixture = Fixture::new();
+    let output = bounded_output(
+        fixture
+            .command()
+            .arg("--config-dir")
+            .arg(&fixture.paths.config)
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_SOCKET")
+            .env_remove("GPUI_HEADLESS")
+            .env(
+                "WAYLAND_DISPLAY",
+                fixture.root.path().join("missing-display"),
+            ),
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(fixture.dialog().contains("Could not create window"));
+    assert!(fixture.log().contains("startup-failed"));
 }
 
 #[test]

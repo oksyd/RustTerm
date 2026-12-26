@@ -191,7 +191,7 @@ impl RedisView {
 
     pub(super) fn activate_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.set_browser(true);
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -305,7 +305,7 @@ impl RedisView {
         }
         self.error = None;
         self.clear_success();
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         self.reveal_tab();
         self.load_document(force, cx);
         cx.notify();
@@ -396,7 +396,7 @@ impl RedisView {
         };
         if !dirty {
             if self.doc.id == id {
-                self.focus.focus(window);
+                self.focus.focus(window, cx);
             }
             self.remove_document(id, cx);
             return;

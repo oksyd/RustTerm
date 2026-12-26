@@ -296,7 +296,7 @@ fn wireguard_is_available_for_each_vpn_capable_profile_and_never_reuses_a_vpn_pa
 #[test]
 fn editing_gateway_identity_requires_its_own_password_for_ssh_and_rdp() {
     use rustterm::config::{CredentialRef, CstpGateway, RdpConfig, SshConfig, VpnGateway};
-    gpui::Application::headless().run(|cx| {
+    gpui_platform::headless().run(|cx| {
         let gateway = VpnGateway::AnyConnect(CstpGateway {
             url: "https://vpn.example".into(),
             username: "employee".into(),

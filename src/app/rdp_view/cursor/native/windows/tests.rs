@@ -388,8 +388,9 @@ fn window_messages_keep_native_motion_and_preserve_resize_and_local_cursors() {
         );
         assert_eq!(unsafe { GetCursor() }, native);
     }
-    // A deferred GPUI None must not leave the native cursor hidden.
-    unsafe { SendMessageW(window.0, STYLE_CHANGED, 0, 0) };
+    // A deferred GPUI arrow must not replace the active remote cursor.
+    let arrow = unsafe { LoadCursorW(ptr::null_mut(), IDC_ARROW) };
+    unsafe { SendMessageW(window.0, STYLE_CHANGED, 0, arrow as isize) };
     assert_eq!(unsafe { GetCursor() }, native);
     unsafe { SendMessageW(window.0, WM_SETCURSOR, window.0 as usize, HTRIGHT as isize) };
     assert_eq!(unsafe { GetCursor() }, unsafe {
@@ -401,7 +402,13 @@ fn window_messages_keep_native_motion_and_preserve_resize_and_local_cursors() {
 
     cursor.show(true).unwrap();
     cursor.hide(true).unwrap();
-    assert!(unsafe { GetCursor() }.is_null());
+    let hidden = cursor.state.handle();
+    assert!(!hidden.is_null());
+    assert_ne!(hidden, native);
+    assert_eq!(unsafe { GetCursor() }, hidden);
+    cursor.hide(true).unwrap();
+    assert_eq!(cursor.state.handle(), hidden);
+    cursor.prepare(&image()).unwrap();
     cursor.show(true).unwrap();
     cursor.suspend();
     unsafe { SendMessageW(window.0, STYLE_CHANGED, 0, local as isize) };

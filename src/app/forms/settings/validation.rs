@@ -86,7 +86,7 @@ impl SettingsForm {
             return false;
         }
         input.update(cx, |field, cx| field.set_validation_error(message, cx));
-        input.read(cx).focus(window);
+        input.read(cx).focus_handle().focus(window, cx);
         true
     }
 

@@ -115,6 +115,7 @@ pub(super) fn connected_desktop(
     &mut gpui::VisualTestContext,
     TestConnection,
 ) {
+    app.background_executor.allow_parking();
     // Keep the worker in its handshake so the real input mailbox stays open.
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let config = RdpConfig {
@@ -154,7 +155,7 @@ pub(super) fn connected_desktop(
         view.sender = Some(handle.sender());
         view.frames = Some(frames);
         view.visible = true;
-        view.focus.focus(window);
+        view.focus.focus(window, cx);
         view
     });
     cx.update(|window, _| window.activate_window());
@@ -199,7 +200,7 @@ fn minimized_desktop_respects_background_audio_and_manual_mute(app: &mut gpui::T
 }
 
 #[gpui::test]
-fn moving_the_desktop_repaints_the_current_frame_with_the_same_connection(
+async fn moving_the_desktop_repaints_the_current_frame_with_the_same_connection(
     app: &mut gpui::TestAppContext,
 ) {
     let (view, source, connection) = connected_desktop(app);
@@ -213,15 +214,36 @@ fn moving_the_desktop_repaints_the_current_frame_with_the_same_connection(
     let paths = rustterm::config::AppPaths::discover(Some(connection._directory.path().to_owned()))
         .unwrap();
     let app = &mut source.cx;
-    let target = app.update(|cx| {
-        cx.open_window(Default::default(), |window, cx| {
-            view.update(cx, |view, cx| {
-                view.rehost(&WindowState::new(window, &paths), window, cx)
-            });
-            view.clone()
+    let target = app
+        .update(|cx| {
+            cx.open_window(Default::default(), move |window, cx| {
+                view.update(cx, |view, cx| {
+                    view.rehost(&WindowState::new(window, &paths), window, cx)
+                });
+                view.clone()
+            })
         })
-        .unwrap()
-    });
+        .await
+        .unwrap();
+    // Both windows remain open on different displays. An event delivered to
+    // the previous host must not override the destination's DPI or resize.
+    target
+        .update(app, |view, _, cx| {
+            view.set_layout_size((960., 640. + ui::PANE_HEADER_HEIGHT), cx)
+        })
+        .unwrap();
+    app.simulate_window_scale_factor_change(target.into(), 1.5);
+    app.simulate_window_scale_factor_change(handle, 1.25);
+    app.run_until_parked();
+    app.background_executor
+        .advance_clock(std::time::Duration::from_millis(200));
+    app.run_until_parked();
+    target
+        .update(app, |view, _, _| {
+            assert_eq!(view.device_scale, 1.5);
+            assert_eq!(view.desktop_scale, 150);
+        })
+        .unwrap();
     handle
         .update(app, |_, window, _| window.remove_window())
         .unwrap();
@@ -236,38 +258,41 @@ fn moving_the_desktop_repaints_the_current_frame_with_the_same_connection(
 }
 
 #[gpui::test]
-fn a_pending_certificate_is_reviewed_in_the_window_that_received_the_desktop(
+async fn a_pending_certificate_is_reviewed_in_the_window_that_received_the_desktop(
     app: &mut gpui::TestAppContext,
 ) {
     let (view, source, _connection) = connected_desktop(app);
     let (reply, mut decision) = tokio::sync::oneshot::channel();
-    let target = source.update(|window, cx| {
-        view.update(cx, |view, cx| {
-            view.handle_event(
-                RdpEvent::CertificateChallenge {
-                    host: "test.local".into(),
-                    port: 3389,
-                    fingerprint: "11:22".into(),
-                    previous_fingerprint: None,
-                    reply,
-                },
-                window,
-                cx,
-            );
-            view.leave_window(window, cx);
-        });
-        let state = view.read(cx).window_state.clone();
-        let target = cx
-            .open_window(Default::default(), |window, cx| {
-                view.update(cx, |pane, cx| {
-                    pane.rehost(&state.for_window(window), window, cx)
-                });
-                view.clone()
+    let target = source
+        .update(|window, cx| {
+            let original = window.window_handle();
+            cx.open_window(Default::default(), move |target, cx| {
+                // Workspace transfers a pane only once both windows are available.
+                original
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |view, cx| {
+                            view.handle_event(
+                                RdpEvent::CertificateChallenge {
+                                    host: "test.local".into(),
+                                    port: 3389,
+                                    fingerprint: "11:22".into(),
+                                    previous_fingerprint: None,
+                                    reply,
+                                },
+                                window,
+                                cx,
+                            );
+                            view.leave_window(window, cx);
+                            view.rehost(&view.window_state.for_window(target), target, cx);
+                        });
+                        window.remove_window();
+                    })
+                    .unwrap();
+                view
             })
-            .unwrap();
-        window.remove_window();
-        target
-    });
+        })
+        .await
+        .unwrap();
     source.cx.run_until_parked();
     assert!(
         source.cx.has_pending_prompt(),

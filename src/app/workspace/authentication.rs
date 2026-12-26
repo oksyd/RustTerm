@@ -40,7 +40,12 @@ impl Authentication {
 }
 
 impl Workspace {
-    pub(super) fn end_authentication(&mut self, id: usize, window: &mut Window, cx: &gpui::App) {
+    pub(super) fn end_authentication(
+        &mut self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
         if let Some(previous) = self.session_auth.remove(&id)
             && self.window_focus(window) == id
             && previous.prompt.read(cx).owns_focus(window, cx)
@@ -104,7 +109,7 @@ impl Workspace {
             return false;
         };
         if !prompt.read(cx).owns_focus(window, cx) {
-            prompt.read(cx).focus(window, cx);
+            prompt.update(cx, |prompt, cx| prompt.focus(window, cx));
             cx.stop_propagation();
         } else if matches!(event.keystroke.key.as_str(), "tab" | "j") {
             self.navigate_session(event, window, cx);

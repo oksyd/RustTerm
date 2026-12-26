@@ -39,6 +39,26 @@ impl FrameClock {
         self.deadline
     }
 
+    pub fn set_interval(&mut self, interval: Duration) {
+        if self.interval == interval {
+            return;
+        }
+        // Preserve the last scheduled slots. Changing refresh must neither
+        // restart the wait from now nor wake an idle or suspended desktop.
+        let old = std::mem::replace(&mut self.interval, interval);
+        let retime = |next: Instant| next - old + interval;
+        self.next_allowed = self.next_allowed.map(retime);
+        self.next_graphics = self.next_graphics.map(retime);
+        if self.deadline.is_some() {
+            let next = if self.graphics_pending {
+                self.next_graphics
+            } else {
+                self.next_allowed
+            };
+            self.deadline = next.or(self.deadline);
+        }
+    }
+
     pub fn is_due(&self, now: Instant) -> bool {
         self.deadline.is_some_and(|deadline| deadline <= now)
     }
@@ -556,6 +576,32 @@ mod tests {
     }
 
     const INTERVAL: Duration = Duration::from_nanos(16_666_667);
+
+    #[test]
+    fn refresh_changes_retime_pending_graphics_without_consuming_idle_slots() {
+        let start = Instant::now();
+        let mut clock = FrameClock::new(INTERVAL, start);
+        clock.graphics_dirty(start);
+        clock.published(start);
+        clock.set_interval(INTERVAL * 2);
+        assert_eq!(clock.deadline(), None);
+        clock.graphics_dirty(start);
+        assert_eq!(clock.deadline(), Some(start + INTERVAL * 2));
+        clock.set_interval(INTERVAL / 2);
+        assert_eq!(clock.deadline(), Some(start + INTERVAL / 2));
+        clock.set_interval(INTERVAL);
+        assert_eq!(clock.deadline(), Some(start + INTERVAL));
+
+        clock.suspend();
+        clock.set_interval(INTERVAL * 4);
+        assert_eq!(clock.deadline(), None);
+        let resumed = start + INTERVAL * 20;
+        clock.graphics_dirty(resumed);
+        assert!(clock.is_due(resumed));
+        clock.published(resumed);
+        clock.graphics_dirty(resumed);
+        assert_eq!(clock.deadline(), Some(resumed + INTERVAL * 4));
+    }
 
     #[test]
     fn steady_updates_do_not_wait_an_extra_frame() {

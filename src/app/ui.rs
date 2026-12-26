@@ -15,12 +15,14 @@ mod scroll_area;
 mod scrollbar;
 pub(crate) mod speed_search;
 mod theme;
+#[cfg(all(test, target_os = "linux"))]
+mod visual_tests;
 pub use components::{
     auth_heading, checkbox, dialog_surface, dock_footer, dock_section, dock_toolbar, empty_state,
     feedback, form_row, panel_header, setting_row, toggle_row, toggle_row_enabled,
 };
 pub use preferences::{disclosure, preferences_item, preferences_layout, preferences_navigation};
-pub(crate) use rendering::RenderPolicy;
+pub(crate) use rendering::{RenderPolicy, frame_interval, power_saving};
 pub use theme::{Colors, colors, file_icon_theme, is_light_theme, set_file_icon_theme, set_theme};
 
 pub use scroll_area::scrollable;
@@ -31,7 +33,7 @@ pub use scrollbar::{
 use anyhow::Result;
 use gpui::{
     App, AssetSource, ClipboardItem, Context, Div, ElementId, MouseButton, RenderOnce,
-    SharedString, Stateful, Svg, Task, Timer, Window, div, prelude::*, px, rgb, svg,
+    SharedString, Stateful, Svg, Task, Window, div, prelude::*, px, rgb, svg,
 };
 use rustterm::config::{Connection, SqlEngine};
 use rustterm::i18n::tr;
@@ -290,8 +292,7 @@ pub(super) fn escaped_name(name: &str) -> std::borrow::Cow<'_, str> {
     display.into()
 }
 
-/// A 14 px monochrome mask. GPUI 0.2.2 only paints SVGs with an explicit color;
-/// unlike text, an SVG does not inherit its parent's text color.
+/// A 14 px monochrome mask with the glyph’s semantic color.
 pub fn icon(glyph: Icon) -> Svg {
     svg()
         .path(glyph.path())
@@ -713,7 +714,7 @@ impl gpui::Render for CopyTextState {
             crate::app::clipboard::write(cx, ClipboardItem::new_string(this.content.text.clone()));
             this.copied = true;
             this.reset = Some(cx.spawn(async move |this, cx| {
-                Timer::after(Duration::from_secs(2)).await;
+                cx.background_executor().timer(Duration::from_secs(2)).await;
                 let _ = this.update(cx, |this, cx| {
                     this.copied = false;
                     cx.notify();
@@ -897,7 +898,7 @@ pub(super) fn reveal_bounds(
         px(0.)
     };
     let mut offset = scroll.offset();
-    offset.y = (offset.y + delta).clamp(-scroll.max_offset().height, px(0.));
+    offset.y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
     if offset != scroll.offset() {
         let scroll = scroll.clone();
         // Apply the measured offset after layout, even in an idle dialog.
@@ -906,6 +907,18 @@ pub(super) fn reveal_bounds(
             window.refresh();
         });
     }
+}
+
+/// A row flush with a viewport edge is fully visible. GPUI point hit tests
+/// exclude the right and bottom edges, including the row's bottom-right point.
+pub(super) fn fully_visible(
+    item: gpui::Bounds<gpui::Pixels>,
+    viewport: gpui::Bounds<gpui::Pixels>,
+) -> bool {
+    item.top() >= viewport.top()
+        && item.left() >= viewport.left()
+        && item.bottom() <= viewport.bottom()
+        && item.right() <= viewport.right()
 }
 
 // GPUI resolves scroll_to_item against the previous viewport. A newly shown
@@ -923,7 +936,7 @@ pub(super) fn reveal_on_resize<T: 'static>(
         let bounds = scroll.bounds();
         if bounds != previous
             && let Some(item) = scroll.bounds_for_item(index)
-            && !(item + scroll.offset()).is_contained_within(&bounds)
+            && !fully_visible(item + scroll.offset(), bounds)
         {
             scroll.scroll_to_item(index);
             cx.defer(move |cx| cx.notify(view));
@@ -961,6 +974,17 @@ pub(super) fn list_destination(
 #[cfg(test)]
 mod list_navigation_tests {
     use super::*;
+
+    #[test]
+    fn rows_flush_with_the_viewport_are_visible_but_clipped_rows_are_not() {
+        use gpui::{Bounds, point, size};
+        let viewport = Bounds::new(point(px(5.), px(8.)), size(px(100.), px(64.)));
+        let row = Bounds::new(point(px(5.), px(40.)), size(px(100.), px(32.)));
+        assert!(fully_visible(row, viewport));
+        assert!(!fully_visible(row + point(px(0.), px(1.)), viewport));
+        assert!(!fully_visible(row + point(px(-1.), px(0.)), viewport));
+    }
+
     #[test]
     fn keyboard_list_navigation_starts_at_the_first_row_and_stops_at_each_edge() {
         assert_eq!(list_destination("down", None, 3, 5), Some(0));

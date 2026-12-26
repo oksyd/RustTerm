@@ -1,5 +1,4 @@
 use super::*;
-use gpui::Timer;
 use rustterm::session::ResourceError;
 
 const VISIBILITY_INTERVAL: Duration = Duration::from_millis(500);
@@ -38,7 +37,7 @@ impl ResourceMonitor {
                     // Minimized windows and unused monitors sleep until an event.
                     tokio::select! {
                         _ = interests.changed(&mut visibility) => {},
-                        _ = Timer::after(VISIBILITY_INTERVAL), if interests.demand() > 0 && window.visibility.is_visible() => {},
+                        _ = cx.background_executor().timer(VISIBILITY_INTERVAL), if interests.demand() > 0 && window.visibility.is_visible() => {},
                     }
                     continue;
                 }
@@ -68,7 +67,7 @@ impl ResourceMonitor {
                             _ = interests.changed(&mut visibility) => {
                                 if !visible() { break None; }
                             },
-                            _ = Timer::after(VISIBILITY_INTERVAL) => {
+                            _ = cx.background_executor().timer(VISIBILITY_INTERVAL) => {
                                 if !visible() { break None; }
                                 let _ = this.update(cx, |this, cx| {
                                     this.set_state(freshness(this.state, this.sampled_at, Instant::now()), cx);
@@ -103,7 +102,7 @@ impl ResourceMonitor {
                 }
                 tokio::select! {
                     _ = interests.changed(&mut visibility) => {},
-                    _ = Timer::after(VISIBILITY_INTERVAL) => {},
+                    _ = cx.background_executor().timer(VISIBILITY_INTERVAL) => {},
                 }
             }
         }));

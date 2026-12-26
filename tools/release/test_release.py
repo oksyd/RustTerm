@@ -100,7 +100,7 @@ class ReleaseTests(unittest.TestCase):
         deb_fixture(self.directory)
 
     def test_tag_must_match_manifest_and_full_toolchain(self):
-        package = {'version': VERSION, 'rust-version': '1.100.0'}
+        package = {'version': VERSION, 'rust-version': '1.101.0'}
         self.assertEqual(artifacts.version_info(VERSION, package)['prerelease'], 'false')
         for tag in ['v1.2.3', '1.2.4', '01.2.3', '1.2.3\n']:
             with self.subTest(tag=tag), self.assertRaises(ValueError):
@@ -299,10 +299,10 @@ class ReleaseTests(unittest.TestCase):
 
     def test_prerelease_and_build_metadata(self):
         for version, expected in [('1.2.3-rc.1', 'true'), ('1.2.3+build.2', 'false')]:
-            package = {'version': version, 'rust-version': '1.100.0'}
+            package = {'version': version, 'rust-version': '1.101.0'}
             self.assertEqual(artifacts.version_info(version, package)['prerelease'], expected)
         with self.assertRaises(ValueError):
-            artifacts.version_info('1.2.3-01', {'version': '1.2.3-01', 'rust-version': '1.100.0'})
+            artifacts.version_info('1.2.3-01', {'version': '1.2.3-01', 'rust-version': '1.101.0'})
 
     def test_complete_release_generates_checksums(self):
         self.pair()

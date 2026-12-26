@@ -100,6 +100,17 @@ impl RdpView {
         }
     }
 
+    pub(super) fn sync_window_scale(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // A display switch and its new bounds can arrive in either order.
+        // Refresh-rate-only changes must not restart a pending resize.
+        let scale = window.scale_factor();
+        if self.device_scale != scale {
+            self.device_scale = scale;
+            self.request_resize(cx);
+            cx.notify();
+        }
+    }
+
     pub(super) fn request_resize(&mut self, cx: &mut Context<Self>) {
         // Returning to the last sent size must also cancel an intermediate size
         // still waiting in the debounce timer.
@@ -108,8 +119,7 @@ impl RdpView {
             || !self.follows_window()
             || self.displays.switching()
             || self.state != State::Connected
-            || !self.visible
-            || self.window_state.is_locked()
+            || !self.surface_visible()
         {
             return;
         }
@@ -133,9 +143,8 @@ impl RdpView {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.displays.cancel_debounce();
-                if this.visible
+                if this.surface_visible()
                     && this.zoom == Zoom::Dynamic
-                    && !this.window_state.is_locked()
                     && this.state == State::Connected
                     && this.send(RdpCommand::SetDesktopLayout(requested), cx)
                 {
@@ -254,8 +263,10 @@ impl RdpView {
             return;
         }
         let mut changes = self.window_state.visibility.subscribe_displays();
+        let topology = self.window_state.visibility.observe_topology(cx);
         let selected = self.config.local_monitors.clone().unwrap_or_default();
         self.displays.watch = Some(cx.spawn(async move |this, cx| {
+            let _topology = topology;
             loop {
                 let snapshot = cx
                     .background_executor()
@@ -286,7 +297,9 @@ impl RdpView {
                     break;
                 }
                 // Docks often announce several outputs during one reconfiguration.
-                gpui::Timer::after(Duration::from_millis(180)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
                 changes.borrow_and_update();
             }
         }));
@@ -306,6 +319,21 @@ impl RdpView {
         layout: Arc<PhysicalLayout>,
         cx: &mut Context<Self>,
     ) {
+        // The server only knows primary-relative monitor rectangles. Moving
+        // the entire span or replacing a connector can be a local-only change.
+        if let Some(current) = &self.physical_layout
+            && current.monitors() == layout.monitors()
+        {
+            #[cfg(target_os = "linux")]
+            self.clear_monitor_windows();
+            self.physical_layout = Some(layout);
+            if self.notice == Some(i18n_key::RDP_LOCAL_MONITORS_UNAVAILABLE) {
+                self.notice = None;
+            }
+            cx.emit(PaneEvent::Activity);
+            cx.notify();
+            return;
+        }
         let desktop = RdpDesktopLayout {
             size: layout.size(),
             desktop_scale: layout.primary_scale(),
@@ -409,7 +437,7 @@ impl RdpView {
             geometry_matches,
             submitted: false,
             _timeout: cx.spawn(async move |this, cx| {
-                gpui::Timer::after(timeout).await;
+                cx.background_executor().timer(timeout).await;
                 let _ = this.update(cx, |this, cx| this.reject_monitor_layout(cx));
             }),
         });
@@ -480,6 +508,71 @@ impl RdpView {
         cx.notify();
         self.request_resize(cx);
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn minimized_desktop_waits_for_the_final_screen_scale_before_resizing(
+    app: &mut gpui::TestAppContext,
+) {
+    let (desktop, cx, _session) = super::test_support::connected_desktop(app);
+    let (visibility, initial_scale) = desktop.read_with(cx, |view, _| {
+        (view.window_state.visibility.clone(), view.desktop_scale)
+    });
+    visibility.simulate_visibility(false);
+    cx.run_until_parked();
+    desktop.update(&mut cx.cx, |view, cx| {
+        view.set_layout_size((960., 640. + ui::PANE_HEADER_HEIGHT), cx);
+    });
+    cx.simulate_scale_factor_change(1.25);
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    desktop.read_with(cx, |view, _| {
+        assert_eq!(view.desktop_scale, initial_scale);
+        assert!(matches!(view.displays.viewport, LastResize::Settled));
+    });
+    cx.simulate_scale_factor_change(1.5);
+    visibility.simulate_visibility(true);
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    desktop.read_with(cx, |view, _| {
+        assert_eq!(view.desktop_scale, 150);
+        assert!(matches!(
+            view.displays.viewport,
+            LastResize::Pending((1440, 960), _)
+        ));
+    });
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn translating_the_selected_display_moves_the_local_span_without_renegotiation(
+    app: &mut gpui::TestAppContext,
+) {
+    let (desktop, cx, _session) = super::test_support::connected_desktop(app);
+    let layout = |x| {
+        let display = monitors::Display {
+            id: "external".into(),
+            name: "External".into(),
+            primary: false,
+            bounds: [x, 0, x + 1920, 1080],
+            scale: 125,
+            orientation: 0,
+        };
+        Arc::new(PhysicalLayout::resolve(&[display], &[]).unwrap())
+    };
+    desktop.update(&mut cx.cx, |view, cx| {
+        view.displays.ready = true;
+        view.physical_layout = Some(layout(1920));
+        let moved = layout(-1920);
+        view.request_local_layout(moved.clone(), cx);
+        assert_eq!(view.physical_layout.as_ref(), Some(&moved));
+        assert!(!view.displays.switching());
+    });
 }
 
 #[cfg(test)]

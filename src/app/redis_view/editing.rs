@@ -154,7 +154,7 @@ impl Editor {
             EditAction::ZSet(Some(_)) => &extra,
             _ => &value,
         };
-        initial.read(cx).focus(window);
+        initial.read(cx).focus_handle().focus(window, cx);
         if action.surface() == EditSurface::Header {
             initial.update(cx, |input, cx| input.select_all(cx));
         }
@@ -309,7 +309,7 @@ impl RedisView {
                 self.dismiss_creation(cx);
             }
             self.error = None;
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
             if self.doc.stale {
                 self.load_document(false, cx);
             }

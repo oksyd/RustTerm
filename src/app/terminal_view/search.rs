@@ -161,9 +161,9 @@ impl TerminalView {
         let query = self.search_input.read(cx).focus_handle();
         button
             .tab_index(0)
-            .on_mouse_down(gpui::MouseButton::Left, move |_, window, _| {
+            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
                 window.prevent_default();
-                query.focus(window);
+                query.focus(window, cx);
             })
     }
 
@@ -238,7 +238,7 @@ impl TerminalView {
     fn change_search_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.search_scope = scope;
         self.sync_search(cx);
-        self.search_input.read(cx).focus_handle().focus(window);
+        self.search_input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
 
@@ -430,7 +430,7 @@ impl TerminalView {
         cx.emit(PaneEvent::Focused(self.index));
         self.search_input
             .update(cx, |input, cx| input.select_all(cx));
-        self.search_input.read(cx).focus_handle().focus(window);
+        self.search_input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
 
@@ -518,7 +518,7 @@ mod tests {
         use std::time::{Duration, Instant};
         let dir = tempfile::tempdir().unwrap();
         let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), "alpha beta");
-        let (pane, cx) = super::super::test_support::terminal(app, session, &dir);
+        let (pane, ref mut cx) = super::super::test_support::terminal(app, session, &dir);
         pane.update_in(cx, |view, window, cx| {
             window.activate_window();
             view.open_search(window, cx);
@@ -527,7 +527,7 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_input("alpha");
         pane.update_in(cx, |view, window, cx| {
-            view.focus.focus(window);
+            view.focus.focus(window, cx);
             view.send(
                 Command::BeginSelection {
                     column: 7,
@@ -554,7 +554,7 @@ mod tests {
         }
         cx.simulate_input("custom");
         pane.update_in(cx, |view, window, cx| {
-            view.focus.focus(window);
+            view.focus.focus(window, cx);
             view.open_search(window, cx);
         });
         cx.run_until_parked();

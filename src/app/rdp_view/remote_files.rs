@@ -242,7 +242,7 @@ impl RdpView {
                 .await;
             if let Ok(export) = &result {
                 let current = export.clone();
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     if current.is_current() {
                         cx.global_mut::<FileClipboard>().current = Some(current);
                     }
@@ -514,7 +514,7 @@ impl RdpView {
             // the initiating pane's lifetime or its connection state.
             if result.is_ok() {
                 let current = export.clone();
-                let _ = cx.update(|cx| {
+                cx.update(|cx| {
                     // A successful native publication may already have handed
                     // the URI to a file manager, even if ownership changed or
                     // the originating pane closed before this callback ran.

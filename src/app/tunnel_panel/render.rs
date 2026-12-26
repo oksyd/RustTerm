@@ -117,7 +117,7 @@ impl Render for TunnelPanel {
                 } else if this.detail.take().is_none() && this.expanded.take().is_none() {
                     return;
                 }
-                this.focus_rules(window);
+                this.focus_rules(window, cx);
                 cx.stop_propagation();
                 cx.notify();
             }));
@@ -160,10 +160,10 @@ impl Render for TunnelPanel {
                                         this.choosing_connection = !this.choosing_connection;
                                         this.source_cursor = this.selected_connection;
                                         if this.choosing_connection {
-                                            this.list_focus.focus(window);
+                                            this.list_focus.focus(window, cx);
                                             this.scroll.scroll_to_item(this.source_cursor + 1);
                                         } else {
-                                            this.focus_rules(window);
+                                            this.focus_rules(window, cx);
                                         }
                                         cx.notify();
                                     }

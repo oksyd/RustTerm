@@ -204,7 +204,7 @@ impl RdpView {
             let duration =
                 std::time::Duration::from_millis(u64::from(balloon.timeout.clamp(1000, 30000)));
             icon.balloon = Some(cx.spawn(async move |view, cx| {
-                gpui::Timer::after(duration).await;
+                cx.background_executor().timer(duration).await;
                 let _ = view.update(cx, |this, cx| {
                     this.finish_balloon(id, NotifyAction::BalloonTimeout, cx);
                 });

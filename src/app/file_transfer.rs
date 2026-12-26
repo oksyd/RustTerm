@@ -27,8 +27,8 @@ use crate::app::{
 use gpui::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, NavigationDirection, PromptLevel, Render,
-    ScrollStrategy, Subscription, Task, Timer, UniformListScrollHandle, Window, div, prelude::*,
-    px, rgb, uniform_list,
+    ScrollStrategy, Subscription, Task, UniformListScrollHandle, Window, div, prelude::*, px, rgb,
+    uniform_list,
 };
 use rustterm::i18n::tr;
 use rustterm::session::{
@@ -224,8 +224,8 @@ impl TransferRow {
     }
 
     fn path_hint(&self) -> String {
-        let local = self.download_location.as_ref().map_or_else(
-            || match &self.local {
+        let local = self.download_location.as_ref().map_or(
+            match &self.local {
                 LocalTarget::Ready(path)
                 | LocalTarget::NeedsName {
                     directory: path, ..
@@ -584,10 +584,6 @@ impl FileTransferView {
         self.directory.starts_with('/').then_some(&self.directory)
     }
 
-    pub fn focus(&self, window: &mut Window, cx: &App) {
-        self.focus_handle(cx).focus(window);
-    }
-
     pub fn set_width(&mut self, width: f32, cx: &mut Context<Self>) {
         let wide = listing::wide_listing(width);
         if wide != self.wide {
@@ -766,7 +762,7 @@ impl FileTransferView {
             return;
         }
         self.finish_file_search(cx);
-        self.focus(window, cx);
+        self.focus_handle(cx).focus(window, cx);
         self.cursor = Some(index);
         if event.modifiers.shift {
             self.select_range(index, index, event.modifiers);
@@ -826,7 +822,7 @@ impl FileTransferView {
         let Some(entry) = self.entries.get(index).cloned() else {
             return;
         };
-        self.focus(window, cx);
+        self.focus_handle(cx).focus(window, cx);
         if entry.is_symlink {
             self.generation = self.generation.wrapping_add(1);
             let client = self.client.clone();
@@ -888,7 +884,7 @@ impl FileTransferView {
     fn edit_name(&mut self, action: NameAction, window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| action.input(cx));
         let subscription = Self::bind_name(&input, window, cx);
-        input.read(cx).focus(window);
+        input.read(cx).focus_handle().focus(window, cx);
         self.editor = Some(NameEditor {
             action,
             input,
@@ -943,7 +939,7 @@ impl FileTransferView {
         editor
             .input
             .update(cx, |input, cx| input.set_read_only(true, cx));
-        editor.input.read(cx).focus(window);
+        editor.input.read(cx).focus_handle().focus(window, cx);
         self.mutate(operation, cx);
     }
 
@@ -953,7 +949,7 @@ impl FileTransferView {
         }
         self.editor = None;
         self.error = None;
-        self.focus(window, cx);
+        self.focus_handle(cx).focus(window, cx);
         self.refresh_completed_uploads(cx);
         cx.notify();
     }
@@ -1130,7 +1126,7 @@ impl FileTransferView {
                         self.history.renamed(directory, entry, new);
                     }
                     if editor.input.read(cx).focus_handle().is_focused(window) {
-                        self.focus(window, cx);
+                        self.focus_handle(cx).focus(window, cx);
                     }
                 }
                 let selected = path.and_then(|path| path.rsplit('/').next().map(str::to_owned));
@@ -1175,7 +1171,9 @@ impl FileTransferView {
             .poll(self.client.is_connected().then_some(&self.client));
         self.progress_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                Timer::after(Duration::from_millis(100)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
                 let keep = this
                     .update(cx, |this, cx| this.poll_transfers(cx))
                     .unwrap_or(false);
@@ -1287,7 +1285,7 @@ impl FileTransferView {
                 self.cancel_name(window, cx);
             } else if self.path_controls.contains_focused(window, cx) {
                 self.cancel_path_edit(cx);
-                self.focus(window, cx);
+                self.focus_handle(cx).focus(window, cx);
             } else if list_focused && self.history.origin().is_some() {
                 if !event.is_held && !self.loading {
                     self.travel(NavigationDirection::Back, cx);
@@ -1576,7 +1574,7 @@ impl FileTransferView {
                         ),
                     )
                     .map(ui::preserve_scroll_axes)
-                    .track_scroll(self.scroll.clone())
+                    .track_scroll(&self.scroll)
                     .w_full()
                     .h_full()
                     .min_w_0()
@@ -1641,7 +1639,7 @@ impl Render for FileTransferView {
         {
             self.menu = None;
             if self.actions_focus.contains_focused(window, cx) {
-                self.focus(window, cx);
+                self.focus_handle(cx).focus(window, cx);
             }
         }
         self.navigate_pending(cx);
@@ -1709,7 +1707,7 @@ impl Render for FileTransferView {
                 cx.listener(|this, _, window, cx| {
                     // Inputs stop propagation themselves. Clicking empty chrome or
                     // a toolbar action makes this dock the keyboard destination.
-                    this.focus(window, cx);
+                    this.focus_handle(cx).focus(window, cx);
                     cx.stop_propagation();
                 }),
             )
@@ -1891,7 +1889,7 @@ mod tests {
     #[gpui::test]
     fn deletion_identifies_the_active_ssh_host_and_remote_files(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         files.update_in(cx, |view, window, cx| {
             view.directory = "/var/log".into();
@@ -1917,7 +1915,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn typing_in_the_rename_editor_replaces_the_stem_or_the_whole_directory_name() {
-        gpui::Application::headless().run(|cx| {
+        gpui_platform::headless().run(|cx| {
             for (name, is_dir, expected) in [
                 ("报告.pdf", false, "summary.pdf"),
                 ("backup.TAR.GZ", false, "summary.TAR.GZ"),

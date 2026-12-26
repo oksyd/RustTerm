@@ -436,7 +436,7 @@ pub(super) trait JsonView: Sized + 'static {
                 .map(ui::preserve_scroll_axes)
                 .with_width_from_item(Some(widest))
                 .with_horizontal_sizing_behavior(gpui::ListHorizontalSizingBehavior::Unconstrained)
-                .track_scroll(list_scroll)
+                .track_scroll(&list_scroll)
                 .flex_1()
                 .min_h_0()
                 .min_w_0()

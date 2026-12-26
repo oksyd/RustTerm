@@ -144,7 +144,7 @@ impl Workspace {
         menu.anchor = position;
         menu.index = 0;
         menu.scroll.scroll_to_item(0);
-        menu.focus.focus(window);
+        menu.focus.focus(window, cx);
         cx.notify();
     }
 

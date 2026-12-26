@@ -1,6 +1,6 @@
 use super::{Result, invalid};
 use crate::i18n::{messages as key, tr};
-use gpui::{Keystroke, Modifiers};
+use gpui::{Keystroke, Modifiers, OperatingSystem};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,7 +215,9 @@ impl TryFrom<String> for Binding {
         if value.is_empty() {
             return Ok(Self(None));
         }
-        let stroke = Keystroke::parse(&value).map_err(|_| "invalid shortcut")?;
+        // Synced profiles use the same modifier spelling on every desktop.
+        let stroke = Keystroke::parse_with_os(&value, OperatingSystem::Unknown)
+            .map_err(|_| "invalid shortcut")?;
         ShortcutChord::capture(&stroke)
             .map(|k| Self(Some(k)))
             .ok_or("invalid shortcut")
@@ -231,7 +233,7 @@ impl From<Binding> for String {
                     modifiers: k.modifiers,
                     key_char: None,
                 }
-                .unparse()
+                .unparse(OperatingSystem::Unknown)
             })
             .unwrap_or_default()
     }

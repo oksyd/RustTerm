@@ -883,7 +883,7 @@ impl FileTransferView {
         .w_full()
         .min_w_0()
         .h_full()
-        .track_scroll(self.transfer_scroll.clone());
+        .track_scroll(&self.transfer_scroll);
         dock.child(
             div()
                 .relative()

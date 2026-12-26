@@ -173,7 +173,7 @@ impl SettingsForm {
                         input.update(cx, |input, cx| input.clear(cx));
                     }
                     this.refresh_lock_inputs(cx);
-                    this.focus(window, cx);
+                    this.focus_handle(cx).focus(window, cx);
                     cx.notify();
                 })),
             );
@@ -205,7 +205,7 @@ impl SettingsForm {
                                         input.update(cx, |input, cx| input.clear(cx));
                                     }
                                     this.refresh_lock_inputs(cx);
-                                    this.section_focus[SettingsSection::Security as usize].focus(window);
+                                    this.section_focus[SettingsSection::Security as usize].focus(window, cx);
                                     cx.notify();
                                 })),
                         ),
@@ -229,7 +229,7 @@ impl SettingsForm {
                             return;
                         }
                         this.lock.password_editing = true;
-                        this.lock.password.read(cx).focus(window);
+                        this.lock.password.read(cx).focus_handle().focus(window, cx);
                         cx.notify();
                     })),
                 ));
@@ -252,7 +252,8 @@ impl SettingsForm {
                             || (!this.current_lock_password_required(cx)
                                 && this.lock.current.read(cx).focus_handle().is_focused(window))
                         {
-                            this.section_focus[SettingsSection::Security as usize].focus(window);
+                            this.section_focus[SettingsSection::Security as usize]
+                                .focus(window, cx);
                         }
                         this.refresh_lock_inputs(cx);
                         cx.notify();

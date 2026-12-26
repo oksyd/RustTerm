@@ -333,7 +333,7 @@ impl Picker {
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
                 if this.generation != generation {
                     return;
                 }
@@ -449,7 +449,7 @@ impl Picker {
             input.select_all(cx);
         });
         self.editing = true;
-        self.path_input.read(cx).focus(window);
+        self.path_input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
 
@@ -483,15 +483,15 @@ impl Picker {
         match control {
             Control::List => {
                 self.clear_search(cx);
-                self.query.read(cx).focus(window);
+                self.query.read(cx).focus_handle().focus(window, cx);
             }
             Control::Path => self.edit_path(window, cx),
             Control::Name => {
                 if let Some(field) = &self.filename {
-                    field.read(cx).focus(window);
+                    field.read(cx).focus_handle().focus(window, cx);
                 }
             }
-            _ => self.focus.focus(window),
+            _ => self.focus.focus(window, cx),
         }
     }
 
@@ -774,7 +774,8 @@ impl Picker {
             }
             "v" if command => {
                 self.edit_path(window, cx);
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                if let Some(text) = crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx)
+                {
                     self.path_input
                         .update(cx, |input, cx| input.insert_text(&text, cx));
                 }

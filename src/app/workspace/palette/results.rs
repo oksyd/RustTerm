@@ -215,7 +215,7 @@ impl Workspace {
                     .collect::<Vec<_>>()
             }),
         )
-        .track_scroll(panel.scroll.clone())
+        .track_scroll(&panel.scroll)
         .map(ui::preserve_scroll_axes)
         .min_h_0()
         .flex_1();

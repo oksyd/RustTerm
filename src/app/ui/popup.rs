@@ -127,7 +127,7 @@ pub fn surface(rendering: super::RenderPolicy, id: impl Into<ElementId>) -> Stat
         .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+        .on_scroll(|_, _, cx| cx.stop_propagation())
 }
 
 pub fn row(id: impl Into<ElementId>, enabled: bool, selected: bool) -> Stateful<Div> {
@@ -180,10 +180,11 @@ pub fn next_index(event: &KeyDownEvent, current: usize, enabled: &[bool]) -> Opt
 mod tests {
     use super::*;
 
-    fn key(value: &str) -> KeyDownEvent {
+    fn key(value: &'static str) -> KeyDownEvent {
         KeyDownEvent {
             keystroke: gpui::Keystroke::parse(value).unwrap(),
             is_held: false,
+            prefer_character_input: false,
         }
     }
 

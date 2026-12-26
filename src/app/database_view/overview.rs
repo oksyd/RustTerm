@@ -36,7 +36,7 @@ impl DatabaseView {
                 this.pause_monitor();
                 this.page = WorkspacePage::Overview;
                 this.object_menu = None;
-                this.focus.focus(window);
+                this.focus.focus(window, cx);
                 cx.notify();
             }))
             .into_any_element()

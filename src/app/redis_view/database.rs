@@ -99,7 +99,7 @@ impl RedisView {
     fn preview_database(&self, db: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.database_input.update(cx, |input, cx| {
             input.set_value(db.to_string(), cx);
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
             input.select_all(cx);
         });
         cx.notify();
@@ -124,7 +124,7 @@ impl RedisView {
                     i18n_key::REDIS_REDIS_DATABASE_INDEX_MUST_BE_BETWEEN_0_AND_2147483647.into(),
                     cx,
                 );
-                input.focus(window);
+                input.focus_handle().focus(window, cx);
             });
             cx.notify();
         }

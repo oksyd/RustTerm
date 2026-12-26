@@ -57,7 +57,7 @@ fn login_password_rejection_requests_fresh_input_only_for_the_rejected_reference
         type Error = russh::Error;
     }
 
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     let (socket, port) = unavailable_port();
     let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
     let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));
@@ -185,7 +185,7 @@ fn login_password_desktop_cancel_ignores_a_late_ready_event(app: &mut gpui::Test
     use crate::app::connection_progress::Attempt;
     use crate::app::pane::Pane;
     use rustterm::connection_progress::Progress;
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let target = Profile::rdp(
         "Desktop",
@@ -232,7 +232,7 @@ fn login_password_server_confirmation_respects_cancel_and_concurrent_profile_upd
 ) {
     use crate::app::connection_progress::Attempt;
     use rustterm::connection_progress::Progress;
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     let original = CredentialRef::new();
     let target = Profile::rdp(
         "Desktop",
@@ -302,7 +302,7 @@ fn login_password_server_confirmation_respects_cancel_and_concurrent_profile_upd
 fn login_password_remember_waits_for_each_successful_authentication(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     let (socket, port) = unavailable_port();
     let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));
     let _server = crate::app::test_ssh::recover_gateway(socket, &path);
@@ -382,7 +382,7 @@ fn slow_handshakes_show_the_active_step_without_a_failure_action(app: &mut gpui:
             ..Default::default()
         },
     );
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     let id = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.config.profiles.push(profile.clone());
@@ -437,7 +437,7 @@ fn failed_tunneled_desktop_opens_the_gateway_that_failed(app: &mut gpui::TestApp
             ..Default::default()
         },
     );
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     cx.simulate_resize(gpui::size(gpui::px(1080.), gpui::px(720.)));
     let id = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -533,9 +533,9 @@ fn same_ssh_gateway_failure_is_actionable_once_across_a_desktop_and_database(
             ..SqlConfig::mysql()
         },
     );
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     cx.simulate_resize(gpui::size(gpui::px(1080.), gpui::px(720.)));
-    let ids = owner.update_in(cx, |ws, window, cx| {
+    let ids = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         window.activate_window();
         ws.config.settings.auto_reconnect = true;
         ws.config
@@ -596,9 +596,13 @@ fn same_ssh_gateway_failure_is_actionable_once_across_a_desktop_and_database(
             );
         }
     });
-    let (handle, permit) = owner.update_in(cx, |ws, window, cx| {
+    let tab = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let tab = ws.primary.selected().unwrap().id;
         ws.move_dragged_tab(tab, None, None, window, cx);
+        tab
+    });
+    cx.run_until_parked();
+    let (handle, permit) = owner.read_with(cx, |ws, _| {
         (
             ws.host_of_tab(tab).unwrap(),
             ws.primary.state.prompts.acquire().unwrap(),
@@ -679,7 +683,7 @@ fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::Tes
         stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
         request
     });
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     let editor = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.config.profiles.push(profile.clone());
@@ -732,7 +736,7 @@ fn failed_profile_test_returns_to_the_same_draft_and_endpoint(app: &mut gpui::Te
             ..Default::default()
         },
     );
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     cx.simulate_resize(gpui::size(gpui::px(1080.), gpui::px(720.)));
     let editor = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -776,7 +780,7 @@ fn failed_telnet(
 ) -> (
     tempfile::TempDir,
     Entity<Workspace>,
-    &mut gpui::VisualTestContext,
+    gpui::VisualTestContext,
     usize,
     tokio::net::TcpSocket,
 ) {
@@ -789,14 +793,14 @@ fn failed_telnet(
             ..Default::default()
         },
     );
-    let (_dir, owner, cx) = workspace(app, Default::default());
-    let id = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, mut cx) = workspace(app, Default::default());
+    let id = owner.update_in(&mut cx, |ws, window, cx| {
         window.activate_window();
         ws.config.profiles.push(profile.clone());
         ws.open_profile(profile.clone(), None, window, cx);
         ws.primary.focused()
     });
-    await_result(cx, |cx| {
+    await_result(&mut cx, |cx| {
         owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
     });
     (_dir, owner, cx, id, socket)
@@ -827,14 +831,15 @@ fn cancelling_a_detached_diagnosis_returns_only_to_the_original_session(
     app: &mut gpui::TestAppContext,
 ) {
     for switched in [false, true] {
-        let (_dir, owner, cx, id, _socket) = failed_telnet(app);
-        let other = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx, id, _socket) = failed_telnet(app);
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let tab = ws.primary.selected().unwrap().id;
             ws.move_dragged_tab(tab, None, None, window, cx);
-            ws.pane_window(id).unwrap()
         });
+        cx.run_until_parked();
+        let other = owner.read_with(cx, |ws, _| ws.pane_window(id).unwrap());
         let mut detached = gpui::VisualTestContext::from_window(other, cx);
-        owner.update_in(&mut detached, |ws, window, cx| {
+        Workspace::in_test_window(&owner, &mut detached, |ws, window, cx| {
             assert!(window.window_handle() != ws.primary.state.handle);
             window.activate_window();
             ws.review_connection(id, window, cx);
@@ -845,7 +850,7 @@ fn cancelling_a_detached_diagnosis_returns_only_to_the_original_session(
             assert!(ws.retry_on_save(cx).is_some());
         });
         if switched {
-            owner.update_in(&mut detached, |ws, window, cx| {
+            Workspace::in_test_window(&owner, &mut detached, |ws, window, cx| {
                 ws.open_profile(
                     Profile::local("Another", Default::default()),
                     None,
@@ -879,7 +884,7 @@ fn cancelling_a_detached_diagnosis_returns_only_to_the_original_session(
 #[gpui::test]
 fn leaving_diagnosis_or_locking_the_workspace_revokes_the_retry(app: &mut gpui::TestAppContext) {
     use crate::app::forms::ProfileKind;
-    let (_dir, owner, cx, id, _socket) = failed_telnet(app);
+    let (_dir, owner, ref mut cx, id, _socket) = failed_telnet(app);
     owner.update_in(cx, |ws, window, cx| {
         ws.review_connection(id, window, cx);
         assert!(ws.retry_on_save(cx).is_some());
@@ -902,7 +907,7 @@ fn leaving_diagnosis_or_locking_the_workspace_revokes_the_retry(app: &mut gpui::
 
 #[gpui::test]
 fn an_old_diagnosis_cannot_retry_a_later_failure_in_the_same_pane(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx, id, _socket) = failed_telnet(app);
+    let (_dir, owner, ref mut cx, id, _socket) = failed_telnet(app);
     let old = owner.update_in(cx, |ws, window, cx| {
         ws.review_connection(id, window, cx);
         let marker = ws.retry_on_save(cx).unwrap();
@@ -924,7 +929,7 @@ fn an_old_diagnosis_cannot_retry_a_later_failure_in_the_same_pane(app: &mut gpui
 
 #[gpui::test]
 fn saving_a_changed_destination_requires_review_before_retry(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx, id, _socket) = failed_telnet(app);
+    let (_dir, owner, ref mut cx, id, _socket) = failed_telnet(app);
     let (_other, port) = unavailable_port();
     owner.update_in(cx, |ws, window, cx| {
         ws.review_connection(id, window, cx);
@@ -948,7 +953,7 @@ fn saving_a_changed_destination_requires_review_before_retry(app: &mut gpui::Tes
 
 #[gpui::test]
 fn saving_a_diagnosis_retries_only_the_original_failed_pane(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx, id, socket) = failed_telnet(app);
+    let (_dir, owner, ref mut cx, id, socket) = failed_telnet(app);
     evict_failed_history(&owner, id, cx);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_io()

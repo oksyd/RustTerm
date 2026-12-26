@@ -318,7 +318,7 @@ impl TerminalView {
                     cx.stop_propagation();
                 }))
                 .on_mouse_move(|_, _, cx| cx.stop_propagation())
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(
                     anchored()
                         .position(position)
@@ -340,10 +340,10 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
-        let (pane, cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         cx.update(|window, cx| {
             window.activate_window();
-            pane.read(cx).focus.focus(window);
+            pane.read(cx).focus.clone().focus(window, cx);
         });
         cx.run_until_parked();
         pane.update_in(cx, |pane, window, cx| {

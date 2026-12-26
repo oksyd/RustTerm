@@ -604,7 +604,7 @@ impl Workspace {
         self.primary.ui.menu.anchor = position;
         self.primary.ui.menu.index = 0;
         self.primary.ui.menu.scroll.scroll_to_item(0);
-        self.primary.ui.menu.focus.focus(window);
+        self.primary.ui.menu.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -661,7 +661,7 @@ impl Workspace {
         state.open = Some(parent);
         state.select(index, MenuAction::OpenChild(child));
         state.scroll.scroll_to_item(index);
-        state.focus.focus(window);
+        state.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -689,14 +689,14 @@ impl Workspace {
         self.primary.ui.menu.anchor = position;
         self.primary.ui.menu.index = 0;
         self.primary.ui.menu.scroll.scroll_to_item(0);
-        self.primary.ui.menu.focus.focus(window);
+        self.primary.ui.menu.focus.focus(window, cx);
         cx.notify();
     }
     pub(super) fn menu_in(&self, window: &Window) -> Option<Menu> {
         self.ui_for(window).menu.open
     }
 
-    pub(super) fn dismiss_menu(&mut self, window: &mut Window, cx: &App) -> Option<Menu> {
+    pub(super) fn dismiss_menu(&mut self, window: &mut Window, cx: &mut App) -> Option<Menu> {
         let menu = self.menu_in(window)?;
         self.ui_for_mut(window).menu.open = None;
         self.restore_popup_focus(window, cx);
@@ -745,7 +745,7 @@ impl Workspace {
                 state.select(index, item.action);
             }
             state.scroll.scroll_to_item(current.unwrap_or(0));
-            state.focus.focus(window);
+            state.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -754,7 +754,7 @@ impl Workspace {
         menu: Menu,
         items: &[MenuItem],
         window: &mut Window,
-        cx: &App,
+        cx: &mut App,
     ) -> bool {
         let minimum = match menu {
             Menu::Session if self.ui_for(window).menu.tracked.is_some() => 1,
@@ -926,7 +926,7 @@ impl Workspace {
                 state.open = Some(menu);
                 state.select(0, first.action);
                 state.submenu_scroll.scroll_to_item(0);
-                state.focus.focus(window);
+                state.focus.focus(window, cx);
                 cx.notify();
             }
             return;
@@ -960,7 +960,10 @@ impl Workspace {
             FilterType(kind) => {
                 self.connection_type = kind;
                 self.connection_filter_changed(cx);
-                self.session_filter.read(cx).focus_handle().focus(window);
+                self.session_filter
+                    .read(cx)
+                    .focus_handle()
+                    .focus(window, cx);
             }
             ShowTransfers(id) => self.show_transfers(id, window, cx),
             ReviewRdpFiles => self.review_rdp_files(window, cx),
@@ -1087,7 +1090,10 @@ impl Workspace {
                 if !self.sidebar_visible {
                     self.toggle_sidebar(window, cx);
                 }
-                self.session_filter.read(cx).focus(window);
+                self.session_filter
+                    .read(cx)
+                    .focus_handle()
+                    .focus(window, cx);
             }
             Sidebar => self.toggle_sidebar(window, cx),
             NextTab => {
@@ -1124,7 +1130,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn session_menu_binds_rdp_to_the_original_desktop_and_intent(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let profile = Profile::rdp(
             "Desktop",
             rustterm::config::RdpConfig {
@@ -1172,7 +1179,8 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use rustterm::config::{Group, SshConfig};
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         owner.update_in(cx, |ws, window, cx| {
             let mut panes = Vec::new();
             for (name, project) in [("Build", "East"), ("Build", "West"), ("Logs", "East")] {
@@ -1221,7 +1229,7 @@ mod tests {
         use super::super::test_support::workspace;
         use gpui::px;
         use rustterm::config::{Group, Profile};
-        let (dir, owner, cx) = workspace(app, Default::default());
+        let (dir, owner, ref mut cx) = workspace(app, Default::default());
         let (_server, config, sessions) = crate::app::test_ssh::with_session_outputs(
             dir.path(),
             [("/srv/one", "Ready"), ("/srv/two", "Ready")],
@@ -1308,7 +1316,8 @@ mod tests {
     fn shared_actions_explain_empty_copy_and_block_zoom_behind_tools(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(760.)));
         cx.run_until_parked();
         owner.update_in(cx, |ws, window, cx| {
@@ -1327,7 +1336,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn shared_actions_respect_pane_space_and_count(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         cx.simulate_resize(gpui::size(gpui::px(410.), gpui::px(560.)));
         cx.run_until_parked();
         owner.update_in(cx, |ws, window, cx| {
@@ -1368,7 +1378,8 @@ mod tests {
     fn split_availability_and_placement_agree_at_the_exact_divider_width(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         cx.simulate_resize(gpui::size(gpui::px(500.), gpui::px(610.)));
         cx.run_until_parked();
         let exact = owner.update_in(cx, |ws, window, cx| {
@@ -1394,7 +1405,8 @@ mod tests {
     fn removed_target_blocks_duplication_but_not_an_explicit_new_neighbour(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         cx.simulate_resize(gpui::size(gpui::px(1280.), gpui::px(660.)));
         cx.run_until_parked();
         owner.update_in(cx, |ws, window, cx| {
@@ -1429,7 +1441,8 @@ mod tests {
     fn disabled_zoom_explains_the_split_requirement_and_does_not_run(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         cx.update(|window, _| window.activate_window());
         cx.simulate_resize(gpui::size(gpui::px(1000.), gpui::px(560.)));
         cx.run_until_parked();
@@ -1458,7 +1471,8 @@ mod tests {
     fn terminal_actions_align_with_the_menu_button_instead_of_the_pane_edge(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, _workspace, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, _workspace, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         cx.update(|window, _| window.activate_window());
         cx.simulate_resize(gpui::size(gpui::px(1140.), gpui::px(600.)));
         cx.run_until_parked();
@@ -1480,7 +1494,7 @@ mod tests {
         use gpui::px;
         let mut config = rustterm::config::AppConfig::default();
         config.settings.sidebar_visible = true;
-        let (_dir, workspace, cx) = super::super::test_support::workspace(app, config);
+        let (_dir, workspace, ref mut cx) = super::super::test_support::workspace(app, config);
         cx.update(|window, _| window.activate_window());
         cx.simulate_resize(gpui::size(px(1160.), px(760.)));
         cx.run_until_parked();
@@ -1520,7 +1534,7 @@ mod tests {
     fn referenced_tunnel_menu_offers_review_instead_of_delete(app: &mut gpui::TestAppContext) {
         let config = super::super::test_support::routed_desktops();
         let id = config.profiles[2].id;
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
         owner.update_in(cx, |ws, window, cx| {
             ws.open_profile_menu(id, Default::default(), window, cx);
             let items = ws.menu_items(Menu::Profile(id), cx);

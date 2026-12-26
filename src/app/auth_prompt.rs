@@ -146,7 +146,7 @@ impl AuthPrompt {
                                 .as_ref()
                                 .and_then(|pending| pending.inputs.get(index + 1))
                             {
-                                next.read(cx).focus(window);
+                                next.read(cx).focus_handle().focus(window, cx);
                             } else {
                                 this.answer(window, cx);
                             }
@@ -182,14 +182,14 @@ impl AuthPrompt {
     pub fn owns_focus(&self, window: &Window, cx: &App) -> bool {
         self.focus.contains_focused(window, cx)
     }
-    pub fn focus(&self, window: &mut Window, cx: &App) {
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
         if self.gate.is_blocked() {
             return;
         }
         if let Some(input) = self.pending.as_ref().and_then(|p| p.inputs.first()) {
-            input.read(cx).focus(window);
+            input.read(cx).focus_handle().focus(window, cx);
         } else {
-            self.continue_focus.focus(window);
+            self.continue_focus.focus(window, cx);
         }
     }
     pub fn suspend(&mut self, cx: &mut Context<Self>) {
@@ -369,14 +369,14 @@ impl Render for AuthPrompt {
                             );
                         if event.keystroke.modifiers.shift {
                             if first.is_focused(window) {
-                                this.continue_focus.focus(window);
+                                this.continue_focus.focus(window, cx);
                             } else {
-                                window.focus_prev();
+                                window.focus_prev(cx);
                             }
                         } else if this.continue_focus.is_focused(window) {
-                            first.focus(window);
+                            first.focus(window, cx);
                         } else {
-                            window.focus_next();
+                            window.focus_next(cx);
                         }
                     }
                     _ => return,

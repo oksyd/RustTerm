@@ -34,10 +34,10 @@ fn save(ws: &Workspace, cx: &gpui::App) -> WorkspaceState {
 #[gpui::test]
 fn reopen_keeps_the_zoomed_pane_and_can_show_its_neighbours_again(app: &mut gpui::TestAppContext) {
     let (config, state) = split();
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
     cx.simulate_resize(size(px(1600.), px(900.)));
     cx.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         assert_eq!(ws.primary.visible_ids().count(), 3);
         ws.toggle_zoom(window, cx);
@@ -60,7 +60,7 @@ fn restart_preserves_manual_zoom_but_not_the_narrow_window_fallback(
     app: &mut gpui::TestAppContext,
 ) {
     let (config, state) = split();
-    let (_dir, owner, cx) = workspace_from(app, config.clone(), Some(state));
+    let (_dir, owner, ref mut cx) = workspace_from(app, config.clone(), Some(state));
     cx.simulate_resize(size(px(440.), px(660.)));
     cx.run_until_parked();
     let compact = owner.read_with(cx, |ws, cx| {
@@ -68,15 +68,15 @@ fn restart_preserves_manual_zoom_but_not_the_narrow_window_fallback(
         assert_eq!(ws.primary.visible_ids().count(), 1);
         save(ws, cx)
     });
-    let (_dir, owner, cx) = workspace_from(app, config.clone(), Some(compact));
+    let (_dir, owner, ref mut cx) = workspace_from(app, config.clone(), Some(compact));
     cx.simulate_resize(size(px(1600.), px(900.)));
     cx.run_until_parked();
-    let zoomed = owner.update_in(cx, |ws, window, cx| {
+    let zoomed = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         assert_eq!(ws.primary.visible_ids().count(), 3);
         ws.toggle_zoom(window, cx);
         save(ws, cx)
     });
-    let (_dir, owner, cx) = workspace_from(app, config.clone(), Some(zoomed.clone()));
+    let (_dir, owner, ref mut cx) = workspace_from(app, config.clone(), Some(zoomed.clone()));
     cx.simulate_resize(size(px(1600.), px(900.)));
     cx.run_until_parked();
     owner.read_with(cx, |ws, _| {
@@ -88,7 +88,7 @@ fn restart_preserves_manual_zoom_but_not_the_narrow_window_fallback(
     });
     let mut changed = config;
     changed.profiles.retain(|profile| profile.name != "Middle");
-    let (_dir, owner, cx) = workspace_from(app, changed, Some(zoomed));
+    let (_dir, owner, ref mut cx) = workspace_from(app, changed, Some(zoomed));
     cx.simulate_resize(size(px(1600.), px(900.)));
     cx.run_until_parked();
     owner.read_with(cx, |ws, _| assert_eq!(ws.primary.visible_ids().count(), 2));
@@ -104,7 +104,7 @@ fn detached_in_front(app: &mut gpui::TestAppContext) -> (AppConfig, WorkspaceSta
             ..Default::default()
         });
     }
-    let (_dir, owner, cx) = workspace_with_focus(app, config.clone(), Some(state), true);
+    let (_dir, owner, ref mut cx) = workspace_with_focus(app, config.clone(), Some(state), true);
     let detached = owner.read_with(cx, |ws, _| {
         ws.detached
             .values()
@@ -126,7 +126,7 @@ fn detached_in_front(app: &mut gpui::TestAppContext) -> (AppConfig, WorkspaceSta
 #[gpui::test]
 fn restart_returns_to_the_foreground_detached_window_once(app: &mut gpui::TestAppContext) {
     let (config, saved) = detached_in_front(app);
-    let (_dir, owner, cx) = workspace_with_focus(app, config, Some(saved), true);
+    let (_dir, owner, ref mut cx) = workspace_with_focus(app, config, Some(saved), true);
     cx.run_until_parked();
     owner.read_with(cx, |ws, cx| {
         let active = ws
@@ -147,11 +147,11 @@ fn restart_returns_to_the_foreground_detached_window_once(app: &mut gpui::TestAp
 fn restart_respects_other_windows_and_a_missing_foreground_session(app: &mut gpui::TestAppContext) {
     let (mut config, saved) = detached_in_front(app);
     let previous = app.read(|cx| cx.active_window()).unwrap();
-    let (_dir, _, cx) = workspace_from(app, config.clone(), Some(saved.clone()));
+    let (_dir, _, ref mut cx) = workspace_from(app, config.clone(), Some(saved.clone()));
     cx.run_until_parked();
     cx.update(|_, cx| assert!(cx.active_window() == Some(previous)));
     config.profiles.retain(|profile| profile.name != "Detached");
-    let (_dir, owner, cx) = workspace_with_focus(app, config, Some(saved), true);
+    let (_dir, owner, ref mut cx) = workspace_with_focus(app, config, Some(saved), true);
     cx.run_until_parked();
     owner.read_with(cx, |ws, cx| {
         assert_eq!(ws.detached.len(), 1);

@@ -52,10 +52,10 @@ mod profile_picker {
             window.activate_window();
             if routes {
                 form.rdp_view.page = super::super::rdp::RdpPage::Advanced;
-                form.tunnel_focus.focus(window);
+                form.tunnel_focus.focus(window, cx);
             } else {
                 form.scroll_handle().unwrap().scroll_to_bottom();
-                form.group_focus.focus(window);
+                form.group_focus.focus(window, cx);
             }
             cx.notify();
         });
@@ -227,7 +227,7 @@ mod profile_picker {
             let inputs = form.inputs(cx);
             assert!(!inputs.contains(&form.vpn_password));
             inputs[0].update(cx, |input, cx| input.set_value("proxy.example:1080", cx));
-            inputs[1].read(cx).focus(window);
+            inputs[1].read(cx).focus_handle().focus(window, cx);
         });
         cx.simulate_input("user");
         view.update(cx, |form, cx| {
@@ -303,16 +303,16 @@ mod profile_picker {
     ) {
         let (view, cx, _) = picker(app, false);
         let next = view.update_in(cx, |form, window, cx| {
-            window.focus_next();
+            window.focus_next(cx);
             let next = window.focused(cx).unwrap();
-            form.group_focus.focus(window);
+            form.group_focus.focus(window, cx);
             next
         });
         cx.simulate_keystrokes("enter");
         cx.update(|window, cx| {
             // The surrounding modal traverses the tab stops of this same frame.
             window.dispatch_keystroke(gpui::Keystroke::parse("tab").unwrap(), cx);
-            window.focus_next();
+            window.focus_next(cx);
             assert!(next.is_focused(window));
         });
     }

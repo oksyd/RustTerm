@@ -381,7 +381,7 @@ impl ElasticsearchView {
                             .collect()
                     }),
                 )
-                .track_scroll(self.results.list_scroll.clone())
+                .track_scroll(&self.results.list_scroll)
                 .w_full()
                 .min_w_0()
                 .flex_1()

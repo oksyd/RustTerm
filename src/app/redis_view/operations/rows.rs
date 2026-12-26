@@ -100,7 +100,7 @@ impl Messages {
     pub(super) fn push(&mut self, message: PubSubMessage) {
         let handle = self.scroll.0.borrow().base_handle.clone();
         let offset = handle.offset();
-        let follow = self.rows.is_empty() || handle.max_offset().height + offset.y <= px(1.);
+        let follow = self.rows.is_empty() || handle.max_offset().y + offset.y <= px(1.);
         let channel = display_bytes(&message.channel);
         let payload = message_preview(&message.payload);
         self.bytes += channel.len() + payload.len();

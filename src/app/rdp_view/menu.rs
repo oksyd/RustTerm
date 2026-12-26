@@ -270,7 +270,7 @@ impl RdpView {
             let paths = response.await;
             let valid = permit.is_valid();
             drop(permit);
-            let _ = this.update_in(cx, |this, window, cx| {
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
                 if this.window_state.handle != window.window_handle() {
                     return;
                 }
@@ -332,7 +332,7 @@ impl RdpView {
         {
             self.toolbar_focus
                 .handle(fullscreen::ToolbarButton::Actions)
-                .focus(window);
+                .focus(window, cx);
         }
     }
 
@@ -438,7 +438,7 @@ impl RdpView {
         };
         if self.menu_trigger() == Some(Page::Actions) {
             self.open_menu_page(Page::Actions, cx);
-            self.menu_focus.focus(window);
+            self.menu_focus.focus(window, cx);
         } else {
             self.toggle_menu(Page::Actions, window, cx);
         }
@@ -505,7 +505,7 @@ impl RdpView {
             }
             self.open_menu_page(page, cx);
             cx.emit(PaneEvent::Focused(self.index));
-            self.menu_focus.focus(window);
+            self.menu_focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -620,7 +620,7 @@ impl RdpView {
             return false;
         }
         let scroll = &self.menu_scroll;
-        let bottom = -scroll.max_offset().height;
+        let bottom = -scroll.max_offset().y;
         if bottom >= px(0.) {
             return false;
         }
@@ -667,7 +667,7 @@ impl RdpView {
         cx: &mut Context<Self>,
     ) -> Option<control::ResumeControl> {
         let menu = self.dismiss_menu(cx)?;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         let previous = menu.resume?;
         if !restore {
             return Some(previous);
@@ -996,7 +996,7 @@ impl RdpView {
                     };
                     self.toolbar_focus.resume_remote =
                         self.dismiss_menu(cx).and_then(|menu| menu.resume);
-                    self.toolbar_focus.handle(trigger).focus(window);
+                    self.toolbar_focus.handle(trigger).focus(window, cx);
                 } else {
                     self.close_menu(window, cx);
                 }
@@ -1042,7 +1042,7 @@ impl RdpView {
             .map(ui::preserve_scroll_axes)
             .track_scroll(&self.menu_scroll)
             .track_focus(&self.menu_focus)
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            .on_scroll(|_, _, cx| cx.stop_propagation());
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
             popup = popup
                 .on_mouse_down(button, |_, _, cx| cx.stop_propagation())
@@ -1314,7 +1314,7 @@ impl RdpView {
             .bottom_0()
             .cursor(CursorStyle::Arrow)
             .occlude()
-            .on_scroll_wheel(|_, _, cx| cx.stop_propagation());
+            .on_scroll(|_, _, cx| cx.stop_propagation());
         for button in [MouseButton::Left, MouseButton::Right, MouseButton::Middle] {
             backdrop = backdrop
                 .on_mouse_down(
@@ -1334,6 +1334,10 @@ impl RdpView {
             || "—".to_owned(),
             |depth| rustterm::trf!(i18n_key::RDP_DEPTH_BIT, depth = depth),
         );
+        let interval = self
+            .config
+            .frame_interval(self.sender.as_ref().and_then(RdpSender::display_interval));
+        let fps = interval.as_secs_f64().recip().round() as u32;
         let mut rows = Vec::new();
         #[cfg(feature = "rdp-enterprise")]
         if let Some(status) = self.sharing {
@@ -1370,7 +1374,7 @@ impl RdpView {
             ),
             (
                 i18n_key::RDP_LOCAL_REFRESH_LIMIT,
-                rustterm::trf!(i18n_key::RDP_FPS_FPS_MAXIMUM, fps = self.config.max_fps),
+                rustterm::trf!(i18n_key::RDP_FPS_FPS_MAXIMUM, fps = fps),
             ),
         ]);
         if self.config.remote_app.is_none() {

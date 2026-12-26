@@ -17,8 +17,8 @@ use crate::app::{
     ui::{self, Icon},
 };
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, ScrollHandle, Subscription, Window, div, prelude::*,
-    px, rgb,
+    App, Context, Div, Entity, FocusHandle, Focusable, ScrollHandle, Subscription, Window, div,
+    prelude::*, px, rgb,
 };
 use rustterm::{
     app_lock,
@@ -129,6 +129,16 @@ pub struct SettingsForm {
     lock: LockFields,
     pub(crate) sync: SyncForm,
 }
+
+impl Focusable for SettingsForm {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.inputs(cx).first().map_or_else(
+            || self.section_focus[self.section as usize].clone(),
+            |input| input.read(cx).focus_handle(),
+        )
+    }
+}
+
 impl SettingsForm {
     fn section_count() -> usize {
         SettingsSection::ALL.len()
@@ -305,14 +315,6 @@ impl SettingsForm {
         }
     }
 
-    pub fn focus(&self, window: &mut Window, cx: &App) {
-        if let Some(input) = self.inputs(cx).first() {
-            input.read(cx).focus(window);
-        } else {
-            self.section_focus[self.section as usize].focus(window);
-        }
-    }
-
     pub fn select_section(
         &mut self,
         section: SettingsSection,
@@ -334,7 +336,7 @@ impl SettingsForm {
             self.sync.clear_secrets(cx);
         }
         self.section = section;
-        self.section_focus[section as usize].focus(window);
+        self.section_focus[section as usize].focus(window, cx);
         if section == SettingsSection::Updates && self.update_proxy(cx).is_err() {
             self.expand_update_proxy(window, cx);
         }
@@ -588,19 +590,19 @@ mod tests {
         form.update_in(cx, |form, window, cx| {
             window.activate_window();
             form.select_section(SettingsSection::Shortcuts, window, cx);
-            form.focus(window, cx);
+            form.focus_handle(cx).focus(window, cx);
         });
         cx.run_until_parked();
         let search = cx.debug_bounds("shortcut-filter").unwrap();
         let scroll = form.read_with(cx, |v, _| v.scroll_handle());
-        assert!(scroll.max_offset().height > px(0.));
+        assert!(scroll.max_offset().y > px(0.));
         cx.simulate_input("ctrl shift r");
         cx.run_until_parked();
         form.read_with(cx, |v, cx| {
             assert_eq!(v.shortcut_editor.filter.read(cx).value(), "ctrl shift r")
         });
         let reconnect = cx.debug_bounds("shortcut-Ctrl+Shift+R").unwrap();
-        assert_eq!(scroll.max_offset().height, px(0.));
+        assert_eq!(scroll.max_offset().y, px(0.));
         assert!(
             search.bottom() < reconnect.top() && reconnect.bottom() <= scroll.bounds().bottom()
         );
@@ -608,7 +610,7 @@ mod tests {
         cx.simulate_input(tr(i18n_key::TERMINAL_SHELL_SEARCH_HISTORY));
         cx.run_until_parked();
         let shell = cx.debug_bounds("shortcut-Ctrl+R").unwrap();
-        assert_eq!(scroll.max_offset().height, px(0.));
+        assert_eq!(scroll.max_offset().y, px(0.));
         assert!(search.bottom() < shell.top() && shell.bottom() <= scroll.bounds().bottom());
         assert!(!form.read_with(cx, |v, cx| v.is_dirty(cx)));
     }

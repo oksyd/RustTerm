@@ -121,7 +121,7 @@ impl Review {
             if remaining.is_empty() {
                 return result;
             }
-            let _ = cx.update(|cx| {
+            cx.update(|cx| {
                 for batch in remaining {
                     Staging::retain(batch.directory, batch.bytes, batch.ownership, cx);
                 }
@@ -198,7 +198,7 @@ mod tests {
 
     #[gpui::test]
     fn clipboard_storage_can_be_reviewed_after_closing_the_desktop(app: &mut gpui::TestAppContext) {
-        let (_dir, _ws, cx) =
+        let (_dir, _ws, ref mut cx) =
             crate::app::workspace::test_support::workspace(app, Default::default());
         cx.run_until_parked();
         let old = CancellationToken::new();

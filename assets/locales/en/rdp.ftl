@@ -146,7 +146,7 @@ rdp-desktop-effects = Desktop effects
 rdp-effects-changed = { $count } changed
 rdp-display-quality = Display quality
 rdp-smoothness = Smooth
-rdp-smoothness-description = Allows lossy image compression at up to 60 FPS. Actual performance depends on the server and connection.
+rdp-smoothness-description = Allows lossy image compression for smoother motion. Actual performance depends on the server and connection.
 
 rdp-domain-optional = Domain (optional)
 
@@ -183,7 +183,7 @@ rdp-invalid-wayland-surface = Invalid native Wayland surface
 
 rdp-keyboard-capture-already-requested = Keyboard capture is already requested for this window
 
-rdp-limits-local-presentation-the-remote-server-controls-its-own-update = Limits local presentation; the remote server controls its own update rate.
+rdp-limits-local-presentation-the-remote-server-controls-its-own-update = Automatic follows the display refresh rate. The server controls the remote frame rate.
 
 rdp-local-refresh-limit = Local refresh limit
 
@@ -242,7 +242,7 @@ rdp-rdp-is-disconnected = RDP is disconnected
 
 rdp-rdp-keyboard-shortcuts = RDP keyboard shortcuts
 
-rdp-rdp-local-refresh-limit-must-be-30-or-60-fps = RDP local refresh limit must be 30 or 60 FPS
+rdp-rdp-local-refresh-limit-must-be-30-or-60-fps = Choose Automatic, 30 FPS or 60 FPS for the local refresh limit
 
 rdp-rdp-password = RDP password
 

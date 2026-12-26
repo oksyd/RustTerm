@@ -255,6 +255,7 @@ impl TileImage {
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                         window.paint_image(
                             image_bounds,
+                            image_bounds,
                             Default::default(),
                             band.base.clone(),
                             0,
@@ -276,7 +277,14 @@ impl TileImage {
                     image.as_bytes(0).map_or(0, <[u8]>::len)
                 };
                 window.with_content_mask(Some(ContentMask { bounds: core }), |window| {
-                    window.paint_image(image_bounds, Default::default(), image, 0, false)
+                    window.paint_image(
+                        image_bounds,
+                        image_bounds,
+                        Default::default(),
+                        image,
+                        0,
+                        false,
+                    )
                 })?;
                 self.uploaded = true;
                 Ok(Some(bytes))
@@ -390,6 +398,7 @@ impl DesktopImages {
 
 impl Render for RdpView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_frame_interval(window, cx);
         // The first frame (including after reconnect) determines whether to
         // lay out the status overlay. A live desktop can sample newer pixels
         // after layout, just before we place hitboxes for that same snapshot.
@@ -579,7 +588,7 @@ impl Render for RdpView {
                     this.mouse_move(event.position, cx);
                     this.defer_native_cursor(window, cx);
                 }))
-                .on_scroll_wheel(cx.listener(Self::scroll))
+                .on_scroll(cx.listener(Self::scroll))
                 .child(
                     canvas(
                         move |bounds, window, cx| {
@@ -599,11 +608,6 @@ impl Render for RdpView {
                         },
                         move |bounds, pointer_hitbox, window, cx| {
                             paint_entity.update(cx, |this, cx| {
-                                if let Some(hitbox) = &pointer_hitbox
-                                    && this.remote_input_enabled()
-                                {
-                                    window.set_cursor_style(CursorStyle::None, hitbox);
-                                }
                                 this.cursor
                                     .track_hitbox(pointer_hitbox.map(|h| h.id), window);
                                 this.capture_pointer_drag(window, cx);
@@ -642,7 +646,7 @@ impl Render for RdpView {
                 .occlude()
                 .text_size(px(13.))
                 .text_color(rgb(ui::colors().text))
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(self.preedit.clone());
             for &(button, _) in input::DESKTOP_MOUSE_BUTTONS {
                 composition = composition
@@ -722,12 +726,11 @@ impl RdpView {
     }
 
     pub(super) fn defer_native_cursor(&self, window: &Window, cx: &mut Context<Self>) {
-        if self.relative.captured() || !self.cursor.needs_native_sync() {
+        if !self.cursor.needs_native_sync() {
             return;
         }
         cx.defer_in(window, |this, window, cx| {
-            let desktop = (!this.relative.captured()
-                && this.desktop_owns_pointer(cx)
+            let desktop = (this.desktop_owns_pointer(cx)
                 && !this.toolbar_hovered
                 && !this.toolbar_position.is_pressed())
             .then_some(this.bounds)
@@ -736,7 +739,8 @@ impl RdpView {
             let visible = desktop
                 .zip(this.bounds)
                 .map(|(desktop, bounds)| desktop.intersect(&bounds));
-            if this.cursor.sync_native(desktop, visible, window) {
+            let absolute = desktop.filter(|_| !this.relative.captured());
+            if this.cursor.sync_native(absolute, visible, window) {
                 this.window_state.record_values(
                     "rdp-native-cursor",
                     [this.index as u64, u64::from(this.cursor.native_active()), 0],
@@ -758,7 +762,7 @@ impl RdpView {
         // Keep the local control's return state until the window confirms the
         // change. Keyboard redirection depends on the resulting display mode.
         if self.menu.is_none() && self.toolbar_focus.focused(window).is_none() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         self.toggle_desktop_fullscreen(window, cx);
         cx.emit(PaneEvent::Activity);
@@ -1581,6 +1585,30 @@ mod tests {
         );
     }
     use super::*;
+
+    #[gpui::test]
+    fn desktop_refresh_tracks_the_host_display_and_window_activation(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use std::time::Duration;
+
+        let (view, cx, _connection) = super::super::test_support::connected_desktop(app);
+        let display = cx.update(|window, cx| {
+            ui::RenderPolicy::install(window, cx);
+            window.display(cx).unwrap().id()
+        });
+        let sender = view.read_with(cx, |view, _| view.sender.clone().unwrap());
+        let fast = Duration::from_secs(1) / 144;
+        cx.simulate_display_refresh_interval_change(display, Some(fast));
+        cx.run_until_parked();
+        assert_eq!(sender.display_interval(), Some(fast));
+        cx.deactivate_window();
+        cx.run_until_parked();
+        assert_eq!(sender.display_interval(), Some(Duration::from_secs(1) / 30));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert_eq!(sender.display_interval(), Some(fast));
+    }
 
     #[gpui::test]
     fn desktop_cursor_yields_to_a_local_drag_and_returns_after_cancel(

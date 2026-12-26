@@ -164,7 +164,7 @@ impl DatabaseView {
             collapsed.insert(group.clone());
         }
         self.navigation.group = Some(group);
-        self.navigation.focus.focus(window);
+        self.navigation.focus.focus(window, cx);
         self.rebuild_object_tree();
         cx.notify();
     }
@@ -180,7 +180,7 @@ impl DatabaseView {
         }
         self.table_scroll
             .scroll_to_item(index, gpui::ScrollStrategy::Center);
-        self.navigation.focus.focus(window);
+        self.navigation.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -227,7 +227,7 @@ impl DatabaseView {
                 } else if self.viewport_size.0 < BROWSER_MIN_WIDTH {
                     self.toggle_browser(window, cx);
                 } else {
-                    self.focus.focus(window);
+                    self.focus.focus(window, cx);
                 }
             }
             "f5" => self.refresh_browser(cx),

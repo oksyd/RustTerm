@@ -22,7 +22,7 @@ fn palette_insert_waits_for_release_and_returns_typing_to_the_terminal(
 ) {
     let mut config = AppConfig::default();
     config.settings.sidebar_visible = true;
-    let (dir, owner, cx) = workspace(app, config);
+    let (dir, owner, ref mut cx) = workspace(app, config);
     let (_server, ssh, [session]) =
         crate::app::test_ssh::with_output(dir.path(), "\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B\x07");
     cx.simulate_resize(gpui::size(px(1320.), px(820.)));
@@ -43,7 +43,7 @@ fn palette_insert_waits_for_release_and_returns_typing_to_the_terminal(
     });
     cx.run_until_parked();
     owner.update_in(cx, |ws, window, cx| {
-        ws.session_filter.read(cx).focus(window);
+        ws.session_filter.read(cx).focus_handle().focus(window, cx);
         ws.toggle_palette(PaletteScope::Commands, window, cx);
     });
     cx.run_until_parked();
@@ -72,6 +72,7 @@ fn palette_insert_waits_for_release_and_returns_typing_to_the_terminal(
     cx.simulate_event(KeyDownEvent {
         keystroke: enter.clone(),
         is_held: true,
+        prefer_character_input: false,
     });
     release(cx);
     owner.read_with(cx, |ws, _| {
@@ -83,6 +84,7 @@ fn palette_insert_waits_for_release_and_returns_typing_to_the_terminal(
     cx.simulate_event(KeyDownEvent {
         keystroke: enter.clone(),
         is_held: true,
+        prefer_character_input: false,
     });
     release(cx);
     cx.update(|window, cx| {
@@ -97,7 +99,7 @@ fn palette_insert_waits_for_release_and_returns_typing_to_the_terminal(
 
 #[gpui::test]
 fn palette_mouse_release_does_not_edit_a_replacement_command(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.config.quick_commands = ["edit-example-1", "edit-example-2"]
@@ -128,7 +130,7 @@ fn palette_mouse_release_does_not_edit_a_replacement_command(app: &mut gpui::Tes
 
 #[gpui::test]
 fn palette_empty_search_cannot_select_an_invisible_row(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.toggle_palette(PaletteScope::Commands, window, cx);
@@ -155,7 +157,7 @@ fn palette_empty_search_cannot_select_an_invisible_row(app: &mut gpui::TestAppCo
 
 #[gpui::test]
 fn palette_page_keys_follow_the_visible_height_and_skip_headings(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, Default::default());
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     cx.simulate_resize(gpui::size(px(440.), px(410.)));
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -187,7 +189,7 @@ fn palette_page_keys_follow_the_visible_height_and_skip_headings(app: &mut gpui:
 
 #[gpui::test]
 fn quick_command_duplicate_names_keep_new_and_renamed_drafts(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     owner.update_in(cx, |ws, window, cx| {
         let other = QuickCommand {
             name: "Path".into(),
@@ -224,7 +226,7 @@ fn quick_command_duplicate_names_keep_new_and_renamed_drafts(app: &mut gpui::Tes
 
 #[gpui::test]
 fn quick_command_renaming_its_own_case_does_not_conflict(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     owner.update_in(cx, |ws, window, cx| {
         let cmd = saved();
         ws.config.quick_commands = vec![cmd.clone()];
@@ -242,7 +244,7 @@ fn quick_command_renaming_its_own_case_does_not_conflict(app: &mut gpui::TestApp
 #[cfg(target_os = "linux")]
 #[gpui::test]
 fn quick_command_same_text_keeps_the_selected_paste_row(app: &mut gpui::TestAppContext) {
-    let (dir, owner, cx) = workspace(app, AppConfig::default());
+    let (dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     let (_server, ssh, [session]) =
         crate::app::test_ssh::with_output(dir.path(), "\x1b[?2004h\x1b]133;A\x07$ \x1b]133;B\x07");
     owner.update_in(cx, |ws, window, cx| {
@@ -291,7 +293,7 @@ fn quick_command_same_text_keeps_the_selected_paste_row(app: &mut gpui::TestAppC
 fn quick_command_existing_duplicates_are_distinct_and_remain_editable(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     owner.update_in(cx, |ws, window, cx| {
         let first = saved();
         let second = saved();
@@ -320,7 +322,7 @@ fn quick_command_existing_duplicates_are_distinct_and_remain_editable(
 
 #[gpui::test]
 fn quick_command_dismissal_only_warns_about_real_edits(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     let cmd = saved();
     owner.update_in(cx, |ws, window, cx| {
         ws.config.quick_commands = vec![cmd.clone()];
@@ -370,9 +372,9 @@ fn quick_command_dismissal_only_warns_about_real_edits(app: &mut gpui::TestAppCo
 fn quick_command_another_window_can_save_a_copy_without_overwriting(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     let cmd = saved();
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.config.quick_commands = vec![cmd.clone()];
         let first = ws.primary.focused();
         ws.open_profile(
@@ -382,6 +384,10 @@ fn quick_command_another_window_can_save_a_copy_without_overwriting(
             cx,
         );
         ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        first
+    });
+    cx.run_until_parked();
+    let handle = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         start_editor(ws, window, cx, cmd.id);
         ws.primary
             .ui
@@ -391,7 +397,7 @@ fn quick_command_another_window_can_save_a_copy_without_overwriting(
         ws.pane_window(first).unwrap()
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         start_editor(ws, window, cx, cmd.id);
         ws.ui_for(window)
             .palette
@@ -400,7 +406,7 @@ fn quick_command_another_window_can_save_a_copy_without_overwriting(
         ws.save_quick_command(window, cx);
     });
     cx.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         window.activate_window();
         assert_eq!(ws.config.quick_commands[0].command, "ls -l");
         ws.save_quick_command(window, cx);
@@ -426,7 +432,7 @@ fn quick_command_another_window_can_save_a_copy_without_overwriting(
 
 #[gpui::test]
 fn quick_command_remote_removal_preserves_local_draft(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     let cmd = saved();
     owner.update_in(cx, |ws, window, cx| {
         ws.config.quick_commands = vec![cmd.clone()];
@@ -446,7 +452,7 @@ fn quick_command_remote_removal_preserves_local_draft(app: &mut gpui::TestAppCon
 
 #[gpui::test]
 fn quick_command_delete_rechecks_the_original_after_confirmation(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     let cmd = saved();
     owner.update_in(cx, |ws, window, cx| {
         ws.config.quick_commands = vec![cmd.clone()];
@@ -484,7 +490,7 @@ fn quick_command_delete_rechecks_the_original_after_confirmation(app: &mut gpui:
 
 #[gpui::test]
 fn quick_command_lock_does_not_discard_the_open_editor(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     owner.update_in(cx, |ws, window, cx| {
         ws.toggle_palette(PaletteScope::Commands, window, cx);
         ws.edit_quick_command(None, String::new(), window, cx);
@@ -503,7 +509,7 @@ fn quick_command_lock_does_not_discard_the_open_editor(app: &mut gpui::TestAppCo
 fn quick_command_delete_confirms_and_only_removes_the_selected_command(
     app: &mut gpui::TestAppContext,
 ) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     let cmd = saved();
     let other = saved();
     owner.update_in(cx, |ws, window, cx| {
@@ -525,7 +531,7 @@ fn quick_command_delete_confirms_and_only_removes_the_selected_command(
 
 #[gpui::test]
 fn quick_command_draft_is_included_in_the_quit_warning(app: &mut gpui::TestAppContext) {
-    let (_dir, owner, cx) = workspace(app, AppConfig::default());
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.toggle_palette(PaletteScope::Commands, window, cx);

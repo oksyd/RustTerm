@@ -223,13 +223,13 @@ impl FileTransferView {
             pressed: None,
             scroll: ScrollHandle::new(),
         });
-        self.actions_focus.focus(window);
+        self.actions_focus.focus(window, cx);
         cx.notify();
     }
 
     fn dismiss_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        self.focus(window, cx);
+        self.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 

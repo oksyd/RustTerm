@@ -4,6 +4,17 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+/// Finish a window-scoped task where it started. An entity can be shared by
+/// multiple windows, and GPUI's entity lookup follows its most recent render.
+/// Closing either the originating window or the view cancels the callback.
+pub(super) fn update_origin<T: 'static>(
+    view: &gpui::WeakEntity<T>,
+    cx: &mut gpui::AsyncWindowContext,
+    finish: impl FnOnce(&mut T, &mut gpui::Window, &mut gpui::Context<T>),
+) {
+    let _ = cx.update(|window, cx| view.update(cx, |view, cx| finish(view, window, cx)));
+}
+
 #[derive(Clone, Default)]
 pub struct PromptGate {
     // Each native window can own one prompt. Only the lock epoch is shared.
@@ -67,6 +78,135 @@ impl PromptPermit {
 impl Drop for PromptPermit {
     fn drop(&mut self) {
         self.gate.busy.store(false, Ordering::Release);
+    }
+}
+
+/// A one-shot shortcut stays pressed across changes of the active pane.
+#[derive(Default)]
+pub(super) struct ShortcutKeys(std::cell::RefCell<Vec<String>>);
+
+impl ShortcutKeys {
+    pub fn press(&self, event: &gpui::KeyDownEvent, cx: &gpui::App) -> bool {
+        // GPUI's X11 backend coalesces auto-repeat releases but reports every
+        // key down as a new press. Other backends supply the repeat flag.
+        !event.is_held && (cx.compositor_name() != "X11" || self.press_x11(&event.keystroke.key))
+    }
+
+    pub fn consume(
+        &self,
+        event: &gpui::KeyDownEvent,
+        window: &mut gpui::Window,
+        cx: &mut gpui::App,
+    ) -> bool {
+        window.prevent_default();
+        cx.stop_propagation();
+        self.press(event, cx)
+    }
+
+    fn press_x11(&self, key: &str) -> bool {
+        let mut keys = self.0.borrow_mut();
+        if keys.iter().any(|held| held.eq_ignore_ascii_case(key)) {
+            return false;
+        }
+        keys.push(key.to_owned());
+        true
+    }
+
+    pub fn release(&self, key: &str) {
+        self.0
+            .borrow_mut()
+            .retain(|held| !held.eq_ignore_ascii_case(key));
+    }
+
+    pub fn clear(&self) {
+        self.0.borrow_mut().clear();
+    }
+}
+
+#[derive(Clone)]
+pub struct WindowState {
+    pub handle: gpui::AnyWindowHandle,
+    pub(super) rdp_toolbar_position: std::rc::Rc<std::cell::Cell<Option<f32>>>,
+    pub(super) shortcuts: std::rc::Rc<ShortcutKeys>,
+    pub prompts: PromptGate,
+    #[cfg(target_os = "linux")]
+    pub keyboard_source: super::input_capture::linux_locks::Source,
+    last_input: std::rc::Rc<std::cell::Cell<std::time::Instant>>,
+    pub visibility: crate::app::window_visibility::WindowVisibility,
+    diagnostics_dir: Arc<std::path::Path>,
+    pub rdp_directories: rustterm::rdp::RdpDirectories,
+}
+impl WindowState {
+    pub fn rendering(&self, cx: &gpui::App) -> super::ui::RenderPolicy {
+        super::ui::RenderPolicy::for_handle(self.handle, cx)
+    }
+
+    pub fn for_window(&self, window: &mut gpui::Window) -> Self {
+        Self {
+            handle: window.window_handle(),
+            rdp_toolbar_position: Default::default(),
+            shortcuts: Default::default(),
+            prompts: self.prompts.for_window(),
+            #[cfg(target_os = "linux")]
+            keyboard_source: Default::default(),
+            visibility: crate::app::window_visibility::WindowVisibility::new(window),
+            ..self.clone()
+        }
+    }
+
+    pub fn new(window: &gpui::Window, paths: &rustterm::config::AppPaths) -> Self {
+        Self {
+            handle: window.window_handle(),
+            rdp_toolbar_position: Default::default(),
+            shortcuts: Default::default(),
+            prompts: PromptGate::default(),
+            #[cfg(target_os = "linux")]
+            keyboard_source: Default::default(),
+            last_input: std::rc::Rc::new(std::cell::Cell::new(std::time::Instant::now())),
+            visibility: crate::app::window_visibility::WindowVisibility::new(window),
+            diagnostics_dir: paths.logs().into(),
+            rdp_directories: paths.into(),
+        }
+    }
+
+    pub fn note_input(&self) {
+        self.last_input.set(std::time::Instant::now());
+    }
+
+    pub fn idle_time(&self) -> std::time::Duration {
+        self.last_input.get().elapsed()
+    }
+
+    pub fn record(&self, event: &'static str, pane: usize) {
+        super::diagnostics::record(&self.diagnostics_dir, event, pane);
+    }
+
+    pub fn record_values(&self, event: &'static str, values: impl Into<Vec<u64>>) {
+        super::diagnostics::record_values(&self.diagnostics_dir, event, values);
+    }
+
+    pub fn record_with_context(
+        &self,
+        event: &'static str,
+        context: Option<&'static str>,
+        pane: usize,
+    ) {
+        super::diagnostics::record_with_context(&self.diagnostics_dir, event, context, pane);
+    }
+
+    pub fn set_locked(&self, locked: bool) {
+        if locked {
+            self.shortcuts.clear();
+        }
+        self.prompts.set_locked(locked);
+    }
+
+    pub fn is_locked(&self) -> bool {
+        self.prompts.is_blocked()
+    }
+
+    pub fn content_visible(&self) -> bool {
+        self.visibility.is_visible() && !self.is_locked()
     }
 }
 
@@ -217,134 +357,5 @@ mod tests {
         assert!(gate.acquire().is_none());
         gate.set_locked(false);
         assert!(gate.acquire().unwrap().is_valid());
-    }
-}
-
-/// A one-shot shortcut stays pressed across changes of the active pane.
-#[derive(Default)]
-pub(super) struct ShortcutKeys(std::cell::RefCell<Vec<String>>);
-
-impl ShortcutKeys {
-    pub fn press(&self, event: &gpui::KeyDownEvent, cx: &gpui::App) -> bool {
-        // GPUI's X11 backend coalesces auto-repeat releases but reports every
-        // key down as a new press. Other backends supply the repeat flag.
-        !event.is_held && (cx.compositor_name() != "X11" || self.press_x11(&event.keystroke.key))
-    }
-
-    pub fn consume(
-        &self,
-        event: &gpui::KeyDownEvent,
-        window: &mut gpui::Window,
-        cx: &mut gpui::App,
-    ) -> bool {
-        window.prevent_default();
-        cx.stop_propagation();
-        self.press(event, cx)
-    }
-
-    fn press_x11(&self, key: &str) -> bool {
-        let mut keys = self.0.borrow_mut();
-        if keys.iter().any(|held| held.eq_ignore_ascii_case(key)) {
-            return false;
-        }
-        keys.push(key.to_owned());
-        true
-    }
-
-    pub fn release(&self, key: &str) {
-        self.0
-            .borrow_mut()
-            .retain(|held| !held.eq_ignore_ascii_case(key));
-    }
-
-    pub fn clear(&self) {
-        self.0.borrow_mut().clear();
-    }
-}
-
-#[derive(Clone)]
-pub struct WindowState {
-    pub handle: gpui::AnyWindowHandle,
-    pub(super) rdp_toolbar_position: std::rc::Rc<std::cell::Cell<Option<f32>>>,
-    pub(super) shortcuts: std::rc::Rc<ShortcutKeys>,
-    pub prompts: PromptGate,
-    #[cfg(target_os = "linux")]
-    pub keyboard_source: super::input_capture::linux_locks::Source,
-    last_input: std::rc::Rc<std::cell::Cell<std::time::Instant>>,
-    pub visibility: crate::app::window_visibility::WindowVisibility,
-    diagnostics_dir: Arc<std::path::Path>,
-    pub rdp_directories: rustterm::rdp::RdpDirectories,
-}
-impl WindowState {
-    pub fn rendering(&self, cx: &gpui::App) -> super::ui::RenderPolicy {
-        super::ui::RenderPolicy::for_handle(self.handle, cx)
-    }
-
-    pub fn for_window(&self, window: &mut gpui::Window) -> Self {
-        Self {
-            handle: window.window_handle(),
-            rdp_toolbar_position: Default::default(),
-            shortcuts: Default::default(),
-            prompts: self.prompts.for_window(),
-            #[cfg(target_os = "linux")]
-            keyboard_source: Default::default(),
-            visibility: crate::app::window_visibility::WindowVisibility::detached(window),
-            ..self.clone()
-        }
-    }
-
-    pub fn new(window: &gpui::Window, paths: &rustterm::config::AppPaths) -> Self {
-        Self {
-            handle: window.window_handle(),
-            rdp_toolbar_position: Default::default(),
-            shortcuts: Default::default(),
-            prompts: PromptGate::default(),
-            #[cfg(target_os = "linux")]
-            keyboard_source: Default::default(),
-            last_input: std::rc::Rc::new(std::cell::Cell::new(std::time::Instant::now())),
-            visibility: crate::app::window_visibility::WindowVisibility::new(window),
-            diagnostics_dir: paths.logs().into(),
-            rdp_directories: paths.into(),
-        }
-    }
-
-    pub fn note_input(&self) {
-        self.last_input.set(std::time::Instant::now());
-    }
-
-    pub fn idle_time(&self) -> std::time::Duration {
-        self.last_input.get().elapsed()
-    }
-
-    pub fn record(&self, event: &'static str, pane: usize) {
-        super::diagnostics::record(&self.diagnostics_dir, event, pane);
-    }
-
-    pub fn record_values(&self, event: &'static str, values: impl Into<Vec<u64>>) {
-        super::diagnostics::record_values(&self.diagnostics_dir, event, values);
-    }
-
-    pub fn record_with_context(
-        &self,
-        event: &'static str,
-        context: Option<&'static str>,
-        pane: usize,
-    ) {
-        super::diagnostics::record_with_context(&self.diagnostics_dir, event, context, pane);
-    }
-
-    pub fn set_locked(&self, locked: bool) {
-        if locked {
-            self.shortcuts.clear();
-        }
-        self.prompts.set_locked(locked);
-    }
-
-    pub fn is_locked(&self) -> bool {
-        self.prompts.is_blocked()
-    }
-
-    pub fn content_visible(&self) -> bool {
-        self.visibility.is_visible() && !self.is_locked()
     }
 }

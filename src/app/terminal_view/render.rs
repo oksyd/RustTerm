@@ -123,7 +123,7 @@ impl TerminalView {
                         button
                             .w_auto()
                             .min_w_0()
-                            .flex_shrink()
+                            .flex_shrink_1()
                             .px_1()
                             .gap_1()
                             .text_size(px(11.))
@@ -284,7 +284,7 @@ impl TerminalView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     if this.visible && !window.default_prevented() && !this.chrome_blocked(cx) {
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                     }
                 }),
             )
@@ -330,7 +330,7 @@ impl Render for TerminalView {
                             event.click_count,
                             event.modifiers,
                         );
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                         if this.show_final_alternate {
                             return;
                         }
@@ -373,7 +373,7 @@ impl Render for TerminalView {
                             && this.viewed_run + 1 == this.runs.len()
                             && this.snapshot.as_ref().is_some_and(|s| s.mouse_reporting)
                         {
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                             this.mouse(event.position, 2, true, false, event.modifiers, cx);
                         } else {
                             this.open_context_menu(event.position, window, cx);
@@ -391,7 +391,7 @@ impl Render for TerminalView {
                 .on_mouse_down(
                     MouseButton::Middle,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                         if event.modifiers.shift
                             || !this.snapshot.as_ref().is_some_and(|s| s.mouse_reporting)
                         {
@@ -448,7 +448,7 @@ impl Render for TerminalView {
                         cx,
                     );
                 }))
-                .on_scroll_wheel(cx.listener(Self::scroll))
+                .on_scroll(cx.listener(Self::scroll))
                 .child(
                     canvas(
                         move |bounds, window, cx| {
@@ -622,7 +622,7 @@ impl Render for TerminalView {
                                 .tab_index(0)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.close_search(cx);
-                                    this.focus.focus(window);
+                                    this.focus.focus(window, cx);
                                     cx.notify();
                                 })),
                         ),
@@ -683,7 +683,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
-        let (pane, cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         let fail_paste = |cx: &mut gpui::VisualTestContext| {
             pane.update_in(cx, |view, window, cx| {
                 window.activate_window();
@@ -713,7 +713,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
-        let (pane, cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         let navigate = |cx: &mut gpui::VisualTestContext| {
             let version = pane.update_in(cx, |view, window, cx| {
                 window.activate_window();

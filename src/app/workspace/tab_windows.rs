@@ -433,11 +433,7 @@ impl Workspace {
         }
     }
 
-    fn open_tab_window(
-        &mut self,
-        source: &Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<WindowId> {
+    fn detached_window_options(source: &Window, cx: &App) -> gpui::WindowOptions {
         let cursor = source.bounds().origin + source.mouse_position();
         let display = cx
             .displays()
@@ -461,33 +457,52 @@ impl Workspace {
         }
         let mut options = crate::app::workspace_window_options(bounds);
         options.display_id = display.as_ref().map(|display| display.id());
-        let host = self.create_tab_window(options, None, cx)?;
-        let id = host.state.handle.window_id();
-        self.detached.insert(id, host);
-        Ok(id)
+        options
     }
 
-    fn create_tab_window(
+    pub(super) fn open_tab_window(
         &self,
+        source: AnyWindowHandle,
         options: gpui::WindowOptions,
+        previous: Option<rustterm::config::WindowPlacement>,
+        cx: &mut Context<Self>,
+        finish: impl FnOnce(&mut Self, anyhow::Result<SessionWindow>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        let owner = cx.entity();
+        let opening = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| DetachedWindow::new(owner, window, cx))
+        });
+        cx.spawn(async move |owner, cx| {
+            let opened = opening.await;
+            let handle = opened.as_ref().ok().copied();
+            let installed = Self::update_host(&owner, source, cx, |ws, window, cx| {
+                if ws.closing {
+                    return false;
+                }
+                let host =
+                    opened.and_then(|handle| ws.attach_tab_window(handle, previous.as_ref(), cx));
+                finish(ws, host, window, cx);
+                true
+            });
+            // The source can close while the platform is creating its new window.
+            if !matches!(installed, Ok(true))
+                && let Some(handle) = handle
+            {
+                let _ = handle.update(cx, |_, window, _| window.remove_window());
+            }
+        })
+        .detach();
+    }
+
+    fn attach_tab_window(
+        &self,
+        handle: gpui::WindowHandle<DetachedWindow>,
         previous: Option<&rustterm::config::WindowPlacement>,
         cx: &mut Context<Self>,
     ) -> anyhow::Result<SessionWindow> {
-        #[cfg(target_os = "linux")]
-        let mut options = options;
-        #[cfg(target_os = "linux")]
-        if cx.compositor_name() == "X11" {
-            // Its final instance includes the WindowId, assigned during open_window.
-            // Keep it distinguishable from the primary even during the first map.
-            options.app_id = Some("io.rustterm.RustTerm.tab".into());
-        }
-        let owner = cx.entity();
-        let state = self.primary.state.clone();
-        let handle = cx.open_window(options, |window, cx| {
-            cx.new(|cx| DetachedWindow::new(owner, window, cx))
-        })?;
         let (state, placement) = handle.update(cx, |root, window, cx| {
-            let state = state.for_window(window);
+            let state = self.primary.state.for_window(window);
             root.attach(&state, window, cx);
             (
                 state,
@@ -497,52 +512,6 @@ impl Workspace {
         let mut host = SessionWindow::new(state, self.primary.ui.panels, cx);
         host.ui.placement = placement;
         Ok(host)
-    }
-
-    pub(super) fn restore_tab_window(
-        &mut self,
-        tabs: &mut Vec<Tab>,
-        active: usize,
-        saved: rustterm::config::SavedWindow,
-        preferred: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> anyhow::Result<()> {
-        let Some(selected) = tabs.get(active) else {
-            return Ok(());
-        };
-        let placement = saved.placement;
-        let mut options =
-            crate::app::window_placement::options(window.bounds(), placement.as_ref(), cx);
-        let focus = preferred && cx.active_window() == Some(window.window_handle());
-        options.focus = focus;
-        let mut host = self.create_tab_window(options, placement.as_ref(), cx)?;
-        host.state.handle.update(cx, |_, destination, cx| {
-            #[cfg(windows)]
-            if let Some(placement) = placement {
-                crate::app::window_placement::restore(placement, destination, cx);
-            }
-            if let Some(pane) = self.panes.get(&selected.focused) {
-                pane.focus_handle(cx).focus(destination);
-            }
-            if focus && cx.active_window() == Some(window.window_handle()) {
-                destination.activate_window();
-            }
-        })?;
-        if let Some(panels) = saved.panels {
-            host.ui.panels = panels;
-        }
-        host.state
-            .rdp_toolbar_position
-            .set(saved.rdp_toolbar_position);
-        host.collapsed_tab_groups = saved.collapsed_ssh_tab_groups.into_iter().collect();
-        host.history.sync_open(tabs.iter().map(|tab| tab.id));
-        host.history.visit(selected.id);
-        host.active = active;
-        host.tabs = std::mem::take(tabs);
-        host.regroup(&self.pane_profiles, false);
-        self.detached.insert(host.state.handle.window_id(), host);
-        Ok(())
     }
 
     pub(super) fn move_dragged_tab(
@@ -576,6 +545,31 @@ impl Workspace {
         let Some(source) = self.host_of_tab(drag.tab()) else {
             return;
         };
+        let Some(destination) = target else {
+            let options = Self::detached_window_options(window, cx);
+            self.open_tab_window(source, options, None, cx, move |ws, result, window, cx| {
+                match result {
+                    Ok(host) => {
+                        let id = host.state.handle.window_id();
+                        ws.detached.insert(id, host);
+                        // Re-plan after the await. The tab or its split may have moved or closed.
+                        if ws.host_of_tab(drag.tab()) == Some(source) {
+                            ws.move_content(drag, Some(id), placement, window, cx);
+                        }
+                        ws.remove_empty_host(id, window, cx);
+                    }
+                    Err(error) => {
+                        ws.notices.report_in(
+                            window,
+                            NoticeSource::Workspace,
+                            Message::from_error(error),
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+            return;
+        };
         let new_layout = plan.split.is_some() || matches!(drag, Dragged::Pane { .. });
         if new_layout {
             self.release_rdp_control(cx);
@@ -585,21 +579,6 @@ impl Workspace {
         let before = match placement {
             Destination::Strip(before) => before,
             Destination::Edge { .. } => None,
-        };
-        let destination = match target {
-            Some(id) => id,
-            None => match self.open_tab_window(window, cx) {
-                Ok(id) => id,
-                Err(error) => {
-                    self.notices.report_in(
-                        window,
-                        NoticeSource::Workspace,
-                        Message::from_error(error),
-                    );
-                    cx.notify();
-                    return;
-                }
-            },
         };
         let main = self.primary.state.handle.window_id();
         let Some(target_host) = self.host_by_id(destination) else {

@@ -35,7 +35,7 @@ impl ProfileForm {
                     if matches!(mode, DisplayMode::FollowWindow | DisplayMode::LocalMonitors) && this.fields.selected_inputs(DIMENSIONS).iter()
                         .any(|input| input.read(cx).focus_handle().is_focused(window))
                     {
-                        this.rdp_view.tab_focus[navigation::RdpPage::Display as usize].focus(window);
+                        this.rdp_view.tab_focus[navigation::RdpPage::Display as usize].focus(window, cx);
                     }
                     if mode == DisplayMode::LocalMonitors {
                         this.rdp.settings.local_monitors.get_or_insert_with(Vec::new);
@@ -60,11 +60,11 @@ impl ProfileForm {
                     |this, dimensions, window, cx| {
                         this.rdp_view.custom_dimensions = dimensions.is_none();
                         if let Some((width, height)) = dimensions {
-                            this.rdp_view.tab_focus[navigation::RdpPage::Display as usize].focus(window);
+                            this.rdp_view.tab_focus[navigation::RdpPage::Display as usize].focus(window, cx);
                             this.fields.field(i18n_key::RDP_DESKTOP_WIDTH_PIXELS).update(cx, |input, cx| input.set_value(width.to_string(), cx));
                             this.fields.field(i18n_key::RDP_DESKTOP_HEIGHT_PIXELS).update(cx, |input, cx| input.set_value(height.to_string(), cx));
                         } else {
-                            this.fields.field(i18n_key::RDP_DESKTOP_WIDTH_PIXELS).read(cx).focus(window);
+                            this.fields.field(i18n_key::RDP_DESKTOP_WIDTH_PIXELS).read(cx).focus_handle().focus(window, cx);
                         }
                     }, cx,
                 )).when(self.rdp_view.custom_dimensions, |body| body.child(self.fields.selected_rows(DIMENSIONS)))
@@ -410,7 +410,11 @@ impl ProfileForm {
                 "rdp-local-refresh",
                 i18n_key::RDP_LOCAL_REFRESH_LIMIT,
                 self.rdp.settings.max_fps,
-                [(60, "60 FPS"), (30, "30 FPS")],
+                [
+                    (None, i18n_key::RDP_AUTOMATIC),
+                    (Some(60), "60 FPS"),
+                    (Some(30), "30 FPS"),
+                ],
                 |this, fps, _, _| this.rdp.settings.max_fps = fps,
                 cx,
             ))

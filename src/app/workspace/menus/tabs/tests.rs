@@ -18,7 +18,7 @@ fn duplicating_or_splitting_a_tab_never_opens_an_edited_destination(
         profiles: vec![original.clone()],
         ..Default::default()
     };
-    let (_dir, owner, cx) = crate::app::workspace::test_support::workspace(app, config);
+    let (_dir, owner, ref mut cx) = crate::app::workspace::test_support::workspace(app, config);
     owner.update_in(cx, |ws, window, cx| {
         ws.pane_profiles
             .bind(ws.primary.focused(), original, &ws.config.profiles);
@@ -222,7 +222,7 @@ fn a_session_alias_survives_reconnect_and_can_be_cleared_without_editing_the_pro
     app: &mut gpui::TestAppContext,
 ) {
     use crate::app::workspace::test_support;
-    let (dir, owner, cx) = test_support::workspace(app, Default::default());
+    let (dir, owner, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
     let profile = Profile::ssh("Build", config);
     let open = |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {

@@ -480,6 +480,7 @@ fn picker_held_keys_never_repeat_a_toggle_or_cancel_a_second_layer(app: &mut Tes
         cx.simulate_event(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse(key).unwrap(),
             is_held: true,
+            prefer_character_input: false,
         });
         accept(cx);
         assert_eq!(
@@ -774,6 +775,7 @@ fn a_second_enter_confirms_a_typed_file_path_but_a_held_key_never_submits(
         cx.simulate_event(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
             is_held: true,
+            prefer_character_input: false,
         });
         cx.run_until_parked();
         assert!(answer.as_mut().now_or_never().is_none());

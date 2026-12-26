@@ -104,25 +104,6 @@ impl Peripheral {
     }
 }
 
-#[cfg(test)]
-mod printer_tests {
-    use super::*;
-    #[test]
-    fn default_printer_has_terminated_unicode_fields_and_no_cached_settings() {
-        let Peripheral::Printer(packet) = Peripheral::printer("Test", "Local").unwrap() else {
-            panic!()
-        };
-        assert_eq!(
-            &packet[..24],
-            &[
-                2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0
-            ]
-        );
-        assert_eq!(&packet[24..], b"T\0e\0s\0t\0\0\0L\0o\0c\0a\0l\0\0\0");
-        assert!(Peripheral::printer("Test\0", "Local").is_err());
-    }
-}
-
 impl Peripheral {
     /// MS-RDPEPC default printer using a server-side driver and Unicode names.
     pub fn printer(driver: &str, name: &str) -> crate::Result<Self> {
@@ -231,5 +212,24 @@ impl DriveRequest {
             status,
             data,
         }
+    }
+}
+
+#[cfg(test)]
+mod printer_tests {
+    use super::*;
+    #[test]
+    fn default_printer_has_terminated_unicode_fields_and_no_cached_settings() {
+        let Peripheral::Printer(packet) = Peripheral::printer("Test", "Local").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            &packet[..24],
+            &[
+                2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        assert_eq!(&packet[24..], b"T\0e\0s\0t\0\0\0L\0o\0c\0a\0l\0\0\0");
+        assert!(Peripheral::printer("Test\0", "Local").is_err());
     }
 }

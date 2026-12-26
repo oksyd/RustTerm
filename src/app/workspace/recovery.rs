@@ -466,7 +466,7 @@ impl Workspace {
         );
         cx.spawn_in(window, async move |this, cx| {
             let accepted = response.await == Ok(1);
-            let _ = this.update_in(cx, |ws, window, cx| {
+            let _ = Self::update_host(&this, cx.window_handle(), cx, |ws, window, cx| {
                 let valid = permit.is_valid();
                 drop(permit);
                 cx.notify();
@@ -833,7 +833,7 @@ impl Workspace {
         // Child views can repaint at video rates. Coalesce snapshot construction
         // as well as disk writes, while capturing the latest state when due.
         self.recovery.save_task = Some(cx.spawn(async move |this, cx| {
-            gpui::Timer::after(Duration::from_secs(1)).await;
+            cx.background_executor().timer(Duration::from_secs(1)).await;
             let _ = this.update(cx, |this, cx| {
                 this.recovery.save_task = None;
                 if this.closing {
@@ -937,7 +937,7 @@ impl Workspace {
         }
         self.recovery.retry_task = Some(cx.spawn(async move |this, cx| {
             loop {
-                gpui::Timer::after(Duration::from_secs(1)).await;
+                cx.background_executor().timer(Duration::from_secs(1)).await;
                 let keep = Self::update_primary(&this, cx, Self::reconnect_tick).unwrap_or(false);
                 if !keep {
                     break;
@@ -1321,7 +1321,7 @@ mod tests {
     ) -> (
         tempfile::TempDir,
         Entity<Workspace>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
     ) {
         let mut config = AppConfig::default();
         config
@@ -1337,7 +1337,7 @@ mod tests {
     ) -> (
         tempfile::TempDir,
         Entity<Workspace>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
     ) {
         workspace_with_focus(app, config, saved, false)
     }
@@ -1350,7 +1350,7 @@ mod tests {
     ) -> (
         tempfile::TempDir,
         Entity<Workspace>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
     ) {
         use crate::app::Startup;
         use rustterm::config::{AppPaths, ConfigLock};
@@ -1359,7 +1359,8 @@ mod tests {
         let paths = AppPaths::discover(Some(directory.path().join("config"))).unwrap();
         let lock = ConfigLock::acquire(&paths.config).unwrap();
         let profile = config.profiles.last().unwrap().clone();
-        let (workspace, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (workspace, cx) = crate::app::test_window(app, |window, cx| {
             if active {
                 window.activate_window();
             }
@@ -1379,12 +1380,13 @@ mod tests {
                 cx,
             )
         });
+        cx.run_until_parked();
         (directory, workspace, cx)
     }
 
     #[gpui::test]
     fn reconnect_notice_uses_the_ssh_tab_instance_number(app: &mut gpui::TestAppContext) {
-        let (_directory, owner, cx) = workspace(app);
+        let (_directory, owner, ref mut cx) = workspace(app);
         owner.update_in(cx, |ws, _, cx| {
             let profile = Profile::ssh("builder", Default::default());
             ws.session_names.assign(101, &profile, None);
@@ -1443,7 +1445,7 @@ mod tests {
     fn long_rdp_diagnostics_scroll_without_pushing_recovery_actions_offscreen(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_directory, workspace, cx) = workspace(app);
+        let (_directory, workspace, ref mut cx) = workspace(app);
         cx.simulate_resize(gpui::size(gpui::px(410.), gpui::px(288.)));
         let pane = workspace.update_in(cx, |ws, window, cx| {
             let (id, _) = disconnected_rdp(ws, window, cx);
@@ -1482,7 +1484,7 @@ mod tests {
     fn rdp_authentication_pause_clears_on_manual_reconnect_and_can_be_dismissed(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_directory, workspace, cx) = workspace(app);
+        let (_directory, workspace, ref mut cx) = workspace(app);
         let open_paused = |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
             let (id, profile) = disconnected_rdp(ws, window, cx);
             ws.reconnect_in_background(profile, id, cx);
@@ -1548,7 +1550,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn reconnect_shortcut_passes_through_to_a_live_desktop(app: &mut gpui::TestAppContext) {
-        let (_directory, workspace, cx) = workspace(app);
+        let (_directory, workspace, ref mut cx) = workspace(app);
         let (id, _publish) = workspace.update_in(cx, |ws, window, cx| {
             window.activate_window();
             let (id, _) = add_test_desktop(ws, window, cx);
@@ -1557,7 +1559,7 @@ mod tests {
             };
             let publish = view.update(cx, |view, _| view.simulate_desktop());
             publish(1, 255);
-            view.read(cx).focus_handle().focus(window);
+            view.read(cx).focus_handle().clone().focus(window, cx);
             (id, publish)
         });
         cx.run_until_parked();
@@ -1573,11 +1575,11 @@ mod tests {
     fn reconnect_shortcut_reopens_the_disconnected_desktop_in_its_own_tab(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_directory, workspace, cx) = workspace(app);
+        let (_directory, workspace, ref mut cx) = workspace(app);
         let id = workspace.update_in(cx, |ws, window, cx| {
             window.activate_window();
             let (id, _) = disconnected_rdp(ws, window, cx);
-            ws.panes[&id].focus_handle(cx).focus(window);
+            ws.panes[&id].focus_handle(cx).clone().focus(window, cx);
             id
         });
         cx.run_until_parked();
@@ -1585,6 +1587,7 @@ mod tests {
         cx.simulate_event(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse("ctrl-shift-r").unwrap(),
             is_held: true,
+            prefer_character_input: false,
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("rdp-reconnect").is_some());
@@ -1600,7 +1603,7 @@ mod tests {
 
     #[gpui::test]
     fn rdp_retry_countdown_stop_and_manual_retry_share_one_card(app: &mut gpui::TestAppContext) {
-        let (_directory, workspace, cx) = workspace(app);
+        let (_directory, workspace, ref mut cx) = workspace(app);
         let id = workspace.update_in(cx, |ws, window, cx| {
             let (id, _) = disconnected_rdp(ws, window, cx);
             ws.config.settings.auto_reconnect = true;
@@ -1650,7 +1653,7 @@ mod tests {
 
     #[gpui::test]
     fn a_failed_ssh_restart_stays_with_the_disconnected_terminal(app: &mut gpui::TestAppContext) {
-        let (_directory, workspace, cx) = workspace(app);
+        let (_directory, workspace, ref mut cx) = workspace(app);
         workspace.update_in(cx, |ws, window, cx| {
             let profile = Profile::ssh("Desktop", SshConfig::default());
             let slot = ws.reserve_pane(None, None);
@@ -1690,8 +1693,8 @@ mod tests {
 
     #[gpui::test]
     fn settings_do_not_freeze_retry_state_in_a_different_window(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = workspace(app);
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace(app);
+        let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.config.settings.auto_reconnect = true;
             let slot = ws.reserve_pane(None, None);
             ws.add_session(
@@ -1709,6 +1712,10 @@ mod tests {
                 window,
                 cx,
             );
+            first
+        });
+        cx.run_until_parked();
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.open_settings(crate::app::forms::SettingsSection::General, window, cx);
             assert!(ws.retry_window_busy(ws.primary.focused(), window, cx));
             assert!(!ws.retry_window_busy(first, window, cx));
@@ -1738,7 +1745,7 @@ mod tests {
 
     #[gpui::test]
     fn recovery_does_not_move_an_open_session_to_an_edited_gateway(app: &mut gpui::TestAppContext) {
-        let (_directory, owner, cx) = workspace(app);
+        let (_directory, owner, ref mut cx) = workspace(app);
         owner.update_in(cx, |ws, window, cx| {
             let id = ws.primary.focused();
             let mut gateway = Profile::ssh(
@@ -1827,8 +1834,8 @@ mod tests {
             ],
             1,
         );
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert_eq!((ws.primary.tabs.len(), ws.primary.active), (2, 1));
             assert_eq!(ws.primary.tabs[1].title, "Selected");
             assert_eq!(ws.primary.focused(), ws.primary.tabs[1].focused);
@@ -1873,7 +1880,7 @@ mod tests {
             ..Default::default()
         });
         state.snapshot = toml::from_str(&toml::to_string(&state.snapshot).unwrap()).unwrap();
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
         owner.read_with(cx, |ws, cx| {
             let snapshot = ws.workspace_for_profiles(&ws.config.profiles, cx);
             assert_eq!(snapshot.windows.len(), 2);
@@ -1898,19 +1905,21 @@ mod tests {
             tabs,
             ..Default::default()
         });
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
         let handle = owner.read_with(cx, |ws, _| {
             ws.detached.values().next().unwrap().state.handle
         });
         let mut other = gpui::VisualTestContext::from_window(handle, cx);
         other.update(|window, _| window.activate_window());
         other.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(cx.active_window() == Some(handle));
             let id = ws.detached[&handle.window_id()].focused();
-            assert!(ws.advance_restore(window,cx));
+            assert!(ws.advance_restore(window, cx));
             assert!(ws.panes[&id].is_connecting(cx));
-            assert!(matches!(&ws.panes[&ws.primary.focused()], Pane::Pending(view) if view.read(cx).scheduled()));
+            assert!(
+                matches!(&ws.panes[&ws.primary.focused()], Pane::Pending(view) if view.read(cx).scheduled())
+            );
         });
         other.run_until_parked();
         owner.read_with(cx, |ws, _| {
@@ -1937,7 +1946,7 @@ mod tests {
             active: 1,
             ..Default::default()
         });
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
         let remaining = owner.read_with(cx, |ws, _| {
             ws.detached.values().next().unwrap().state.handle
         });
@@ -1951,7 +1960,7 @@ mod tests {
                 .advance_clock(Duration::from_millis(50));
             other.run_until_parked();
         }
-        owner.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             assert_eq!(ws.primary.tabs.len(), 2);
             assert_eq!(ws.primary.tabs[ws.primary.active].title, "Foreground");
             assert_eq!(ws.panes.len(), 2);
@@ -1986,8 +1995,8 @@ mod tests {
             active: 4,
             ..Default::default()
         });
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-        let handle = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        let handle = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             for _ in 0..5 {
                 ws.advance_restore(window, cx);
             }
@@ -2033,18 +2042,32 @@ mod tests {
             },
         );
         let (config, state) = startup_layout(std::slice::from_ref(&remote), 0);
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.advance_restore(window, cx);
-            let saved = ws.config.profiles.iter_mut().find(|p| p.id == remote.id).unwrap();
-            let Connection::Rdp(settings) = &mut saved.connection else { unreachable!() };
+            let saved = ws
+                .config
+                .profiles
+                .iter_mut()
+                .find(|p| p.id == remote.id)
+                .unwrap();
+            let Connection::Rdp(settings) = &mut saved.connection else {
+                unreachable!()
+            };
             settings.persistent_bitmap_cache = !settings.persistent_bitmap_cache;
             let updated = saved.connection.clone();
             ws.pane_event(&PaneEvent::Reconnect(ws.primary.focused()), window, cx);
-            assert!(matches!(ws.modal_in(window), Some(Modal::Auth { profile, .. }) if profile.connection == updated));
+            assert!(
+                matches!(ws.modal_in(window), Some(Modal::Auth { profile, .. }) if profile.connection == updated)
+            );
             let snapshot = ws.workspace_for_profiles(&ws.config.profiles, cx);
             assert_eq!(snapshot.panes.len(), 1);
-            assert_eq!(profile_at_position(&snapshot.panes[0], &ws.config.profiles).unwrap().connection, updated);
+            assert_eq!(
+                profile_at_position(&snapshot.panes[0], &ws.config.profiles)
+                    .unwrap()
+                    .connection,
+                updated
+            );
         });
     }
 
@@ -2071,8 +2094,8 @@ mod tests {
         let gateway_slot = config.profiles.len();
         config.profiles.push(gateway.clone());
         state.snapshot.panes[0].revision = profile_revision(&desktop, &config.profiles);
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-        let id = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        let id = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.cancel_workspace_recovery(window, cx);
             let id = ws.primary.focused();
             let Connection::Ssh(route) = &mut gateway.connection else {
@@ -2091,7 +2114,7 @@ mod tests {
         assert!(detail.contains("one.example.org") && detail.contains("two.example.org"));
         cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
         cx.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(ws.modal_in(window).is_none());
             ws.pane_event(&PaneEvent::Reconnect(id), window, cx);
             let Connection::Ssh(route) = &mut gateway.connection else {
@@ -2104,7 +2127,7 @@ mod tests {
         cx.cx
             .simulate_prompt_answer(tr(i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE));
         cx.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(
                 ws.modal_in(window).is_none(),
                 "a stale confirmation cannot open another route"
@@ -2114,7 +2137,7 @@ mod tests {
         cx.cx
             .simulate_prompt_answer(tr(i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE));
         cx.run_until_parked();
-        owner.update_in(cx, |ws, window, _| {
+        Workspace::in_test_window(&owner, cx, |ws, window, _| {
             assert!(matches!(ws.modal_in(window), Some(Modal::Auth {
                 reconnect: None, tunnel: Some(tunnel), ..
             }) if tunnel.profile.connection == gateway.connection));
@@ -2134,8 +2157,8 @@ mod tests {
             },
         );
         let (config, state) = startup_layout(std::slice::from_ref(&original), 0);
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.advance_restore(window, cx);
             let mut replacement = Profile::rdp(
                 "Remote",
@@ -2178,8 +2201,8 @@ mod tests {
         config.profiles.push(gateway.clone());
         state.snapshot.panes[0].revision = profile_revision(&remote, &config.profiles);
         let saved = state.snapshot.panes[0].clone();
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let Connection::Ssh(route) = &mut gateway.connection else {
                 unreachable!()
             };
@@ -2222,8 +2245,8 @@ mod tests {
             ],
             0,
         );
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             for _ in 0..3 {
                 ws.advance_restore(window, cx);
             }
@@ -2251,7 +2274,7 @@ mod tests {
         assert!(cx.debug_bounds("connection-auth-dialog").is_some());
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(ws.modal_in(window).is_none());
             ws.set_active(1, window, cx);
             ws.open_or_focus_profile(remote, window, cx);
@@ -2282,8 +2305,8 @@ mod tests {
             shell: "modified-shell.invalid".into(),
             ..Default::default()
         });
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-        owner.update_in(cx, |ws, _, _| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        Workspace::in_test_window(&owner, cx, |ws, _, _| {
             assert_eq!(
                 ws.notices.latest(),
                 Some(&rustterm::msg!(
@@ -2353,8 +2376,8 @@ mod tests {
             },
         ];
         state.snapshot.validate().unwrap();
-        let (_dir, owner, cx) = workspace_from(app, config.clone(), Some(state.clone()));
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config.clone(), Some(state.clone()));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             for _ in 0..=6 {
                 ws.advance_restore(window, cx);
             }
@@ -2381,8 +2404,8 @@ mod tests {
             active: 4,
             ..Default::default()
         }];
-        let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             for _ in 0..=6 {
                 ws.advance_restore(window, cx);
             }
@@ -2396,7 +2419,7 @@ mod tests {
     fn a_pane_retry_reviews_a_replaced_destination_and_never_uses_a_deleted_one(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = workspace(app);
+        let (_dir, owner, ref mut cx) = workspace(app);
         let pane = owner.update_in(cx, |ws, window, cx| {
             let profile = Profile::ssh(
                 "offline",
@@ -2454,7 +2477,7 @@ mod tests {
     fn an_in_flight_layout_write_coalesces_to_the_latest_window_state(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = workspace(app);
+        let (_dir, owner, ref mut cx) = workspace(app);
         cx.simulate_resize(gpui::size(px(1400.), px(760.)));
         cx.run_until_parked();
         let paths = owner.update_in(cx, |ws, window, cx| {
@@ -2477,10 +2500,10 @@ mod tests {
 
     #[gpui::test]
     fn resizing_and_toggling_the_sidebar_only_updates_local_state(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = workspace(app);
+        let (_dir, owner, ref mut cx) = workspace(app);
         cx.simulate_resize(gpui::size(px(1400.), px(760.)));
         cx.run_until_parked();
-        let paths = owner.update_in(cx, |ws, window, cx| {
+        let paths = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(ws.session_layout(window, false, cx).dock_width().is_some());
             ws.toggle_sidebar(window, cx);
             assert!(ws.session_layout(window, false, cx).dock_width().is_none());
@@ -2497,10 +2520,10 @@ mod tests {
         assert_eq!(saved.snapshot.panes.len(), 1);
         let mut config = owner.read_with(cx, |ws, _| ws.config.clone());
         config.settings.restore_workspace = true;
-        let (_dir, owner, cx) = workspace_from(app, config, Some(saved));
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(saved));
         cx.simulate_resize(gpui::size(px(1400.), px(760.)));
         cx.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(ws.session_layout(window, false, cx).dock_width().is_none());
         });
     }
@@ -2525,12 +2548,12 @@ mod tests {
             active: 1,
             ..Default::default()
         });
-        let (_dir, owner, cx) = workspace_from(app, config.clone(), Some(state));
+        let (_dir, owner, ref mut cx) = workspace_from(app, config.clone(), Some(state));
         let handle = owner.read_with(cx, |ws, _| {
             ws.detached.values().next().unwrap().state.handle
         });
         let mut other = gpui::VisualTestContext::from_window(handle, cx);
-        let saved = owner.update_in(&mut other, |ws, window, cx| {
+        let saved = Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             ws.toggle_tab_group(profile.id, window, cx);
             // An autosave may run between Ctrl+Tab and releasing Ctrl.
             ws.preview_tab_switch(false, window, cx);
@@ -2540,7 +2563,7 @@ mod tests {
             ws.paths.save_workspace(&ws.local).unwrap();
             ws.paths.load_workspace().0
         });
-        let (_dir, owner, cx) = workspace_from(app, config, Some(saved));
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(saved));
         owner.read_with(cx, |ws, _| {
             let other = ws.detached.values().next().unwrap();
             assert_eq!((ws.primary.active, other.active), (1, 1));
@@ -2551,8 +2574,8 @@ mod tests {
 
     #[gpui::test]
     fn restart_preserves_window_groups_split_focus_and_selection(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = workspace(app);
-        let saved = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace(app);
+        let (profile, first) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.config.settings.restore_workspace = true;
             let profile = ws.config.profiles.last().unwrap().clone();
             let first = ws.primary.focused();
@@ -2572,6 +2595,10 @@ mod tests {
             ws.primary.tabs[0].title = "pair".into();
             ws.primary.tabs[0].pinned = true;
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            (profile, first)
+        });
+        cx.run_until_parked();
+        let saved = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let other = ws.tab_host_for_pane(first).unwrap();
             ws.open_profile(profile.clone(), None, window, cx);
             ws.primary.tabs[0].title = "single".into();
@@ -2586,14 +2613,14 @@ mod tests {
             ws.paths.save_workspace(&ws.local).unwrap();
             (ws.paths.load_config().unwrap(), ws.paths.load_workspace().0)
         });
-        let (_dir, owner, cx) = workspace_from(app, saved.0, Some(saved.1));
+        let (_dir, owner, ref mut cx) = workspace_from(app, saved.0, Some(saved.1));
         cx.run_until_parked();
         for _ in 0..10 {
             cx.background_executor
                 .advance_clock(Duration::from_millis(50));
             cx.run_until_parked();
         }
-        owner.update_in(cx, |ws, _, _| {
+        Workspace::in_test_window(&owner, cx, |ws, _, _| {
             assert!(ws.recovery.restoring.is_none());
             assert!(
                 ws.panes
@@ -2630,13 +2657,17 @@ mod tests {
     fn opening_a_new_tab_during_restore_keeps_pending_tabs_and_the_new_selection(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = workspace(app);
-        let saved = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace(app);
+        let profile = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.config.settings.restore_workspace = true;
             let profile = ws.config.profiles.last().unwrap().clone();
             ws.split(Axis::Horizontal, window, cx);
             assert!(ws.primary.tabs[0].layout.is_split());
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            profile
+        });
+        cx.run_until_parked();
+        let saved = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let other = ws
                 .detached
                 .values()
@@ -2650,8 +2681,8 @@ mod tests {
             ws.capture_workspace(cx);
             (ws.config.clone(), ws.local.clone())
         });
-        let (_dir, owner, cx) = workspace_from(app, saved.0, Some(saved.1));
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, saved.0, Some(saved.1));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(ws.primary.tabs.is_empty());
             assert_eq!(ws.detached.len(), 1);
             assert_eq!(ws.detached.values().next().unwrap().tabs.len(), 2);
@@ -2673,7 +2704,7 @@ mod tests {
             );
         });
         cx.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(
                 ws.panes
                     .values()
@@ -2690,28 +2721,31 @@ mod tests {
 
     #[gpui::test]
     fn restarting_with_only_a_detached_tab_restores_its_size(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = workspace(app);
-        let handle = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace(app);
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.config.settings.restore_workspace = true;
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        });
+        cx.run_until_parked();
+        let handle = owner.read_with(cx, |ws, _| {
             ws.detached.values().next().unwrap().state.handle
         });
         let expected = gpui::size(px(925.), px(653.));
         let other = gpui::VisualTestContext::from_window(handle, cx);
         other.simulate_resize(expected);
         other.run_until_parked();
-        let saved = owner.update_in(cx, |ws, _, cx| {
+        let saved = Workspace::in_test_window(&owner, cx, |ws, _, cx| {
             ws.capture_workspace(cx);
             (ws.config.clone(), ws.local.clone())
         });
-        let (_dir, owner, cx) = workspace_from(app, saved.0, Some(saved.1));
-        owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace_from(app, saved.0, Some(saved.1));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(ws.primary.tabs.is_empty());
             assert_eq!(ws.detached.len(), 1);
             ws.advance_restore(window, cx);
         });
         cx.run_until_parked();
-        owner.update_in(cx, |ws, _, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, _, cx| {
             assert!(ws.primary.tabs.is_empty());
             let host = ws.detached.values().next().unwrap();
             assert_eq!(host.tabs.len(), 1);
@@ -2730,12 +2764,15 @@ mod tests {
     fn detached_tabs_are_saved_once_and_remain_protected_by_the_workspace_lock(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_directory, workspace, cx) = workspace(app);
-        workspace.update_in(cx, |ws, window, cx| {
+        let (_directory, workspace, ref mut cx) = workspace(app);
+        Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
             let detached = ws.primary.tabs[0].id;
             let profile = ws.config.profiles[0].clone();
             ws.open_profile(profile, None, window, cx);
             ws.move_dragged_tab(detached, None, None, window, cx);
+        });
+        cx.run_until_parked();
+        Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
             assert_eq!((ws.primary.tabs.len(), ws.detached.len()), (1, 1));
             ws.capture_workspace(cx);
             assert_eq!(ws.local.snapshot.windows.len(), 2);

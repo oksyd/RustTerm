@@ -3,6 +3,7 @@ use crate::app::layout::{Axis, DockPanel, PaneNode, WorkspaceLayout};
 use crate::app::pane::{LayoutActions, Pane, PaneCommand};
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
+use gpui::Focusable;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Context, CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent,
@@ -45,34 +46,31 @@ impl Workspace {
         self.sidebar_overlay_requested && !self.utility_is_open()
     }
 
-    pub(super) fn restore_focus(&self, window: &mut Window, cx: &App) {
+    pub(super) fn restore_focus(&self, window: &mut Window, cx: &mut App) {
         if !self.focus_foreground(window, cx) {
-            self.session_focus(window, cx).focus(window);
+            self.session_focus(window, cx).focus(window, cx);
         }
     }
 
-    pub(super) fn session_focus<'a>(
-        &'a self,
-        window: &Window,
-        cx: &'a App,
-    ) -> &'a gpui::FocusHandle {
+    pub(super) fn session_focus(&self, window: &Window, cx: &App) -> gpui::FocusHandle {
         self.panes
             .get(&self.window_focus(window))
             .map_or(&self.ui_for(window).root, |pane| pane.focus_handle(cx))
+            .clone()
     }
 
-    pub(super) fn focus_foreground(&self, window: &mut Window, cx: &App) -> bool {
+    pub(super) fn focus_foreground(&self, window: &mut Window, cx: &mut App) -> bool {
         if self.lock_screen.locked {
             self.focus_lock_password(window, cx);
         } else if let Some(prompt) = self.active_authentication(window, cx) {
-            prompt.read(cx).focus(window, cx);
+            prompt.update(cx, |prompt, cx| prompt.focus(window, cx));
         } else if let Some(modal) = self.modal_in(window) {
             if let Modal::Settings(form) = modal {
-                form.read(cx).focus(window, cx);
+                form.focus_handle(cx).focus(window, cx);
             } else if let Some(input) = self.ui_for(window).dialog.initial_input(cx) {
-                input.read(cx).focus(window);
+                input.read(cx).focus_handle().focus(window, cx);
             } else {
-                self.ui_for(window).dialog.focus.focus(window);
+                self.ui_for(window).dialog.focus.focus(window, cx);
             }
         } else if self.ui_for(window).palette.is_open() {
             self.focus_palette(window, cx);
@@ -87,11 +85,11 @@ impl Workspace {
         }
         true
     }
-    pub(super) fn cycle_workspace_focus(&self, backwards: bool, window: &mut Window, cx: &App) {
+    pub(super) fn cycle_workspace_focus(&self, backwards: bool, window: &mut Window, cx: &mut App) {
         if backwards {
-            window.focus_prev();
+            window.focus_prev(cx);
         } else {
-            window.focus_next();
+            window.focus_next(cx);
         }
         if window.window_handle() == self.primary.state.handle && self.sidebar_overlay_active() {
             if !self.sidebar_focus.contains_focused(window, cx) {
@@ -112,24 +110,24 @@ impl Workspace {
         }
     }
 
-    pub(super) fn focus_active_tool(&self, window: &mut Window, cx: &App) {
+    pub(super) fn focus_active_tool(&self, window: &mut Window, cx: &mut App) {
         if let Some(ports) = self.active_ports(window) {
-            ports.read(cx).focus(window, cx);
+            ports.focus_handle(cx).focus(window, cx);
             return;
         }
         if let Some(commands) = self.active_commands(window) {
-            commands.read(cx).focus(window, cx);
+            commands.focus_handle(cx).focus(window, cx);
             return;
         }
         if let Some(resources) = self.active_resources(window) {
-            resources.read(cx).focus_handle().focus(window);
+            resources.read(cx).focus_handle().clone().focus(window, cx);
             return;
         }
         if let Some(files) = self.active_files(window) {
-            files.read(cx).focus(window, cx);
+            files.focus_handle(cx).focus(window, cx);
             return;
         }
-        self.window_dock(window).focus.focus(window);
+        self.window_dock(window).focus.focus(window, cx);
     }
     pub(super) fn fitted_layout(&self, tab: &Tab, area: (f32, f32), cx: &App) -> PaneNode {
         let mut node = tab.layout.clone();

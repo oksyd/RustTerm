@@ -117,7 +117,7 @@ impl Workspace {
             .command
             .update(cx, |input, cx| input.set_value(text, cx));
         panel.editing = Some(draft);
-        panel.name.read(cx).focus(window);
+        panel.name.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
 
@@ -235,7 +235,7 @@ impl Workspace {
                     i18n_key::WORKSPACE_ENTER_A_COMMAND_NAME_AND_COMMAND_TEXT.into(),
                     cx,
                 );
-                input.focus(window);
+                input.focus_handle().focus(window, cx);
             });
             return;
         }
@@ -243,7 +243,7 @@ impl Workspace {
         if !copy && names.conflicts(&name, draft) {
             panel.name.update(cx, |input, cx| {
                 input.set_validation_error(i18n_key::WORKSPACE_COMMAND_NAME_IN_USE.into(), cx);
-                input.focus(window);
+                input.focus_handle().focus(window, cx);
             });
             return;
         }

@@ -1,4 +1,4 @@
-use gpui::{Context, Task, Timer};
+use gpui::{Context, Task};
 use rustterm::{
     config::Settings,
     i18n::{Message, messages as key},
@@ -91,7 +91,7 @@ impl Updates {
     pub fn new(settings: &Settings, cx: &mut Context<Self>) -> Self {
         let schedule = cx.spawn(async move |this, cx| {
             // Leave startup/credential restoration responsive and do not open a modal.
-            Timer::after(Duration::from_secs(5)).await;
+            cx.background_executor().timer(Duration::from_secs(5)).await;
             loop {
                 if this
                     .update(cx, |this, cx| {
@@ -103,7 +103,9 @@ impl Updates {
                 {
                     break;
                 }
-                Timer::after(Duration::from_secs(24 * 60 * 60)).await;
+                cx.background_executor()
+                    .timer(Duration::from_secs(24 * 60 * 60))
+                    .await;
             }
         });
         Self {

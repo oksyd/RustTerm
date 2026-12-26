@@ -5,7 +5,7 @@ use crate::app::workspace::test_support;
 fn select_report(files: &Entity<FileTransferView>, cx: &mut gpui::VisualTestContext) {
     finish_listing(files, cx);
     files.update_in(cx, |view, window, cx| {
-        view.focus(window, cx);
+        view.focus_handle(cx).focus(window, cx);
         view.reveal_path("/data/report.txt".into(), cx);
     });
     finish_listing(files, cx);
@@ -16,7 +16,7 @@ fn select_report(files: &Entity<FileTransferView>, cx: &mut gpui::VisualTestCont
 
 #[gpui::test]
 fn file_menu_will_not_upload_into_a_different_directory_on_release(app: &mut gpui::TestAppContext) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
     files.update_in(cx, |view, window, cx| view.open_panel_menu(window, cx));
@@ -42,7 +42,7 @@ fn file_menu_will_not_upload_into_a_different_directory_on_release(app: &mut gpu
 fn file_menu_keyboard_copies_the_remote_path_and_returns_to_the_selected_row(
     app: &mut gpui::TestAppContext,
 ) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
     cx.simulate_keystrokes("shift-f10 home down enter");
@@ -68,7 +68,7 @@ fn file_menu_keyboard_copies_the_remote_path_and_returns_to_the_selected_row(
 fn file_menu_ignores_stray_releases_and_keeps_navigation_inside_the_menu(
     app: &mut gpui::TestAppContext,
 ) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
     cx.simulate_keystrokes("shift-f10 down");
@@ -114,7 +114,7 @@ fn file_menu_ignores_stray_releases_and_keeps_navigation_inside_the_menu(
 
 #[gpui::test]
 fn file_list_keeps_selection_until_enter_opens_the_download_picker(app: &mut gpui::TestAppContext) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
     for key in ["f4", "f2", "delete", "backspace"] {
@@ -143,7 +143,7 @@ fn file_list_keeps_selection_until_enter_opens_the_download_picker(app: &mut gpu
 fn enter_downloads_the_whole_selection_only_after_choosing_a_directory(
     app: &mut gpui::TestAppContext,
 ) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
     files.update_in(cx, |view, window, cx| view.begin_name(false, window, cx));
@@ -158,6 +158,7 @@ fn enter_downloads_the_whole_selection_only_after_choosing_a_directory(
         cx.simulate_event(KeyDownEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
             is_held: true,
+            prefer_character_input: false,
         });
         cx.run_until_parked();
         files.read_with(cx, |view, _| {
@@ -203,7 +204,7 @@ fn enter_downloads_the_whole_selection_only_after_choosing_a_directory(
 fn status_bar_reveals_the_requested_transfer_without_losing_file_selection(
     app: &mut gpui::TestAppContext,
 ) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
     files.update_in(cx, |view, _, cx| {
@@ -257,7 +258,7 @@ fn status_bar_reveals_the_requested_transfer_without_losing_file_selection(
 
 #[gpui::test]
 fn batch_cancel_requires_consent_and_never_cancels_new_downloads(app: &mut gpui::TestAppContext) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     finish_listing(&files, cx);
     cx.update(|_, cx| ui::prompt::install(cx));
@@ -341,7 +342,7 @@ fn batch_cancel_requires_consent_and_never_cancels_new_downloads(app: &mut gpui:
 
 #[gpui::test]
 fn completed_upload_appears_while_another_waits_for_a_decision(app: &mut gpui::TestAppContext) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
     let done = dir.path().join("done");
@@ -413,7 +414,7 @@ fn completed_upload_appears_while_another_waits_for_a_decision(app: &mut gpui::T
 
 #[gpui::test]
 fn transfer_menu_targets_the_selected_conflict_until_its_decision(app: &mut gpui::TestAppContext) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (server, files) = test_support::open_files(&ws, dir.path(), cx);
     finish_listing(&files, cx);
     let client = files.read_with(cx, |view, _| view.client.clone());
@@ -483,7 +484,7 @@ fn transfer_menu_targets_the_selected_conflict_until_its_decision(app: &mut gpui
 
 #[gpui::test]
 fn failed_upload_without_a_checkpoint_offers_only_a_fresh_attempt(app: &mut gpui::TestAppContext) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     finish_listing(&files, cx);
     files.update_in(cx, |view, _, cx| {
@@ -517,7 +518,7 @@ fn poll_until(
 fn retry_failed_uploads_applies_one_conflict_choice_per_original_batch(
     app: &mut gpui::TestAppContext,
 ) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     finish_listing(&files, cx);
     let source = dir.path().join("report.txt");
@@ -566,7 +567,7 @@ fn retry_failed_uploads_applies_one_conflict_choice_per_original_batch(
 
 #[gpui::test]
 fn collision_decisions_remain_visible_in_a_short_window(app: &mut gpui::TestAppContext) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     finish_listing(&files, cx);
     let source = dir.path().join("report.txt");
@@ -620,7 +621,7 @@ fn collision_decisions_remain_visible_in_a_short_window(app: &mut gpui::TestAppC
 
 #[gpui::test]
 fn cancelling_download_naming_returns_to_the_file_list(app: &mut gpui::TestAppContext) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     finish_listing(&files, cx);
     files.update_in(cx, |view, _, cx| {
@@ -685,7 +686,7 @@ fn occupy_slots(view: &mut FileTransferView, directory: &std::path::Path, count:
 fn download_batch_checks_space_before_picking_and_keeps_the_destination_if_space_changes(
     app: &mut gpui::TestAppContext,
 ) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
     files.update_in(cx, |view, window, cx| view.begin_name(false, window, cx));
@@ -761,7 +762,7 @@ fn download_batch_checks_space_before_picking_and_keeps_the_destination_if_space
 fn upload_picker_keeps_the_selection_until_queue_space_is_available(
     app: &mut gpui::TestAppContext,
 ) {
-    let (dir, ws, cx) = test_support::workspace(app, Default::default());
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     finish_listing(&files, cx);
     let source = dir.path().join("batch");

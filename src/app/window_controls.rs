@@ -1,10 +1,20 @@
-//! Caption operations that GPUI 0.2.2 does not implement consistently across platforms.
+//! Native window handles and platform-specific caption operations.
 use gpui::Window;
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub(super) use windows::{native_handle, start_resize};
+
+#[cfg(target_os = "linux")]
+pub(super) fn x11_handle(window: &Window) -> Option<u32> {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match HasWindowHandle::window_handle(window).ok()?.as_raw() {
+        RawWindowHandle::Xcb(handle) => Some(handle.window.get()),
+        RawWindowHandle::Xlib(handle) => u32::try_from(handle.window).ok(),
+        _ => None,
+    }
+}
 
 /// A fullscreen window must first leave fullscreen through GPUI, which owns
 /// its saved styles and bounds. Maximizing/restoring is a separate operation.

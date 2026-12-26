@@ -6,6 +6,8 @@ use rustterm::rdp::{RDP_TILE_SIZE, RdpTile};
 
 #[cfg(any(target_os = "linux", windows))]
 mod native;
+#[cfg(any(target_os = "linux", windows))]
+pub(super) use native::Cursor as HostCursor;
 #[cfg(target_os = "linux")]
 pub(super) use native::Image as NativeImage;
 
@@ -85,8 +87,7 @@ impl CursorOverlay {
     pub fn needs_native_sync(&self) -> bool {
         #[cfg(any(target_os = "linux", windows))]
         {
-            self.native
-                .needs_sync(local_shape(self.state.as_ref(), self.local_position).is_some())
+            self.native.needs_sync(self.hitbox.is_some())
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -116,7 +117,7 @@ impl CursorOverlay {
         window.is_window_hovered() && self.hitbox.is_some_and(|hitbox| hitbox.is_hovered(window))
     }
 
-    /// Called after GPUI applies the desktop's None cursor. Only shape/scale
+    /// Called after GPUI applies the hit-tested local cursor. Only shape/scale
     /// changes upload pixels; ordinary movement is handled by the compositor.
     pub fn sync_native(
         &mut self,
@@ -127,7 +128,10 @@ impl CursorOverlay {
         let before = self.native_active();
         #[cfg(any(target_os = "linux", windows))]
         {
-            let shape = local_shape(self.state.as_ref(), self.local_position);
+            let shape = local_shape(
+                self.state.as_ref(),
+                self.local_position && desktop.is_some(),
+            );
             let scale = desktop
                 .zip(self.frame.as_ref())
                 .map(|(desktop, frame)| {
@@ -232,7 +236,7 @@ impl CursorOverlay {
             return PaintStats::default();
         };
         let painted = window.with_content_mask(Some(ContentMask { bounds: clipped }), |window| {
-            window.paint_image(padded, Default::default(), image.clone(), 0, false)
+            window.paint_image(padded, padded, Default::default(), image.clone(), 0, false)
         });
         match painted {
             Ok(()) if !self.uploaded => {

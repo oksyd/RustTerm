@@ -71,8 +71,6 @@ mod switcher;
 mod touch;
 #[cfg(target_os = "linux")]
 mod wayland_span;
-#[cfg(target_os = "linux")]
-mod x11;
 use switcher::DesktopSession;
 #[cfg(test)]
 mod test_support;
@@ -530,7 +528,7 @@ impl RdpView {
                     if this.menu_focus.is_focused(window)
                         || this.toolbar_focus.focused(window).is_some()
                     {
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                     }
                     this.menu = None;
                     this.suspend_control(cx);
@@ -552,14 +550,8 @@ impl RdpView {
                     cx.notify();
                 }
             }),
-            cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
-                let scale = window.scale_factor();
-                if this.device_scale != scale {
-                    this.device_scale = scale;
-                    this.request_resize(cx);
-                    cx.notify();
-                }
-            }),
+            cx.observe_window_bounds(window, Self::sync_window_scale),
+            cx.observe_window_display(window, Self::sync_window_scale),
             cx.on_release_in(window, |this: &mut Self, window, cx| {
                 #[cfg(target_os = "linux")]
                 this.clear_monitor_windows();
@@ -587,6 +579,7 @@ impl RdpView {
                         }
                         this.invalidate_frame_acknowledgements();
                         this.sync_surface_visibility(cx);
+                        this.request_resize(cx);
                         // Repaint the retained desktop on restore even if the
                         // server is waiting for outstanding frame ACKs.
                         if visible && this.surface_visible() {

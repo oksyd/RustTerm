@@ -300,6 +300,11 @@ impl RdpView {
         div()
             .absolute()
             .inset_0()
+            // The bar floats above the last frame. Keep the card and its actions
+            // below it even while it is hidden, so hovering cannot move a target.
+            .when(self.fullscreen, |outer| {
+                outer.top(px(super::fullscreen::MAX_BAR_HEIGHT))
+            })
             .p(px(8.))
             .flex()
             .justify_center()

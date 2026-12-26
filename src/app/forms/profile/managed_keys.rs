@@ -296,7 +296,7 @@ impl ProfileForm {
             self.managed.notice = Some(key::CONNECTIONS_ENABLE_LOCK_TO_EXPORT.into());
         } else {
             let lock = cx.new(|cx| TextInput::new(key::SETTINGS_LOCK_PASSWORD, true, cx));
-            lock.read(cx).focus(window);
+            lock.read(cx).focus_handle().focus(window, cx);
             self.managed.export = Some(ExportFields {
                 lock,
                 passphrase: cx

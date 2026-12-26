@@ -4,8 +4,8 @@ use super::{interaction::WindowState, pane::PaneEvent, rdp_view::retire_images, 
 use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    RenderImage, ScrollWheelEvent, Subscription, Task, Window, canvas, div, point, prelude::*, px,
-    rgb, size,
+    RenderImage, ScrollEvent, Subscription, Task, Window, canvas, div, point, prelude::*, px, rgb,
+    size,
 };
 use rustterm::{
     i18n::tr,
@@ -304,7 +304,7 @@ impl PveConsoleView {
             self.session.motion(x, y, self.buttons);
         }
     }
-    fn wheel(&mut self, event: &ScrollWheelEvent) {
+    fn wheel(&mut self, event: &ScrollEvent) {
         if !self.interactive() {
             return;
         }
@@ -392,8 +392,8 @@ impl Render for PveConsoleView {
                     ui::ButtonStyle::Neutral,
                     unavailable,
                 )
-                .on_click(cx.listener(|this, _, window, _| {
-                    this.focus.focus(window);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.focus.focus(window, cx);
                     this.secure_attention();
                 })),
             )
@@ -407,9 +407,9 @@ impl Render for PveConsoleView {
                     },
                     ui::ButtonStyle::Neutral,
                 )
-                .on_click(cx.listener(|this, _, window, _| {
+                .on_click(cx.listener(|this, _, window, cx| {
                     window.toggle_fullscreen();
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                 })),
             );
         root = root.child(bar);
@@ -448,7 +448,7 @@ impl Render for PveConsoleView {
             .on_mouse_move(
                 cx.listener(|this, event: &MouseMoveEvent, _, _| this.mouse(event.position, None)),
             )
-            .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 this.wheel(event);
                 cx.stop_propagation();
             }));
@@ -461,7 +461,7 @@ impl Render for PveConsoleView {
                 .on_mouse_down(
                     button,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                         this.mouse(event.position, Some((mask, true)));
                         cx.stop_propagation();
                     }),
@@ -510,7 +510,8 @@ impl Render for PveConsoleView {
                             Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
                         entity.update(cx, |this, _| this.area = Some(area));
                         if let Some(image) = image {
-                            let _ = window.paint_image(area, Default::default(), image, 0, false);
+                            let _ =
+                                window.paint_image(area, area, Default::default(), image, 0, false);
                         }
                     },
                 )

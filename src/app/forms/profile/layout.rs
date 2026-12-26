@@ -96,9 +96,9 @@ impl ProfileForm {
         inputs
     }
 
-    pub fn focus(&self, window: &mut Window, cx: &App) {
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
         if let Some(input) = self.inputs(cx).first() {
-            input.read(cx).focus(window);
+            input.read(cx).focus_handle().focus(window, cx);
         }
     }
 
@@ -178,7 +178,7 @@ impl ProfileForm {
         }
         self.advanced = advanced;
         self.picker.close();
-        self.page_focus[usize::from(advanced)].focus(window);
+        self.page_focus[usize::from(advanced)].focus(window, cx);
         cx.notify();
     }
 

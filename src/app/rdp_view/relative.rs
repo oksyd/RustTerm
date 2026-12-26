@@ -33,7 +33,7 @@ impl Capture {
         #[cfg(target_os = "linux")]
         match gpui::guess_compositor() {
             "Wayland" => wayland::Lock::new(window).map(Self::Wayland),
-            "X11" => x11::Lock::new().map(Self::X11),
+            "X11" => x11::Lock::new(window).map(Self::X11),
             _ => None,
         }
         #[cfg(windows)]

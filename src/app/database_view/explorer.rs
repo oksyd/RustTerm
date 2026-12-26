@@ -114,9 +114,9 @@ impl DatabaseView {
             && document.editor_open
             && document.value_view.is_none()
         {
-            document.sql_input.read(cx).focus(window);
+            document.sql_input.read(cx).focus_handle().focus(window, cx);
         } else {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -136,7 +136,7 @@ impl DatabaseView {
         self.menu_open = false;
         self.menu_return_focus = None;
         self.table_filter.update(cx, |input, cx| {
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
             input.select_all(cx);
         });
         cx.notify();
@@ -148,7 +148,7 @@ impl DatabaseView {
         }
         self.table_filter.update(cx, |input, cx| {
             input.set_value("", cx);
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
         });
         self.filter_objects(true, cx);
     }
@@ -156,7 +156,7 @@ impl DatabaseView {
     fn open_object(&mut self, section: TableAction, window: &mut Window, cx: &mut Context<Self>) {
         self.table_action(section, cx);
         if !self.browser_open() {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
     }
 
@@ -266,7 +266,7 @@ impl DatabaseView {
                             }),
                         )
                         .map(ui::preserve_scroll_axes)
-                        .track_scroll(self.table_scroll.clone())
+                        .track_scroll(&self.table_scroll)
                         .flex_1()
                         .min_h_0()
                         .w_full(),
@@ -385,7 +385,7 @@ impl DatabaseView {
                                 return;
                             }
                             this.navigation.group = None;
-                            this.navigation.focus.focus(window);
+                            this.navigation.focus.focus(window, cx);
                             this.selected_table = Some(table.clone());
                             this.object_menu = None;
                             if event.click_count() == 2 || this.viewport_size.0 < BROWSER_MIN_WIDTH
@@ -417,7 +417,7 @@ impl DatabaseView {
                                 },
                             });
                             this.menu_open = false;
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                             window.prevent_default();
                             cx.stop_propagation();
                             cx.notify();
@@ -445,7 +445,7 @@ impl DatabaseView {
         self.menu_return_focus
             .take()
             .unwrap_or_else(|| self.focus.clone())
-            .focus(window);
+            .focus(window, cx);
         if let Some(&section) = actions.get(index) {
             if self.available() {
                 self.selected_table = Some(menu.table);
@@ -516,7 +516,7 @@ impl DatabaseView {
         self.menu_return_focus
             .take()
             .unwrap_or_else(|| self.focus.clone())
-            .focus(window);
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -597,7 +597,7 @@ impl DatabaseView {
                     window.prevent_default();
                     cx.stop_propagation();
                 }))
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(ui::scrollable(popup, Some(self.menu_scroll.clone())))
                 .into_any_element(),
         )
@@ -667,7 +667,7 @@ mod tests {
             view.database_open = true;
             view.database_input.update(cx, |input, cx| {
                 input.set_value("ana", cx);
-                input.focus(window);
+                input.focus_handle().focus(window, cx);
             });
             cx.notify();
         });

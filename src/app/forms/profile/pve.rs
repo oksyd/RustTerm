@@ -167,7 +167,7 @@ impl ProfileForm {
 fn pve_edit_preserves_current_vm_links_and_keeps_credentials_bound_to_their_recipient() {
     use crate::app::forms::ProfileKind;
     use rustterm::config::{CredentialRef, Uuid};
-    gpui::Application::headless().run(|cx| {
+    gpui_platform::headless().run(|cx| {
         let mut settings = PveConfig {
             auth: PveAuth::ApiToken("operator@pve!desktop".into()),
             ..Default::default()

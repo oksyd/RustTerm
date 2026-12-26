@@ -23,13 +23,14 @@ pub(super) fn connected_pair() -> (Session, std::net::TcpStream) {
     (session, peer)
 }
 
-pub(super) fn terminal<'a>(
-    app: &'a mut gpui::TestAppContext,
+pub(super) fn terminal(
+    app: &mut gpui::TestAppContext,
     session: Session,
     directory: &tempfile::TempDir,
-) -> (gpui::Entity<TerminalView>, &'a mut gpui::VisualTestContext) {
+) -> (gpui::Entity<TerminalView>, gpui::VisualTestContext) {
+    app.background_executor.allow_parking();
     let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
-    app.add_window_view(|window, cx| {
+    crate::app::test_window(app, |window, cx| {
         TerminalView::new(
             0,
             "test".into(),
@@ -58,10 +59,10 @@ pub(super) fn captured_input(
         assert!(Instant::now() < deadline, "terminal failed to connect");
         std::thread::sleep(Duration::from_millis(5));
     }
-    let (view, cx) = terminal(app, session, &dir);
+    let (view, ref mut cx) = terminal(app, session, &dir);
     cx.update(|window, cx| {
         window.activate_window();
-        view.read(cx).focus.focus(window);
+        view.read(cx).focus.clone().focus(window, cx);
     });
     cx.run_until_parked();
     cx.simulate_input("start:");

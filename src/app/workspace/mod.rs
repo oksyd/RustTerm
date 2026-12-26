@@ -465,7 +465,9 @@ impl Workspace {
                 return;
             }
             for _ in 0..60 {
-                gpui::Timer::after(Duration::from_millis(100)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
                 if this
                     .update(cx, |this, cx| {
                         !this.saving
@@ -521,16 +523,14 @@ impl Workspace {
                     return;
                 }
             }
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    if still_valid() {
-                        this.finish_exit(restart, window, cx);
-                    } else {
-                        this.confirming_close = false;
-                        this.closing = false;
-                        cx.notify();
-                    }
-                })
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
+                if still_valid() {
+                    this.finish_exit(restart, window, cx);
+                } else {
+                    this.confirming_close = false;
+                    this.closing = false;
+                    cx.notify();
+                }
             });
         })
         .detach();

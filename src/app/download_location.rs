@@ -27,8 +27,8 @@ pub(super) fn show(location: &DownloadLocation, cx: &App) -> Task<io::Result<()>
             DownloadLocation::File(path) => cx.reveal_path(&path),
             // A final "/." keeps this a directory request if the path is replaced.
             DownloadLocation::Directory(path) => cx.open_with_system(&path.join(".")),
-        })
-        .map_err(io::Error::other)
+        });
+        Ok(())
     })
 }
 

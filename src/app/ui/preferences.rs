@@ -38,7 +38,7 @@ pub fn preferences_item(
         .h(px(38.))
         .px_2()
         .when(compact, |item| {
-            item.flex_grow()
+            item.flex_grow(1.)
                 .min_w(px(32.))
                 .justify_center()
                 .when(!selected, |item| item.flex_basis(px(0.)))

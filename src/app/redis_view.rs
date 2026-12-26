@@ -795,7 +795,7 @@ impl RedisView {
         }
         self.success_notice = Some(message.into());
         self.success_task = Some(cx.spawn(async move |this, cx| {
-            gpui::Timer::after(Duration::from_secs(3)).await;
+            cx.background_executor().timer(Duration::from_secs(3)).await;
             let _ = this.update(cx, |this, cx| {
                 this.success_notice = None;
                 this.success_task = None;
@@ -1176,6 +1176,7 @@ mod tests {
     pub(super) fn redis_pane(
         app: &mut gpui::TestAppContext,
     ) -> (Entity<RedisView>, &mut gpui::VisualTestContext) {
+        app.background_executor.allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().join("config"))).unwrap();
         let (view, cx) = app.add_window_view(|window, cx| {
@@ -1516,7 +1517,7 @@ mod tests {
                 vec![],
             );
             view.select_section(operations::Section::Console, window, cx);
-            view.focus.focus(window);
+            view.focus.focus(window, cx);
         });
         cx.simulate_keystrokes("f2");
         view.read_with(cx, |view, _| assert!(!view.has_unsaved_changes()));

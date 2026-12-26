@@ -178,8 +178,9 @@ impl TerminalView {
             let generation = self.generation;
             self.pending_paste = Some(cx.spawn_in(window, async move |this, cx| {
                 let Ok(selection) = copy.await else { return };
-                let _ = this.update_in(cx, |view, window, cx| {
-                    if view.generation == generation
+                crate::app::interaction::update_origin(&this, cx, |view, window, cx| {
+                    if view.window_state.handle == window.window_handle()
+                        && view.generation == generation
                         && view.window_state.prompts.lock_epoch() == epoch
                         && view.accepts_text_input(window)
                         && !view.input_composing(cx)
@@ -271,7 +272,7 @@ impl TerminalView {
                 preview.confirm_pressed = false;
             }
         });
-        input.read(cx).focus(window);
+        input.read(cx).focus_handle().focus(window, cx);
         self.paste_preview = Some(super::paste_preview::PastePreview {
             input,
             permit,
@@ -315,6 +316,7 @@ mod tests {
                     &gpui::KeyDownEvent {
                         keystroke: gpui::Keystroke::parse("ctrl-shift-a").unwrap(),
                         is_held: false,
+                        prefer_character_input: false,
                     },
                     window,
                     cx,
@@ -361,18 +363,18 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let (session, mut peer) = connected_pair();
-        let (pane, cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         cx.update(|window, cx| {
             window.activate_window();
-            pane.read(cx).focus.focus(window);
+            pane.read(cx).focus.clone().focus(window, cx);
             cx.write_to_primary(gpui::ClipboardItem::new_string("old\nselection".into()));
             clipboard::write(cx, gpui::ClipboardItem::new_string("regular".into()));
         });
         cx.run_until_parked();
         // Reflow invalidates command anchors. Produce output after the initial layout.
         let deadline = Instant::now() + Duration::from_secs(4);
-        while pane.update_in(cx, |pane, _, _| {
-            pane.flush_resize();
+        while pane.update_in(cx, |pane, window, cx| {
+            pane.flush_resize(window, cx);
             pane.resize.is_pending()
         }) {
             assert!(
@@ -404,7 +406,7 @@ mod tests {
         loop {
             cx.run_until_parked();
             if pane.read_with(cx, |view, cx| {
-                let primary = cx.read_from_primary().unwrap().text().unwrap();
+                let primary = SelectionBuffer::Primary.read_text(cx).unwrap();
                 if let Some(expected) = expected {
                     let Some(preview) = &view.paste_preview else {
                         return false;
@@ -444,7 +446,8 @@ mod tests {
         let paths = AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let (_server, _, [first, second]) =
             crate::app::test_ssh::with_output(dir.path(), "new first\r\nnew second\r\n");
-        let (target, cx) = app.add_window_view(|window, cx| {
+        app.background_executor.allow_parking();
+        let (target, ref mut cx) = crate::app::test_window(app, |window, cx| {
             TerminalView::new(
                 1,
                 "Target".into(),
@@ -457,7 +460,7 @@ mod tests {
         });
         cx.update(|window, cx| {
             window.activate_window();
-            target.read(cx).focus.focus(window);
+            target.read(cx).focus.clone().focus(window, cx);
         });
         cx.run_until_parked();
         // Copy and paste in one UI turn so the selection reply is still in flight.

@@ -315,7 +315,7 @@ impl ProfileForm {
 #[test]
 fn gateway_test_accepts_an_unfinished_destination_and_unsaved_vpn_credentials() {
     use super::super::ProfileKind;
-    gpui::Application::headless().run(|cx| {
+    gpui_platform::headless().run(|cx| {
         for kind in [ProfileKind::Ssh, ProfileKind::Rdp, ProfileKind::Pve] {
             let form = cx.new(|cx| {
                 ProfileForm::new(None, kind, vec![], vec![], None, Default::default(), cx)

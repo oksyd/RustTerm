@@ -1,8 +1,7 @@
 use super::*;
 use gpui::{
     ContentMask, ElementInputHandler, EntityInputHandler, KeyDownEvent, KeyUpEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollWheelEvent, UTF16Selection, WeakEntity,
-    canvas,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollEvent, UTF16Selection, WeakEntity, canvas,
 };
 use rustrdp::remote_app::Rect;
 use rustterm::rdp::RdpTile;
@@ -35,6 +34,8 @@ pub(super) struct ApplicationWindow {
     position_anchor: (Point<Pixels>, (i32, i32)),
     pub desktop_size: (u16, u16),
     hide_local_pointer: bool,
+    #[cfg(any(target_os = "linux", windows))]
+    cursor: cursor::HostCursor,
     resize_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -52,7 +53,7 @@ impl ApplicationWindow {
         #[cfg(windows)]
         super::super::input::win32_wheel::install(window);
         let focus = cx.focus_handle();
-        focus.focus(window);
+        focus.focus(window, cx);
         let entity = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             entity
@@ -86,7 +87,7 @@ impl ApplicationWindow {
                     enabled: window.is_window_active(),
                 }));
                 if window.is_window_active() {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     this.sync_layout(cx);
                     #[cfg(windows)]
                     if let Some(status) = this
@@ -138,6 +139,8 @@ impl ApplicationWindow {
             position_anchor,
             desktop_size: (32767, 32767),
             hide_local_pointer: false,
+            #[cfg(any(target_os = "linux", windows))]
+            cursor: Default::default(),
             resize_task: None,
             _subscriptions: subscriptions,
         };
@@ -152,6 +155,18 @@ impl ApplicationWindow {
 
     fn enabled(&self) -> bool {
         !self.removed && !self.window_state.is_locked() && !self.window_state.prompts.is_busy()
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn defer_cursor(&self, window: &Window, cx: &mut Context<Self>) {
+        if self.cursor.needs_sync(self.hide_local_pointer) {
+            cx.defer_in(window, |this, window, _| {
+                let bounds = this.bounds.filter(|_| {
+                    this.enabled() && this.hide_local_pointer && !this.images.is_empty()
+                });
+                this.cursor.apply(None, bounds, (1., 1.), window);
+            });
+        }
     }
 
     fn send(&self, command: RdpCommand) -> bool {
@@ -334,7 +349,9 @@ impl ApplicationWindow {
         bounds.right = bounds.right.saturating_add(margins[2] as i32).min(32767);
         bounds.bottom = bounds.bottom.saturating_add(margins[3] as i32).min(32767);
         self.resize_task = Some(cx.spawn(async move |this, cx| {
-            gpui::Timer::after(std::time::Duration::from_millis(120)).await;
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(120))
+                .await;
             let _ = this.update(cx, |this, _| {
                 this.send(RdpCommand::RemoteApp(RemoteAppCommand::Move {
                     window_id: this.remote.id,
@@ -429,7 +446,14 @@ impl ApplicationWindow {
                 );
                 let padded = super::super::render::padded_tile_bounds(core, region.size);
                 window.with_content_mask(Some(ContentMask { bounds: core }), |window| {
-                    let _ = window.paint_image(padded, Default::default(), image.clone(), 0, false);
+                    let _ = window.paint_image(
+                        padded,
+                        padded,
+                        Default::default(),
+                        image.clone(),
+                        0,
+                        false,
+                    );
                 });
             }
         });
@@ -565,24 +589,17 @@ fn application_position(
 }
 
 impl Render for ApplicationWindow {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
+        #[cfg(any(target_os = "linux", windows))]
+        self.defer_cursor(window, cx);
         let mut root = div()
             .id("remote-app")
             .size_full()
             .overflow_hidden()
             .relative()
             .bg(rgb(0x202020))
-            .cursor(
-                if self.hide_local_pointer
-                    && !self.images.is_empty()
-                    && !self.window_state.is_locked()
-                {
-                    gpui::CursorStyle::None
-                } else {
-                    gpui::CursorStyle::Arrow
-                },
-            )
+            .cursor(gpui::CursorStyle::Arrow)
             .text_color(rgb(0xffffff))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
@@ -597,8 +614,8 @@ impl Render for ApplicationWindow {
             root = root
                 .on_mouse_down(
                     button,
-                    cx.listener(move |this, event: &MouseDownEvent, window, _| {
-                        this.focus.focus(window);
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        this.focus.focus(window, cx);
                         this.mouse(button, true, event.position, event.modifiers);
                     }),
                 )
@@ -615,14 +632,16 @@ impl Render for ApplicationWindow {
                     }),
                 );
         }
-        root.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, _| {
+        root.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            #[cfg(any(target_os = "linux", windows))]
+            this.defer_cursor(window, cx);
             if !this.local_move
                 && let Some((x, y)) = this.position(event.position)
             {
                 this.send(RdpCommand::Pointer { x, y });
             }
         }))
-        .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, window, cx| {
+        .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
             if let Some((x, y)) = this.position(event.position) {
                 for (horizontal, delta) in
                     super::super::input::window_wheel_deltas(event, &mut this.wheel, window)

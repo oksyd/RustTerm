@@ -168,7 +168,8 @@ mod tests {
     fn tab_preview_escape_keeps_a_held_tab_from_switching_on_ctrl_release(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let origin = owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
             ws.open_profile(
@@ -185,6 +186,7 @@ mod tests {
         cx.simulate_event(gpui::KeyDownEvent {
             keystroke: gpui::Keystroke::parse("ctrl-tab").unwrap(),
             is_held: true,
+            prefer_character_input: false,
         });
         cx.simulate_modifiers_change(Default::default());
         cx.run_until_parked();
@@ -203,7 +205,8 @@ mod tests {
     ) {
         use gpui::{px, size};
         use rustterm::config::{Group, Profile};
-        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let (_server, ssh, sessions) = crate::app::test_ssh::with_session_outputs(
             dir.path(),
             [("/srv/one", "Ready"), ("/srv/two", "Ready")],
@@ -258,7 +261,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn tab_preview_blocks_paste_until_control_is_released(app: &mut gpui::TestAppContext) {
-        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let (_server, config, sessions) = crate::app::test_ssh::sessions(dir.path());
         let [destination, origin] = owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
@@ -290,7 +294,7 @@ mod tests {
         use rustterm::config::{Profile, Uuid};
 
         for order in [TabSwitchOrder::RecentlyUsed, TabSwitchOrder::TabBar] {
-            let (_dir, owner, cx) = workspace(app, Default::default());
+            let (_dir, owner, ref mut cx) = workspace(app, Default::default());
             let (first, second, origin) = owner.update_in(cx, |ws, window, cx| {
                 window.activate_window();
                 ws.config.settings.tab_switch_order = order;

@@ -174,7 +174,7 @@ impl RedisView {
                         .on_click(cx.listener(
                             move |this, _, window, cx| {
                                 this.clear_report_filter(cx);
-                                filter.read(cx).focus(window);
+                                filter.read(cx).focus_handle().focus(window, cx);
                             },
                         )),
                     )
@@ -273,7 +273,7 @@ impl RedisView {
             }),
         )
         .map(ui::preserve_scroll_axes)
-        .track_scroll(scroll.clone())
+        .track_scroll(scroll)
         .flex_1()
         .min_h_0();
         div()
@@ -452,8 +452,8 @@ mod tests {
             scroll
         };
         let scroll = append(500);
-        assert!(scroll.max_offset().height > px(100.));
-        assert!((scroll.max_offset().height + scroll.offset().y).abs() <= px(1.));
+        assert!(scroll.max_offset().y > px(100.));
+        assert!((scroll.max_offset().y + scroll.offset().y).abs() <= px(1.));
         scroll.set_offset(point(px(0.), px(-120.)));
         append(2);
         assert_eq!(scroll.offset().y, px(-120. + 2. * metrics::ROW));

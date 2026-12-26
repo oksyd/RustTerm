@@ -199,9 +199,15 @@ impl PortEditor {
         })
     }
 
-    pub fn focus(&self, window: &mut Window, cx: &App) {
-        if let Some(input) = self.inputs().first() {
-            input.read(cx).focus_handle().focus(window);
+    pub fn initial_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
+        self.inputs()
+            .first()
+            .map(|input| input.read(cx).focus_handle())
+    }
+
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
+        if let Some(target) = self.initial_focus(cx) {
+            target.focus(window, cx);
         }
     }
     pub fn input_composing(&self, cx: &App) -> bool {
@@ -258,7 +264,7 @@ impl PortEditor {
                     && let Some((_, input)) = self.fields.0.iter().find(|(key, _)| *key == field)
                 {
                     input.update(cx, |field, cx| field.set_validation_error(message, cx));
-                    input.read(cx).focus(window);
+                    input.read(cx).focus_handle().focus(window, cx);
                 } else {
                     self.error = Some(error.to_string());
                 }
@@ -295,7 +301,7 @@ impl PortEditor {
         );
         cx.spawn_in(window, async move |this, cx| {
             let answer = answer.await;
-            let _ = this.update_in(cx, |editor, window, cx| {
+            crate::app::interaction::update_origin(&this, cx, |editor, window, cx| {
                 if !permit.is_valid() {
                     return;
                 }
@@ -305,7 +311,7 @@ impl PortEditor {
                 } else if answer == Ok(2) {
                     editor.save(window, cx);
                 } else if let Some(focus) = previous {
-                    focus.focus(window);
+                    focus.focus(window, cx);
                 } else {
                     editor.focus(window, cx);
                 }

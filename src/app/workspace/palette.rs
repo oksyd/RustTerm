@@ -382,7 +382,7 @@ impl Workspace {
             }
         });
         panel.select_first();
-        panel.query.read(cx).focus(window);
+        panel.query.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
     pub(super) fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -394,12 +394,12 @@ impl Workspace {
         self.restore_popup_focus(window, cx);
         cx.notify();
     }
-    pub(super) fn focus_palette(&self, window: &mut Window, cx: &App) {
+    pub(super) fn focus_palette(&self, window: &mut Window, cx: &mut App) {
         let panel = &self.ui_for(window).palette;
         if panel.editing.is_some() {
-            panel.name.read(cx).focus(window);
+            panel.name.read(cx).focus_handle().focus(window, cx);
         } else {
-            panel.query.read(cx).focus(window);
+            panel.query.read(cx).focus_handle().focus(window, cx);
         }
     }
     pub(super) fn open_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -673,7 +673,7 @@ impl Workspace {
         query.update(cx, |input, cx| {
             input.set_validation_error(reason.into(), cx)
         });
-        query.read(cx).focus(window);
+        query.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
 
@@ -1283,9 +1283,9 @@ impl Workspace {
                 }
                 if event.keystroke.key == "tab" {
                     if event.keystroke.modifiers.shift {
-                        window.focus_prev();
+                        window.focus_prev(cx);
                     } else {
-                        window.focus_next();
+                        window.focus_next(cx);
                     }
                     if !this
                         .ui_for(window)
@@ -1310,7 +1310,7 @@ impl Workspace {
                     panel
                         .query
                         .update(cx, |input, cx| input.clear_validation_error(cx));
-                    panel.query.read(cx).focus(window);
+                    panel.query.read(cx).focus_handle().focus(window, cx);
                     cx.notify();
                     window.prevent_default();
                     cx.stop_propagation();
@@ -1328,7 +1328,8 @@ mod shortcut_tests {
 
     #[gpui::test]
     fn a_held_workspace_shortcut_cannot_reopen_or_dismiss_a_panel(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         cx.update(|window, _| window.activate_window());
         for chord in ["ctrl-shift-space", "ctrl-shift-p", "ctrl-,"] {
             let keystroke = Keystroke::parse(chord).unwrap();
@@ -1336,6 +1337,7 @@ mod shortcut_tests {
                 cx.simulate_event(KeyDownEvent {
                     keystroke: keystroke.clone(),
                     is_held,
+                    prefer_character_input: false,
                 });
                 cx.run_until_parked();
             };
@@ -1362,7 +1364,8 @@ mod shortcut_tests {
     fn terminal_tool_commands_do_not_follow_focus_to_another_session(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         owner.update_in(cx, |ws, window, cx| {
             ws.toggle_palette(PaletteScope::Commands, window, cx);
             let history = ws
@@ -1391,7 +1394,8 @@ mod shortcut_tests {
     fn shared_actions_in_commands_use_the_invoking_windows_menu_rules(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         cx.simulate_resize(gpui::size(px(1500.), px(760.)));
         cx.run_until_parked();
         owner.update_in(cx, |ws, window, cx| {
@@ -1418,12 +1422,12 @@ mod shortcut_tests {
     fn cancelling_quick_open_keeps_typing_in_the_connection_filter(app: &mut gpui::TestAppContext) {
         let mut config = AppConfig::default();
         config.settings.sidebar_visible = true;
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
         cx.simulate_resize(gpui::size(px(1320.), px(820.)));
         cx.run_until_parked();
         owner.update_in(cx, |ws, window, cx| {
             assert!(ws.sidebar_visible);
-            ws.session_filter.read(cx).focus(window);
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
         });
         cx.simulate_keystrokes("ctrl-shift-space");
         cx.run_until_parked();
@@ -1453,14 +1457,16 @@ mod shortcut_tests {
             profiles: vec![profile.clone()],
             ..Default::default()
         };
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
-        let handle = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        let tab = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let tab = ws.primary.selected().unwrap().id;
             ws.move_dragged_tab(tab, None, None, window, cx);
-            ws.host_of_tab(tab).unwrap()
+            tab
         });
+        cx.run_until_parked();
+        let handle = owner.read_with(cx, |ws, _| ws.host_of_tab(tab).unwrap());
         let mut other = gpui::VisualTestContext::from_window(handle, cx);
-        let gate = owner.update_in(&mut other, |ws, window, cx| {
+        let gate = Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             ws.open_or_focus_profile(profile.clone(), window, cx);
             assert!(matches!(
                 ws.modal_in(window),
@@ -1469,7 +1475,7 @@ mod shortcut_tests {
             ws.host_state(window).prompts.clone()
         });
         let permit = gate.acquire().unwrap();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             window.activate_window();
             ws.toggle_palette(PaletteScope::Connections, window, cx);
         });
@@ -1504,8 +1510,8 @@ mod shortcut_tests {
             profiles: vec![profile.clone()],
             ..Default::default()
         };
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
-        let target = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        let pane = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let slot = ws.reserve_pane(None, None);
             let pane = slot.id;
             ws.add_session(
@@ -1516,6 +1522,10 @@ mod shortcut_tests {
                 cx,
             );
             ws.move_dragged_tab(ws.primary.selected().unwrap().id, None, None, window, cx);
+            pane
+        });
+        cx.run_until_parked();
+        let target = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert_eq!(
                 ws.profile_open_action(&profile, window, cx),
                 super::super::panes::ProfileOpen::Reconnect(pane)
@@ -1523,10 +1533,10 @@ mod shortcut_tests {
             ws.pane_window(pane).unwrap()
         });
         let mut other = gpui::VisualTestContext::from_window(target, cx);
-        owner.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             ws.toggle_palette(PaletteScope::Commands, window, cx);
         });
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             window.activate_window();
             ws.toggle_palette(PaletteScope::Connections, window, cx);
         });
@@ -1560,8 +1570,8 @@ mod shortcut_tests {
             profiles: vec![profile.clone()],
             ..Default::default()
         };
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
-        let (target, pane) = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        let pane = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let slot = ws.reserve_pane(None, None);
             let pane = slot.id;
             ws.add_session(
@@ -1572,13 +1582,15 @@ mod shortcut_tests {
                 cx,
             );
             ws.move_dragged_tab(ws.primary.selected().unwrap().id, None, None, window, cx);
-            (ws.pane_window(pane).unwrap(), pane)
+            pane
         });
+        cx.run_until_parked();
+        let (target, pane) = owner.read_with(cx, |ws, _| (ws.pane_window(pane).unwrap(), pane));
         let mut other = gpui::VisualTestContext::from_window(target, cx);
-        owner.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             ws.toggle_palette(PaletteScope::Commands, window, cx);
         });
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             window.activate_window();
             ws.toggle_palette(PaletteScope::Connections, window, cx);
         });
@@ -1610,7 +1622,7 @@ mod shortcut_tests {
             });
         };
         check(cx);
-        let permit = owner.update_in(&mut other, |ws, window, cx| {
+        let permit = Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             assert!(ws.ui_for(window).palette.is_open());
             assert!(
                 ws.ui_for(window)
@@ -1646,8 +1658,9 @@ mod shortcut_tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn quick_open_queries_and_dismissal_are_local_to_each_window(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, AppConfig::default());
-        let handle = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, AppConfig::default());
+        let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let first = ws.primary.focused();
             ws.open_profile(
                 rustterm::config::Profile::local("second", Default::default()),
@@ -1656,6 +1669,10 @@ mod shortcut_tests {
                 cx,
             );
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+            first
+        });
+        cx.run_until_parked();
+        let handle = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.toggle_palette(PaletteScope::Connections, window, cx);
             ws.ui_for(window)
                 .palette
@@ -1698,7 +1715,7 @@ mod shortcut_tests {
             profiles: vec![profile.clone()],
             ..Default::default()
         };
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
         owner.update_in(cx, |ws, window, cx| {
             let old = ws.primary.focused();
             ws.pane_profiles
@@ -1741,7 +1758,7 @@ mod shortcut_tests {
     #[gpui::test]
     fn quick_open_finds_a_live_ssh_session_by_reported_directory(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, owner, cx) = test_support::workspace(app, AppConfig::default());
+        let (dir, owner, ref mut cx) = test_support::workspace(app, AppConfig::default());
         let (_server, config, [first, _other]) = crate::app::test_ssh::sessions(dir.path());
         owner.update_in(cx, |ws, window, cx| {
             let slot = ws.reserve_pane(None, None);
@@ -1772,7 +1789,8 @@ mod shortcut_tests {
     fn quick_open_does_not_turn_a_vanished_session_into_a_new_login(
         app: &mut gpui::TestAppContext,
     ) {
-        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let (_server, ssh, [session]) = crate::app::test_ssh::with_output(dir.path(), "Ready");
         let profile = rustterm::config::Profile::ssh("build", ssh);
         let id = owner.update_in(cx, |ws, window, cx| {
@@ -1806,7 +1824,8 @@ mod shortcut_tests {
     fn quick_open_returns_to_the_previous_ssh_instance_when_no_query_is_given(
         app: &mut gpui::TestAppContext,
     ) {
-        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let (_server, ssh, sessions) = crate::app::test_ssh::with_output::<3>(dir.path(), "Ready");
         let profile = rustterm::config::Profile::ssh("build", ssh);
         let [first, second, third] = owner.update_in(cx, |ws, window, cx| {
@@ -1863,7 +1882,8 @@ mod shortcut_tests {
     fn quick_open_distinguishes_active_ssh_protection_from_saved_changes(
         app: &mut gpui::TestAppContext,
     ) {
-        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let (_server, ssh, [session]) = crate::app::test_ssh::with_output(dir.path(), "Ready");
         let profile = rustterm::config::Profile::ssh("build", ssh);
         owner.update_in(cx, |ws, window, cx| {
@@ -1905,7 +1925,8 @@ mod shortcut_tests {
     fn quick_open_prefers_the_live_ssh_group_and_keeps_new_session_explicit(
         app: &mut gpui::TestAppContext,
     ) {
-        let (dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         let (_server, ssh, sessions) = crate::app::test_ssh::sessions(dir.path());
         let org = Group::new("Engineering");
         let mut project = Group::new("项目");
@@ -1972,8 +1993,8 @@ mod shortcut_tests {
             profiles: vec![profile.clone()],
             ..Default::default()
         };
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, config);
-        let (host, second) = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        let (local, second) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let first = ws.primary.focused();
             let local = || {
                 Profile::local(
@@ -1998,6 +2019,10 @@ mod shortcut_tests {
                 window,
                 cx,
             );
+            (local, second)
+        });
+        cx.run_until_parked();
+        let (host, second) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let host = ws.tab_host_for_pane(second).unwrap();
             ws.open_profile(local(), None, window, cx);
             ws.move_dragged_tab(
@@ -2019,7 +2044,7 @@ mod shortcut_tests {
             (host, second)
         });
         cx.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             for query in ["example", ":2", "example:2"] {
                 ws.ui_for(window)
                     .palette
@@ -2087,7 +2112,7 @@ mod shortcut_tests {
             .expect("open session count");
         cx.simulate_click(badge.center(), Default::default());
         cx.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             assert!(ws.ui_for(window).palette.is_open());
             let rows = ws.palette_items(window, cx);
             assert_eq!(
@@ -2103,7 +2128,7 @@ mod shortcut_tests {
         let mut other = gpui::VisualTestContext::from_window(handle, cx);
         other.update(|window, cx| {
             window.activate_window();
-            owner.read(cx).restore_focus(window, cx);
+            owner.update(cx, |ws, cx| ws.restore_focus(window, cx));
         });
         other.simulate_keystrokes("ctrl-shift-space");
         other.run_until_parked();
@@ -2141,7 +2166,7 @@ mod shortcut_tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn a_command_draft_survives_a_concurrent_settings_save(app: &mut gpui::TestAppContext) {
-        let (_directory, workspace, cx) =
+        let (_directory, workspace, ref mut cx) =
             super::super::test_support::workspace(app, AppConfig::default());
         workspace.update_in(cx, |ws, window, cx| {
             ws.toggle_palette(PaletteScope::Commands, window, cx);
@@ -2166,7 +2191,7 @@ mod shortcut_tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn quick_command_validation_never_escapes_the_palette(app: &mut gpui::TestAppContext) {
-        let (_directory, workspace, cx) =
+        let (_directory, workspace, ref mut cx) =
             super::super::test_support::workspace(app, AppConfig::default());
         workspace.update_in(cx, |ws, window, cx| {
             ws.toggle_palette(PaletteScope::Commands, window, cx);
@@ -2212,7 +2237,8 @@ mod shortcut_tests {
         app: &mut gpui::TestAppContext,
     ) {
         use rustterm::config::Profile;
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
             ws.config.profiles = (0..300)

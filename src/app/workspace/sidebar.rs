@@ -788,7 +788,10 @@ impl Workspace {
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.clear_connection_filter(cx);
-                                    this.session_filter.read(cx).focus(window);
+                                    this.session_filter
+                                        .read(cx)
+                                        .focus_handle()
+                                        .focus(window, cx);
                                 },
                             )),
                         )
@@ -1251,15 +1254,15 @@ mod tests {
     ) -> (
         tempfile::TempDir,
         gpui::Entity<Workspace>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
     ) {
         config.settings.sidebar_visible = true;
-        let (dir, owner, cx) = workspace(app, config);
+        let (dir, owner, mut cx) = workspace(app, config);
         cx.simulate_resize(gpui::size(px(1320.), px(820.)));
         cx.run_until_parked();
-        owner.update_in(cx, |ws, window, cx| {
+        owner.update_in(&mut cx, |ws, window, cx| {
             window.activate_window();
-            ws.session_filter.read(cx).focus(window);
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
         });
         cx.run_until_parked();
         (dir, owner, cx)
@@ -1271,7 +1274,7 @@ mod tests {
     ) {
         let config = library();
         let group = |index: usize| Some(LibraryItem::Group(Some(config.groups[index].id)));
-        let (_dir, owner, cx) = filter_workspace(app, config.clone());
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config.clone());
         let heading = cx.debug_bounds("group-name-2").unwrap();
         cx.simulate_click(heading.center(), Default::default());
         let selected =
@@ -1296,7 +1299,7 @@ mod tests {
 
     #[gpui::test]
     fn library_search_no_match_cannot_act_on_a_previous_connection(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = filter_workspace(app, library());
+        let (_dir, owner, ref mut cx) = filter_workspace(app, library());
         owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
         cx.simulate_keystrokes("home");
         cx.simulate_input("data");
@@ -1329,7 +1332,7 @@ mod tests {
 
     #[gpui::test]
     fn filtered_selection_stays_visible_when_the_window_shrinks(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = filter_workspace(app, long_library());
+        let (_dir, owner, ref mut cx) = filter_workspace(app, long_library());
         cx.simulate_input("Node");
         cx.simulate_keystrokes("pagedown pagedown");
         cx.run_until_parked();
@@ -1342,7 +1345,7 @@ mod tests {
             let scroll = &ws.sidebar_scroll;
             let row = scroll.bounds_for_item(index).unwrap() + scroll.offset();
             assert!(
-                row.is_contained_within(&scroll.bounds()),
+                crate::app::ui::fully_visible(row, scroll.bounds()),
                 "{row:?} outside {:?}",
                 scroll.bounds()
             );
@@ -1353,7 +1356,7 @@ mod tests {
     fn library_search_clearing_the_query_restores_selection_and_partial_scroll(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = filter_workspace(app, long_library());
+        let (_dir, owner, ref mut cx) = filter_workspace(app, long_library());
         owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
         cx.simulate_keystrokes("end");
         owner.update(cx, |ws, cx| {
@@ -1391,7 +1394,7 @@ mod tests {
     fn library_search_pages_in_the_tree_and_its_filters_without_losing_focus(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = filter_workspace(app, long_library());
+        let (_dir, owner, ref mut cx) = filter_workspace(app, long_library());
         let index = |cx: &gpui::VisualTestContext| {
             owner.read_with(cx, |ws, _| {
                 ws.config
@@ -1425,7 +1428,7 @@ mod tests {
     fn library_search_mouse_release_cannot_select_a_replacement_profile(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = filter_workspace(app, long_library());
+        let (_dir, owner, ref mut cx) = filter_workspace(app, long_library());
         let point = owner.read_with(cx, |ws, _| {
             ws.sidebar_scroll.bounds_for_item(1).unwrap().center()
         });
@@ -1442,7 +1445,7 @@ mod tests {
 
     #[gpui::test]
     fn filtered_add_opens_the_selected_protocol(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = filter_workspace(app, library());
+        let (_dir, owner, ref mut cx) = filter_workspace(app, library());
         owner.update_in(cx, |ws, window, cx| {
             ws.menu_action(
                 MenuAction::FilterType(Some(ConnectionKind::Rdp)),
@@ -1468,7 +1471,7 @@ mod tests {
     fn unfiltered_add_offers_all_connection_types(app: &mut gpui::TestAppContext) {
         let config = library();
         let group = config.groups[1].id;
-        let (_dir, owner, cx) = filter_workspace(app, config);
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
         owner.update_in(cx, |ws, _, _| {
             ws.library_selection = Some(LibraryItem::Group(Some(group)))
         });
@@ -1508,7 +1511,7 @@ mod tests {
             username: "operator".into(),
             ..Default::default()
         });
-        let (_dir, ws, cx) = filter_workspace(app, config);
+        let (_dir, ws, ref mut cx) = filter_workspace(app, config);
         ws.update_in(cx, |ws, _, cx| {
             ws.primary.ui.panels.sidebar_width = 240.;
             cx.notify();
@@ -1551,7 +1554,7 @@ mod tests {
             .map(|i| Profile::local(format!("Build {i}"), LocalConfig::default()))
             .collect();
         let selected = config.profiles.last().unwrap().id;
-        let (_dir, owner, cx) = filter_workspace(app, config);
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
         owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
         cx.simulate_keystrokes("end");
         cx.run_until_parked();
@@ -1561,7 +1564,7 @@ mod tests {
             assert!(offset.y < px(-100.));
             offset.y += px(7.);
             ws.sidebar_scroll.set_offset(offset);
-            ws.session_filter.read(cx).focus(window);
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
         });
         cx.run_until_parked();
         let position = |ws: &Workspace, cx: &App| {
@@ -1589,7 +1592,7 @@ mod tests {
     fn filter_escape_removes_one_layer_and_clear_resets_both_without_selecting_a_deleted_item(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, owner, cx) = filter_workspace(app, library());
+        let (_dir, owner, ref mut cx) = filter_workspace(app, library());
         owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
         cx.simulate_keystrokes("end");
         let filter_type = |ws: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>| {
@@ -1641,7 +1644,7 @@ mod tests {
         let config = library();
         let first = config.profiles[0].id;
         let second = config.profiles[1].id;
-        let (_dir, owner, cx) = filter_workspace(app, config);
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
         cx.simulate_input("project");
         cx.run_until_parked();
         owner.read_with(cx, |ws, _| {
@@ -1678,7 +1681,7 @@ mod tests {
             });
         }
         let second = config.profiles[1].id;
-        let (_dir, owner, cx) = filter_workspace(app, config);
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
         cx.simulate_input("project");
         cx.simulate_keystrokes("down enter");
         cx.run_until_parked();
@@ -1697,12 +1700,12 @@ mod tests {
     ) {
         let config = library();
         let second = config.profiles[1].id;
-        let (_dir, owner, cx) = filter_workspace(app, config);
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
         owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
         cx.simulate_keystrokes("home left");
         owner.update_in(cx, |ws, window, cx| {
             assert_eq!(ws.library_rows(cx).len(), 4);
-            ws.session_filter.read(cx).focus(window);
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
         });
         cx.simulate_input("project");
         cx.run_until_parked();
@@ -1724,7 +1727,7 @@ mod tests {
         cx.simulate_keystrokes("escape home right down down left");
         owner.update_in(cx, |ws, window, cx| {
             assert_eq!(ws.library_rows(cx).len(), 6);
-            ws.session_filter.read(cx).focus(window);
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
         });
         cx.simulate_keystrokes("escape");
         owner.read_with(cx, |ws, cx| assert_eq!(ws.library_rows(cx).len(), 4));
@@ -1739,7 +1742,7 @@ mod tests {
             name: config.profiles[1].name.clone(),
             group: false,
         };
-        let (_dir, owner, cx) = filter_workspace(app, config);
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
         owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
         cx.simulate_keystrokes("home left");
         owner.update_in(cx, |ws, _, cx| {
@@ -1755,7 +1758,7 @@ mod tests {
     fn type_filter_and_ungrouped_use_the_same_disclosure_rules(app: &mut gpui::TestAppContext) {
         let mut config = library();
         config.profiles[0].group = None;
-        let (_dir, owner, cx) = filter_workspace(app, config);
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
         owner.update_in(cx, |ws, window, cx| {
             ws.menu_action(
                 MenuAction::FilterType(Some(ConnectionKind::Local)),

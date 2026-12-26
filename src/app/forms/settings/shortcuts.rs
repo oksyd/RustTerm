@@ -1,7 +1,8 @@
 use super::{InputEvent, SettingsForm, SettingsSection, TextInput, section_heading, setting_row};
 use crate::app::ui::{self, ButtonStyle, Icon};
 use gpui::{
-    Context, Div, Entity, FocusHandle, KeyDownEvent, Subscription, Window, div, prelude::*, px, rgb,
+    App, Context, Div, Entity, FocusHandle, KeyDownEvent, Subscription, Window, div, prelude::*,
+    px, rgb,
 };
 use rustterm::config::{ShortcutAction, ShortcutChord, Shortcuts};
 use rustterm::i18n::{messages as key, tr};
@@ -54,8 +55,8 @@ impl ShortcutEditor {
         self.notice = None;
     }
 
-    fn focus_action(&mut self, action: ShortcutAction, window: &mut Window) {
-        self.buttons[action as usize].focus(window);
+    fn focus_action(&mut self, action: ShortcutAction, window: &mut Window, cx: &mut App) {
+        self.buttons[action as usize].focus(window, cx);
         self.reveal = Some(action);
     }
 }
@@ -86,7 +87,7 @@ impl SettingsForm {
                 owner,
                 proposed,
             };
-            self.shortcut_editor.cancel_conflict.focus(window);
+            self.shortcut_editor.cancel_conflict.focus(window, cx);
         } else {
             self.values.shortcuts.assign(action, Some(chord));
             self.reveal_binding(action, cx);
@@ -106,7 +107,7 @@ impl SettingsForm {
             self.values.shortcuts = *proposed;
             self.reveal_binding(action, cx);
         }
-        self.shortcut_editor.focus_action(action, window);
+        self.shortcut_editor.focus_action(action, window, cx);
         cx.notify();
     }
 
@@ -212,7 +213,11 @@ impl SettingsForm {
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.clear_shortcut_filter(cx);
-                        this.shortcut_editor.filter.read(cx).focus(window);
+                        this.shortcut_editor
+                            .filter
+                            .read(cx)
+                            .focus_handle()
+                            .focus(window, cx);
                     })),
                 )
             })
@@ -343,7 +348,7 @@ impl SettingsForm {
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.shortcut_editor.cancel();
                     this.shortcut_editor.edit = Edit::Recording(action);
-                    this.shortcut_editor.focus_action(action, window);
+                    this.shortcut_editor.focus_action(action, window, cx);
                     cx.notify();
                 })),
             )
@@ -359,7 +364,7 @@ impl SettingsForm {
                     this.shortcut_editor.cancel();
                     this.values.shortcuts.assign(action, None);
                     this.reveal_binding(action, cx);
-                    this.shortcut_editor.focus_action(action, window);
+                    this.shortcut_editor.focus_action(action, window, cx);
                     cx.notify();
                 })),
             )
@@ -373,7 +378,7 @@ impl SettingsForm {
                 )
                 .debug_selector(move || format!("shortcut-default-{action:?}"))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.shortcut_editor.buttons[action as usize].focus(window);
+                    this.shortcut_editor.buttons[action as usize].focus(window, cx);
                     this.choose_shortcut(action, action.default_binding(), window, cx)
                 })),
             )
@@ -528,6 +533,7 @@ fn binding_label(shortcuts: &Shortcuts, action: ShortcutAction) -> &str {
 mod tests {
     use super::*;
     use crate::app::updates::Updates;
+    use gpui::Focusable;
     use rustterm::config::{AppLockConfig, Settings};
 
     fn shortcut_page(
@@ -542,7 +548,7 @@ mod tests {
             let mut form = SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx);
             window.activate_window();
             form.select_section(SettingsSection::Shortcuts, window, cx);
-            form.focus(window, cx);
+            form.focus_handle(cx).focus(window, cx);
             form
         });
         cx.run_until_parked();
@@ -627,7 +633,7 @@ mod tests {
         let scroll = form.read_with(cx, |form, _| form.scroll_handle());
         for choice in ["escape", "shortcut-cancel", "shortcut-replace"] {
             form.update_in(cx, |form, window, cx| {
-                form.shortcut_editor.buttons[Sidebar as usize].focus(window);
+                form.shortcut_editor.buttons[Sidebar as usize].focus(window, cx);
                 form.choose_shortcut(Sidebar, Palette.default_binding(), window, cx);
             });
             cx.run_until_parked();
@@ -649,6 +655,7 @@ mod tests {
                         &KeyDownEvent {
                             keystroke: gpui::Keystroke::parse("escape").unwrap(),
                             is_held: false,
+                            prefer_character_input: false,
                         },
                         window,
                         cx

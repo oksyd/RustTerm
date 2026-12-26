@@ -48,7 +48,7 @@ pub(super) fn confirm_disconnect<V: 'static>(
     );
     cx.spawn_in(window, async move |this, cx| {
         let answer = answer.await;
-        let _ = this.update_in(cx, |this, window, cx| {
+        crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
             let decision = match (permit.is_valid(), answer) {
                 (true, Ok(1)) => DisconnectDecision::Confirm,
                 (true, Ok(0)) => DisconnectDecision::Cancel,

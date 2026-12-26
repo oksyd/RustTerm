@@ -12,7 +12,6 @@ use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
 use std::time::Duration;
 
-use gpui::Timer;
 use rustterm::{
     connection_probe::{self, ProbeOutcome, ProbePrompts, ProbeRequest},
     rdp::{CertificateDecision, RdpEvent},
@@ -145,14 +144,14 @@ impl Workspace {
                         return;
                     },
                     Some(challenge) = hosts.recv() => {
-                        let _ = this.update_in(cx, |this, window, cx| {
+                        let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
                             this.prompt_probe_trust(id, ProbeTrust::Ssh(challenge), window, cx);
                         });
                     },
                     Some(event) = certificate_events.recv() => {
                         if let RdpEvent::CertificateChallenge {host,port,fingerprint,previous_fingerprint,reply}=event {
                             let (title,detail)=crate::app::ui::prompt::rdp_trust(&host,port,&fingerprint,previous_fingerprint.as_deref());
-                            let _ = this.update_in(cx, |this, window, cx| {
+                            let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
                                 this.prompt_probe_trust(id, ProbeTrust::Rdp { title,detail,reply }, window, cx);
                             });
                         }
@@ -264,7 +263,9 @@ impl Workspace {
                 match state {
                     Some(Some(permit)) => break permit,
                     Some(None) => {
-                        Timer::after(Duration::from_millis(100)).await;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
                     }
                     None => return,
                 }

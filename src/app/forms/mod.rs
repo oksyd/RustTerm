@@ -79,9 +79,9 @@ impl Fields {
             }))
             .into_any_element()
     }
-    pub fn focus(&self, window: &mut Window, cx: &App) {
+    pub fn focus(&self, window: &mut Window, cx: &mut App) {
         if let Some((_, input)) = self.0.first() {
-            input.read(cx).focus(window);
+            input.read(cx).focus_handle().focus(window, cx);
         }
     }
 }

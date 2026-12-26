@@ -5,8 +5,8 @@ use crate::app::{
 };
 use gpui::{
     Bounds, Context, DispatchPhase, EntityInputHandler, KeyDownEvent, Modifiers, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent, UTF16Selection,
-    Window, px,
+    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, UTF16Selection, Window,
+    px,
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{
@@ -355,7 +355,7 @@ impl TerminalView {
         match key.key.as_str() {
             "escape" if !modifiers.shift => {
                 self.finish_search(Some(window), cx);
-                self.focus.focus(window);
+                self.focus.focus(window, cx);
                 cx.notify();
             }
             "f3" => self.next_match(modifiers.shift, cx),
@@ -941,7 +941,7 @@ impl TerminalView {
 
     pub(super) fn scroll(
         &mut self,
-        event: &ScrollWheelEvent,
+        event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1169,12 +1169,14 @@ mod tests {
                     cx.simulate_event(KeyDownEvent {
                         keystroke: gpui::Keystroke::parse(shortcut).unwrap(),
                         is_held,
+                        prefer_character_input: false,
                     });
                 }
             }
             cx.simulate_event(KeyDownEvent {
                 keystroke: gpui::Keystroke::parse("tab").unwrap(),
                 is_held: true,
+                prefer_character_input: false,
             });
         });
         assert_eq!(sent, b"aabb\t");
@@ -1186,7 +1188,7 @@ mod tests {
     ) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
-        let (pane, cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         let query = pane.update_in(cx, |view, window, cx| {
             window.activate_window();
             view.open_search(window, cx);
@@ -1223,7 +1225,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (first, _first_peer) = connected_pair();
         let (second, _second_peer) = connected_pair();
-        let (pane, cx) = terminal(app, first, &dir);
+        let (pane, ref mut cx) = terminal(app, first, &dir);
         let query = pane.update_in(cx, |view, window, cx| {
             window.activate_window();
             view.reconnect(second, cx);
@@ -1263,7 +1265,7 @@ mod tests {
     fn search_buttons_preserve_the_query_selection(app: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
-        let (view, cx) = terminal(app, session, &dir);
+        let (view, ref mut cx) = terminal(app, session, &dir);
         view.update_in(cx, |v, window, cx| {
             window.activate_window();
             v.open_search(window, cx);
@@ -1291,8 +1293,9 @@ mod tests {
             assert!(v.search_case);
             assert_eq!(v.search_input.read(cx).value(), "error500");
         });
-        cx.update(|window, _| window.focus_next());
+        cx.update(|window, cx| window.focus_next(cx));
         cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });

@@ -20,24 +20,24 @@ fn background_tab_close_keeps_typing_in_the_connection_filter(app: &mut gpui::Te
         0,
     );
     config.settings.sidebar_visible = true;
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
     cx.simulate_resize(gpui::size(gpui::px(1480.), gpui::px(780.)));
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         window.activate_window();
         ws.cancel_workspace_recovery(window, cx);
     });
     cx.run_until_parked();
     let close = cx.debug_bounds("active-tab-close").unwrap().center();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.set_active(1, window, cx);
-        ws.session_filter.read(cx).focus(window);
+        ws.session_filter.read(cx).focus_handle().focus(window, cx);
     });
     cx.run_until_parked();
     cx.simulate_input("bu");
     cx.simulate_mouse_move(close, None, Default::default());
     cx.simulate_click(close, Default::default());
     cx.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         assert_eq!(ws.primary.tabs.len(), 1);
         assert_eq!(ws.primary.selected().unwrap().title, "build");
         assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
@@ -55,8 +55,8 @@ fn recently_closed_preserves_ssh_numbers_and_aliases_only_for_display(
     let profile = Profile::ssh("build", Default::default());
     let (mut config, state) = startup_layout(&[(); 4].map(|_| profile.clone()), 0);
     config.profiles.dedup_by_key(|p| p.id);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         let [second, third, fourth] = [1, 2, 3].map(|i| ws.primary.tabs[i].focused);
         ws.session_names.set_alias(fourth, "Logs");
@@ -93,8 +93,8 @@ fn recently_closed_search_reopens_the_matching_host_among_equal_names(
         )
     });
     let (config, state) = startup_layout(&profiles, 1);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         window.activate_window();
         ws.cancel_workspace_recovery(window, cx);
         let panes: Vec<_> = ws.primary.tabs.iter().map(|tab| tab.focused).collect();
@@ -140,8 +140,8 @@ fn reopening_a_closed_split_creates_fresh_sessions_in_the_original_layout(
         },
     };
     state.snapshot.windows[0].tabs = vec![saved.clone()];
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    let closed = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    let closed = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         let ids: Vec<_> = ws.primary.tabs[0].layout.pane_ids().collect();
         ws.confirm_hosted_close(ids.clone(), window, cx);
@@ -185,14 +185,14 @@ fn reopening_uses_the_invoking_window_and_keeps_other_queued_sessions(
         tabs,
         ..Default::default()
     });
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    let (handle, closed) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    let (handle, closed) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let closed = ws.primary.tabs[0].id;
         ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
         (ws.detached.values().next().unwrap().state.handle, closed)
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         let original = ws.window_focus(window);
         ws.menu_action(MenuAction::ReopenClosedTab(closed), window, cx);
         ws.menu_action(MenuAction::ReopenClosedTab(closed), window, cx);
@@ -215,10 +215,10 @@ fn tab_menu_restores_only_the_selected_older_tab(app: &mut gpui::TestAppContext)
     let profiles =
         ["One", "Two", "Three", "Four"].map(|name| Profile::local(name, LocalConfig::default()));
     let (config, state) = startup_layout(&profiles, 1);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
     cx.update(|window, _| window.activate_window());
     cx.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         assert!(window.is_window_active());
         ws.cancel_workspace_recovery(window, cx);
         let ids: Vec<_> = ws
@@ -273,8 +273,8 @@ fn reopening_a_batch_restores_the_active_tab_first_and_preserves_tab_order(
     let profiles =
         ["One", "Two", "Three", "Four"].map(|name| Profile::local(name, LocalConfig::default()));
     let (config, state) = startup_layout(&profiles, 1);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         let ids: Vec<_> = ws
             .primary
@@ -316,8 +316,8 @@ fn closing_one_pane_or_a_launch_command_is_not_a_reopenable_tab(app: &mut gpui::
         0,
     );
     split_first_pair(&mut state);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
         assert!(ws.last_closed_tab().is_none());
@@ -340,8 +340,8 @@ fn deleting_one_profile_before_closing_still_allows_a_partial_reopen(
         0,
     );
     split_first_pair(&mut state);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         ws.config.profiles.retain(|p| p.name != "Removed");
         ws.pane_profiles.refresh(&ws.config.profiles);
@@ -352,7 +352,7 @@ fn deleting_one_profile_before_closing_still_allows_a_partial_reopen(
     cx.cx
         .simulate_prompt_answer(tr(i18n_key::WORKSPACE_RESTORE_UNCHANGED));
     cx.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         assert_eq!(ws.panes.len(), 1);
         ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
         assert_eq!(ws.last_closed_tab().unwrap().1, "Kept");
@@ -375,8 +375,8 @@ fn a_partial_reopen_requires_consent_and_only_restores_unchanged_panes(
         0,
     );
     split_first_pair(&mut state);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         let ids: Vec<_> = ws.primary.tabs[0].layout.pane_ids().collect();
         ws.remove_hosted_panes(&ids, window, cx);
@@ -405,13 +405,13 @@ fn a_partial_reopen_requires_consent_and_only_restores_unchanged_panes(
     assert!(!detail.contains("new.example.org"));
     cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
     cx.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         assert!(ws.panes.is_empty());
         ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
     });
     // A profile can come back while another window owns the confirmation.
     // Its index was never shown, so even accepting must not launch it.
-    owner.update_in(cx, |ws, _, _| {
+    Workspace::in_test_window(&owner, cx, |ws, _, _| {
         let saved = ws
             .config
             .profiles
@@ -423,7 +423,7 @@ fn a_partial_reopen_requires_consent_and_only_restores_unchanged_panes(
     cx.cx
         .simulate_prompt_answer(tr(i18n_key::WORKSPACE_RESTORE_UNCHANGED));
     cx.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         assert!(ws.panes.is_empty());
         ws.config.profiles.retain(|p| p.id != ssh.id);
         ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
@@ -431,7 +431,7 @@ fn a_partial_reopen_requires_consent_and_only_restores_unchanged_panes(
     cx.cx
         .simulate_prompt_answer(tr(i18n_key::WORKSPACE_RESTORE_UNCHANGED));
     cx.run_until_parked();
-    owner.update_in(cx, |ws, _, _| {
+    Workspace::in_test_window(&owner, cx, |ws, _, _| {
         assert!(ws.last_closed_tab().is_none());
         assert_eq!(ws.panes.len(), 1);
         assert!(!ws.primary.tabs[0].layout.is_split());
@@ -449,8 +449,8 @@ fn reopening_an_older_tab_first_preserves_order_across_separate_closes(
     let profiles =
         ["One", "Two", "Three", "Four"].map(|name| Profile::local(name, LocalConfig::default()));
     let (config, state) = startup_layout(&profiles, 0);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         let second = ws.primary.tabs[1].id;
         let third = ws.primary.tabs[2].id;
@@ -491,14 +491,14 @@ fn disconnected_desktop_tooltip_offers_reconnect_instead_of_switching(
         .retain(|p| matches!(p.connection, Connection::Rdp(_)));
     config.settings.sidebar_visible = true;
     config.settings.sidebar_connection_details = true;
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
     cx.simulate_resize(gpui::size(gpui::px(1450.), gpui::px(800.)));
     let hint = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
     let observed = hint.clone();
     let _observer = cx.update(|_, cx| {
         cx.observe_new::<ui::Tooltip>(move |tip, _, _| observed.borrow_mut().clone_from(&tip.0))
     });
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         window.activate_window();
         ws.cancel_workspace_recovery(window, cx);
     });
@@ -527,8 +527,8 @@ fn reopening_a_mixed_split_only_queues_missing_panes(app: &mut gpui::TestAppCont
     let existing = state.snapshot.windows[0].tabs.pop().unwrap();
     split_first_pair(&mut state);
     state.snapshot.windows[0].tabs.push(existing);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let existing = ws.primary.tabs[1].focused;
         let ids = ws.primary.tabs[0].layout.leaves();
         ws.remove_hosted_panes(&ids, window, cx);
@@ -564,26 +564,26 @@ fn reopening_a_mixed_split_reuses_sign_in_in_another_window(app: &mut gpui::Test
         tabs,
         ..Default::default()
     });
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    let handle = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    let handle = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         let ids = ws.primary.tabs[0].layout.leaves();
         ws.remove_hosted_panes(&ids, window, cx);
         ws.detached.values().next().unwrap().state.handle
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    owner.update_in(&mut other, |ws, window, cx| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         ws.open_or_focus_profile(desktop, window, cx);
         assert!(ws.modal_in(window).is_some());
     });
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
         assert_eq!(ws.panes.len(), 2);
         assert_eq!(ws.primary.selected().unwrap().title, "Shell");
         assert!(ws.modal_in(window).is_none());
         assert!(ws.last_closed_tab().is_none());
     });
-    owner.update_in(&mut other, |ws, window, _| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, _| {
         assert!(ws.modal_in(window).is_some());
     });
 }
@@ -593,8 +593,8 @@ fn reopening_a_disconnected_desktop_retries_the_existing_pane(app: &mut gpui::Te
     let desktop = desktop();
     let (mut config, state) = startup_layout(&[desktop.clone(), desktop], 0);
     config.profiles.pop();
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         let existing = ws.primary.tabs[1].focused;
         ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
@@ -612,8 +612,8 @@ fn reopening_a_split_with_duplicate_desktops_queues_one_login(app: &mut gpui::Te
     let (mut config, mut state) = startup_layout(&[desktop.clone(), desktop], 0);
     config.profiles.pop();
     split_first_pair(&mut state);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         let ids = ws.primary.tabs[0].layout.leaves();
         ws.remove_hosted_panes(&ids, window, cx);
@@ -631,8 +631,8 @@ fn reopening_a_redis_tab_after_switching_databases_reuses_the_existing_session(
     let (mut config, mut state) = startup_layout(&[redis.clone(), redis], 0);
     config.profiles.pop();
     state.snapshot.panes[0].database = Some(8);
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         let existing = ws.primary.tabs[1].focused;
         ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
         ws.reopen_closed_tab(ws.last_closed_tab().unwrap().0, window, cx);
@@ -657,37 +657,37 @@ fn blocked_reopen_preserves_history_and_the_existing_login_focus(app: &mut gpui:
         tabs,
         ..Default::default()
     });
-    let (_dir, owner, cx) = workspace_from(app, config, Some(state));
-    let (handle, closed) = owner.update_in(cx, |ws, window, cx| {
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    let (handle, closed) = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.cancel_workspace_recovery(window, cx);
         let closed = ws.primary.tabs[0].id;
         ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
         (ws.detached.values().next().unwrap().state.handle, closed)
     });
     let mut other = gpui::VisualTestContext::from_window(handle, cx);
-    let gate = owner.update_in(&mut other, |ws, window, cx| {
+    let gate = Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
         ws.open_or_focus_profile(desktop, window, cx);
         ws.host_state(window).prompts.clone()
     });
     other.run_until_parked();
     let permit = gate.acquire().unwrap();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.reopen_closed_tab(closed, window, cx);
         assert_eq!(ws.last_closed_tab(), Some((closed, "Desktop")));
         assert!(ws.primary.tabs.is_empty());
         assert!(ws.primary.ui.dialog.modal.is_none());
     });
     drop(permit);
-    owner.update_in(&mut other, |ws, window, _| {
-        ws.ui_for(window).dialog.cancel.focus(window);
+    Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
+        ws.ui_for(window).dialog.cancel.focus(window, cx);
     });
     other.run_until_parked();
-    owner.update_in(cx, |ws, window, cx| {
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
         ws.reopen_closed_tab(closed, window, cx);
         assert!(ws.last_closed_tab().is_none());
         assert_eq!(ws.panes.len(), 1);
     });
-    owner.update_in(&mut other, |ws, window, _| {
+    Workspace::in_test_window(&owner, &mut other, |ws, window, _| {
         assert!(ws.ui_for(window).dialog.cancel.is_focused(window));
     });
 }

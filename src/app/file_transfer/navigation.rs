@@ -142,7 +142,7 @@ impl FileTransferView {
             return;
         }
         self.path_input.update(cx, edit_path);
-        self.path_input.read(cx).focus(window);
+        self.path_input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
 
@@ -160,7 +160,7 @@ impl FileTransferView {
             return;
         }
         let path = self.path_input.read(cx).value().to_owned();
-        self.path_input.read(cx).focus(window);
+        self.path_input.read(cx).focus_handle().focus(window, cx);
         self.navigate_requested(
             path,
             ListingTarget::RevealPath(Some(window.window_handle())),
@@ -487,7 +487,7 @@ impl FileTransferView {
         if let Some(editor) = editor {
             let _ = editor.update(cx, |_, window, cx| {
                 if self.path_controls.contains_focused(window, cx) {
-                    self.focus(window, cx);
+                    self.focus_handle(cx).focus(window, cx);
                 }
             });
         }
@@ -883,7 +883,7 @@ mod tests {
     #[gpui::test]
     fn first_shift_click_anchors_the_next_range(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         files.update_in(cx, |view, _, cx| {
@@ -911,7 +911,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         files.update_in(cx, |view, _, cx| {
@@ -965,7 +965,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         files.update_in(cx, |view, _, cx| view.navigate("/data".into(), cx));
@@ -1037,7 +1037,7 @@ mod tests {
             finish_listing(files, cx);
         }
 
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         let source = dir.path().join("report.txt");
@@ -1072,7 +1072,11 @@ mod tests {
         files.update_in(cx, |view, window, cx| {
             assert_eq!(view.directory, "/data");
             assert_eq!(view.selected_entries()[0].name, "report.txt (1)");
-            view.terminal.read(cx).focus_handle().focus(window);
+            view.terminal
+                .read(cx)
+                .focus_handle()
+                .clone()
+                .focus(window, cx);
             view.enqueue_upload(view.directory.clone(), &[other], cx);
         });
         finish_upload(&files, cx);
@@ -1089,7 +1093,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         let source = dir.path().join("report.txt");
@@ -1161,7 +1165,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         let source = dir.path().join("report.txt");
@@ -1210,7 +1214,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         for already_loading in [false, true] {
@@ -1218,7 +1222,7 @@ mod tests {
                 view.terminal
                     .update(cx, |terminal, _| terminal.set_sftp_follow(false));
                 view.navigate("/data".into(), cx);
-                view.focus(window, cx);
+                view.focus_handle(cx).focus(window, cx);
             });
             finish_listing(&files, cx);
             if already_loading {
@@ -1254,7 +1258,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         files.update_in(cx, |view, _, cx| {
@@ -1284,6 +1288,7 @@ mod tests {
     ) {
         use crate::app::interaction::WindowState;
         use rustterm::config::{AppPaths, Profile};
+        app.background_executor.allow_parking();
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let (_server, config, [session]) =
@@ -1338,7 +1343,7 @@ mod tests {
     #[gpui::test]
     fn desktop_drag_holds_the_displayed_sftp_directory_until_exit(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         let terminal = files.read_with(cx, |view, _| view.terminal.clone());
@@ -1381,7 +1386,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         let local = dir.path().join("附件.pdf");
@@ -1445,7 +1450,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         files.update_in(cx, |view, _, cx| {
@@ -1505,7 +1510,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         assert!(files.read_with(cx, |files, _| files.directory_ready));
@@ -1544,7 +1549,7 @@ mod tests {
     #[gpui::test]
     fn escape_discards_the_path_and_its_error(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         cx.simulate_keystrokes("ctrl-l");
@@ -1573,7 +1578,7 @@ mod tests {
     #[gpui::test]
     fn cancelled_or_corrected_paths_ignore_outstanding_responses(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         for cancel in [false, true] {
@@ -1610,7 +1615,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         let client = files.read_with(cx, |view, _| view.client.clone());
@@ -1618,7 +1623,7 @@ mod tests {
         server.block_on(client.mkdir("/data/team/item")).unwrap();
         files.update_in(cx, |view, window, cx| {
             view.navigate("/data/team".into(), cx);
-            view.focus(window, cx);
+            view.focus_handle(cx).focus(window, cx);
         });
         finish_listing(&files, cx);
         cx.simulate_keystrokes("home");
@@ -1652,7 +1657,7 @@ mod tests {
     #[gpui::test]
     fn history_skips_missing_folders_in_both_directions(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         let client = files.read_with(cx, |view, _| view.client.clone());
@@ -1693,7 +1698,7 @@ mod tests {
     #[gpui::test]
     fn history_tracks_a_folder_renamed_in_the_file_panel(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         let client = files.read_with(cx, |view, _| view.client.clone());
@@ -1727,7 +1732,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
         for (action, expected) in [
@@ -1822,7 +1827,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn browsing_preserves_selected_path_text_when_the_selection_is_deleted() {
-        gpui::Application::headless().run(|cx| {
+        gpui_platform::headless().run(|cx| {
             let path = cx.new(|cx| path_input("/srv/app", cx));
             path.update(cx, |path, cx| {
                 path.select_all(cx);

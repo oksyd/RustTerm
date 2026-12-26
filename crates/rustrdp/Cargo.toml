@@ -2,7 +2,7 @@
 name = "rustrdp"
 version = "0.1.2"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.101.0"
 license = "Apache-2.0"
 description = "Transport-independent RDP client protocol engine"
 readme = "README.md"
@@ -39,7 +39,7 @@ md-5 = { version = "0.11.0", default-features = false, features = ["oid", "zeroi
 sha1 = { version = "0.11.0", default-features = false, features = ["oid", "zeroize"], optional = true }
 sha2 = { version = "0.11.3", default-features = false, features = ["oid"], optional = true }
 rc4 = { version = "0.2.0", default-features = false, features = ["zeroize"], optional = true }
-x509-cert = { version = "0.3.1", default-features = false, features = ["std"], optional = true }
+x509-cert = { version = "0.3.2", default-features = false, features = ["std"], optional = true }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"], optional = true }
 subtle = { version = "2.6.1", default-features = false, optional = true }
 

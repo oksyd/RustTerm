@@ -140,6 +140,7 @@ impl WindowFrame {
                     offset: point(px(0.), px(1.)),
                     blur_radius: px(6.),
                     spread_radius: px(0.),
+                    inset: false,
                 }])
             })
             .child(content);

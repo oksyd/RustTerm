@@ -53,13 +53,15 @@ impl Snapshot {
 
     pub async fn changed(self, native: &mut tokio::sync::watch::Receiver<()>) -> bool {
         #[cfg(target_os = "linux")]
-        if let Some(connection) = self.wayland {
+        if let Some(connection) = self.wayland
+            && let Ok(source) = async_io::Async::new(connection)
+        {
             // A fresh snapshot binds any newly added outputs and drops the
             // previous socket. No periodic compositor queries are needed.
-            let Ok(source) = async_io::Async::new(connection) else {
-                return false;
+            return tokio::select! {
+                ready = source.readable() => ready.is_ok(),
+                changed = native.changed() => changed.is_ok(),
             };
-            return source.readable().await.is_ok();
         }
         native.changed().await.is_ok()
     }

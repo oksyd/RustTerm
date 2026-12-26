@@ -1,9 +1,37 @@
-use gpui::{AnyWindowHandle, App, Global, Window, WindowId};
-use std::collections::HashSet;
+use gpui::{AnyWindowHandle, App, Global, PowerMode, Window, WindowId};
+use std::{collections::HashSet, time::Duration};
+
+pub(crate) fn power_saving(cx: &App) -> bool {
+    cx.power_mode() == PowerMode::LowPower
+}
+
+/// Pace work done *before* GPUI presents a frame. Read the current host on
+/// demand so a tab can cross monitors or windows without carrying a stale rate.
+pub(crate) fn frame_interval(window: &Window, cx: &App) -> Duration {
+    presentation_interval(
+        window.refresh_interval(cx),
+        window.is_window_active(),
+        power_saving(cx),
+    )
+}
+
+fn presentation_interval(display: Option<Duration>, active: bool, saving: bool) -> Duration {
+    let interval = display
+        .filter(|d| !d.is_zero())
+        .unwrap_or(Duration::from_secs(1) / 60);
+    // Match GPUI's 30 Hz inactive and low-power limits. If both apply,
+    // background progress only needs half as many updates.
+    match (active, saving) {
+        (true, false) => interval,
+        (false, true) => interval.max(Duration::from_secs(1) / 15),
+        _ => interval.max(Duration::from_secs(1) / 30),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RenderPolicy {
     Standard,
+    LowPower,
     Software,
 }
 
@@ -17,6 +45,10 @@ impl RenderPolicy {
     // Query the adapter once at window creation. An unknown adapter keeps
     // standard rendering, including on virtual machines with accelerated GPUs.
     pub fn install(window: &Window, cx: &mut App) {
+        // A refresh-rate change alone does not cause a bounds or DPI event.
+        window
+            .observe_window_display(|window, _| window.refresh())
+            .detach();
         if window
             .gpu_specs()
             .is_some_and(|gpu| gpu.is_software_emulated)
@@ -27,11 +59,8 @@ impl RenderPolicy {
 
     pub fn mark_software(window: &Window, cx: &mut App) {
         if !cx.has_global::<SoftwareWindows>() {
-            cx.on_window_closed(|cx| {
-                let open = cx.windows();
-                cx.global_mut::<SoftwareWindows>()
-                    .0
-                    .retain(|id| open.iter().any(|handle| handle.window_id() == *id));
+            cx.on_window_closed(|cx, id| {
+                cx.global_mut::<SoftwareWindows>().0.remove(&id);
             })
             .detach();
         }
@@ -50,6 +79,8 @@ impl RenderPolicy {
             .is_some_and(|windows| windows.0.contains(&handle.window_id()))
         {
             Self::Software
+        } else if power_saving(cx) {
+            Self::LowPower
         } else {
             Self::Standard
         }
@@ -73,6 +104,63 @@ mod tests {
     use super::RenderPolicy;
     use crate::app::ui;
     use gpui::prelude::*;
+    use std::time::Duration;
+
+    #[derive(Default)]
+    struct DisplayProbe(Option<Duration>);
+
+    impl Render for DisplayProbe {
+        fn render(
+            &mut self,
+            window: &mut gpui::Window,
+            cx: &mut Context<Self>,
+        ) -> impl IntoElement {
+            self.0 = Some(super::frame_interval(window, cx));
+            gpui::div()
+        }
+    }
+
+    #[test]
+    fn saving_power_limits_background_work_without_replacing_slower_displays() {
+        use super::presentation_interval;
+        let hz = |rate| Duration::from_secs(1) / rate;
+        for display in [None, Some(Duration::ZERO)] {
+            assert_eq!(presentation_interval(display, true, false), hz(60));
+        }
+        for (active, saving, rate) in [
+            (true, false, 144),
+            (true, true, 30),
+            (false, false, 30),
+            (false, true, 15),
+        ] {
+            assert_eq!(
+                presentation_interval(Some(hz(144)), active, saving),
+                hz(rate)
+            );
+            assert_eq!(presentation_interval(Some(hz(12)), active, saving), hz(12));
+        }
+        assert!(!RenderPolicy::LowPower.animations());
+        assert!(!RenderPolicy::LowPower.shadows());
+        assert!(!RenderPolicy::LowPower.avoid_overdraw());
+    }
+
+    #[gpui::test]
+    fn refresh_only_change_redraws_the_window_without_a_resize(app: &mut gpui::TestAppContext) {
+        let (probe, cx) = app.add_window_view(|window, cx| {
+            RenderPolicy::install(window, cx);
+            DisplayProbe::default()
+        });
+        let id = cx.update(|window, cx| {
+            window.activate_window();
+            window.display(cx).unwrap().id()
+        });
+        for hz in [120, 144, 60] {
+            let interval = Duration::from_secs(1) / hz;
+            cx.simulate_display_refresh_interval_change(id, Some(interval));
+            cx.run_until_parked();
+            assert_eq!(probe.read_with(cx, |probe, _| probe.0), Some(interval));
+        }
+    }
 
     #[gpui::test]
     fn menus_and_dialogs_respect_their_own_windows_renderer(app: &mut gpui::TestAppContext) {

@@ -87,7 +87,7 @@ impl DatabaseView {
         self.documents[self.active_document].value_view =
             Some(ValueView::new(value.unwrap_or("NULL")));
         self.resize_drag = None;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -97,7 +97,7 @@ impl DatabaseView {
             .take()
             .is_some()
         {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
             cx.notify();
         }
     }
@@ -116,7 +116,7 @@ impl DatabaseView {
                 "pageup" => offset.y + page,
                 "pagedown" => offset.y - page,
                 "home" => px(0.),
-                "end" => -scroll.max_offset().height,
+                "end" => -scroll.max_offset().y,
                 _ => return false,
             };
             scroll.set_offset(offset);

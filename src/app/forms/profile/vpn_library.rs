@@ -127,7 +127,7 @@ impl ProfileForm {
     pub fn cancel_vpn_deletion(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(editor) = &mut self.library.editor {
             editor.deleting = false;
-            editor.name.read(cx).focus(window);
+            editor.name.read(cx).focus_handle().focus(window, cx);
             cx.notify();
         }
     }
@@ -219,7 +219,7 @@ impl ProfileForm {
         }
         self.test = None;
         if !self.prompts.is_blocked() {
-            name.read(cx).focus(window);
+            name.read(cx).focus_handle().focus(window, cx);
         }
         let password = self.vpn_password.read(cx).value();
         self.library.editor = Some(Editor {
@@ -274,7 +274,7 @@ impl ProfileForm {
                 .collect();
         }
         if !self.prompts.is_blocked() {
-            self.tunnel_focus.focus(window);
+            self.tunnel_focus.focus(window, cx);
         }
         cx.notify();
     }

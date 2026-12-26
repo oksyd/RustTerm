@@ -56,8 +56,6 @@ impl InputCapture {
     ) -> Result<Self> {
         #[cfg(target_os = "linux")]
         {
-            // GPUI's X11 and test windows panic on raw handle access. Only the
-            // active platform knows which backend actually owns this window.
             if _cx.compositor_name() != "Wayland" {
                 bail!(rustterm::i18n::Message::new(
                     i18n_key::RDP_EXCLUSIVE_KEYBOARD_CONTROL_REQUIRES_A_NATIVE_WAYLAND_SESSION,

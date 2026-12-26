@@ -3,7 +3,7 @@ name = "rustterm"
 version = "0.1.55"
 edition = "2024"
 license = "Apache-2.0"
-rust-version = "1.100.0"
+rust-version = "1.101.0"
 description = "Native SSH and RDP client with SFTP, terminal emulation, and database tools"
 repository = "https://github.com/oksyd/RustTerm"
 readme = "README.md"
@@ -73,7 +73,7 @@ dirs = { version = "7.0.0", default-features = false }
 flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 fluent-bundle = { version = "0.16.0", default-features = false }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
-getrandom = { version = "0.4.3", default-features = false }
+getrandom = { version = "0.4.4", default-features = false }
 hex = { version = "0.4.3", default-features = false, features = ["alloc"] }
 http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.13.1", default-features = false, features = ["client", "http1"] }
@@ -85,14 +85,14 @@ mysql_async = { version = "0.37.1", default-features = false, features = ["minim
 percent-encoding = "2.3.2"
 pkcs8 = { version = "0.11.0", default-features = false, features = ["encryption", "pem"] }
 portable-pty = { version = "0.9.0", default-features = false }
-psl = { version = "2.1.271", default-features = false, features = ["helpers"], optional = true }
+psl = { version = "2.1.284", default-features = false, features = ["helpers"], optional = true }
 qrcodegen = { version = "1.8.0", default-features = false }
 rayon-core = { version = "1.13.0", default-features = false }
 redis = { version = "1.8.5", default-features = false, features = ["tokio-comp"] }
 regex = { version = "1.13.2", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 roxmltree = { version = "0.21.3", default-features = false, features = ["std"], optional = true }
-rtc-dtls = { version = "0.21.4", default-features = false, features = ["crypto-ring"] }
-rtc-shared = { version = "0.21.4", default-features = false }
+rtc-dtls = { version = "0.21.5", default-features = false, features = ["crypto-ring"] }
+rtc-shared = { version = "0.21.5", default-features = false }
 rusb = { version = "0.9.4", features = ["vendored"], optional = true }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "limits"] }
 russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
@@ -104,12 +104,12 @@ serde = { version = "1.0.230", default-features = false, features = ["alloc", "d
 serde_json = { version = "1.0.157", default-features = false, features = ["std", "raw_value"] }
 sha2 = { version = "0.11.3", default-features = false }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "socket-dns", "dns-max-result-count-4", "dns-max-server-count-4"] }
-socket2 = { version = "0.6.5", default-features = false, features = ["all"] }
+socket2 = { version = "0.6.7", default-features = false, features = ["all"] }
 sspi = { version = "0.24.0", default-features = false }
 sync_wrapper = { version = "1.0.3", default-features = false }
 tempfile = { version = "3.27.0", default-features = false, features = ["getrandom"] }
-thiserror = { version = "2.0.21", default-features = false, features = ["std"] }
-tokio = { version = "1.54.2", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process", "fs"] }
+thiserror = { version = "2.0.24", default-features = false, features = ["std"] }
+tokio = { version = "1.55.0", default-features = false, features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util", "process", "fs"] }
 tokio-postgres = { version = "0.7.19", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14.0", default-features = false, features = ["ring"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["tls12"] }
@@ -120,9 +120,9 @@ unic-langid = { version = "0.9.6", default-features = false, features = ["likely
 unicode-segmentation = { version = "1.14.0", default-features = false }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url = { version = "2.5.9", default-features = false, features = ["std"] }
-uuid = { version = "1.29.3", default-features = false, features = ["v4", "v5", "serde"] }
+uuid = { version = "1.30.0", default-features = false, features = ["v4", "v5", "serde"] }
 vnc = { package = "vnc-rs", version = "0.6.1", default-features = false }
-x509-cert = { version = "0.3.1", default-features = false, features = ["std"] }
+x509-cert = { version = "0.3.2", default-features = false, features = ["std"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dependencies]
@@ -130,20 +130,20 @@ graviola = { version = "0.4.6", default-features = false }
 rustls-graviola = { version = "0.4.6", default-features = false }
 
 [target.'cfg(not(windows))'.dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["x11", "wayland"] }
-tar = { version = "0.4.46", default-features = false }
+gpui = { version = "0.3.0", default-features = false, features = ["x11", "wayland"] }
+gpui_platform = { version = "0.3.0", default-features = false, features = ["x11", "wayland"] }
+tar = { version = "0.4.47", default-features = false }
 # Only the enterprise XPS printer needs ZIP outside the Windows updater.
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"], optional = true }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-# GPUI 0.2 pulls xattr 0.2.3, which uses the Linux ENOATTR alias removed in libc 0.2.190.
-libc = { version = "=0.2.189", default-features = false }
-rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "event", "net", "termios", "pty"] }
+libc = { version = "0.2.192", default-features = false }
+rustix = { version = "1.1.7", default-features = false, features = ["std", "fs", "process", "event", "net", "termios", "pty"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustrdp = { version = "0.1.2", path = "crates/rustrdp", default-features = false, features = ["audio-codecs"] }
 
-async-io = "2.6.0"
+async-io = "2.7.0"
 jiff = { version = "1.1.1", default-features = false, features = ["tz-system", "tzdb-zoneinfo"] }
 libloading = { version = "0.9.1", default-features = false }
 memmap2 = { version = "0.9.12", default-features = false }
@@ -157,7 +157,8 @@ xkbcommon = { version = "0.9.0", default-features = false }
 zbus = { version = "5.19.0", default-features = false, features = ["async-io"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
+gpui = { version = "0.3.0", default-features = false }
+gpui_platform = { version = "0.3.0", default-features = false }
 libloading = { version = "0.9.1", default-features = false }
 raw-window-handle = { version = "0.6.2", default-features = false, features = ["std"] }
 whoami = { version = "2.1.3", default-features = false }
@@ -165,13 +166,13 @@ windows = { version = "0.61.3", default-features = false, features = ["Win32_Gra
 windows-core = { version = "0.61.2", default-features = false }
 windows-future = { version = "0.2.1", default-features = false, features = ["std"], optional = true }
 windows-sys = { version = "0.61.2", default-features = false, features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Wdk_System_SystemServices", "Win32_Foundation", "Win32_Globalization", "Win32_Media_Audio", "Win32_Security_Authorization", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_WindowsProgramming", "Win32_Graphics_Gdi", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Input_Pointer", "Win32_UI_Shell_Common", "Win32_System_Com", "Win32_System_Threading", "Win32_System_Time", "Win32_System_LibraryLoader", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Ole", "Win32_System_Registry"] }
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 
 [build-dependencies]
 embed-resource = { version = "3.0.12", default-features = false }
 fluent-bundle = { version = "0.16.0", default-features = false }
 fluent-syntax = { version = "0.12.0", default-features = false }
-proc-macro2 = { version = "1.0.107", default-features = false }
+proc-macro2 = { version = "1.0.109", default-features = false }
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive", "std"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }
 syn = { version = "3.0.10", default-features = false, features = ["full", "parsing"] }
@@ -179,10 +180,13 @@ toml = { version = "1.2.3", default-features = false, features = ["serde", "pars
 unic-langid = { version = "0.9.6", default-features = false, features = ["likelysubtags"] }
 
 [dev-dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["test-support"] }
+gpui = { version = "0.3.0", default-features = false, features = ["test-support"] }
 rand = { version = "0.10.5", default-features = false, features = ["thread_rng"] }
-tokio = { version = "1.54.2", default-features = false, features = ["test-util"] }
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+tokio = { version = "1.55.0", default-features = false, features = ["test-util"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+gpui_renderer_wgpu = { version = "0.3.0", default-features = false, features = ["test-support"] }
 
 [profile.dev]
 debug = 0

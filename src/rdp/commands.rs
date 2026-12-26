@@ -414,6 +414,7 @@ mod tests {
     use crate::rdp::RdpPasteShortcut;
     use std::{
         future::Future,
+        pin::pin,
         sync::atomic::{AtomicUsize, Ordering},
         task::{Context, Poll, Wake, Waker},
     };
@@ -876,16 +877,14 @@ mod tests {
         let counter = Arc::new(WakeCounter::default());
         let waker = Waker::from(counter.clone());
         let mut cx = Context::from_waker(&waker);
-        let mut receive = Box::pin(receiver.recv());
-        assert!(receive.as_mut().poll(&mut cx).is_pending());
-        sender.try_send(key(1), None).unwrap();
-        assert!(counter.0.load(Ordering::Relaxed) > 0);
-        assert!(matches!(
-            receive.as_mut().poll(&mut cx),
-            Poll::Ready(Some(_))
-        ));
-        drop(receive);
-        let mut receive = Box::pin(receiver.recv());
+        {
+            let mut receive = pin!(receiver.recv());
+            assert!(receive.as_mut().poll(&mut cx).is_pending());
+            sender.try_send(key(1), None).unwrap();
+            assert!(counter.0.load(Ordering::Relaxed) > 0);
+            assert!(matches!(receive.poll(&mut cx), Poll::Ready(Some(_))));
+        }
+        let mut receive = pin!(receiver.recv());
         assert!(receive.as_mut().poll(&mut cx).is_pending());
         drop(sender);
         assert!(receive.as_mut().poll(&mut cx).is_pending());
@@ -899,15 +898,13 @@ mod tests {
     fn cancelling_a_wait_does_not_lose_a_queued_command() {
         let (sender, mut receiver) = channel(2, 128);
         let mut cx = Context::from_waker(Waker::noop());
-        let mut receive = Box::pin(receiver.recv());
-        assert!(receive.as_mut().poll(&mut cx).is_pending());
-        sender.try_send(key(1), None).unwrap();
-        drop(receive);
-        let mut receive = Box::pin(receiver.recv());
-        assert!(matches!(
-            receive.as_mut().poll(&mut cx),
-            Poll::Ready(Some(_))
-        ));
+        {
+            let receive = pin!(receiver.recv());
+            assert!(receive.poll(&mut cx).is_pending());
+            sender.try_send(key(1), None).unwrap();
+        }
+        let receive = pin!(receiver.recv());
+        assert!(matches!(receive.poll(&mut cx), Poll::Ready(Some(_))));
     }
 
     #[test]

@@ -258,7 +258,7 @@ impl RdpView {
                 tokio::select! {
                     ready = fd.readable() => {
                         if ready.is_err() {
-                            let _ = cx.update(|window, cx| view.update(cx, |view, cx| view.monitor_failure(window, cx)));
+                            crate::app::interaction::update_origin(&view, cx, RdpView::monitor_failure);
                             break;
                         }
                     },

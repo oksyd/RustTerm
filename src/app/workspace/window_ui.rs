@@ -107,13 +107,13 @@ struct FocusRestore {
 }
 
 impl FocusRestore {
-    fn validate(self, window: &mut Window) {
+    fn validate(self, window: &mut Window, cx: &mut App) {
         if let Some(input) = self.input.upgrade()
             && input.is_focused(window)
             && let Some(root) = self.root.upgrade()
             && !root.contains(&input, window)
         {
-            root.focus(window);
+            root.focus(window, cx);
         }
     }
 }
@@ -228,20 +228,20 @@ impl Workspace {
         let (root, input) = if self.window_dock(window).tool_for(id).is_some()
             && let Some(tool) = tool
         {
-            (&self.window_dock(window).focus, Some(tool))
+            (self.window_dock(window).focus.clone(), Some(tool))
         } else {
             let input = self.pane_ui.get_mut(&id).and_then(|ui| ui.input.take());
             (self.session_focus(window, cx), input)
         };
         if let Some(input) = input.and_then(|input| input.upgrade()) {
-            input.focus(window);
+            input.focus(window, cx);
             let pending = FocusRestore {
                 root: root.downgrade(),
                 input: input.downgrade(),
             };
             self.ui_for_mut(window).pending_focus = Some(pending);
         } else {
-            root.focus(window);
+            root.focus(window, cx);
         }
     }
 
@@ -253,7 +253,7 @@ impl Workspace {
         if let Some(restore) = state.pending_focus.take() {
             // Defer from render so containment sees the incoming dispatch tree.
             // A newer click or popup always wins over a saved focus request.
-            window.defer(cx, move |window, _| restore.validate(window));
+            window.defer(cx, move |window, cx| restore.validate(window, cx));
         }
     }
 
@@ -291,7 +291,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn restore_popup_focus(&mut self, window: &mut Window, cx: &App) {
+    pub(super) fn restore_popup_focus(&mut self, window: &mut Window, cx: &mut App) {
         let previous = self.ui_for_mut(window).return_focus.take();
         if let Some((pane, focus)) = previous
             && !self.lock_screen.locked
@@ -304,7 +304,7 @@ impl Workspace {
             && (!self.window_dock(window).overlay
                 || self.window_dock(window).focus.contains(&focus, window))
         {
-            focus.focus(window);
+            focus.focus(window, cx);
         } else {
             self.restore_focus(window, cx);
         }

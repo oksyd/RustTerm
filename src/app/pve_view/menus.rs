@@ -1,6 +1,6 @@
 use super::inventory::state_label;
 use super::*;
-use gpui::{AnyElement, Corner, Div, IntoElement, KeyDownEvent, Point, div, prelude::*, px, rgb};
+use gpui::{Anchor, AnyElement, Div, IntoElement, KeyDownEvent, Point, div, prelude::*, px, rgb};
 use std::collections::BTreeSet;
 
 #[derive(Clone)]
@@ -40,9 +40,9 @@ impl PveView {
         };
         let above = menu != Menu::Filters && !self.wide_detail();
         let (corner, gap) = if above {
-            (Corner::BottomRight, -3.)
+            (Anchor::BottomRight, -3.)
         } else {
-            (Corner::TopRight, 3.)
+            (Anchor::TopRight, 3.)
         };
         // Keep the anchor in the button's layout and paint the menu above the pane.
         let anchor = div()
@@ -68,7 +68,7 @@ impl PveView {
         }
         self.menu_return = window.focused(cx);
         self.menu = Some(menu);
-        self.menu_focus.focus(window);
+        self.menu_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -77,7 +77,7 @@ impl PveView {
         self.menu_return
             .take()
             .unwrap_or_else(|| self.inventory_focus.clone())
-            .focus(window);
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -93,9 +93,9 @@ impl PveView {
                 let backwards = event.keystroke.key == "up"
                     || (event.keystroke.key == "tab" && event.keystroke.modifiers.shift);
                 if backwards {
-                    window.focus_prev();
+                    window.focus_prev(cx);
                 } else {
-                    window.focus_next();
+                    window.focus_next(cx);
                 }
                 if !self.menu_focus.contains_focused(window, cx) {
                     self.close_menu(window, cx);

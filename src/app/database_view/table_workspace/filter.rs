@@ -178,7 +178,7 @@ impl DatabaseView {
                     anchor: None,
                     scroll,
                 });
-                this.focus.focus(window);
+                this.focus.focus(window, cx);
                 cx.notify();
             }))
     }
@@ -203,9 +203,9 @@ impl DatabaseView {
             }
         }
         if table.filter_operator.needs_value() {
-            table.filter_input.read(cx).focus(window);
+            table.filter_input.read(cx).focus_handle().focus(window, cx);
         } else {
-            self.focus.focus(window);
+            self.focus.focus(window, cx);
         }
         cx.notify();
     }

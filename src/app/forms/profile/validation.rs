@@ -12,7 +12,7 @@ impl ProfileForm {
         } else {
             self.advanced = true;
         }
-        self.tunnel_focus.focus(window);
+        self.tunnel_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -47,7 +47,7 @@ impl ProfileForm {
         };
         self.reveal_field_page(field, cx);
         if let Some((_, input)) = self.fields.0.iter().find(|(label, _)| *label == field) {
-            input.read(cx).focus(window);
+            input.read(cx).focus_handle().focus(window, cx);
         } else {
             self.focus(window, cx);
         }
@@ -93,7 +93,7 @@ impl ProfileForm {
                 input.update(cx, |input, cx| {
                     input.set_validation_error(error.message.clone(), cx)
                 });
-                input.read(cx).focus(window);
+                input.read(cx).focus_handle().focus(window, cx);
                 cx.notify();
                 return true;
             }
@@ -113,7 +113,7 @@ impl ProfileForm {
         if field == i18n_key::CONNECTIONS_WG_PROFILE {
             self.reveal_field_page(field, cx);
             self.wireguard = super::wireguard::WireGuardDraft::Error(message);
-            self.tunnel_focus.focus(window);
+            self.tunnel_focus.focus(window, cx);
             cx.notify();
             return true;
         }
@@ -160,7 +160,7 @@ impl ProfileForm {
             .update(cx, |field, cx| field.clear_validation_error(cx));
         self.reveal_field_page(field, cx);
         input.update(cx, |input, cx| input.set_validation_error(message, cx));
-        input.read(cx).focus(window);
+        input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
         true
     }

@@ -615,7 +615,7 @@ mod tests {
 
     #[gpui::test]
     fn software_terminal_only_paints_one_opaque_background(app: &mut gpui::TestAppContext) {
-        let (_directory, workspace, cx) =
+        let (_directory, workspace, ref mut cx) =
             super::super::test_support::workspace(app, Default::default());
         workspace.update_in(cx, |workspace, window, cx| {
             let frame = WindowFrame::new(window);

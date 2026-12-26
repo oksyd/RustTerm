@@ -151,7 +151,7 @@ impl Workspace {
                     }
                 })
                 .await;
-            let _ = this.update_in(cx, |this, window, cx| {
+            let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
                 let valid = permit.is_valid();
                 drop(permit);
                 if !valid || this.primary.state.is_locked() {
@@ -212,7 +212,7 @@ mod tests {
     #[cfg(all(target_os = "linux", not(feature = "rdp-enterprise")))]
     #[gpui::test]
     fn gateway_file_cannot_be_edited_as_a_direct_profile(app: &mut gpui::TestAppContext) {
-        let (directory, workspace, cx) =
+        let (directory, workspace, ref mut cx) =
             super::super::test_support::workspace(app, AppConfig::default());
         let path = directory.path().join("Gateway.rdp");
         fs::write(
@@ -236,7 +236,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn rdp_file_review_creates_a_new_unsaved_profile(app: &mut gpui::TestAppContext) {
-        let (directory, workspace, cx) =
+        let (directory, workspace, ref mut cx) =
             super::super::test_support::workspace(app, AppConfig::default());
         let path = directory.path().join("Review.rdp");
         fs::write(

@@ -408,7 +408,7 @@ impl ElasticsearchView {
         self.sidebar.show_document();
         self.results.target = Target::Search;
         self.editor_open = true;
-        self.query.read(cx).focus(window);
+        self.query.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
     pub fn paste_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -418,7 +418,7 @@ impl ElasticsearchView {
         {
             return;
         }
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+        if let Some(text) = crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx) {
             self.query
                 .update(cx, |input, cx| input.insert_text(&text, cx));
             self.focus_query(window, cx);
@@ -428,7 +428,7 @@ impl ElasticsearchView {
         self.set_browser_open(true);
         self.browser_cursor = None;
         self.browser_filter().update(cx, |input, cx| {
-            input.focus(window);
+            input.focus_handle().focus(window, cx);
             input.select_all(cx);
         });
         cx.notify();

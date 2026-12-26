@@ -1,12 +1,14 @@
 //! Compositor cursors do not wait for a desktop/UI frame on pointer motion.
-//! GPUI owns the hit-tested cursor style (None inside the remote desktop), and
-//! the native image is installed after that style has been applied.
+//! GPUI owns the controls around the desktop. Inside the desktop RustTerm
+//! installs a native shape or hides the pointer for software composition.
 use gpui::{Bounds, Pixels, Window};
 use rustrdp::graphics::PointerShape;
 use std::sync::Arc;
 
 #[cfg(target_os = "linux")]
 mod wayland;
+#[cfg(target_os = "linux")]
+mod x11;
 #[cfg(target_os = "linux")]
 use wayland::Cursor as Backend;
 #[cfg(windows)]
@@ -245,8 +247,10 @@ fn prepare_image(mut buffer: image::RgbaImage, geometry: Geometry) -> Image {
 }
 
 #[derive(Default)]
-pub(super) struct Cursor {
+pub(in crate::app::rdp_view) struct Cursor {
     backend: Option<Backend>,
+    #[cfg(target_os = "linux")]
+    x11: Option<x11::Cursor>,
     attempted: bool,
     prepared: Option<(Arc<PointerShape>, Geometry)>,
     active: bool,
@@ -257,9 +261,12 @@ impl Cursor {
         self.active
     }
 
-    pub fn needs_sync(&self, has_local_shape: bool) -> bool {
-        // An initialized backend still handles hover, seat events and cleanup.
-        self.backend.is_some() || (!self.attempted && has_local_shape)
+    pub fn needs_sync(&self, owns_pointer: bool) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.x11.is_some() {
+            return true;
+        }
+        self.backend.is_some() || (!self.attempted && owns_pointer)
     }
 
     pub fn reset(&mut self) {
@@ -267,6 +274,10 @@ impl Cursor {
         self.prepared = None;
         if let Some(backend) = &mut self.backend {
             backend.suspend();
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(cursor) = &mut self.x11 {
+            cursor.hide(false);
         }
     }
 
@@ -278,27 +289,26 @@ impl Cursor {
         window: &Window,
     ) -> bool {
         if !self.attempted {
-            if bounds.is_none() || shape.is_none() {
+            if bounds.is_none() {
                 return false;
             }
             self.attempted = true;
-            // GPUI's X11 raw-handle accessors panic. Other backends keep the
-            // software overlay; never guess a native window by its title.
+            self.backend = Backend::new(window).ok();
             #[cfg(target_os = "linux")]
-            if gpui::guess_compositor() == "Wayland" {
-                self.backend = Backend::new(window).ok();
+            if self.backend.is_none() {
+                self.x11 = x11::Cursor::new(window);
             }
-            #[cfg(windows)]
-            {
-                self.backend = Backend::new(window).ok();
-            }
+        }
+        let hovered = window.is_window_hovered()
+            && bounds.is_some_and(|bounds| bounds.contains(&window.mouse_position()));
+        #[cfg(target_os = "linux")]
+        if let Some(cursor) = &mut self.x11 {
+            cursor.hide(hovered);
         }
         if let Some(backend) = &mut self.backend {
             let result = (|| {
                 backend.poll()?;
                 backend.set_bounds(bounds, window.scale_factor());
-                let hovered = window.is_window_hovered()
-                    && bounds.is_some_and(|bounds| bounds.contains(&window.mouse_position()));
                 let desired = shape.and_then(|shape| {
                     (!shape.requires_background()
                         || (cfg!(windows) && shape.monochrome_masks().is_some()))
@@ -323,9 +333,10 @@ impl Cursor {
                     }
                     backend.show(hovered)
                 } else {
-                    // Inside a None hitbox, restore the software/hidden
-                    // pointer. Outside it, GPUI has already chosen the local
-                    // control's style; never overwrite that with None.
+                    #[cfg(windows)]
+                    if hovered {
+                        self.prepared = None;
+                    }
                     backend.hide(hovered)?;
                     Ok(false)
                 }
@@ -360,7 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_local_shape_can_start_an_untried_cursor_backend() {
+    fn cursor_ownership_starts_an_untried_backend_even_without_a_shape() {
         let mut cursor = Cursor::default();
         assert!(!cursor.needs_sync(false));
         assert!(cursor.needs_sync(true));

@@ -1,5 +1,5 @@
-//! GPUI 0.2 enables text-input-v3 for the whole window, even when the
-//! focused element is a remote desktop. Mutter shares text-input focus
+//! The desktop input handler accepts committed text, so GPUI enables
+//! text-input-v3 on focus. Mutter shares text-input focus
 //! between resources of the same client on a seat. Other compositors can
 //! keep per-resource state, where a second enable would be inappropriate.
 use super::{KeyboardMode, QueueHandle, Seat, State, ZwpTextInputManagerV3};

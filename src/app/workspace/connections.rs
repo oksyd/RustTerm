@@ -155,7 +155,9 @@ impl Workspace {
             let fingerprint = fingerprint.to_owned();
             cx.spawn(async move |this, cx| {
                 loop {
-                    gpui::Timer::after(Duration::from_millis(50)).await;
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
                     let waiting = this
                         .update(cx, |this, cx| {
                             let same_instance = this
@@ -466,7 +468,7 @@ impl Workspace {
             );
             cx.spawn_in(window, async move |this, cx| {
                 let accepted = answer.await == Ok(1);
-                let _ = this.update_in(cx, |this, window, cx| {
+                let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
                     let valid = permit.is_valid();
                     drop(permit);
                     if accepted
@@ -757,7 +759,7 @@ impl Workspace {
         }
         field.update(cx, |input, cx| input.clear(cx));
         self.bind_modal(window, cx);
-        field.read(cx).focus(window);
+        field.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
 
@@ -822,7 +824,7 @@ impl Workspace {
         if let Some(input) = self.ui_for(window).dialog.missing_auth_input(cx) {
             input.update(cx, |input, cx| {
                 input.set_validation_error(i18n_key::WORKSPACE_AUTH_REQUIRED.into(), cx);
-                input.focus(window);
+                input.focus_handle().focus(window, cx);
             });
             return;
         }
@@ -1176,7 +1178,7 @@ impl Workspace {
         self.remember_popup_focus(window, cx);
         self.dismiss_modal(cx);
         self.primary.ui.dialog.modal = Some(Modal::Loading);
-        self.primary.ui.dialog.focus.focus(window);
+        self.primary.ui.dialog.focus.focus(window, cx);
         let generation = self.modal_generation;
         let path = self.path.join("known_hosts.toml");
         let task = cx
@@ -1184,24 +1186,22 @@ impl Workspace {
             .spawn(async move { KnownHosts::load(path) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
-            let _ = cx.update(|window, cx| {
-                this.update(cx, |this, cx| {
-                    if this.modal_generation != generation
-                        || !matches!(this.primary.ui.dialog.modal, Some(Modal::Loading))
-                    {
-                        return;
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
+                if this.modal_generation != generation
+                    || !matches!(this.primary.ui.dialog.modal, Some(Modal::Loading))
+                {
+                    return;
+                }
+                match result {
+                    Ok(hosts) => this.primary.ui.dialog.modal = Some(Modal::Trust(hosts)),
+                    Err(error) => {
+                        this.notices
+                            .report(NoticeSource::Workspace, Message::from_error(error));
+                        this.dismiss_modal(cx);
+                        this.restore_popup_focus(window, cx);
                     }
-                    match result {
-                        Ok(hosts) => this.primary.ui.dialog.modal = Some(Modal::Trust(hosts)),
-                        Err(error) => {
-                            this.notices
-                                .report(NoticeSource::Workspace, Message::from_error(error));
-                            this.dismiss_modal(cx);
-                            this.restore_popup_focus(window, cx);
-                        }
-                    }
-                    cx.notify();
-                })
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -1282,7 +1282,7 @@ mod tests {
     ) -> (
         tempfile::TempDir,
         Entity<Workspace>,
-        &mut gpui::VisualTestContext,
+        gpui::VisualTestContext,
         Profile,
     ) {
         use rustterm::config::AppConfig;
@@ -1311,13 +1311,16 @@ mod tests {
     fn edited_target_cancels_a_login_already_open_in_another_window(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_directory, owner, cx, target) = gateway_auth_prompt(app);
-        let other = owner.update_in(cx, |ws, window, cx| {
+        let (_directory, owner, ref mut cx, target) = gateway_auth_prompt(app);
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
+        });
+        cx.run_until_parked();
+        let other = owner.read_with(cx, |ws, _| {
             ws.detached.values().next().unwrap().state.handle
         });
         let mut other = gpui::VisualTestContext::from_window(other, cx);
-        owner.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             ws.open_profile_confirmed(target.clone(), None, None, window, cx);
             let Some(Modal::Auth {
                 secret,
@@ -1336,7 +1339,7 @@ mod tests {
             assert!(ws.modal_in(window).is_some());
             assert_eq!(ws.panes.len(), 1);
         });
-        owner.update_in(cx, |ws, _, cx| {
+        Workspace::in_test_window(&owner, cx, |ws, _, cx| {
             ws.modal_saving = false;
             let mut config = ws.config.clone();
             let saved = config
@@ -1350,7 +1353,7 @@ mod tests {
             db.database = "different".into();
             ws.adopt_committed_config(config, true, cx);
         });
-        owner.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             ws.authenticate(window, cx);
             assert_eq!(ws.panes.len(), 1);
             assert!(ws.modal_in(window).is_none());
@@ -1363,7 +1366,7 @@ mod tests {
     fn busy_credential_service_only_marks_the_affected_password_field(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_directory, workspace, cx, target) = gateway_auth_prompt(app);
+        let (_directory, workspace, ref mut cx, target) = gateway_auth_prompt(app);
         workspace.update_in(cx, |ws, window, cx| {
             ws.open_profile_confirmed(target, None, None, window, cx);
             let Some(Modal::Auth { secret, .. }) = &ws.primary.ui.dialog.modal else {
@@ -1392,7 +1395,7 @@ mod tests {
     fn authentication_focuses_the_missing_gateway_credential_after_autofill(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_directory, workspace, cx, target) = gateway_auth_prompt(app);
+        let (_directory, workspace, ref mut cx, target) = gateway_auth_prompt(app);
         cx.update(|window, cx| {
             workspace.update(cx, |this, cx| {
                 this.open_profile_confirmed(target, None, None, window, cx);
@@ -1495,15 +1498,17 @@ mod tests {
     fn closing_a_window_while_the_prompt_loads_releases_the_pending_slot(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_directory, workspace, cx, target) = gateway_auth_prompt(app);
+        let (_directory, workspace, ref mut cx, target) = gateway_auth_prompt(app);
         let (finish, read) = tokio::sync::oneshot::channel();
-        let (pane, handle) = workspace.update_in(cx, |ws, window, cx| {
+        let pane = Workspace::in_test_window(&workspace, cx, |ws, window, cx| {
             let pane = ws.primary.focused();
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
-            (pane, ws.pane_window(pane).unwrap())
+            pane
         });
+        cx.run_until_parked();
+        let (pane, handle) = workspace.read_with(cx, |ws, _| (pane, ws.pane_window(pane).unwrap()));
         let mut other = gpui::VisualTestContext::from_window(handle, cx);
-        workspace.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&workspace, &mut other, |ws, window, cx| {
             ws.open_profile_confirmed(target, None, None, window, cx);
             let Some(Modal::Auth { secret, .. }) = &ws.ui_for(window).dialog.modal else {
                 panic!("expected dialog")
@@ -1516,7 +1521,7 @@ mod tests {
             );
             assert_eq!(ws.pending_credentials, 1);
         });
-        workspace.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&workspace, &mut other, |ws, window, cx| {
             ws.remove_hosted_panes(&[pane], window, cx)
         });
         cx.run_until_parked();
@@ -1541,7 +1546,7 @@ mod tests {
     fn loading_a_stored_password_gates_submit_and_preserves_manual_gateway_input(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_directory, workspace, cx, target) = gateway_auth_prompt(app);
+        let (_directory, workspace, ref mut cx, target) = gateway_auth_prompt(app);
         let (finish, read) = tokio::sync::oneshot::channel();
         cx.update(|window, _| window.activate_window());
         let (destination, gateway) = workspace.update_in(cx, |this, window, cx| {
@@ -1628,7 +1633,7 @@ mod tests {
             app.add_window_view(|_, cx| secret_field(Some(i18n_key::RDP_CREDENTIALS_REJECTED), cx));
         cx.update(|window, cx| {
             window.activate_window();
-            field.read(cx).focus(window);
+            field.read(cx).focus_handle().focus(window, cx);
             assert!(field.read(cx).value().is_empty());
         });
         cx.run_until_parked();
@@ -1774,7 +1779,8 @@ mod tests {
 
     #[gpui::test]
     fn a_late_login_cannot_open_a_transport_for_a_closed_pane(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = super::super::test_support::workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
         owner.update_in(cx, |ws, window, cx| {
             let closed = ws.primary.focused();
             ws.remove_hosted_panes(&[closed], window, cx);
@@ -2090,7 +2096,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let (_directory, owner, cx) =
+        let (_directory, owner, ref mut cx) =
             super::super::test_support::workspace(app, AppConfig::default());
         owner.update_in(cx, |ws, _, cx| {
             for profile in [

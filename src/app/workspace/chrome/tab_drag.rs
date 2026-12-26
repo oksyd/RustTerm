@@ -637,7 +637,7 @@ mod tests {
     fn overflow_drop_after_a_visible_tab_keeps_hidden_tabs_after_it(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         cx.simulate_resize(size(px(860.), px(600.)));
         let mut expected = ws.update_in(cx, |ws, window, cx| {
             window.activate_window();
@@ -681,7 +681,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::pane::Pane;
-        let (_dir, ws, cx) = test_support::workspace(app, AppConfig::default());
+        let (_dir, ws, ref mut cx) = test_support::workspace(app, AppConfig::default());
         cx.simulate_resize(size(px(1500.), px(900.)));
         let (first, second, entity) = ws.update_in(cx, |ws, window, cx| {
             let first = ws.primary.focused();
@@ -761,7 +761,7 @@ mod tests {
 
     #[gpui::test]
     fn tool_overlay_does_not_accept_drops_on_the_hidden_session(app: &mut gpui::TestAppContext) {
-        let (_dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let minimum = crate::app::workspace_window_options(Bounds::default())
             .window_min_size
             .expect("minimum workspace size");
@@ -788,7 +788,7 @@ mod tests {
     fn dropping_over_window_chrome_cancels_but_crossing_the_window_detaches(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (_dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         cx.simulate_resize(size(px(1360.), px(800.)));
         cx.run_until_parked();
         let (tab, origin) = first_tab(cx);
@@ -818,7 +818,7 @@ mod tests {
     fn dragging_out_then_back_transfers_the_same_tab_and_escape_keeps_its_host(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, ws, main) = test_support::workspace(app, AppConfig::default());
+        let (_dir, ws, ref mut main) = test_support::workspace(app, AppConfig::default());
         let (initial, origin) = first_tab(main);
         let outside = origin + point(px(0.), px(90.));
         start(main, origin);
@@ -854,7 +854,7 @@ mod tests {
         });
         let (_, origin) = first_tab(main);
         start(main, origin);
-        ws.update_in(main, |ws, window, cx| {
+        Workspace::in_test_window(&ws, main, |ws, window, cx| {
             ws.config.app_lock.password_hash =
                 Some(rustterm::app_lock::create("fixture password").unwrap());
             ws.lock_workspace(window, cx);

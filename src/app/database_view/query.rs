@@ -168,9 +168,9 @@ impl DatabaseView {
                         let doc = &mut this.documents[this.active_document];
                         doc.editor_open = !doc.editor_open;
                         if doc.editor_open {
-                            doc.sql_input.read(cx).focus(window);
+                            doc.sql_input.read(cx).focus_handle().focus(window, cx);
                         } else {
-                            this.focus.focus(window);
+                            this.focus.focus(window, cx);
                         }
                         cx.notify();
                     })),

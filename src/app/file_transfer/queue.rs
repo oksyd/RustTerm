@@ -516,7 +516,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         files.update_in(cx, |view, _, cx| {
             ui::prompt::install(cx);
@@ -567,7 +567,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         files.update_in(cx, |view, _, cx| {
             view.queue
@@ -598,7 +598,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         let source = dir.path().join("report.txt");
         std::fs::write(&source, b"new report").unwrap();
@@ -623,7 +623,7 @@ mod tests {
     #[gpui::test]
     fn a_single_overwrite_restart_requires_consent(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         files.update_in(cx, |view, _, cx| {
             ui::prompt::install(cx);
@@ -652,7 +652,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         files.update_in(cx, |view, _, cx| {
             let policy = SftpConflictPolicy::Rename;
@@ -696,7 +696,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         files.update_in(cx, |view, _, cx| {
             view.queue.enqueue(
@@ -769,7 +769,7 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         files.update_in(cx, |view, _, cx| {
             view.queue.enqueue(
@@ -800,7 +800,7 @@ mod tests {
     #[gpui::test]
     fn transfer_summary_and_reveal_agree_when_a_later_upload_fails(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
-        let (dir, ws, cx) = test_support::workspace(app, Default::default());
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         files.update_in(cx, |view, _, cx| {
             view.queue.enqueue(

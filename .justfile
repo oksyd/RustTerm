@@ -32,6 +32,10 @@ _ci-rust:
   printf '%s\n' '[profile.default]' 'slow-timeout = { period = "30s", terminate-after = 2, grace-period = "2s" }' > "$nextest_config"
   # Zsh PTY tests are optional locally; Actions installs and requires Zsh explicitly.
   cargo nextest run --config-file "$nextest_config" --locked --all-targets -p rustterm -p rustrdp --status-level slow
+  drivers=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+  if [[ -f "${drivers[0]}" ]]; then
+    VK_DRIVER_FILES="${drivers[0]}" LP_NUM_THREADS=2 cargo test --locked --bin rustterm -- app::ui::visual_tests:: --ignored --test-threads=1
+  fi
   cargo test --locked --doc -p rustterm -p rustrdp
 
 _ci-python:

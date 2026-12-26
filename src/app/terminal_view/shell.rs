@@ -378,7 +378,7 @@ mod tests {
         let previous = first.current_directory().unwrap();
         let current = second.current_directory().unwrap();
         assert_ne!(previous, current);
-        let (pane, cx) = super::super::test_support::terminal(app, first, &dir);
+        let (pane, ref mut cx) = super::super::test_support::terminal(app, first, &dir);
         pane.update_in(cx, |view, window, cx| {
             view.set_profile(&rustterm::config::Profile::ssh("Build", config), cx);
             let directory = view.reconnect_directory();

@@ -214,7 +214,7 @@ impl ProfileForm {
         }
         self.rdp_view.page = page;
         self.picker.close();
-        self.rdp_view.tab_focus[page as usize].focus(window);
+        self.rdp_view.tab_focus[page as usize].focus(window, cx);
         cx.notify();
     }
 
@@ -317,7 +317,8 @@ impl ProfileForm {
                             i18n_key::WORKSPACE_USERNAME
                         })
                         .read(cx)
-                        .focus(window);
+                        .focus_handle()
+                        .focus(window, cx);
                 },
                 cx,
             ))

@@ -120,7 +120,7 @@ pub(super) fn await_preview(serial: u64, cx: &mut App) {
                 }
                 ready || Instant::now() >= deadline
             });
-            if done.unwrap_or(true) {
+            if done {
                 break;
             }
         }
@@ -158,41 +158,38 @@ pub(super) fn finish_after_release(active: Active, fallback: Option<Marker>, cx:
         let mut active = Some(active);
         loop {
             timer.timer(Duration::from_millis(8)).await;
-            let done = cx
-                .update(|cx| {
-                    let targets = cx.default_global::<Targets>();
-                    if active
-                        .as_ref()
-                        .is_none_or(|drag| drag.serial != targets.serial)
-                    {
-                        return true;
-                    }
-                    let Platform::Wayland(Some(pointer)) = &mut targets.platform else {
-                        return true;
-                    };
-                    let focus = pointer.focus_after(fence);
-                    if focus.is_none() && Instant::now() < deadline {
-                        return false;
-                    }
-                    if let Some(active) = active.take() {
-                        match focus {
-                            Some(Some((surface, local))) => {
-                                let target = targets
-                                    .strips
-                                    .values()
-                                    .find(|s| s.native == surface && s.live.strong_count() != 0)
-                                    .map(|s| s.handle.window_id());
-                                let marker =
-                                    target.and_then(|id| targets.hit(active.drag, id, local));
-                                finish(active, marker, cx);
-                            }
-                            Some(None) => finish(active, Some(Marker::Detach), cx),
-                            None => finish(active, fallback, cx),
+            let done = cx.update(|cx| {
+                let targets = cx.default_global::<Targets>();
+                if active
+                    .as_ref()
+                    .is_none_or(|drag| drag.serial != targets.serial)
+                {
+                    return true;
+                }
+                let Platform::Wayland(Some(pointer)) = &mut targets.platform else {
+                    return true;
+                };
+                let focus = pointer.focus_after(fence);
+                if focus.is_none() && Instant::now() < deadline {
+                    return false;
+                }
+                if let Some(active) = active.take() {
+                    match focus {
+                        Some(Some((surface, local))) => {
+                            let target = targets
+                                .strips
+                                .values()
+                                .find(|s| s.native == surface && s.live.strong_count() != 0)
+                                .map(|s| s.handle.window_id());
+                            let marker = target.and_then(|id| targets.hit(active.drag, id, local));
+                            finish(active, marker, cx);
                         }
+                        Some(None) => finish(active, Some(Marker::Detach), cx),
+                        None => finish(active, fallback, cx),
                     }
-                    true
-                })
-                .unwrap_or(true);
+                }
+                true
+            });
             if done {
                 break;
             }

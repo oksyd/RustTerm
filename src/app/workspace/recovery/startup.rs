@@ -72,11 +72,6 @@ impl Workspace {
             return true;
         }
         self.restore_layout(snapshot, &mapping, window, cx);
-        let pending: Vec<_> = self
-            .all_tabs()
-            .flat_map(|tab| tab.layout.pane_ids())
-            .collect();
-        self.enqueue_restore(pending, cx);
         true
     }
 

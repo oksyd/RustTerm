@@ -20,10 +20,13 @@ pub(super) struct Lock {
 }
 
 impl Lock {
-    pub(super) fn new() -> Option<Self> {
+    pub(super) fn new(window: &gpui::Window) -> Option<Self> {
         let (connection, screen) = x11rb::connect(None).ok()?;
         let root = connection.setup().roots.get(screen)?.root;
-        let window = super::super::x11::focused_window(&connection)?;
+        let window = crate::app::window_controls::x11_handle(window)?;
+        if connection.get_input_focus().ok()?.reply().ok()?.focus != window {
+            return None;
+        }
         let version = connection
             .xinput_xi_query_version(2, 1)
             .ok()?

@@ -153,12 +153,14 @@ mod tests {
 
     #[gpui::test]
     fn command_completion_only_appears_in_its_current_window(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = workspace(app, Default::default());
-        let (handle, pane) = owner.update_in(cx, |ws, window, cx| {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        let pane = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             let pane = ws.primary.focused();
             ws.move_dragged_tab(ws.primary.tabs[0].id, None, None, window, cx);
-            (ws.pane_window(pane).unwrap(), pane)
+            pane
         });
+        cx.run_until_parked();
+        let (handle, pane) = owner.read_with(cx, |ws, _| (ws.pane_window(pane).unwrap(), pane));
         let mut other = gpui::VisualTestContext::from_window(handle, cx);
         let notice = CommandCompletion {
             pane,
@@ -167,7 +169,7 @@ mod tests {
             seconds: 12,
             exit_status: Some(0),
         };
-        owner.update_in(&mut other, |ws, window, cx| {
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
             ws.open_profile(
                 Profile::local("next", LocalConfig::default()),
                 None,
@@ -182,12 +184,14 @@ mod tests {
             cx.debug_bounds("view-completed-command").is_none(),
             "notification escaped its window"
         );
-        owner.update_in(cx, |ws, window, cx| ws.view_command(notice, window, cx));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+            ws.view_command(notice, window, cx)
+        });
         other.run_until_parked();
         assert!(owner.read_with(cx, |ws, _| ws.command_notices.contains(&notice)));
         other.simulate_click(show.center(), Default::default());
         other.run_until_parked();
-        owner.update_in(&mut other, |ws, window, _| {
+        Workspace::in_test_window(&owner, &mut other, |ws, window, _| {
             assert_eq!(ws.window_focus(window), pane);
             assert!(ws.command_notices.is_empty());
         });
@@ -195,7 +199,7 @@ mod tests {
 
     #[gpui::test]
     fn command_notice_stays_in_statusbar_and_opens_its_own_session(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, cx) = workspace(app, Default::default());
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
         cx.simulate_resize(gpui::size(px(840.), px(550.)));
         let id = owner.update_in(cx, |ws, window, cx| {
             let id = ws.primary.focused();

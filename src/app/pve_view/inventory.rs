@@ -104,7 +104,7 @@ impl PveView {
                 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.order.toggle(key);
-                    this.inventory_focus.focus(window);
+                    this.inventory_focus.focus(window, cx);
                     this.filter_changed(cx);
                 }))
         };
@@ -157,7 +157,7 @@ impl PveView {
             }),
         )
         .map(ui::preserve_scroll_axes)
-        .track_scroll(self.scroll.clone())
+        .track_scroll(&self.scroll)
         .size_full();
         div()
             .id("pve-list-focus")
@@ -251,7 +251,7 @@ impl PveView {
                 )
         };
         row.on_click(cx.listener(move |this, _, window, cx| {
-            this.inventory_focus.focus(window);
+            this.inventory_focus.focus(window, cx);
             this.select(Some(id), cx);
         }))
         .into_any_element()
@@ -281,7 +281,7 @@ impl PveView {
             _ => return,
         };
         if let Some(vm) = self.vms.get(self.visible_rows[next]) {
-            self.inventory_focus.focus(window);
+            self.inventory_focus.focus(window, cx);
             self.select(Some(vm.id), cx);
             self.scroll.scroll_to_item(next, strategy);
             window.prevent_default();
@@ -341,7 +341,7 @@ mod tests {
         app: &mut TestAppContext,
     ) {
         const LONG_NAME: &str = "build-three-production-application-database-worker-backup";
-        let (view, cx) = inventory_test_view(app);
+        let (view, ref mut cx) = inventory_test_view(app);
         cx.update(|_, cx| cx.set_global(PaintedNames::default()));
         view.update(&mut cx.cx, |view, cx| {
             view.set_layout_width(360., cx);
@@ -447,10 +447,10 @@ mod tests {
     }
     fn searchable_inventory(
         app: &mut TestAppContext,
-    ) -> (Entity<PveView>, &mut gpui::VisualTestContext) {
-        let (view, cx) = inventory_test_view(app);
+    ) -> (Entity<PveView>, gpui::VisualTestContext) {
+        let (view, mut cx) = inventory_test_view(app);
         cx.simulate_resize(size(px(1060.), px(510.)));
-        view.update_in(cx, |view, window, cx| {
+        view.update_in(&mut cx, |view, window, cx| {
             window.activate_window();
             view.set_layout_width(1060., cx);
             let guests = [
@@ -478,7 +478,7 @@ mod tests {
     fn sorting_survives_inventory_refresh_and_keeps_the_same_guest_selected(
         app: &mut TestAppContext,
     ) {
-        let (view, cx) = searchable_inventory(app);
+        let (view, ref mut cx) = searchable_inventory(app);
         let name = cx
             .debug_bounds("pve-sort-name")
             .expect("sortable guest name");
@@ -511,7 +511,7 @@ mod tests {
 
     #[gpui::test]
     fn multi_word_search_and_escape_preserve_the_active_facet(app: &mut TestAppContext) {
-        let (view, cx) = searchable_inventory(app);
+        let (view, ref mut cx) = searchable_inventory(app);
         view.update_in(cx, |view, _, cx| {
             view.node = Some("alpha".to_string());
             view.filter_changed(cx);
@@ -538,7 +538,7 @@ mod tests {
     }
     #[gpui::test]
     fn guest_name_stays_visible_alongside_the_action_buttons(app: &mut TestAppContext) {
-        let (view, cx) = searchable_inventory(app);
+        let (view, ref mut cx) = searchable_inventory(app);
         cx.simulate_resize(size(px(790.), px(490.)));
         view.update_in(cx, |view, _, cx| {
             view.set_layout_width(790., cx);

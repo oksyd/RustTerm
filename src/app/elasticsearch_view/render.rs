@@ -124,7 +124,7 @@ impl Render for ElasticsearchView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.focus.focus(window);
+                    this.focus.focus(window, cx);
                     cx.emit(PaneEvent::Focused(this.index));
                 }),
             )
@@ -246,7 +246,7 @@ impl ElasticsearchView {
                 .on_click(cx.listener(|this, _, window, cx| {
                     if this.editor_open {
                         this.editor_open = false;
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                         cx.notify();
                     } else {
                         this.focus_query(window, cx);

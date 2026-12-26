@@ -194,7 +194,7 @@ impl DatabaseView {
         self.page = WorkspacePage::Sessions;
         self.object_menu = None;
         self.resize_drag = None;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         self.start_monitor_poll(cx);
         self.refresh_sessions(cx);
         cx.notify();
@@ -221,7 +221,9 @@ impl DatabaseView {
         };
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                gpui::Timer::after(Duration::from_millis(500)).await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
                 if this
                     .update(cx, |this, cx| {
                         if this.closed || this.page != WorkspacePage::Sessions {
@@ -335,7 +337,7 @@ impl DatabaseView {
             input.update(cx, |input, cx| input.set_value("", cx));
         }
         monitor.filter_changed(cx);
-        monitor.search.read(cx).focus(window);
+        monitor.search.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
     pub(super) fn monitor_key(
@@ -358,7 +360,7 @@ impl DatabaseView {
         }
         if modifiers.control && !modifiers.alt && !modifiers.platform && key == "f" {
             monitor.search.update(cx, |input, cx| {
-                input.focus(window);
+                input.focus_handle().focus(window, cx);
                 input.select_all(cx);
             });
             return true;
@@ -371,7 +373,7 @@ impl DatabaseView {
             if monitor.filtered(cx) {
                 self.clear_session_filters(window, cx);
             } else {
-                self.focus.focus(window);
+                self.focus.focus(window, cx);
             }
             return true;
         }
@@ -500,7 +502,7 @@ mod tests {
             monitor.select(55);
             view.monitor = Some(monitor);
             view.page = WorkspacePage::Sessions;
-            view.focus.focus(window);
+            view.focus.focus(window, cx);
             cx.notify();
         });
         cx.run_until_parked();

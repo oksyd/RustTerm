@@ -232,7 +232,8 @@ impl SettingsForm {
         self.fields
             .field(i18n_key::UPDATES_PROXY)
             .read(cx)
-            .focus(window);
+            .focus_handle()
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -281,7 +282,7 @@ impl SettingsForm {
                     this.expand_update_proxy(window, cx);
                 } else {
                     this.update_proxy_expanded = false;
-                    this.focus(window, cx);
+                    this.focus_handle(cx).focus(window, cx);
                     cx.notify();
                 }
             }));

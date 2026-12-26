@@ -183,7 +183,11 @@ impl ProfileForm {
             }
         });
         // Tab traverses the form before GPUI redraws the closed popup.
-        query.read(cx).focus_handle().tab_stop(false).focus(window);
+        query
+            .read(cx)
+            .focus_handle()
+            .tab_stop(false)
+            .focus(window, cx);
         let mut picker = Picker {
             field,
             query,
@@ -214,7 +218,7 @@ impl ProfileForm {
                 Field::Route => self.select_route(index, cx),
             }
         }
-        self.trigger_focus(picker.field).focus(window);
+        self.trigger_focus(picker.field).focus(window, cx);
         cx.notify();
     }
 
@@ -372,7 +376,7 @@ impl ProfileForm {
                 .on_mouse_down_out(
                     cx.listener(|this, _, window, cx| this.finish_picker(None, window, cx)),
                 )
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .child(popup),
         )
     }
@@ -397,7 +401,7 @@ impl ProfileForm {
                             .collect::<Vec<_>>()
                     }),
                 )
-                .track_scroll(picker.scroll.clone())
+                .track_scroll(&picker.scroll)
                 .map(ui::preserve_scroll_axes)
                 .min_h_0()
                 .flex_1(),

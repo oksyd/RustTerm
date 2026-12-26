@@ -1,5 +1,5 @@
 use super::*;
-use gpui::{Image, ImageFormat, SharedString};
+use gpui::{DevicePixels, SharedString, Size, SvgRenderer, SvgSize};
 
 /// Keep the badge beside the pointer, flipping it at the edge of the current display.
 pub(super) fn offset_in_axis(pointer: i32, gap: i32, extent: i32, min: i32, max: i32) -> i32 {
@@ -34,17 +34,16 @@ pub(super) fn start(title: &str, serial: u64, window: &Window, cx: &mut App) {
     } else {
         window.scale_factor()
     };
-    let image = PreviewImage::artwork(title, scale, with_pointer, window, cx);
+    let artwork = PreviewArtwork::new(title, scale, with_pointer, window, cx);
     let renderer = cx.svg_renderer();
     // The first font lookup can enumerate system fonts. Keep mouse input and
     // release responsive while the immutable drag image is rasterized.
-    let raster = cx.background_executor().spawn(async move {
-        let frame = image.to_image_data(renderer).ok()?;
-        PreviewImage::from_rendered(&frame)
-    });
+    let raster = cx
+        .background_executor()
+        .spawn(async move { artwork.render(renderer) });
     cx.spawn(async move |cx| {
         let Some(image) = raster.await else { return };
-        let _ = cx.update(|cx| {
+        cx.update(|cx| {
             let targets = cx.default_global::<Targets>();
             let Some(active) = targets.active.as_mut().filter(|a| a.serial == serial) else {
                 return;
@@ -72,8 +71,13 @@ pub(super) struct PreviewImage {
     pub(super) pixels: Vec<u8>,
 }
 
-impl PreviewImage {
-    fn artwork(title: &str, scale: f32, with_pointer: bool, window: &Window, cx: &App) -> Image {
+struct PreviewArtwork {
+    svg: String,
+    size: Size<DevicePixels>,
+}
+
+impl PreviewArtwork {
+    fn new(title: &str, scale: f32, with_pointer: bool, window: &Window, cx: &App) -> Self {
         let colors = ui::colors();
         let title: SharedString = title
             .chars()
@@ -84,11 +88,11 @@ impl PreviewImage {
             })
             .collect::<String>()
             .into();
-        let mut runs = vec![window.text_style().to_run(title.len())];
-        let title = cx
+        let runs = [window.text_style().to_run(title.len())];
+        let (title, runs) = cx
             .text_system()
             .line_wrapper(runs[0].font.clone(), px(13.))
-            .truncate_line(title, px(184.), "…", &mut runs);
+            .truncate_line(title, px(184.), "…", &runs, gpui::TruncateFrom::End);
         let width = f32::from(
             window
                 .text_system()
@@ -129,19 +133,27 @@ impl PreviewImage {
             border = colors.border,
             fg = colors.text,
         );
-        Image::from_bytes(ImageFormat::Svg, svg.into_bytes())
+        Self {
+            svg,
+            size: Size::new(DevicePixels(device_w as i32), DevicePixels(device_h as i32)),
+        }
     }
 
-    fn from_rendered(raster: &gpui::RenderImage) -> Option<Self> {
-        let size = raster.size(0);
-        // The GPUI SVG decoder exposes resvg's native premultiplied RGBA bytes.
+    fn render(self, renderer: SvgRenderer) -> Option<PreviewImage> {
+        let svg = renderer.parse_svg(self.svg.as_bytes()).ok()?;
+        let raster = renderer
+            .render_parsed(&svg, SvgSize::ExactSize(self.size))
+            .ok()?;
+        // Native drag surfaces require premultiplied BGRA. GPUI returns straight BGRA.
         let mut pixels = raster.as_bytes(0)?.to_vec();
-        for pixel in pixels.as_chunks_mut::<4>().0 {
-            pixel.swap(0, 2);
+        for [b, g, r, a] in pixels.as_chunks_mut::<4>().0 {
+            for channel in [b, g, r] {
+                *channel = ((u16::from(*channel) * u16::from(*a) + 127) / 255) as u8;
+            }
         }
-        Some(Self {
-            width: size.width.0 as u32,
-            height: size.height.0 as u32,
+        Some(PreviewImage {
+            width: self.size.width.0 as u32,
+            height: self.size.height.0 as u32,
             pixels,
         })
     }
@@ -166,8 +178,8 @@ mod tests {
         let window = app.add_empty_window();
         window.update(|window, cx| {
             let render = |name, scale, pointer| {
-                let artwork = PreviewImage::artwork(name, scale, pointer, window, cx);
-                PreviewImage::from_rendered(&artwork.to_image_data(cx.svg_renderer()).unwrap())
+                PreviewArtwork::new(name, scale, pointer, window, cx)
+                    .render(cx.svg_renderer())
                     .unwrap()
             };
             let first = render("SSH <&> 068", 1., false);
@@ -176,6 +188,14 @@ mod tests {
             assert!(
                 first.pixels != second.pixels,
                 "different titles must paint different glyphs"
+            );
+            assert!(
+                first
+                    .pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|[b, g, r, a]| b <= a && g <= a && r <= a)
             );
             let bg = ui::colors().selected.to_le_bytes();
             assert!(

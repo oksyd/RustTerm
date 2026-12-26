@@ -18,7 +18,7 @@ impl RedisView {
         self.workspace.prefer_key();
         if let Some(filter) = &self.doc.entry_filter {
             filter.input.update(cx, |input, cx| {
-                input.focus(window);
+                input.focus_handle().focus(window, cx);
                 input.select_all(cx);
             });
             return;
@@ -36,7 +36,7 @@ impl RedisView {
                 cx.notify();
             }
         });
-        input.read(cx).focus(window);
+        input.read(cx).focus_handle().focus(window, cx);
         self.doc.entry_filter = Some(EntryFilter {
             input,
             query: String::new(),
@@ -54,7 +54,7 @@ impl RedisView {
     ) {
         self.doc.entry_filter = None;
         self.doc.navigation = Navigation::Values;
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         self.reveal_filtered_selection();
         cx.notify();
     }

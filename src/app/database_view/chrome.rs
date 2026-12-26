@@ -17,7 +17,7 @@ impl DatabaseView {
         self.object_menu = None;
         self.menu_scroll.scroll_to_item(0);
         self.menu_index = usize::from(!self.available());
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -26,7 +26,7 @@ impl DatabaseView {
         self.menu_return_focus
             .take()
             .unwrap_or_else(|| self.focus.clone())
-            .focus(window);
+            .focus(window, cx);
         cx.notify();
     }
 
@@ -157,7 +157,7 @@ impl DatabaseView {
                 .absolute()
                 .inset_0()
                 .occlude()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {

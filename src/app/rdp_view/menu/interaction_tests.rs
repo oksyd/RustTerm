@@ -273,14 +273,15 @@ fn run(view: &Entity<RdpView>, cx: &mut VisualTestContext, action: Action) {
     cx.update(|window, cx| assert!(!view.read(cx).menu_focus.is_focused(window)));
 }
 
-fn press(cx: &mut VisualTestContext, key: &str, is_held: bool) {
+fn press(cx: &mut VisualTestContext, key: &'static str, is_held: bool) {
     cx.simulate_event(KeyDownEvent {
         keystroke: Keystroke::parse(key).unwrap(),
         is_held,
+        prefer_character_input: false,
     });
 }
 
-fn release(cx: &mut VisualTestContext, key: &str) {
+fn release(cx: &mut VisualTestContext, key: &'static str) {
     cx.simulate_event(KeyUpEvent {
         keystroke: Keystroke::parse(key).unwrap(),
     });
@@ -328,7 +329,7 @@ fn windowed_actions_keep_the_highlight_visible_on_resize(app: &mut gpui::TestApp
         view.menu_scroll.clone()
     });
     assert!(scroll.offset().y < px(0.));
-    cx.simulate_event(gpui::ScrollWheelEvent {
+    cx.simulate_event(gpui::ScrollEvent {
         position: scroll.bounds().center(),
         delta: gpui::ScrollDelta::Pixels(point(px(0.), px(400.))),
         ..Default::default()
@@ -348,7 +349,7 @@ fn visible_action(view: &RdpView) -> (usize, Action) {
     let scroll = &view.menu_scroll;
     let rect = scroll.bounds_for_item(row).unwrap() + scroll.offset();
     assert!(
-        rect.is_contained_within(&scroll.bounds()),
+        crate::app::ui::fully_visible(rect, scroll.bounds()),
         "{rect:?} outside {:?}",
         scroll.bounds()
     );
@@ -383,7 +384,7 @@ fn connection_information_scrolls_in_a_short_window(app: &mut gpui::TestAppConte
     cx.simulate_resize(size(px(540.), px(204.)));
     cx.run_until_parked();
     open_menu(&view, cx, Page::Actions);
-    let tap = |cx: &mut VisualTestContext, key: &str| {
+    let tap = |cx: &mut VisualTestContext, key: &'static str| {
         press(cx, key, false);
         release(cx, key);
         cx.run_until_parked();
@@ -395,7 +396,7 @@ fn connection_information_scrolls_in_a_short_window(app: &mut gpui::TestAppConte
         assert!(view.menu_page == Page::ConnectionInfo);
         view.menu_scroll.clone()
     });
-    let bottom = -scroll.max_offset().height;
+    let bottom = -scroll.max_offset().y;
     assert!(bottom < px(0.));
     assert_eq!(scroll.offset().y, px(0.));
     cx.update(|_, cx| assert!(cx.global::<PaintedMetrics>().clipboard.is_empty()));
@@ -463,7 +464,8 @@ fn keyboard_help_stays_readable_and_esc_returns_to_the_menu(app: &mut gpui::Test
 #[gpui::test]
 fn microphone_pause_survives_desktop_replacement_but_not_a_new_tab(app: &mut gpui::TestAppContext) {
     use rustterm::config::{Profile, RdpConfig};
-    let (_dir, ws, cx) = crate::app::workspace::test_support::workspace(app, Default::default());
+    let (_dir, ws, ref mut cx) =
+        crate::app::workspace::test_support::workspace(app, Default::default());
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let profile = Profile::rdp(
         "Desktop",
@@ -518,7 +520,7 @@ fn actual_viewport_pans_both_axes_only_after_release(app: &mut gpui::TestAppCont
         view.device_scale = 2.;
         view.zoom = Zoom::Actual;
         view.release_control(cx);
-        let wheel = gpui::ScrollWheelEvent {
+        let wheel = gpui::ScrollEvent {
             position: bounds.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(-5.), px(-3.))),
             ..Default::default()
@@ -526,7 +528,7 @@ fn actual_viewport_pans_both_axes_only_after_release(app: &mut gpui::TestAppCont
         view.scroll(&wheel, window, cx);
         assert_eq!(view.remote_position(bounds.origin, false), Some((10, 6)));
         view.scroll(
-            &gpui::ScrollWheelEvent {
+            &gpui::ScrollEvent {
                 delta: gpui::ScrollDelta::Lines(point(0., -3.)),
                 ..wheel.clone()
             },
@@ -546,7 +548,7 @@ fn actual_viewport_pans_both_axes_only_after_release(app: &mut gpui::TestAppCont
         view.scroll(&wheel, window, cx);
         assert_eq!(view.remote_position(bounds.origin, false), Some((20, 48)));
         view.scroll(
-            &gpui::ScrollWheelEvent {
+            &gpui::ScrollEvent {
                 modifiers: Modifiers::control() | Modifiers::shift() | Modifiers::alt(),
                 ..wheel
             },
@@ -577,7 +579,7 @@ fn actual_viewport_saves_one_position_after_continuous_scrolling(app: &mut gpui:
             view.device_scale = 1.;
             view.zoom = Zoom::Actual;
             view.release_control(cx);
-            let wheel = gpui::ScrollWheelEvent {
+            let wheel = gpui::ScrollEvent {
                 position: bounds.center(),
                 delta: gpui::ScrollDelta::Pixels(point(px(-2.), px(-3.))),
                 ..Default::default()
@@ -617,7 +619,7 @@ fn actual_viewport_keeps_the_viewed_region_across_display_choices(app: &mut gpui
         view.zoom = Zoom::Actual;
         view.release_control(cx);
         view.scroll(
-            &gpui::ScrollWheelEvent {
+            &gpui::ScrollEvent {
                 position: bounds.center(),
                 delta: gpui::ScrollDelta::Pixels(point(px(-52.), px(-31.))),
                 ..Default::default()
@@ -648,7 +650,7 @@ fn actual_viewport_tracks_the_painted_size_and_preserves_axes_that_temporarily_f
         view.device_scale = 1.;
         view.zoom = Zoom::Actual;
         view.release_control(cx);
-        let edge = gpui::ScrollWheelEvent {
+        let edge = gpui::ScrollEvent {
             position: bounds.center(),
             delta: gpui::ScrollDelta::Pixels(point(px(-500.), px(-500.))),
             ..Default::default()
@@ -659,7 +661,7 @@ fn actual_viewport_tracks_the_painted_size_and_preserves_axes_that_temporarily_f
         let wide = Bounds::new(bounds.origin, size(px(200.), px(48.)));
         view.bounds = Some(wide);
         view.scroll(
-            &gpui::ScrollWheelEvent {
+            &gpui::ScrollEvent {
                 delta: gpui::ScrollDelta::Pixels(point(px(0.), px(20.))),
                 ..edge
             },
@@ -1638,7 +1640,7 @@ fn fullscreen_session_page_keys_keep_the_selected_desktop_in_view(app: &mut gpui
     use crate::app::workspace::test_support::workspace;
     use rustterm::config::Profile;
 
-    let (_dir, ws, cx) = workspace(app, Default::default());
+    let (_dir, ws, ref mut cx) = workspace(app, Default::default());
     cx.simulate_resize(size(px(640.), px(240.)));
     let current = ws.update_in(cx, |ws, window, cx| {
         window.activate_window();
@@ -2050,7 +2052,7 @@ fn fullscreen_toolbar_arrow_keys_follow_the_visible_buttons(app: &mut gpui::Test
     take_control(&view, cx);
     press(cx, "ctrl-alt-home", false);
     release(cx, "home");
-    let go = |cx: &mut VisualTestContext, key: &str, expected| {
+    let go = |cx: &mut VisualTestContext, key: &'static str, expected| {
         press(cx, key, false);
         release(cx, key);
         cx.update(|window, cx| {
@@ -2173,7 +2175,7 @@ fn fullscreen_menu_remembers_bar_options_and_can_leave_input_local(app: &mut gpu
         assert!(view.metrics_task.is_some());
     });
     open_menu(&view, cx, Page::Actions);
-    let tap = |cx: &mut VisualTestContext, key: &str| {
+    let tap = |cx: &mut VisualTestContext, key: &'static str| {
         press(cx, key, false);
         release(cx, key);
     };

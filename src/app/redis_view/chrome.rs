@@ -229,7 +229,7 @@ impl RedisView {
             })
             .unwrap_or(0);
         self.menu_scroll.scroll_to_item(self.menu_index);
-        self.focus.focus(window);
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -274,7 +274,7 @@ impl RedisView {
                 .right_0()
                 .bottom_0()
                 .occlude()
-                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, window, cx| {
@@ -545,7 +545,7 @@ impl RedisView {
         self.menu_return_focus
             .take()
             .unwrap_or_else(|| self.focus.clone())
-            .focus(window);
+            .focus(window, cx);
         cx.notify();
     }
 

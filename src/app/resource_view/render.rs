@@ -80,7 +80,7 @@ impl Render for ResourceView {
                     // Focusable children already claimed this click. Preserve
                     // their focus so Enter/Space can activate the same action.
                     if !window.default_prevented() {
-                        this.focus.focus(window);
+                        this.focus.focus(window, cx);
                     }
                     cx.stop_propagation();
                 }),

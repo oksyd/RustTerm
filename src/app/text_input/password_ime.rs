@@ -53,13 +53,15 @@ impl WaylandGuard {
         let weak = std::rc::Rc::downgrade(&lease);
         // GPUI owns the display socket. Drain only our pending events while
         // waiting for text-input enter, without blocking the UI or reading keys.
-        let dispatch = cx.spawn(async move |_| {
+        let dispatch = cx.spawn(async move |cx| {
             let mut delay = 1;
             while weak
                 .upgrade()
                 .is_some_and(|lease| lease.waiting_for_password_focus())
             {
-                gpui::Timer::after(std::time::Duration::from_millis(delay)).await;
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(delay))
+                    .await;
                 delay = (delay * 2).min(50);
             }
         });

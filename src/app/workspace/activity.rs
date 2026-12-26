@@ -222,7 +222,7 @@ impl Workspace {
 
 #[gpui::test]
 fn files_ports_and_connections_are_adjacent_in_the_dock(app: &mut gpui::TestAppContext) {
-    let (_dir, _workspace, cx) = super::test_support::workspace(app, Default::default());
+    let (_dir, _workspace, ref mut cx) = super::test_support::workspace(app, Default::default());
     cx.run_until_parked();
     let [files, ports, connections] = ["dock-files", "dock-ports", "dock-connections"]
         .map(|id| cx.debug_bounds(id).expect("visible dock button"));

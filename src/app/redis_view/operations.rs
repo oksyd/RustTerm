@@ -152,12 +152,12 @@ impl RedisView {
         self.error = None;
         self.clear_success();
         match section {
-            Section::Console => self.console.input.read(cx).focus(window),
+            Section::Console => self.console.input.read(cx).focus_handle().focus(window, cx),
             Section::PubSub if self.ops.status == SubscriptionStatus::Idle => {
-                self.ops.pattern.read(cx).focus(window)
+                self.ops.pattern.read(cx).focus_handle().focus(window, cx)
             }
-            Section::Keys => self.focus.focus(window),
-            _ => self.tool_focus.focus(window),
+            Section::Keys => self.focus.focus(window, cx),
+            _ => self.tool_focus.focus(window, cx),
         }
         if matches!(section, Section::Server | Section::SlowLog) {
             let report = self.ops.report_mut(section);
