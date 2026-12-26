@@ -34,9 +34,14 @@ impl ProfileForm {
         let Some(permit) = self.prompts.acquire() else {
             return;
         };
-        let alias = self.fields.get(key::WORKSPACE_HOST, cx);
+        let (alias, port) = match self.inline_endpoint(cx) {
+            Some((host, port)) => (host, Some(port)),
+            None => (
+                self.host_text(cx).to_owned(),
+                self.fields.get(key::WORKSPACE_PORT, cx).parse().ok(),
+            ),
+        };
         let user = self.fields.get(key::WORKSPACE_USERNAME, cx);
-        let port = self.fields.get(key::WORKSPACE_PORT, cx).parse().ok();
         let stamp = (self.change_stamp(cx), self.credential_dirty(cx));
         self.native_pending = true;
         self.ssh_import_error = None;
@@ -123,14 +128,33 @@ impl Changes {
         cx: &App,
     ) -> rustterm::config::Result<Self> {
         let mut changes = Self::default();
-        for (label, value) in [
-            (key::WORKSPACE_HOST, settings.host),
-            (key::WORKSPACE_PORT, settings.port.map(|p| p.to_string())),
-            (key::WORKSPACE_USERNAME, settings.username),
-        ] {
-            if let Some(value) = value {
-                changes.field(form, label, value, cx);
+        if let Some((host, port)) = form.inline_endpoint(cx) {
+            let next_host = settings
+                .host
+                .as_deref()
+                .map(normalize_host)
+                .transpose()?
+                .unwrap_or_else(|| host.clone());
+            let next_port = settings.port.unwrap_or(port);
+            if next_host != host || next_port != port {
+                changes.confirm = next_port != port;
+                changes.field(
+                    form,
+                    key::WORKSPACE_HOST,
+                    rustterm::config::ssh::endpoint(&next_host, next_port),
+                    cx,
+                );
             }
+        } else {
+            if let Some(host) = settings.host {
+                changes.field(form, key::WORKSPACE_HOST, host, cx);
+            }
+            if let Some(port) = settings.port {
+                changes.field(form, key::WORKSPACE_PORT, port.to_string(), cx);
+            }
+        }
+        if let Some(user) = settings.username {
+            changes.field(form, key::WORKSPACE_USERNAME, user, cx);
         }
         changes.authentication(form, settings.auth, cx);
         if let Some(jumps) = settings.jump_hosts {

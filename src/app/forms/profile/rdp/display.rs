@@ -4,9 +4,120 @@ use rustterm::i18n::messages as i18n_key;
 pub(super) const RESOLUTIONS: [(u16, u16); 3] = [(1280, 720), (1920, 1080), (2560, 1440)];
 const COMMON_SCALES: [u32; 4] = [100, 125, 150, 200];
 
+// Kept in the editor only, outside validation, connection tests and dirty checks.
+#[derive(Default)]
+pub(super) struct InactiveDisplay {
+    resolution: Option<[String; 2]>,
+    quality: Option<CustomQuality>,
+    virtual_count: u8,
+    local_monitors: Option<Vec<String>>,
+}
+
+struct CustomQuality {
+    color_depth: u16,
+    max_fps: Option<u16>,
+    allow_lossy_bitmaps: bool,
+    compression: bool,
+}
+
 impl ProfileForm {
+    fn select_display_mode(
+        &mut self,
+        mode: DisplayMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(mode, DisplayMode::FollowWindow | DisplayMode::LocalMonitors)
+            && self
+                .fields
+                .selected_inputs(DIMENSIONS)
+                .iter()
+                .any(|input| input.read(cx).focus_handle().is_focused(window))
+        {
+            self.rdp_view.tab_focus[navigation::RdpPage::Display as usize].focus(window, cx);
+        }
+        let saved = &mut self.rdp_view.inactive_display;
+        let settings = &mut self.rdp.settings;
+        if settings.local_monitors.is_some() {
+            saved.local_monitors = settings.local_monitors.take();
+        }
+        if settings.monitor_count > 1 {
+            saved.virtual_count = settings.monitor_count;
+        }
+        settings.local_monitors = (mode == DisplayMode::LocalMonitors)
+            .then(|| saved.local_monitors.take().unwrap_or_default());
+        settings.dynamic_resolution = mode == DisplayMode::FollowWindow;
+        settings.monitor_count = if mode == DisplayMode::VirtualMonitors {
+            saved.virtual_count.max(2)
+        } else {
+            1
+        };
+    }
+
+    fn select_resolution(
+        &mut self,
+        preset: Option<(u16, u16)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let saved = &mut self.rdp_view.inactive_display.resolution;
+        let values = if let Some((width, height)) = preset {
+            if self.rdp_view.custom_dimensions {
+                *saved = Some([
+                    self.fields.get(DIMENSIONS[0], cx),
+                    self.fields.get(DIMENSIONS[1], cx),
+                ]);
+            }
+            self.rdp_view.tab_focus[navigation::RdpPage::Display as usize].focus(window, cx);
+            Some([width.to_string(), height.to_string()])
+        } else {
+            self.fields
+                .field(DIMENSIONS[0])
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+            // Validation may already have opened Custom to correct an invalid preset.
+            saved.take().filter(|_| !self.rdp_view.custom_dimensions)
+        };
+        self.rdp_view.custom_dimensions = preset.is_none();
+        if let Some(values) = values {
+            for (field, value) in DIMENSIONS.iter().zip(values) {
+                self.fields
+                    .field(field)
+                    .update(cx, |input, cx| input.set_value(value, cx));
+            }
+        }
+    }
+
+    fn select_quality(&mut self, quality: RdpQuality, _: &mut Window, _: &mut Context<Self>) {
+        let saved = &mut self.rdp_view.inactive_display.quality;
+        let settings = &mut self.rdp.settings;
+        if quality == RdpQuality::Custom {
+            if let Some(custom) = saved.take() {
+                settings.color_depth = custom.color_depth;
+                settings.max_fps = custom.max_fps;
+                settings.allow_lossy_bitmaps = custom.allow_lossy_bitmaps;
+                settings.compression = custom.compression;
+            }
+        } else {
+            if self.rdp_view.custom_quality {
+                *saved = Some(CustomQuality {
+                    color_depth: settings.color_depth,
+                    max_fps: settings.max_fps,
+                    allow_lossy_bitmaps: settings.allow_lossy_bitmaps,
+                    compression: settings.compression,
+                });
+            }
+            settings.apply_quality(quality);
+        }
+        self.rdp_view.custom_quality = quality == RdpQuality::Custom;
+    }
+
     pub(super) fn rdp_display(&self, cx: &mut Context<Self>) -> AnyElement {
         let mode = self.rdp.display_mode();
+        let show_local_monitors = !self.rdp_view.displays.is_empty()
+            || mode == DisplayMode::LocalMonitors
+            || self.rdp_view.inactive_display.local_monitors.is_some();
         let dimensions = self
             .fields
             .get(i18n_key::RDP_DESKTOP_WIDTH_PIXELS, cx)
@@ -30,23 +141,12 @@ impl ProfileForm {
         column().gap(px(12.))
             .when(self.rdp.settings.remote_app.is_none(), |body| body.child(self.rdp_choices(
                 "rdp-display-mode", i18n_key::RDP_DESKTOP_SIZE, mode,
-                [(DisplayMode::FollowWindow, i18n_key::RDP_FOLLOW_WINDOW), (DisplayMode::Fixed, i18n_key::RDP_FIXED_RESOLUTION), (DisplayMode::VirtualMonitors, i18n_key::RDP_VIRTUAL_MONITORS)].into_iter().chain((!self.rdp_view.displays.is_empty() || mode == DisplayMode::LocalMonitors).then_some((DisplayMode::LocalMonitors, i18n_key::RDP_LOCAL_MONITORS))),
-                |this, mode, window, cx| {
-                    if matches!(mode, DisplayMode::FollowWindow | DisplayMode::LocalMonitors) && this.fields.selected_inputs(DIMENSIONS).iter()
-                        .any(|input| input.read(cx).focus_handle().is_focused(window))
-                    {
-                        this.rdp_view.tab_focus[navigation::RdpPage::Display as usize].focus(window, cx);
-                    }
-                    if mode == DisplayMode::LocalMonitors {
-                        this.rdp.settings.local_monitors.get_or_insert_with(Vec::new);
-                    } else {
-                        this.rdp.settings.local_monitors = None;
-                    }
-                    this.rdp.settings.dynamic_resolution = mode == DisplayMode::FollowWindow;
-                    this.rdp.settings.monitor_count = if mode == DisplayMode::VirtualMonitors {
-                        this.rdp.settings.monitor_count.max(2)
-                    } else { 1 };
-                }, cx,
+                [
+                    (DisplayMode::FollowWindow, i18n_key::RDP_FOLLOW_WINDOW),
+                    (DisplayMode::Fixed, i18n_key::RDP_FIXED_RESOLUTION),
+                    (DisplayMode::VirtualMonitors, i18n_key::RDP_VIRTUAL_MONITORS),
+                ].into_iter().chain(show_local_monitors.then_some((DisplayMode::LocalMonitors, i18n_key::RDP_LOCAL_MONITORS))),
+                Self::select_display_mode, cx,
             )))
             .when(mode == DisplayMode::VirtualMonitors, |body| {
                 body.child(self.virtual_monitor_count(dimensions, cx))
@@ -57,16 +157,7 @@ impl ProfileForm {
                 body.child(self.rdp_choices(
                     "rdp-resolution", if mode == DisplayMode::VirtualMonitors { i18n_key::RDP_RESOLUTION_PER_MONITOR } else { i18n_key::RDP_RESOLUTION }, preset,
                     [(Some(RESOLUTIONS[0]), "1280 × 720"), (Some(RESOLUTIONS[1]), "1920 × 1080"), (Some(RESOLUTIONS[2]), "2560 × 1440"), (None, i18n_key::RDP_CUSTOM)],
-                    |this, dimensions, window, cx| {
-                        this.rdp_view.custom_dimensions = dimensions.is_none();
-                        if let Some((width, height)) = dimensions {
-                            this.rdp_view.tab_focus[navigation::RdpPage::Display as usize].focus(window, cx);
-                            this.fields.field(i18n_key::RDP_DESKTOP_WIDTH_PIXELS).update(cx, |input, cx| input.set_value(width.to_string(), cx));
-                            this.fields.field(i18n_key::RDP_DESKTOP_HEIGHT_PIXELS).update(cx, |input, cx| input.set_value(height.to_string(), cx));
-                        } else {
-                            this.fields.field(i18n_key::RDP_DESKTOP_WIDTH_PIXELS).read(cx).focus_handle().focus(window, cx);
-                        }
-                    }, cx,
+                    Self::select_resolution, cx,
                 )).when(self.rdp_view.custom_dimensions, |body| body.child(self.fields.selected_rows(DIMENSIONS)))
             })
             .when(mode != DisplayMode::LocalMonitors, |body| body.child(self.rdp_choices(
@@ -82,10 +173,7 @@ impl ProfileForm {
             .child(self.rdp_choices(
                 "rdp-quality", i18n_key::RDP_DISPLAY_QUALITY, if self.rdp_view.custom_quality { RdpQuality::Custom } else { self.rdp.settings.quality() },
                 [(RdpQuality::Clear, i18n_key::RDP_CLARITY), (RdpQuality::Smooth, i18n_key::RDP_SMOOTHNESS), (RdpQuality::Bandwidth, i18n_key::RDP_LOWER_BANDWIDTH), (RdpQuality::Custom, i18n_key::RDP_CUSTOM)],
-                |this, quality, _, _| {
-                    this.rdp.settings.apply_quality(quality);
-                    this.rdp_view.custom_quality = quality == RdpQuality::Custom;
-                }, cx,
+                Self::select_quality, cx,
             ))
             .when(self.rdp_view.custom_quality, |body| body.child(self.rdp_performance(cx)))
             .when(!self.rdp_view.custom_quality && self.rdp.settings.quality() == RdpQuality::Smooth, |body| body.child(hint(i18n_key::RDP_SMOOTHNESS_DESCRIPTION)))
@@ -436,6 +524,209 @@ impl ProfileForm {
                 cx,
             ))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+    use gpui::{Entity, TestAppContext, VisualTestContext};
+
+    fn open_display(
+        app: &mut TestAppContext,
+        settings: RdpConfig,
+    ) -> (Entity<ProfileForm>, &mut VisualTestContext) {
+        let (form, cx) = app.add_window_view(|window, cx| {
+            window.activate_window();
+            let mut form = ProfileForm::new(
+                Some(Profile::rdp("Desktop", settings)),
+                crate::app::forms::ProfileKind::Rdp,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                cx,
+            );
+            form.rdp_view.page = navigation::RdpPage::Display;
+            form
+        });
+        cx.simulate_resize(gpui::size(px(940.), px(1200.)));
+        cx.run_until_parked();
+        (form, cx)
+    }
+
+    fn click(cx: &mut VisualTestContext, id: &'static str) {
+        let control = cx.debug_bounds(id).expect(id);
+        cx.simulate_click(control.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn identical_custom_and_preset_values_leave_the_original_profile_clean(
+        app: &mut TestAppContext,
+    ) {
+        let (form, cx) = open_display(
+            app,
+            RdpConfig {
+                username: "user".into(),
+                dynamic_resolution: false,
+                ..Default::default()
+            },
+        );
+        for id in [
+            "rdp-resolution-3",
+            "rdp-resolution-0",
+            "rdp-resolution-3",
+            "rdp-quality-3",
+            "rdp-quality-0",
+            "rdp-quality-3",
+        ] {
+            click(cx, id);
+            form.read_with(cx, |form, cx| {
+                assert!(!form.is_dirty(cx), "{id}");
+                assert!(!form.has_desktop_edits(cx), "{id}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn resolution_presets_keep_unfinished_custom_dimensions_out_of_the_active_profile(
+        app: &mut TestAppContext,
+    ) {
+        let (form, cx) = open_display(
+            app,
+            RdpConfig {
+                username: "user".into(),
+                dynamic_resolution: false,
+                ..Default::default()
+            },
+        );
+        click(cx, "rdp-resolution-3");
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.simulate_input("12x");
+        form.read_with(cx, |form, cx| assert!(form.rdp_config(&[], cx).is_err()));
+        click(cx, "rdp-resolution-1");
+        click(cx, "rdp-resolution-0");
+        form.read_with(cx, |form, cx| {
+            let active = form.rdp_config(&[], cx).unwrap();
+            assert_eq!((active.width, active.height), (1280, 720));
+            assert!(!form.is_dirty(cx));
+        });
+        click(cx, "rdp-resolution-3");
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.fields.get(DIMENSIONS[0], cx), "12x");
+            assert!(form.rdp_config(&[], cx).is_err());
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("1600");
+        click(cx, "rdp-resolution-2");
+        click(cx, "rdp-resolution-3");
+        form.read_with(cx, |form, cx| {
+            let active = form.rdp_config(&[], cx).unwrap();
+            assert_eq!((active.width, active.height), (1600, 720));
+        });
+    }
+
+    #[gpui::test]
+    fn correcting_a_preset_after_validation_keeps_the_latest_width(app: &mut TestAppContext) {
+        let (form, cx) = open_display(
+            app,
+            RdpConfig {
+                username: "user".into(),
+                dynamic_resolution: false,
+                monitor_count: 12,
+                ..Default::default()
+            },
+        );
+        click(cx, "rdp-resolution-3");
+        click(cx, "rdp-resolution-2");
+        form.update_in(cx, |form, window, cx| {
+            let error = form.rdp_config(&[], cx).unwrap_err();
+            assert!(form.reveal_validation_error(&error, window, cx));
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("1600");
+        click(cx, "rdp-resolution-3");
+        form.read_with(cx, |form, cx| {
+            let active = form.rdp_config(&[], cx).unwrap();
+            assert_eq!((active.width, active.height), (1600, 1440));
+        });
+    }
+
+    #[gpui::test]
+    fn monitor_layouts_keep_saved_displays_even_when_disconnected(app: &mut TestAppContext) {
+        let (form, cx) = open_display(
+            app,
+            RdpConfig {
+                username: "user".into(),
+                local_monitors: Some(vec!["secondary".into()]),
+                dynamic_resolution: false,
+                ..Default::default()
+            },
+        );
+        form.read_with(cx, |form, _| assert!(form.rdp_view.displays.is_empty()));
+        click(cx, "rdp-display-mode-2");
+        click(cx, "rdp-more-displays");
+        click(cx, "rdp-display-mode-0");
+        form.read_with(cx, |form, cx| {
+            let active = form.rdp_config(&[], cx).unwrap();
+            assert!(active.dynamic_resolution);
+            assert_eq!(active.monitor_count, 1);
+            assert!(active.local_monitors.is_none());
+        });
+        click(cx, "rdp-display-mode-2");
+        form.read_with(cx, |form, cx| {
+            let active = form.rdp_config(&[], cx).unwrap();
+            assert_eq!(active.monitor_count, 3);
+            assert!(active.local_monitors.is_none());
+        });
+        click(cx, "rdp-display-mode-3");
+        form.read_with(cx, |form, cx| {
+            let active = form.rdp_draft(&[], cx).unwrap();
+            assert_eq!(active.monitor_count, 1);
+            assert_eq!(active.local_monitors.unwrap(), ["secondary"]);
+            assert!(!form.is_dirty(cx));
+        });
+    }
+
+    #[gpui::test]
+    fn quality_presets_restore_custom_controls_without_reverting_other_edits(
+        app: &mut TestAppContext,
+    ) {
+        let (form, cx) = open_display(
+            app,
+            RdpConfig {
+                username: "user".into(),
+                color_depth: 24,
+                max_fps: Some(60),
+                compression: false,
+                ..Default::default()
+            },
+        );
+        click(cx, "rdp-quality-2");
+        click(cx, "rdp-quality-1");
+        form.read_with(cx, |form, cx| {
+            assert_eq!(
+                form.rdp_config(&[], cx).unwrap().quality(),
+                RdpQuality::Smooth
+            );
+        });
+        click(cx, "rdp-quality-3");
+        form.read_with(cx, |form, cx| {
+            let active = form.rdp_config(&[], cx).unwrap();
+            assert_eq!((active.color_depth, active.max_fps), (24, Some(60)));
+            assert!(!active.compression && !active.allow_lossy_bitmaps);
+            assert!(!form.is_dirty(cx));
+        });
+        click(cx, "rdp-color-depth-2");
+        click(cx, "rdp-quality-0");
+        click(cx, "rdp-desktop-scale-2");
+        click(cx, "rdp-quality-3");
+        form.read_with(cx, |form, cx| {
+            let active = form.rdp_config(&[], cx).unwrap();
+            assert_eq!((active.color_depth, active.desktop_scale), (16, Some(125)));
+        });
     }
 }
 

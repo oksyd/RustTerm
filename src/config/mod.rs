@@ -58,7 +58,7 @@ pub use storage::ConfigLock;
 pub(crate) use storage::ensure_directory;
 pub use telnet::TelnetConfig;
 pub use uuid::Uuid;
-pub use vpn::{VpnGateway, VpnProfile};
+pub use vpn::{VpnGateway, VpnProfile, parse_host_port};
 pub use window_placement::WindowPlacement;
 pub(crate) use wireguard::WireGuardConfig;
 pub use wireguard::{WIREGUARD_CONFIG_LIMIT, WireGuardGateway};

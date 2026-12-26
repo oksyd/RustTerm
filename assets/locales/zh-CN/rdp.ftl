@@ -66,6 +66,7 @@ rdp-toolbar-metrics-help = 网络往返延迟和桌面帧率 · 单击查看连�
 rdp-shortcuts-control = 单击远程桌面接管键盘
 rdp-shortcuts-bar = 全屏连接栏
 rdp-shortcuts-move = 切换按钮
+rdp-shortcuts-open-menu = 展开菜单
 rdp-shortcuts-return = 返回远程桌面
 rdp-shortcuts-clipboard = 剪贴板
 rdp-shortcuts-linux-copy = 在 Linux 终端中复制
@@ -270,7 +271,7 @@ rdp-received-file-count = { $files } 个文件已就绪，可在本机文件管�
 
 rdp-receiving-file-count = 正在接收 { $files } 个文件 · { $received } / { $total }
 
-rdp-release-control-first-ctrl-shift-wheel-pans-at-100-add = 100% 显示时，释放控制后可用滚轮或双指滑动平移桌面。Ctrl+Shift+滚轮纵向平移，再按住 Alt 可横向平移。
+rdp-release-control-first-ctrl-shift-wheel-pans-at-100-add = 按 Ctrl+Alt 释放控制后，用滚轮或双指滑动平移桌面。Shift+滚轮横向平移。仅宽度超出窗口时，直接滚动即可横移。
 
 rdp-release-held-keys-then-click-the-remote-desktop-to-take = 请先松开按键，再点击远程桌面取得控制权。
 
@@ -499,7 +500,7 @@ rdp-clipboard-files = 文件
 
 rdp-clipboard-unavailable-detail = 远程剪贴板数据不可用，可能为空、格式不支持或被服务端拒绝。
 
-rdp-keyboard-local = 单击接管控制
+rdp-keyboard-local = 单击接管
 rdp-keyboard-suspended = 左键直接操作
 
 rdp-keyboard-remote = 远程 · Ctrl+Alt 释放

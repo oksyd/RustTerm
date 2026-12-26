@@ -5,69 +5,9 @@ use rustterm::{
     config::SqlEngine,
     database::sql::{KEYWORDS, Kind, Token, lex},
 };
-use std::{
-    collections::VecDeque,
-    ops::Range,
-    time::{Duration, Instant},
-};
+use std::ops::Range;
 
-#[derive(Clone)]
-pub(super) struct Snapshot {
-    pub text: String,
-    pub anchor: usize,
-    pub cursor: usize,
-}
-
-#[derive(Default)]
-pub(super) struct History {
-    undo: VecDeque<Snapshot>,
-    redo: Vec<Snapshot>,
-    typing: Option<(usize, Instant)>,
-}
-
-impl History {
-    pub fn record(&mut self, before: Snapshot, after_cursor: usize, typing: bool) {
-        let now = Instant::now();
-        let grouped = typing
-            && self.typing.is_some_and(|(cursor, time)| {
-                cursor == before.cursor
-                    && before.anchor == before.cursor
-                    && now.duration_since(time) < Duration::from_millis(750)
-            });
-        self.redo.clear();
-        if !grouped {
-            self.undo.push_back(before);
-            while self.undo.len() > 100
-                || self
-                    .undo
-                    .iter()
-                    .map(|snapshot| snapshot.text.len())
-                    .sum::<usize>()
-                    > 1024 * 1024
-            {
-                self.undo.pop_front();
-            }
-        }
-        self.typing = typing.then_some((after_cursor, now));
-    }
-
-    pub fn boundary(&mut self) {
-        self.typing = None;
-    }
-
-    pub fn restore(&mut self, current: Snapshot, redo: bool) -> Option<Snapshot> {
-        self.boundary();
-        if redo {
-            let next = self.redo.pop()?;
-            self.undo.push_back(current);
-            Some(next)
-        } else {
-            let previous = self.undo.pop_back()?;
-            self.redo.push(current);
-            Some(previous)
-        }
-    }
-}
+const COMPLETION_ROWS: usize = 6;
 
 pub(super) struct Completion {
     pub range: Range<usize>,
@@ -78,7 +18,6 @@ pub(super) struct Completion {
 pub(super) struct Editor {
     pub engine: SqlEngine,
     pub tokens: Vec<Token>,
-    pub history: History,
     pub completion: Option<Completion>,
     identifiers: Vec<String>,
 }
@@ -88,7 +27,6 @@ impl Editor {
         Self {
             engine,
             tokens: lex(text, engine),
-            history: History::default(),
             completion: None,
             identifiers: Vec::new(),
         }
@@ -183,26 +121,6 @@ impl TextInput {
             }
             return true;
         }
-        if command && matches!(key, "z" | "y") {
-            if !self.read_only {
-                let current = Snapshot {
-                    text: self.content.to_string(),
-                    anchor: self.anchor,
-                    cursor: self.cursor,
-                };
-                if let Some(snapshot) = editor.history.restore(current, key == "y" || shift) {
-                    self.content = zeroize::Zeroizing::new(snapshot.text);
-                    self.anchor = snapshot.anchor;
-                    self.cursor = snapshot.cursor;
-                    self.reveal_cursor = true;
-                    self.validation_error = None;
-                    editor.refresh(&self.content);
-                    cx.emit(InputEvent::Changed);
-                    cx.notify();
-                }
-            }
-            return true;
-        }
         if command || shift {
             return false;
         }
@@ -210,16 +128,23 @@ impl TextInput {
             return false;
         };
         match key {
-            "up" => completion.selected = completion.selected.saturating_sub(1),
-            "down" => {
-                completion.selected = (completion.selected + 1).min(completion.items.len() - 1)
-            }
             "enter" | "tab" => {
                 let index = completion.selected;
                 self.accept_sql_completion(index, cx);
             }
             "escape" => editor.completion = None,
-            _ => return false,
+            "home" | "end" => return false,
+            _ => {
+                let Some(index) = ui::list_destination(
+                    key,
+                    Some(completion.selected),
+                    completion.items.len(),
+                    COMPLETION_ROWS,
+                ) else {
+                    return false;
+                };
+                completion.selected = index;
+            }
         }
         cx.notify();
         true
@@ -287,8 +212,8 @@ impl TextInput {
             .layout
             .iter()
             .find(|line| line.range.start <= self.cursor && self.cursor <= line.range.end)?;
-        let height = (completion.items.len().min(6) * 24 + 8) as f32;
-        let first = completion.selected.saturating_sub(5);
+        let height = (completion.items.len().min(COMPLETION_ROWS) * 24 + 8) as f32;
+        let first = completion.selected.saturating_sub(COMPLETION_ROWS - 1);
         let left = (f32::from(self.line_x(line, self.cursor) - self.scroll_x) + 9.)
             .clamp(0., (f32::from(bounds.size.width) - 260.).max(0.));
         let top = (line.row as f32 * 20. - f32::from(self.scroll_y) + 25.)
@@ -316,27 +241,33 @@ impl TextInput {
                     cx.stop_propagation();
                 })
                 .on_scroll(|_, _, cx| cx.stop_propagation())
-                .children(completion.items.iter().enumerate().skip(first).take(6).map(
-                    |(index, (label, _))| {
-                        div()
-                            .id(("sql-completion", index))
-                            .h(px(24.))
-                            .px_2()
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.))
-                            .text_color(rgb(ui::colors().text))
-                            .cursor_pointer()
-                            .when(index == completion.selected, |row| {
-                                row.bg(rgb(ui::colors().selected))
-                            })
-                            .hover(|style| style.bg(rgb(ui::colors().hover)))
-                            .child(div().min_w_0().truncate().child(label.clone()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.accept_sql_completion(index, cx)
-                            }))
-                    },
-                ))
+                .children(
+                    completion
+                        .items
+                        .iter()
+                        .enumerate()
+                        .skip(first)
+                        .take(COMPLETION_ROWS)
+                        .map(|(index, (label, _))| {
+                            div()
+                                .id(("sql-completion", index))
+                                .h(px(24.))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.))
+                                .text_color(rgb(ui::colors().text))
+                                .cursor_pointer()
+                                .when(index == completion.selected, |row| {
+                                    row.bg(rgb(ui::colors().selected))
+                                })
+                                .hover(|style| style.bg(rgb(ui::colors().hover)))
+                                .child(div().min_w_0().truncate().child(label.clone()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.accept_sql_completion(index, cx)
+                                }))
+                        }),
+                )
                 .into_any_element(),
         )
     }
@@ -345,22 +276,6 @@ impl TextInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn history_coalesces_typing_and_invalidates_redo_after_edit() {
-        let snapshot = |text: &str| Snapshot {
-            text: text.into(),
-            anchor: text.len(),
-            cursor: text.len(),
-        };
-        let mut history = History::default();
-        history.record(snapshot(""), 1, true);
-        history.record(snapshot("s"), 2, true);
-        assert_eq!(history.restore(snapshot("se"), false).unwrap().text, "");
-        assert_eq!(history.restore(snapshot(""), true).unwrap().text, "se");
-        history.record(snapshot("se"), 3, false);
-        assert!(history.restore(snapshot("sea"), true).is_none());
-    }
 
     #[test]
     fn completion_avoids_literals_and_supports_qualified_names() {

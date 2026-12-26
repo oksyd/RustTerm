@@ -1,5 +1,7 @@
 //! Public TCP proxy settings. Only the credential reference belongs on disk.
-use super::{ConfigError, CredentialRef, Result, credentials::validate_reference, invalid, vpn};
+use super::{
+    ConfigError, CredentialRef, Result, credentials::validate_reference, invalid, parse_host_port,
+};
 use crate::i18n::messages as key;
 use serde::{Deserialize, Serialize};
 
@@ -66,16 +68,11 @@ impl ProxyGateway {
 
     /// Validate the route and return the normalized, unbracketed host and port.
     pub fn address(&self) -> Result<(String, u16)> {
-        let fail =
-            || invalid(key::PROXY_INVALID_ENDPOINT).at_field(key::CONNECTIONS_PROXY_ENDPOINT);
-        let (host, port) = self.endpoint.rsplit_once(':').ok_or_else(fail)?;
-        if port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(fail());
-        }
-        let port = port.parse::<std::num::NonZeroU16>().map_err(|_| fail())?;
-        let host = vpn::gateway_host(host).ok_or_else(fail)?;
+        let address = parse_host_port(&self.endpoint).ok_or_else(|| {
+            invalid(key::PROXY_INVALID_ENDPOINT).at_field(key::CONNECTIONS_PROXY_ENDPOINT)
+        })?;
         self.validate_account()?;
-        Ok((host, port.get()))
+        Ok(address)
     }
 
     fn validate_account(&self) -> Result<()> {

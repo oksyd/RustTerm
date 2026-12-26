@@ -116,6 +116,66 @@ fn recently_closed_search_reopens_the_matching_host_among_equal_names(
 }
 
 #[gpui::test]
+fn recently_closed_search_finds_a_split_by_its_unfocused_ssh_alias(app: &mut gpui::TestAppContext) {
+    use crate::app::workspace::palette::PaletteScope;
+    let profiles = [
+        Profile::local("Local", LocalConfig::default()),
+        Profile::ssh("Build", Default::default()),
+        Profile::local("Newer", LocalConfig::default()),
+        Profile::local("Current", LocalConfig::default()),
+    ];
+    for from_menu in [true, false] {
+        let (config, mut state) = startup_layout(&profiles, 0);
+        let tail = state.snapshot.windows[0].tabs.split_off(2);
+        split_first_pair(&mut state);
+        state.snapshot.windows[0].tabs.extend(tail);
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+            ws.cancel_workspace_recovery(window, cx);
+            let ids = ws.primary.tabs[0].layout.leaves();
+            assert_eq!(ws.primary.focused(), ids[0]);
+            ws.session_names.set_alias(ids[1], "BuildLogs");
+            ws.remove_hosted_panes(&ids, window, cx);
+            ws.remove_hosted_panes(&[ws.primary.tabs[0].focused], window, cx);
+            if from_menu {
+                ws.open_tab_menu(
+                    ws.primary.tabs[0].id,
+                    gpui::point(gpui::px(30.), gpui::px(50.)),
+                    window,
+                    cx,
+                );
+            } else {
+                ws.toggle_palette(PaletteScope::Commands, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        if from_menu {
+            cx.simulate_keystrokes("end right");
+            cx.run_until_parked();
+        }
+        cx.simulate_input("buildlogs");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(
+                ws.primary.tabs.len(),
+                2,
+                "the alias should locate its split"
+            );
+            let tab = ws.primary.selected().unwrap();
+            assert_eq!(tab.layout.leaves().len(), 2);
+            assert_eq!(
+                ws.pane_profiles.get(&tab.focused).unwrap().id,
+                profiles[0].id
+            );
+            assert_eq!(ws.last_closed_tab().unwrap().1, "Newer");
+        });
+    }
+}
+
+#[gpui::test]
 fn reopening_a_closed_split_creates_fresh_sessions_in_the_original_layout(
     app: &mut gpui::TestAppContext,
 ) {
@@ -439,6 +499,60 @@ fn a_partial_reopen_requires_consent_and_only_restores_unchanged_panes(
             ws.pane_profiles.get(&ws.primary.focused()).unwrap().name,
             "Local"
         );
+    });
+}
+
+#[gpui::test]
+fn reopening_a_tab_at_the_active_index_reveals_its_ssh_group(app: &mut gpui::TestAppContext) {
+    let profile = Profile::ssh("Build", Default::default());
+    let (mut config, state) = startup_layout(&[(); 3].map(|_| profile.clone()), 0);
+    config.profiles.dedup_by_key(|p| p.id);
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let closed = ws.primary.selected().unwrap().id;
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        ws.set_active(0, window, cx);
+        ws.toggle_tab_group(profile.id, window, cx);
+        assert!(ws.primary.collapsed_tab_groups.contains(&profile.id));
+        ws.reopen_closed_tab(closed, window, cx);
+        assert_eq!(ws.primary.tabs.len(), 3);
+        assert_eq!(ws.primary.active, 0);
+        assert!(!ws.primary.collapsed_tab_groups.contains(&profile.id));
+    });
+}
+
+#[gpui::test]
+fn reopened_tail_tabs_stay_next_to_their_neighbours_after_new_tabs_open(
+    app: &mut gpui::TestAppContext,
+) {
+    let profiles = ["One", "Two", "Three"].map(|name| Profile::ssh(name, Default::default()));
+    let (config, state) = startup_layout(&profiles, 0);
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let [second, third] = [1, 2].map(|i| ws.primary.tabs[i].id);
+        let closed = [1, 2].map(|i| ws.primary.tabs[i].focused);
+        ws.remove_hosted_panes(&closed, window, cx);
+        let slot = ws.reserve_pane(None, None);
+        ws.add_session(
+            Profile::ssh("New", Default::default()),
+            Err(anyhow::anyhow!("offline")),
+            slot,
+            window,
+            cx,
+        );
+        ws.reopen_closed_tab(second, window, cx);
+        ws.reopen_closed_tab(third, window, cx);
+        assert_eq!(
+            ws.primary
+                .tabs
+                .iter()
+                .map(|t| t.title.as_str())
+                .collect::<Vec<_>>(),
+            ["One", "Two", "Three", "New"]
+        );
+        assert_eq!(ws.primary.selected().unwrap().title, "Three");
     });
 }
 

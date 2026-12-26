@@ -14,9 +14,10 @@ impl ProfileForm {
     ) -> anyhow::Result<RedisConfig> {
         let get = |key| self.fields.get(key, cx);
         let username = get(i18n_key::REDIS_ACL_USERNAME_OPTIONAL);
+        let (host, port) = self.host_and_port(cx)?;
         let mut config = RedisConfig {
-            host: get(i18n_key::WORKSPACE_HOST),
-            port: parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?,
+            host,
+            port,
             username: (!username.is_empty()).then_some(username),
             credential: None,
             topology: self.redis_topology,
@@ -78,7 +79,7 @@ impl ProfileForm {
                 i18n_key::REDIS_DEPLOYMENT,
                 div().flex().flex_wrap().gap_2().children(choices),
             ))
-            .child(self.host_port())
+            .child(self.host_port(cx))
             .when(self.redis_topology != RedisTopology::Standalone, |body| body.child(self.fields.selected_rows(&[i18n_key::REDIS_ADDITIONAL_REDIS_NODES])).child(hint(i18n_key::REDIS_ADDITIONAL_SEED_NODES_HOST_PORT_SEPARATED_BY_COMMAS)))
             .when(self.redis_topology == RedisTopology::Sentinel, |body| body.child(self.fields.selected_rows(&[i18n_key::REDIS_SENTINEL_SERVICE_NAME, i18n_key::REDIS_SENTINEL_USERNAME])).child(hint(i18n_key::REDIS_HOST_AND_PORT_IDENTIFY_SENTINEL_SENTINEL_CREDENTIALS_ARE_ENTERED_SEPARATELY)))
             .child(self.fields.selected_rows(&[i18n_key::REDIS_ACL_USERNAME_OPTIONAL]))

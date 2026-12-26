@@ -71,6 +71,7 @@ common-continue = Continue
 
 common-copy = Copy
 common-copy-error = Copy error message
+common-cut = Cut
 common-error-copied = Error message copied
 
 common-could-not-create-window-error = Could not create window: { $error }
@@ -175,6 +176,7 @@ common-reconnect = Reconnect
 
 common-reconnect-ssh-to-use-this-tool = Reconnect SSH to use this tool.
 
+common-redo = Redo
 common-refresh = Refresh
 
 common-resource-monitoring-is-not-available-for-this-connection = Resource monitoring is not available for this connection.
@@ -200,6 +202,7 @@ common-scroll-tabs-left = Scroll tabs left
 common-scroll-tabs-right = Scroll tabs right
 
 common-select-all = Select all
+common-undo = Undo
 
 common-select-an-available-entry-first = Select an available entry first.
 

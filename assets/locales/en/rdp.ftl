@@ -66,6 +66,7 @@ rdp-toolbar-metrics-help = Network round-trip time and desktop frame rate · Cli
 rdp-shortcuts-control = Click the remote desktop to take control
 rdp-shortcuts-bar = Full-screen connection bar
 rdp-shortcuts-move = Move between buttons
+rdp-shortcuts-open-menu = Open menu
 rdp-shortcuts-return = Return to desktop
 rdp-shortcuts-clipboard = Clipboard
 rdp-shortcuts-linux-copy = Copy in a Linux terminal
@@ -278,7 +279,7 @@ rdp-receiving-file-count =
        *[other] Receiving { $files } files · { $received } / { $total }
     }
 
-rdp-release-control-first-ctrl-shift-wheel-pans-at-100-add = At 100%, release control and scroll to pan. Ctrl+Shift+wheel pans vertically. Add Alt to pan horizontally.
+rdp-release-control-first-ctrl-shift-wheel-pans-at-100-add = Press Ctrl+Alt to release control, then scroll to pan. Shift+wheel pans sideways. When only the width overflows, the wheel pans sideways automatically.
 
 rdp-release-held-keys-then-click-the-remote-desktop-to-take = Release held keys, then click the remote desktop to take control.
 
@@ -511,7 +512,7 @@ rdp-clipboard-files = Files
 
 rdp-clipboard-unavailable-detail = Remote clipboard data is unavailable. It may be empty, unsupported or refused by the server.
 
-rdp-keyboard-local = Click to take control
+rdp-keyboard-local = Click to control
 rdp-keyboard-suspended = Click acts remotely
 
 rdp-keyboard-remote = Remote · Ctrl+Alt releases

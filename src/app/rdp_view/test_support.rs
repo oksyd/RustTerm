@@ -82,8 +82,19 @@ fn desktop_frame(sequence: u64, shade: u8, published_at: Instant) -> Arc<RdpFram
     })
 }
 
-#[cfg(target_os = "linux")]
 impl RdpView {
+    #[cfg(not(windows))]
+    pub(in crate::app) fn simulate_redirection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        assert!(self.sender.is_some());
+        self.handle_event(RdpEvent::Connecting, window, cx);
+        self.handle_event(RdpEvent::Connected, window, cx);
+    }
+
+    #[cfg(target_os = "linux")]
     pub(in crate::app) fn simulate_desktop(&mut self) -> impl Fn(u64, u8) + use<> {
         let (published, frames) = watch::channel(None);
         self.pending_launch = None;
@@ -94,6 +105,7 @@ impl RdpView {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(in crate::app) fn painted_recently(&self, now: Instant) -> bool {
         self.cadence
             .read(now, None, None)

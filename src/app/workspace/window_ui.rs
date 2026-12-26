@@ -5,6 +5,7 @@ use rustterm::i18n::Message;
 
 pub(super) struct MenuState {
     pub open: Option<Menu>,
+    pub search: Option<menus::TabSearch>,
     pub index: usize,
     pub tracked: Option<menus::MenuAction>,
     pub focus: FocusHandle,
@@ -15,6 +16,12 @@ pub(super) struct MenuState {
 }
 
 impl MenuState {
+    pub(super) fn close(&mut self) {
+        self.open = None;
+        self.search = None;
+        self.tracked = None;
+    }
+
     pub(super) fn scroll_for(&self, menu: Menu) -> &gpui::ScrollHandle {
         if matches!(menu, Menu::Child(_)) {
             &self.submenu_scroll
@@ -26,6 +33,7 @@ impl MenuState {
     fn new(cx: &App) -> Self {
         Self {
             open: None,
+            search: None,
             index: 0,
             tracked: None,
             focus: cx.focus_handle(),
@@ -39,7 +47,7 @@ impl MenuState {
     pub(super) fn select(&mut self, index: usize, action: menus::MenuAction) {
         self.index = index;
         self.tracked = match action {
-            menus::MenuAction::ActivateTab(_)
+            menus::MenuAction::ActivateTab { .. }
             | menus::MenuAction::ShowTransfers(_)
             | menus::MenuAction::DisconnectDesktop(_)
             | menus::MenuAction::ReconnectDesktop(_)
@@ -141,7 +149,7 @@ impl WindowUi {
     }
 
     pub(super) fn suspend(&mut self) {
-        self.menu.open = None;
+        self.menu.close();
         self.dragging = None;
         self.forget_focus();
         self.pending_focus = None;

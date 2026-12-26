@@ -558,11 +558,13 @@ impl RedisView {
         let Some(menu) = self.menu else {
             return;
         };
+        let key = ui::popup::command_key(event);
         if menu == RedisMenu::Database {
-            match event.keystroke.key.as_str() {
-                "escape" => self.close_menu(window, cx),
-                "up" | "down" | "tab" => self.navigate_databases(event, window, cx),
-                "enter" | "return" => self.change_database(window, cx),
+            match key {
+                Some("escape") => self.close_menu(window, cx),
+                Some("up" | "down" | "tab") => self.navigate_databases(event, window, cx),
+                Some("enter" | "return") => self.change_database(window, cx),
+                None if matches!(event.keystroke.key.as_str(), "enter" | "return") => {}
                 _ => return,
             }
             cx.stop_propagation();
@@ -574,15 +576,15 @@ impl RedisView {
             .into_iter()
             .map(|action| self.menu_item(action).2)
             .collect();
-        match event.keystroke.key.as_str() {
-            "escape" => self.close_menu(window, cx),
-            "up" | "down" | "tab" | "home" | "end" => {
+        match key {
+            Some("escape") => self.close_menu(window, cx),
+            Some("up" | "down" | "tab" | "home" | "end") => {
                 if let Some(index) = ui::popup::next_index(event, self.menu_index, &enabled) {
                     self.menu_index = index;
                 }
             }
-            "enter" | "return" | "space" => self.run_menu_action(self.menu_index, window, cx),
-            _ => return,
+            Some("enter" | "return" | "space") => self.run_menu_action(self.menu_index, window, cx),
+            _ => {}
         }
         self.menu_scroll.scroll_to_item(self.menu_index);
         cx.notify();
@@ -692,7 +694,9 @@ mod tests {
         cx.run_until_parked();
         let menu = cx.debug_bounds("redis-pane-menu").expect("pane actions");
         cx.simulate_click(menu.center(), Default::default());
-        cx.simulate_keystrokes("end up enter");
+        cx.simulate_keystrokes("end up ctrl-enter");
+        assert!(view.read_with(cx, |view, _| view.menu.is_some()));
+        cx.simulate_keystrokes("enter");
         assert_eq!(
             cx.read_from_clipboard()
                 .and_then(|item| item.text())
@@ -754,6 +758,8 @@ mod tests {
         view.read_with(cx, |view, cx| {
             assert_eq!(view.database_input.read(cx).value(), "2147483648");
         });
+        cx.simulate_keystrokes("ctrl-enter");
+        assert!(cx.debug_bounds("input-validation-error").is_none());
         cx.simulate_keystrokes("enter");
         assert!(cx.debug_bounds("input-validation-error").is_some());
         cx.simulate_keystrokes("escape");

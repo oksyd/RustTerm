@@ -93,6 +93,7 @@ impl SettingsForm {
     // A mismatch can also be resolved by editing the other half of a pair.
     pub(super) fn clear_related_error(&self, input: &Entity<TextInput>, cx: &mut App) {
         if input == &self.lock.password
+            && !self.lock.confirm.read(cx).edit_rejected()
             && input.read(cx).value() == self.lock.confirm.read(cx).value()
         {
             self.lock

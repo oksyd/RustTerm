@@ -97,12 +97,17 @@ fn visible_command_heading(
 }
 
 impl TerminalView {
-    pub(super) fn render_sticky_command(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    pub(super) fn pinned_command(&self) -> Option<(&CommandHeading, Pixels)> {
         let heading = visible_command_heading(
             self.snapshot.as_deref()?,
             self.search_origin.is_some(),
             self.show_final_alternate,
         )?;
+        Some((heading, self.line_height + px(4.)))
+    }
+
+    pub(super) fn render_sticky_command(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let (heading, height) = self.pinned_command()?;
         let id = heading.id;
         Some(
             div()
@@ -112,7 +117,7 @@ impl TerminalView {
                 .top_0()
                 .left_0()
                 .right(px(12.))
-                .h(self.line_height + px(4.))
+                .h(height)
                 .px(px(PADDING))
                 .flex()
                 .items_center()
@@ -150,6 +155,9 @@ impl TerminalView {
 
     pub(super) fn search_command(&self) -> Option<u64> {
         let snapshot = self.snapshot.as_ref()?;
+        if let Some(block) = snapshot.focused_command_block() {
+            return Some(block.marker.id);
+        }
         if snapshot.has_selection {
             return keyboard_block(snapshot);
         }
@@ -195,12 +203,15 @@ impl TerminalView {
             return Vec::new();
         };
         let palette = OverlayColors::new(&self.settings.theme);
+        let focused = snapshot
+            .focused_command_block()
+            .map(|block| block.marker.id);
         snapshot
             .command_blocks
             .iter()
             .map(|block| {
                 let marker = block.marker;
-                let color = if block.selected {
+                let color = if block.selected || focused == Some(marker.id) {
                     palette.accent
                 } else {
                     palette.muted
@@ -260,7 +271,7 @@ impl TerminalView {
                     }
                 }
                 if block.header.is_some() {
-                    guide = guide.child(self.render_fold_toggle(block, palette, cx));
+                    guide = guide.child(self.render_fold_toggle(block, color, palette, cx));
                 }
                 guide.into_any_element()
             })
@@ -325,11 +336,11 @@ impl TerminalView {
     fn render_fold_toggle(
         &self,
         block: &CommandBlock,
+        color: u32,
         palette: OverlayColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let marker = block.marker;
-        let selected = block.selected;
         let label = if marker.collapsed {
             i18n_key::TERMINAL_EXPAND_COMMAND_OUTPUT
         } else {
@@ -373,10 +384,10 @@ impl TerminalView {
             .items_center()
             .justify_center()
             .rounded(px(3.))
-            .text_color(rgb(if marker.collapsed || selected {
+            .text_color(rgb(if marker.collapsed {
                 palette.accent
             } else {
-                palette.muted
+                color
             }))
             .group_hover("command-guide", move |style| {
                 style.text_color(rgb(palette.accent))

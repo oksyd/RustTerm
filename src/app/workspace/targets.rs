@@ -36,6 +36,23 @@ impl TargetChange {
     }
 }
 
+/// A profile can keep its ID while its destination or SSH jump host changes.
+pub(super) fn saved_target_changed(id: Uuid, before: &[Profile], after: &[Profile]) -> bool {
+    let original = |id| before.iter().find(|profile| profile.id == id);
+    let changed = |previous: &Profile| {
+        let current = after.iter().find(|profile| profile.id == previous.id);
+        TargetChange::check(&previous.connection, previous.vpn_profile, current).is_some()
+    };
+    let Some(profile) = original(id) else {
+        return true;
+    };
+    changed(profile)
+        || profile
+            .connection
+            .ssh_profile()
+            .is_some_and(|id| original(id).is_none_or(changed))
+}
+
 /// All information about the destination used by a live pane is bound together.
 struct PaneProfile {
     opened: Profile,

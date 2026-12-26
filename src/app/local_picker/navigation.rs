@@ -1,0 +1,175 @@
+//! Per-dialog navigation remembers where the user was looking, never a
+//! listing or checked files that they might upload by accident.
+use super::{Directory, ListingState, Picker, PickerMode, ROW_HEIGHT};
+use gpui::{Context, NavigationDirection, Window};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+pub(super) enum Visit {
+    Browse,
+    Input(String, super::Control),
+    History(NavigationDirection),
+}
+
+#[derive(Default)]
+pub(super) struct FolderHistory {
+    back: Vec<Arc<FolderPosition>>,
+    forward: Vec<Arc<FolderPosition>>,
+}
+
+pub(super) struct FolderPosition {
+    path: PathBuf,
+    cursor: Option<(OsString, bool)>,
+    first: Option<(OsString, bool)>,
+    offset: f32,
+}
+
+impl FolderPosition {
+    fn capture(dir: &Directory, cursor: Option<usize>, offset: f32) -> Self {
+        let key = |row| {
+            let entry = dir.row(row)?;
+            Some((entry.path.file_name()?.to_owned(), entry.is_dir))
+        };
+        Self {
+            path: dir.path.clone(),
+            cursor: cursor.and_then(key),
+            first: key((offset / ROW_HEIGHT) as usize),
+            offset,
+        }
+    }
+
+    pub(super) fn restore(&self, dir: &Directory) -> Option<(Option<usize>, f32)> {
+        if self.path != dir.path {
+            return None;
+        }
+        let find = |(name, is_dir): &(OsString, bool)| {
+            (0..dir.len()).find(|&row| {
+                dir.row(row).is_some_and(|entry| {
+                    entry.is_dir == *is_dir && entry.path.file_name() == Some(name.as_os_str())
+                })
+            })
+        };
+        let cursor = self.cursor.as_ref().and_then(find);
+        let offset = self
+            .first
+            .as_ref()
+            .and_then(find)
+            .map_or(self.offset, |row| {
+                row as f32 * ROW_HEIGHT + self.offset % ROW_HEIGHT
+            });
+        Some((cursor, offset))
+    }
+}
+
+impl FolderHistory {
+    fn stack(&self, direction: NavigationDirection) -> &[Arc<FolderPosition>] {
+        match direction {
+            NavigationDirection::Back => &self.back,
+            NavigationDirection::Forward => &self.forward,
+        }
+    }
+
+    pub(super) fn candidates(&self, visit: &Visit) -> Vec<Arc<FolderPosition>> {
+        match visit {
+            Visit::History(direction) => self.stack(*direction).to_vec(),
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn arrived(
+        &mut self,
+        previous: &Directory,
+        cursor: Option<usize>,
+        offset: f32,
+        current: &Path,
+        visit: &Visit,
+    ) {
+        if previous.path == current {
+            return;
+        }
+        let push = if let Visit::History(direction) = visit {
+            let (from, to) = match direction {
+                NavigationDirection::Back => (&mut self.back, &mut self.forward),
+                NavigationDirection::Forward => (&mut self.forward, &mut self.back),
+            };
+            // Only commit history once this request has won the listing race.
+            if let Some(index) = from.iter().rposition(|entry| entry.path == current) {
+                from.truncate(index);
+            }
+            to
+        } else {
+            self.forward.clear();
+            &mut self.back
+        };
+        if push.len() == 32 {
+            push.remove(0);
+        }
+        push.push(Arc::new(FolderPosition::capture(previous, cursor, offset)));
+    }
+}
+
+fn revisit(entries: &[Arc<FolderPosition>], mode: PickerMode) -> io::Result<Directory> {
+    for entry in entries.iter().rev() {
+        match Directory::browse(&entry.path, mode) {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            result => return result,
+        }
+    }
+    Err(io::ErrorKind::NotFound.into())
+}
+
+impl Picker {
+    pub(super) fn can_travel(&self, direction: NavigationDirection) -> bool {
+        !self.editing
+            && self.menu.is_none()
+            && self.listing_state == ListingState::Idle
+            && !self.history.stack(direction).is_empty()
+    }
+
+    pub(super) fn travel(
+        &mut self,
+        direction: NavigationDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_travel(direction)
+            || self.query.read(cx).is_composing()
+            || self
+                .filename
+                .as_ref()
+                .is_some_and(|field| field.read(cx).is_composing())
+        {
+            return;
+        }
+        // A deleted detour can lead straight back to the current folder.
+        let Some(current) = &self.directory else {
+            return;
+        };
+        let entries: Vec<_> = self
+            .history
+            .stack(direction)
+            .iter()
+            .filter(|entry| entry.path != current.path)
+            .cloned()
+            .collect();
+        let mode = self.purpose.mode();
+        self.focus_control(super::Control::List, window, cx);
+        self.load(
+            async move { revisit(&entries, mode) },
+            Visit::History(direction),
+            window,
+            cx,
+        );
+    }
+}

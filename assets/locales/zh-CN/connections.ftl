@@ -229,7 +229,9 @@ connections-invalid-connection-test-settings = 连接测试设置无效
 connections-invalid-credential-reference = 凭证引用无效
 
 
-connections-invalid-hostname-use-the-ascii-form-of-internationalized-domain-names = 主机名无效；国际化域名请使用 ASCII 编码，端口单独填写
+connections-host-example = 主机或主机:端口
+connections-invalid-host-address = 请使用主机:端口或 [IPv6]:端口，端口范围为 1 至 65535。
+connections-invalid-hostname-use-the-ascii-form-of-internationalized-domain-names = 主机名无效，国际化域名请使用 ASCII 编码。
 
 connections-invalid-number-of-trusted-host-public-keys = 主机信任公钥数量无效
 

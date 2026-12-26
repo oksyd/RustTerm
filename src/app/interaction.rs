@@ -89,7 +89,7 @@ impl ShortcutKeys {
     pub fn press(&self, event: &gpui::KeyDownEvent, cx: &gpui::App) -> bool {
         // GPUI's X11 backend coalesces auto-repeat releases but reports every
         // key down as a new press. Other backends supply the repeat flag.
-        !event.is_held && (cx.compositor_name() != "X11" || self.press_x11(&event.keystroke.key))
+        !event.is_held && (cx.compositor_name() != "X11" || self.remember(&event.keystroke.key))
     }
 
     pub fn consume(
@@ -103,7 +103,26 @@ impl ShortcutKeys {
         self.press(event, cx)
     }
 
-    fn press_x11(&self, key: &str) -> bool {
+    /// A picker can close on key-down. Its repeats still belong to the picker
+    /// after focus returns to an interactive session.
+    pub fn navigation_repeat(
+        &self,
+        event: &gpui::KeyDownEvent,
+        navigating: bool,
+        cx: &gpui::App,
+    ) -> bool {
+        let key = &event.keystroke.key;
+        if !event.is_held && cx.compositor_name() != "X11" {
+            self.release(key);
+        }
+        if navigating {
+            !self.remember(key) || event.is_held
+        } else {
+            self.0.borrow().contains(key)
+        }
+    }
+
+    fn remember(&self, key: &str) -> bool {
         let mut keys = self.0.borrow_mut();
         if keys.iter().any(|held| held.eq_ignore_ascii_case(key)) {
             return false;
@@ -218,15 +237,15 @@ mod tests {
     fn x11_shortcuts_need_a_release_before_the_next_press() {
         let first = ShortcutKeys::default();
         let other = ShortcutKeys::default();
-        assert!(first.press_x11("V"));
-        assert!(!first.press_x11("v"));
-        assert!(other.press_x11("v"));
-        assert!(first.press_x11("enter"));
+        assert!(first.remember("V"));
+        assert!(!first.remember("v"));
+        assert!(other.remember("v"));
+        assert!(first.remember("enter"));
         first.release("v");
-        assert!(!first.press_x11("enter"));
-        assert!(first.press_x11("v"));
+        assert!(!first.remember("enter"));
+        assert!(first.remember("v"));
         first.clear();
-        assert!(first.press_x11("enter"));
+        assert!(first.remember("enter"));
     }
 
     #[gpui::test]

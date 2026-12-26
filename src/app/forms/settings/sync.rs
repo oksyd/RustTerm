@@ -240,47 +240,55 @@ impl SettingsForm {
         inputs
     }
 
-    fn sync_input_required(&self, cx: &App) -> Option<&'static str> {
+    fn sync_input_required(&self, cx: &App) -> Option<Message> {
+        if let Some(input) = crate::app::forms::rejected_input(self.sync_inputs(cx), cx) {
+            return input.read(cx).rejection().cloned();
+        }
         if self.sync.repository.read(cx).value().trim().is_empty() {
-            Some(i18n_key::SYNC_ENTER_REPOSITORY)
+            Some(i18n_key::SYNC_ENTER_REPOSITORY.into())
         } else if self.sync.repository_error(cx).is_some() {
-            Some(i18n_key::SYNC_ERROR_REPOSITORY_FORMAT)
+            Some(i18n_key::SYNC_ERROR_REPOSITORY_FORMAT.into())
         } else if self.sync.password.read(cx).value().is_empty() {
-            Some(i18n_key::SYNC_ENTER_PASSWORD)
+            Some(i18n_key::SYNC_ENTER_PASSWORD.into())
         } else if self.sync.restore && self.sync.remote_secret.read(cx).value().is_empty() {
-            Some(i18n_key::SYNC_ENTER_REMOTE_SECRET)
+            Some(i18n_key::SYNC_ENTER_REMOTE_SECRET.into())
         } else {
             None
         }
     }
 
-    pub(crate) fn sync_ready(&self, cx: &App) -> bool {
-        match self.sync_state(cx) {
-            SyncPage::Connected => matches!(self.sync.recovery, Recovery::Closed),
-            SyncPage::Connect => self.sync_input_required(cx).is_none(),
-            _ => false,
-        }
+    pub(crate) fn allows_sync(&self, action: SyncAction, cx: &App) -> bool {
+        self.sync_blocker(action, cx).is_none()
     }
 
-    pub(crate) fn allows_sync(&self, action: SyncAction, cx: &App) -> bool {
+    fn sync_blocker(&self, action: SyncAction, cx: &App) -> Option<Message> {
         if !self.git_sync_selected() {
-            return false;
+            return Some(i18n_key::SYNC_BUSY.into());
         }
-        match action {
-            SyncAction::Run(None) => self.sync_ready(cx),
-            SyncAction::Run(Some(_)) => self.sync_state(cx) == SyncPage::Conflicts,
-            SyncAction::Recovery => {
-                self.sync_state(cx) == SyncPage::Connected
-                    && matches!(self.sync.recovery, Recovery::Verify)
-                    && !self.sync.password.read(cx).value().is_empty()
+        match (action, self.sync_state(cx)) {
+            (SyncAction::Run(None), SyncPage::Connect) => self.sync_input_required(cx),
+            (SyncAction::Run(None), SyncPage::Connected)
+                if matches!(self.sync.recovery, Recovery::Closed) =>
+            {
+                None
             }
-            SyncAction::Disconnect => {
-                self.sync.saved.is_some()
-                    && matches!(
-                        self.sync_state(cx),
-                        SyncPage::Connected | SyncPage::Connect | SyncPage::Conflicts
-                    )
+            (SyncAction::Run(Some(_)), SyncPage::Conflicts) => None,
+            (SyncAction::Recovery, SyncPage::Connected)
+                if matches!(self.sync.recovery, Recovery::Verify) =>
+            {
+                let password = self.sync.password.read(cx);
+                password.rejection().cloned().or_else(|| {
+                    password
+                        .value()
+                        .is_empty()
+                        .then(|| i18n_key::SYNC_RECOVERY_AUTH.into())
+                })
             }
+            (
+                SyncAction::Disconnect,
+                SyncPage::Connected | SyncPage::Connect | SyncPage::Conflicts,
+            ) if self.sync.saved.is_some() => None,
+            _ => Some(i18n_key::SYNC_BUSY.into()),
         }
     }
 }
@@ -334,7 +342,7 @@ mod tests {
         cx.run_until_parked();
         assert!(cx.debug_bounds("ui-tooltip").is_some());
         cx.simulate_click(button.center(), Default::default());
-        assert!(!form.read_with(cx, |form, cx| form.sync_ready(cx)));
+        assert!(!form.read_with(cx, |form, cx| form.allows_sync(SyncAction::Run(None), cx)));
     }
 
     #[gpui::test]
@@ -349,12 +357,36 @@ mod tests {
             form.sync
                 .password
                 .update(cx, |field, cx| field.set_value("example", cx));
-            assert!(!form.sync_ready(cx));
+            assert!(!form.allows_sync(SyncAction::Run(None), cx));
             assert_eq!(form.sync.password.read(cx).value(), "example");
             form.sync.repository.update(cx, |field, cx| {
                 field.set_value("git@example.invalid:personal.git", cx)
             });
-            assert!(form.sync_ready(cx));
+            assert!(form.allows_sync(SyncAction::Run(None), cx));
+        });
+    }
+
+    #[gpui::test]
+    fn rejected_password_does_not_allow_sync_using_a_previous_entry(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = sync_page(app, false);
+        cx.simulate_resize(gpui::size(px(920.), px(1100.)));
+        form.update_in(cx, |form, window, cx| {
+            window.activate_window();
+            form.sync.repository.update(cx, |field, cx| {
+                field.set_value("git@example.invalid:personal.git", cx)
+            });
+        });
+        cx.run_until_parked();
+        let password = cx.debug_bounds("sync-password-input").unwrap();
+        cx.simulate_click(password.center(), Default::default());
+        cx.simulate_input("previous");
+        assert!(form.read_with(cx, |form, cx| form.allows_sync(SyncAction::Run(None), cx)));
+        crate::app::text_input::paste_oversized_text(cx);
+        assert!(cx.debug_bounds("input-validation-error").is_some());
+        form.read_with(cx, |form, cx| {
+            assert!(!form.allows_sync(SyncAction::Run(None), cx));
         });
     }
 
@@ -387,7 +419,7 @@ mod tests {
         cx.simulate_click(expand.center(), Default::default());
         form.update_in(cx, |form, window, cx| {
             assert!(matches!(form.sync.submit_action(), SyncAction::Recovery));
-            assert!(!form.sync_ready(cx));
+            assert!(!form.allows_sync(SyncAction::Run(None), cx));
             form.sync
                 .password
                 .update(cx, |field, cx| field.set_value("example", cx));
@@ -395,7 +427,7 @@ mod tests {
             form.select_section(SettingsSection::Sync, window, cx);
             assert!(form.sync.password.read(cx).value().is_empty());
             assert!(form.inputs(cx).is_empty());
-            assert!(form.sync_ready(cx));
+            assert!(form.allows_sync(SyncAction::Run(None), cx));
         });
     }
 
@@ -418,7 +450,7 @@ mod tests {
                     .focus_handle()
                     .is_focused(window)
             );
-            assert!(!form.sync_ready(cx));
+            assert!(!form.allows_sync(SyncAction::Run(None), cx));
         });
     }
 
@@ -460,14 +492,14 @@ mod tests {
         let (form, cx) = sync_page(app, true);
         cx.update(|_, cx| {
             assert!(form.read(cx).inputs(cx).is_empty());
-            assert!(form.read(cx).sync_ready(cx));
+            assert!(form.read(cx).allows_sync(SyncAction::Run(None), cx));
         });
         let toggle = cx.debug_bounds("sync-credentials").unwrap();
         cx.simulate_click(toggle.center(), Default::default());
         cx.update(|_, cx| {
             let form = form.read(cx);
             assert_eq!(form.inputs(cx), std::slice::from_ref(&form.sync.password));
-            assert!(!form.sync_ready(cx));
+            assert!(!form.allows_sync(SyncAction::Run(None), cx));
             assert!(!form.is_dirty(cx));
             assert!(form.has_sync_edits(cx));
             assert!(form.sync.include_credentials && !form.sync.include_keys);
@@ -483,7 +515,7 @@ mod tests {
         cx.update(|_, cx| {
             let form = form.read(cx);
             assert!(!form.has_sync_edits(cx));
-            assert!(form.sync_ready(cx));
+            assert!(form.allows_sync(SyncAction::Run(None), cx));
             assert!(!form.sync.include_credentials && !form.sync.include_keys);
         });
     }
@@ -507,17 +539,17 @@ mod tests {
                 form.sync.repository.update(cx, |i, cx| {
                     i.set_value("https://example.invalid/personal.git", cx)
                 });
-                assert!(!form.sync_ready(cx));
+                assert!(!form.allows_sync(SyncAction::Run(None), cx));
                 form.sync
                     .password
                     .update(cx, |i, cx| i.set_value("device password", cx));
-                assert!(form.sync_ready(cx));
+                assert!(form.allows_sync(SyncAction::Run(None), cx));
                 form.sync.restore = true;
-                assert!(!form.sync_ready(cx));
+                assert!(!form.allows_sync(SyncAction::Run(None), cx));
                 form.sync
                     .remote_secret
                     .update(cx, |i, cx| i.set_value("backup password", cx));
-                assert!(form.sync_ready(cx));
+                assert!(form.allows_sync(SyncAction::Run(None), cx));
                 let (prefs, device, backup) = form.sync.request(cx);
                 assert_eq!(prefs.repository, "https://example.invalid/personal.git");
                 assert!(!prefs.include_credentials && !prefs.include_keys);
@@ -528,9 +560,9 @@ mod tests {
                 assert!(!form.is_dirty(cx));
                 form.sync.set_binding(Some(prefs), cx);
                 form.sync.unlocked = true;
-                assert!(form.sync_ready(cx));
+                assert!(form.allows_sync(SyncAction::Run(None), cx));
                 form.sync.include_keys = true;
-                assert!(!form.sync_ready(cx));
+                assert!(!form.allows_sync(SyncAction::Run(None), cx));
                 form.sync.recovery = Recovery::Ready(Secret::new("test recovery secret".into()));
                 form.clear_lock_secrets(cx);
                 assert!(matches!(form.sync.recovery, Recovery::Closed));

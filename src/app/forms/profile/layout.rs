@@ -1,5 +1,5 @@
 //! Presentation state stays separate from the draft that is saved and tested.
-use super::super::{column, row};
+use super::super::{column, rejected_input, row};
 use super::{ProfileForm, ProfileKind, SshAuthentication, ssh::SSH_ADVANCED};
 use crate::app::{text_input::TextInput, ui};
 use gpui::{AnyElement, App, Context, Entity, Window, div, prelude::*, px, rgb};
@@ -16,7 +16,34 @@ impl ProfileForm {
         if self.kind == ProfileKind::Rdp {
             return self.rdp_inputs(cx);
         }
-        if self.advanced {
+        self.page_inputs(self.advanced, cx)
+    }
+
+    pub(in crate::app) fn reveal_rejected_edit(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TextInput>> {
+        if let Some(inputs) = self.vpn_editor_inputs(cx) {
+            return rejected_input(inputs, cx);
+        }
+        let input = if self.kind == ProfileKind::Rdp {
+            self.rejected_rdp_input(cx)?
+        } else {
+            let (page, input) = [self.advanced, !self.advanced]
+                .into_iter()
+                .find_map(|page| {
+                    rejected_input(self.page_inputs(page, cx), cx).map(|input| (page, input))
+                })?;
+            self.advanced = page;
+            input
+        };
+        self.picker.close();
+        cx.notify();
+        Some(input)
+    }
+
+    fn page_inputs(&self, advanced: bool, cx: &App) -> Vec<Entity<TextInput>> {
+        if advanced {
             let mut inputs = if self.kind == ProfileKind::Local {
                 let mut inputs = self
                     .arguments
@@ -50,7 +77,7 @@ impl ProfileForm {
                 }
                 keys
             }
-            _ => vec![key::WORKSPACE_HOST, key::WORKSPACE_PORT],
+            _ => self.address_fields(cx),
         };
         match self.kind {
             ProfileKind::Ssh => {
@@ -126,7 +153,22 @@ impl ProfileForm {
         }
     }
 
-    pub(super) fn host_port(&self) -> AnyElement {
+    pub(super) fn address_fields(&self, cx: &App) -> Vec<&'static str> {
+        if self.has_inline_port(cx) {
+            vec![key::WORKSPACE_HOST]
+        } else {
+            vec![key::WORKSPACE_HOST, key::WORKSPACE_PORT]
+        }
+    }
+
+    pub(super) fn host_port(&self, cx: &App) -> AnyElement {
+        if self.has_inline_port(cx) {
+            return row(
+                key::WORKSPACE_HOST,
+                self.fields.field(key::WORKSPACE_HOST).clone(),
+            )
+            .into_any_element();
+        }
         row(
             key::WORKSPACE_HOST,
             div()

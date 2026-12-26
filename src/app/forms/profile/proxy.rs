@@ -1,11 +1,10 @@
-use super::super::{column, field_error, hint, parse_value, row};
+use super::super::{column, field_error, hint, row};
 use super::{ProfileForm, ProfileKind, ui, vpn::VpnKind};
 use gpui::{App, Context, Div, div, prelude::*, rgb};
 use rustterm::{
     config::{ElasticsearchConfig, ProxyProtocol, PveConfig, known_hosts, ssh},
     i18n::{Message, messages as key, tr},
 };
-use std::num::NonZeroU16;
 
 pub(super) const PROTOCOLS: [ProxyProtocol; 3] = [
     ProxyProtocol::Socks5,
@@ -69,15 +68,21 @@ impl ProfileForm {
     }
 
     fn proxy_target_fields(&self, cx: &App) -> anyhow::Result<(String, u16)> {
-        let get = |key| self.fields.get(key, cx);
+        let get = |key| {
+            let field = self.fields.field(key).read(cx);
+            if let Some(reason) = field.rejection() {
+                return Err(field_error(key, reason.clone()));
+            }
+            Ok(field.value())
+        };
         let url = match self.kind {
             ProfileKind::Pve => PveConfig {
-                endpoint: get(key::PVE_ENDPOINT).trim().to_owned(),
+                endpoint: get(key::PVE_ENDPOINT)?.trim().to_owned(),
                 ..Default::default()
             }
             .url()?,
             ProfileKind::Elasticsearch => ElasticsearchConfig {
-                endpoint: get(key::ES_ENDPOINT),
+                endpoint: get(key::ES_ENDPOINT)?.to_owned(),
                 ..Default::default()
             }
             .url()?,
@@ -89,16 +94,18 @@ impl ProfileForm {
             _ => {
                 if self.kind == ProfileKind::Ssh
                     && let Some(hop) =
-                        ssh::first_jump_endpoint(&get(key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED))?
+                        ssh::first_jump_endpoint(get(key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED)?)?
                 {
                     return Ok(hop);
                 }
-                let host =
-                    known_hosts::normalize_host(&get(key::WORKSPACE_HOST)).map_err(|error| {
-                        field_error(key::WORKSPACE_HOST, Message::from_error(error))
-                    })?;
-                let port: NonZeroU16 = parse_value(key::WORKSPACE_PORT, &get(key::WORKSPACE_PORT))?;
-                return Ok((host, port.get()));
+                for field in self.address_fields(cx) {
+                    get(field)?;
+                }
+                let (host, port) = self.host_and_port(cx)?;
+                let host = known_hosts::normalize_host(&host).map_err(|error| {
+                    field_error(key::WORKSPACE_HOST, Message::from_error(error))
+                })?;
+                return Ok((host, port));
             }
         };
         let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {

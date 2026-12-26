@@ -219,6 +219,8 @@ fn a_result_context_menu_copies_only_the_chosen_row(app: &mut gpui::TestAppConte
         .center();
     cx.simulate_mouse_down(first, gpui::MouseButton::Right, Default::default());
     cx.simulate_mouse_up(first, gpui::MouseButton::Right, Default::default());
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
     let copy = cx
         .debug_bounds("database-copy-row")
         .expect("row actions")

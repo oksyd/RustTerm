@@ -16,9 +16,10 @@ impl ProfileForm {
         cx: &App,
     ) -> anyhow::Result<SqlConfig> {
         let get = |label| self.fields.get(label, cx);
+        let (host, port) = self.host_and_port(cx)?;
         let mut config = SqlConfig {
-            host: get(i18n_key::WORKSPACE_HOST),
-            port: parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?,
+            host,
+            port,
             username: get(i18n_key::DATABASE_DATABASE_USERNAME),
             database: get(i18n_key::DATABASE_DATABASE_NAME),
             tls: self.database_tls,
@@ -46,7 +47,7 @@ impl ProfileForm {
 
     pub(super) fn sql_body(&self, cx: &mut Context<Self>) -> AnyElement {
         column()
-            .child(self.host_port())
+            .child(self.host_port(cx))
             .child(
                 self.fields
                     .selected_rows(&[i18n_key::DATABASE_DATABASE_USERNAME]),

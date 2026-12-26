@@ -314,10 +314,11 @@ impl ProfileForm {
         cx: &App,
     ) -> anyhow::Result<SshConfig> {
         let get = |key| self.fields.get(key, cx);
+        let (host, port) = self.host_and_port(cx)?;
         let mut config = SshConfig {
             vpn: self.vpn_config(current_profiles, cx)?,
-            host: get(i18n_key::WORKSPACE_HOST),
-            port: parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?,
+            host,
+            port,
             username: get(i18n_key::WORKSPACE_USERNAME),
             auth: if self.ssh_auth == SshAuthentication::PrivateKey
                 && let Some(id) = self.managed.id
@@ -519,7 +520,7 @@ impl ProfileForm {
                         .child(error.render()),
                 )
             })
-            .child(self.host_port())
+            .child(self.host_port(cx))
             .child(self.fields.selected_rows(&[i18n_key::WORKSPACE_USERNAME]))
             .child(row(
                 i18n_key::COMMON_AUTHENTICATION,
@@ -815,6 +816,27 @@ mod tests {
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
         form.read_with(cx, |form, _| assert!(form.forward_editor.is_none()));
+    }
+
+    #[gpui::test]
+    fn rejected_rule_edit_cannot_apply_the_old_value(app: &mut gpui::TestAppContext) {
+        let (form, cx) = port_form(app);
+        click(cx, "ssh-edit-port-0");
+        let port = form.read_with(cx, |form, cx| {
+            form.forward_editor.as_ref().unwrap().read(cx).inputs()[2].clone()
+        });
+        cx.update(|window, cx| port.read(cx).focus_handle().focus(window, cx));
+        crate::app::text_input::paste_oversized_text(cx);
+        click(cx, "port-editor-save");
+        cx.update(|window, cx| {
+            assert!(form.read(cx).forward_editor.is_some());
+            assert!(port.read(cx).focus_handle().is_focused(window));
+            assert!(port.read(cx).validation_message().is_some());
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("8082");
+        click(cx, "port-editor-save");
+        form.read_with(cx, |form, _| assert_eq!(form.forwards[0].bind_port, 8082));
     }
 
     #[gpui::test]

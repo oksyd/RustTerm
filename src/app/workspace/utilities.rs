@@ -191,7 +191,7 @@ impl Workspace {
         {
             return;
         }
-        self.ui_for_mut(window).menu.open = None;
+        self.ui_for_mut(window).menu.close();
         if self.window_dock(window).tool() == Some(tool) {
             self.close_utility_panel(window, cx);
             return;
@@ -270,7 +270,7 @@ impl Workspace {
                             {
                                 return;
                             }
-                            this.reveal_session(pane, window, cx);
+                            this.focus_pane(pane, window, cx);
                             if let Some(Pane::Terminal(terminal)) = this.panes.get(&pane) {
                                 terminal.update(cx, |terminal, cx| match event {
                                     CommandHistoryEvent::Reveal { .. } => {

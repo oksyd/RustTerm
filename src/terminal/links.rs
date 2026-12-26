@@ -6,6 +6,51 @@ pub enum TerminalLink {
     RemotePath(String),
 }
 
+/// Only the two logical lines crossing the viewport can need extra text.
+/// An overlong continuation invalidates that line, never a shorter prefix.
+#[derive(Clone, Debug, Default)]
+pub(super) struct LinkEdges {
+    prefix: Option<String>,
+    suffix: Option<String>,
+}
+
+impl Terminal {
+    pub(super) fn link_edges(&self, lines: &[VisualLine]) -> LinkEdges {
+        let (Some(first), Some(last)) = (lines.first(), lines.last()) else {
+            return LinkEdges::default();
+        };
+        if self.is_alternate() || self.term.mode().intersects(TermMode::MOUSE_MODE) {
+            return LinkEdges::default();
+        }
+        let top = first.source_line;
+        let prefix = self
+            .wrapped_line_start(top, highlight::MAX_LINE_BYTES)
+            .and_then(|start| self.link_fragment(start, top - 1));
+        let suffix = if last.wrapped && last.source_line < self.term.grid().bottommost_line() {
+            self.link_fragment(last.source_line + 1, self.term.grid().bottommost_line())
+        } else {
+            None
+        };
+        LinkEdges { prefix, suffix }
+    }
+
+    fn link_fragment(&self, start: Line, end: Line) -> Option<String> {
+        let mut text = String::new();
+        for row in start.0..=end.0 {
+            let line = Line(row);
+            let part = self.row_text(line, 0..usize::from(self.size.columns), true);
+            if text.len() + part.len() > highlight::MAX_LINE_BYTES {
+                return None;
+            }
+            text.push_str(&part);
+            if !self.row_wraps(line) {
+                break;
+            }
+        }
+        Some(text)
+    }
+}
+
 impl Snapshot {
     pub fn link_at(&self, column: usize, row: usize) -> Option<TerminalLink> {
         if self.alternate_screen || self.mouse_reporting {
@@ -15,60 +60,11 @@ impl Snapshot {
         if clicked.hidden {
             return None;
         }
-        let mut first = row;
-        while first > 0
-            && self.lines[first - 1].wrapped
-            && self.lines[first - 1].source_line.0 + 1 == self.lines[first].source_line.0
-        {
-            first -= 1;
+        let (text, hit) = self.link_line(column, row)?;
+        if let Some(url) = highlight::web_url_at(&text, hit) {
+            return Some(TerminalLink::Url(url.to_owned()));
         }
-        let mut last = row;
-        while last + 1 < self.lines.len()
-            && self.lines[last].wrapped
-            && self.lines[last].source_line.0 + 1 == self.lines[last + 1].source_line.0
-        {
-            last += 1;
-        }
-        let mut text = String::new();
-        let mut hit = None;
-        let mut previous = 0;
-        for (index, line) in self.lines.iter().enumerate().take(last + 1).skip(first) {
-            for (col, cell) in line.cells.iter().enumerate() {
-                if cell.width != 0 {
-                    previous = text.len();
-                }
-                if index == row && col == column {
-                    hit = Some(previous);
-                }
-                if cell.width != 0 {
-                    text.push_str(if cell.hidden { " " } else { &cell.text });
-                }
-                if text.len() > 16 * 1024 {
-                    return None;
-                }
-            }
-        }
-        let hit = hit?;
-        let token = token_at(&text, hit)?.trim_start_matches(['(', '[', '{', '<']);
-        if token.split_once("://").is_some_and(|(scheme, _)| {
-            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
-        }) {
-            let mut token = token.trim_end_matches([',', ';', '.', '>']);
-            while let Some(last) = token.chars().last() {
-                let open = match last {
-                    ')' => '(',
-                    ']' => '[',
-                    '}' => '{',
-                    _ => break,
-                };
-                if token.matches(last).count() <= token.matches(open).count() {
-                    break;
-                }
-                token = &token[..token.len() - last.len_utf8()];
-            }
-            return is_web_url(token).then(|| TerminalLink::Url(token.to_owned()));
-        }
-        let mut path = token;
+        let mut path = token_at(&text, hit)?.trim_start_matches(['(', '[', '{', '<']);
         for _ in 0..2 {
             if let Some((prefix, suffix)) = path.rsplit_once(':')
                 && !suffix.is_empty()
@@ -102,11 +98,58 @@ impl Snapshot {
             cwd.trim_end_matches('/')
         )))
     }
-}
 
-pub(super) fn is_web_url(value: &str) -> bool {
-    url::Url::parse(value)
-        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+    fn link_line(&self, column: usize, row: usize) -> Option<(String, usize)> {
+        let mut first = row;
+        while first > 0
+            && self.lines[first - 1].wrapped
+            && self.lines[first - 1].source_line.0 + 1 == self.lines[first].source_line.0
+        {
+            first -= 1;
+        }
+        let mut last = row;
+        while last + 1 < self.lines.len()
+            && self.lines[last].wrapped
+            && self.lines[last].source_line.0 + 1 == self.lines[last + 1].source_line.0
+        {
+            last += 1;
+        }
+        let mut text = if first == 0 {
+            self.link_edges.prefix.clone()?
+        } else {
+            String::new()
+        };
+        let mut hit = None;
+        let mut previous = text.len();
+        for (index, line) in self.lines.iter().enumerate().take(last + 1).skip(first) {
+            for (col, cell) in line.cells.iter().enumerate() {
+                if cell.width != 0 {
+                    previous = text.len();
+                }
+                if index == row && col == column {
+                    hit = Some(previous);
+                }
+                if cell.width != 0 {
+                    text.push_str(if cell.hidden { " " } else { &cell.text });
+                }
+                if text.len() > highlight::MAX_LINE_BYTES {
+                    return None;
+                }
+            }
+        }
+        if self.lines[last].wrapped {
+            // Never join across a folded block.
+            if last + 1 != self.lines.len() {
+                return None;
+            }
+            let suffix = self.link_edges.suffix.as_deref()?;
+            if text.len() + suffix.len() > highlight::MAX_LINE_BYTES {
+                return None;
+            }
+            text.push_str(suffix);
+        }
+        Some((text, hit?))
+    }
 }
 
 fn token_at(text: &str, hit: usize) -> Option<&str> {
@@ -139,6 +182,83 @@ fn token_at(text: &str, hit: usize) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_continuation_never_turns_into_a_shorter_link() {
+        let mut term = Terminal::new(100, 3, 300);
+        let body = "x".repeat(highlight::MAX_LINE_BYTES + 512);
+        term.feed(format!("https://example.org/ok\r\n\r\nhttps://example.org/{body}").as_bytes());
+        term.scroll(300);
+        let snapshot = term.snapshot();
+        assert!(snapshot.lines[2].wrapped);
+        assert_eq!(snapshot.link_at(3, 2), None);
+        assert_eq!(
+            snapshot.link_at(3, 0),
+            Some(TerminalLink::Url("https://example.org/ok".into()))
+        );
+    }
+
+    #[test]
+    fn wrapped_targets_resolve_across_both_viewport_edges() {
+        for (text, expected) in [
+            (
+                "https://example.org/logs/latest",
+                TerminalLink::Url("https://example.org/logs/latest".into()),
+            ),
+            (
+                "/srv/project/logs/current.log:42:8",
+                TerminalLink::RemotePath("/srv/project/logs/current.log".into()),
+            ),
+        ] {
+            let mut term = Terminal::new(20, 3, 100);
+            term.set_highlight(false);
+            term.feed(format!("first\r\nsecond\r\n{text}\r\nlast").as_bytes());
+            term.scroll(2);
+            let upper = term.snapshot();
+            assert!(upper.lines[2].wrapped);
+            assert_eq!(upper.link_at(3, 2).as_ref(), Some(&expected), "{text}");
+            term.scroll_to_bottom();
+            term.feed(b"\r\nnext");
+            assert_eq!(
+                term.snapshot().link_at(2, 0).as_ref(),
+                Some(&expected),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn structured_web_links_hit_only_the_url_in_logs_json_and_markdown() {
+        let mut terminal = Terminal::new(96, 8, 20);
+        let cases = [
+            ("url=", "https://example.com/v1?q=one&v=2", " next"),
+            (r#"{"link":""#, "https://example.org/docs", r#"","id":1}"#),
+            ("[Docs](", "https://example.org/f(x)", ")."),
+            ("(", "http://[::1]:8080/help", ")!"),
+        ];
+        for (prefix, url, suffix) in cases {
+            terminal.feed(format!("{prefix}{url}{suffix}\r\n").as_bytes());
+        }
+        for enabled in [true, false] {
+            terminal.set_highlight(enabled);
+            let snapshot = terminal.snapshot();
+            for (row, (prefix, url, suffix)) in cases.into_iter().enumerate() {
+                let span = prefix.len()..prefix.len() + url.len();
+                for column in 0..span.end + suffix.len() {
+                    let inside = span.contains(&column);
+                    assert_eq!(
+                        snapshot.lines[row].cells[column].underline,
+                        enabled && inside
+                    );
+                    assert_eq!(
+                        snapshot.link_at(column, row),
+                        inside.then(|| TerminalLink::Url(url.into())),
+                        "row {row}, column {column}, highlighting {enabled}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn links_preserve_balanced_url_punctuation_and_literal_path_names() {

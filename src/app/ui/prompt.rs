@@ -413,7 +413,9 @@ impl Dialog {
                 "enter" | "return" if !pin.read(cx).is_composing() => {
                     window.prevent_default();
                     cx.stop_propagation();
-                    if !pin.read(cx).value().is_empty() {
+                    if super::popup::command_key(event).is_some()
+                        && !pin.read(cx).value().is_empty()
+                    {
                         cx.emit(PromptResponse(1));
                     }
                     return;
@@ -425,11 +427,14 @@ impl Dialog {
         // No keystroke from a confirmation can reach a terminal beneath it.
         window.prevent_default();
         cx.stop_propagation();
+        let Some(key) = super::popup::command_key(event) else {
+            return;
+        };
         let count = self.fields.len() + self.actions.len();
         if count == 0 {
             return;
         }
-        match event.keystroke.key.as_str() {
+        match key {
             "escape" => {
                 if let Some(index) = self.cancel {
                     cx.emit(PromptResponse(index));
@@ -609,7 +614,7 @@ impl Render for Dialog {
                     })),
             );
         }
-        div()
+        let root = div()
             .id("application-prompt")
             .size_full()
             .occlude()
@@ -621,7 +626,7 @@ impl Render for Dialog {
             .text_size(px(metrics::BODY))
             .text_color(rgb(colors().text))
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::key_down))
+            .capture_key_down(super::root_key_listener(cx, Self::key_down))
             .capture_key_up(|_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -640,7 +645,10 @@ impl Render for Dialog {
                     .max_h(px(height))
                     .child(scrollable(body, Some(self.scroll.clone())))
                     .child(actions),
-            )
+            );
+        #[cfg(feature = "rdp-enterprise")]
+        let root = root.children(TextInput::prompt_menu(self.pin.iter(), window, cx));
+        root
     }
 }
 impl EventEmitter<PromptResponse> for Dialog {}
@@ -700,6 +708,39 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(result.try_recv().unwrap().unwrap().expose(), "1234");
+    }
+
+    #[gpui::test]
+    fn overwrite_needs_a_fresh_unmodified_confirmation(app: &mut gpui::TestAppContext) {
+        let cx = app.add_empty_window();
+        for (key, held) in [
+            ("ctrl-enter", false),
+            ("alt-space", false),
+            ("enter", true),
+            ("space", true),
+        ] {
+            let mut answer = cx.update(|window, cx| {
+                install(cx);
+                window.prompt(
+                    PromptLevel::Warning,
+                    tr(key::SFTP_OVERWRITE_EXISTING_LOCAL_FILE),
+                    None,
+                    &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("shift-tab");
+            cx.simulate_event(KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                is_held: held,
+                prefer_character_input: false,
+            });
+            cx.run_until_parked();
+            assert!((&mut answer).now_or_never().is_none(), "{key} held={held}");
+            cx.simulate_keystrokes("enter");
+            assert_eq!(answer.now_or_never(), Some(Ok(0)));
+        }
     }
 
     #[gpui::test]

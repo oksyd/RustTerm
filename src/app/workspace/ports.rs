@@ -527,21 +527,30 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[gpui::test]
-    fn ports_open_on_the_active_ssh_and_keep_a_manual_selection(app: &mut gpui::TestAppContext) {
+    fn open_port_sources(
+        app: &mut gpui::TestAppContext,
+        rules: &[rustterm::config::PortForward],
+    ) -> (
+        tempfile::TempDir,
+        tokio::runtime::Runtime,
+        Entity<Workspace>,
+        [Uuid; 3],
+        gpui::VisualTestContext,
+    ) {
         use rustterm::config::{AppConfig, Profile};
-        let (dir, ws, ref mut cx) =
-            super::super::test_support::workspace(app, AppConfig::default());
-        let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
+        let (dir, ws, mut cx) = super::super::test_support::workspace(app, AppConfig::default());
+        let registry = ws.read_with(&cx, |ws, _| ws.ports.registry.clone());
         let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
         let next_id = std::cell::RefCell::new(ids.into_iter());
-        let (_server, config, sessions) =
+        let (_server, mut config, sessions) =
             crate::app::test_ssh::with_options::<3>(dir.path(), "Ready", |options| {
                 options.forwarding_registry =
                     Some((registry.clone(), next_id.borrow_mut().next().unwrap()));
+                options.forwards = rules.to_vec();
             });
+        config.forwards = rules.to_vec();
         cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(780.)));
-        ws.update_in(cx, |ws, window, cx| {
+        ws.update_in(&mut cx, |ws, window, cx| {
             window.activate_window();
             for ((id, name), session) in
                 ids.into_iter().zip(["Alpha", "Beta", "Zulu"]).zip(sessions)
@@ -563,6 +572,196 @@ mod tests {
             ws.open_all_ports(window, cx);
         });
         cx.run_until_parked();
+        (dir, _server, ws, ids, cx)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn long_rule_list() -> Vec<rustterm::config::PortForward> {
+        (0..24)
+            .map(|index| {
+                let mut rule = saved_rules().remove(0);
+                rule.bind_port += index;
+                rule
+            })
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    fn scroll_rules(cx: &mut gpui::VisualTestContext) {
+        let before = cx.debug_bounds("port-rule-row-9").unwrap();
+        let position = cx.debug_bounds("port-rule-row-0").unwrap().center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-370.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-rule-row-9").unwrap().top() < before.top());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_chooser_preserves_the_rule_view_until_the_source_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &long_rule_list());
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                ws.read(cx)
+                    .active_ports(window)
+                    .unwrap()
+                    .read(cx)
+                    .selected_source()
+                    .unwrap()
+                    .id
+            })
+        };
+        let first = cx.debug_bounds("port-rule-row-0").unwrap();
+        click(cx, "port-rule-row-0");
+        assert!(cx.debug_bounds("port-edit").is_some());
+        scroll_rules(cx);
+        let middle = cx.debug_bounds("port-rule-row-9").unwrap();
+        for exit in ["escape", "ports-source", "port-source-row-2"] {
+            click(cx, "ports-source");
+            assert!(cx.debug_bounds("port-source-row-2").is_some());
+            if exit == "escape" {
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
+            } else {
+                click(cx, exit);
+            }
+            assert_eq!(selected(cx), ids[2]);
+            assert_eq!(
+                cx.debug_bounds("port-rule-row-9"),
+                Some(middle),
+                "{exit} moved the list"
+            );
+        }
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-edit").is_some());
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        click(cx, "ports-source");
+        click(cx, "port-source-row-0");
+        assert_eq!(selected(cx), ids[0]);
+        assert_eq!(cx.debug_bounds("port-rule-row-0"), Some(first));
+        assert!(cx.debug_bounds("port-edit").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_enter_reveals_an_offscreen_rule_before_expanding_it(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, _ws, _ids, ref mut cx) = open_port_sources(app, &long_rule_list());
+        click(cx, "ports-source");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        scroll_rules(cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("port-edit").is_none(),
+            "expanded a hidden rule"
+        );
+        assert!(
+            cx.debug_bounds("port-rule-row-0").unwrap().top()
+                >= cx.debug_bounds("ports-source").unwrap().bottom()
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-edit").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_release_cannot_select_a_replacement_source(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &[]);
+        let selected = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let panel = ws.read(cx).active_ports(window).unwrap();
+                panel.read(cx).selected_source().unwrap().id
+            })
+        };
+        click(cx, "ports-source");
+        let first = cx.debug_bounds("port-source-row-0").unwrap().center();
+        cx.simulate_mouse_down(first, gpui::MouseButton::Left, Default::default());
+        ws.update_in(cx, |ws, _, cx| {
+            ws.ports.registry.remove(ids[0]);
+            ws.sync_port_panel(None, cx);
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("port-source-row-0")
+                .unwrap()
+                .contains(&first)
+        );
+        cx.simulate_mouse_up(first, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(selected(cx), ids[2], "the press on Alpha selected Beta");
+        click(cx, "port-source-row-0");
+        assert_eq!(selected(cx), ids[1]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_source_press_expires_when_the_same_profile_reconnects(app: &mut gpui::TestAppContext) {
+        let (dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &[]);
+        click(cx, "ports-source");
+        let first = cx.debug_bounds("port-source-row-0").unwrap().center();
+        cx.simulate_mouse_down(first, gpui::MouseButton::Left, Default::default());
+        let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
+        let previous = registry.get(ids[0]).unwrap();
+        let (_replacement, _, [_session]) =
+            crate::app::test_ssh::with_options::<1>(dir.path(), "Ready", |options| {
+                options.forwarding_registry = Some((registry.clone(), ids[0]));
+            });
+        assert!(!registry.get(ids[0]).unwrap().same_instance(&previous));
+        ws.update_in(cx, |ws, _, cx| ws.sync_port_panel(None, cx));
+        cx.run_until_parked();
+        cx.simulate_mouse_up(first, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let panel = ws.read(cx).active_ports(window).unwrap();
+            assert_eq!(
+                panel.read(cx).selected_source().unwrap().id,
+                ids[2],
+                "a new SSH controller inherited the previous click"
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_enter_needs_a_new_selection_when_the_highlighted_source_is_gone(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &[]);
+        click(cx, "ports-source");
+        cx.simulate_keystrokes("home");
+        ws.update_in(cx, |ws, _, cx| {
+            ws.ports.registry.remove(ids[0]);
+            ws.sync_port_panel(None, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("port-source-row-0").is_some(),
+            "Enter silently accepted a different source after Alpha disappeared"
+        );
+        cx.simulate_keystrokes("home enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let panel = ws.read(cx).active_ports(window).unwrap();
+            assert_eq!(panel.read(cx).selected_source().unwrap().id, ids[1]);
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_open_on_the_active_ssh_and_keep_a_manual_selection(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &[]);
+        let registry = ws.read_with(cx, |ws, _| ws.ports.registry.clone());
         let assert_source = |cx: &mut gpui::VisualTestContext, expected: &str| {
             cx.update(|window, cx| {
                 let panel = ws.read(cx).active_ports(window).unwrap();

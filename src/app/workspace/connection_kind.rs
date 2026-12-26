@@ -1,4 +1,5 @@
-use crate::app::route_labels::RouteLabels;
+pub(super) use crate::app::route_labels::{ConnectionRank, host};
+use crate::app::route_labels::{RouteLabels, matches_terms, without_port};
 use crate::app::ui::Icon;
 use gpui::{Div, TextOverflow, div, prelude::*};
 use rustterm::config::{Connection, Profile};
@@ -96,21 +97,6 @@ impl ConnectionKind {
     }
 }
 
-pub(super) fn host(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
-    } else {
-        format!("{host}:{port}")
-    }
-}
-
-fn without_port(address: &str) -> &str {
-    address
-        .rsplit_once(':')
-        .filter(|(_, port)| port.parse::<u16>().is_ok())
-        .map_or(address, |(host, _)| host)
-}
-
 /// Reserve the port and let the text layout preserve both ends of a long host.
 pub(super) fn address_label(mut address: String) -> Div {
     let end = without_port(&address).len();
@@ -177,15 +163,8 @@ pub(super) fn describe(connection: &Connection) -> String {
     let kind = ConnectionKind::of(connection).label();
     let address = target(connection);
     match connection {
-        Connection::Ssh(c) if !c.username.is_empty() => {
-            format!("{kind} · {}@{address}", c.username)
-        }
-        Connection::Rdp(c) if !c.username.is_empty() => {
-            let username = match c.domain.as_deref().filter(|domain| !domain.is_empty()) {
-                Some(domain) => format!("{domain}\\{}", c.username),
-                None => c.username.clone(),
-            };
-            format!("{kind} · {username}@{address}")
+        Connection::Ssh(_) | Connection::Rdp(_) => {
+            format!("{kind} · {}", login_address(connection, address, true))
         }
         Connection::Mysql(c) | Connection::Postgres(c) | Connection::ClickHouse(c)
             if !c.database.is_empty() =>
@@ -198,7 +177,13 @@ pub(super) fn describe(connection: &Connection) -> String {
 }
 
 pub(super) fn describe_profile(profile: &Profile, routes: &RouteLabels<'_>) -> String {
-    let mut detail = describe(&profile.connection);
+    let mut detail = match &profile.connection {
+        Connection::Mysql(_)
+        | Connection::Postgres(_)
+        | Connection::ClickHouse(_)
+        | Connection::Redis(_) => super::auth_fields::identity(&profile.connection),
+        connection => describe(connection),
+    };
     if let Some(route) = routes.via(profile) {
         detail.push_str(" · ");
         detail.push_str(&rustterm::trf!(key::WORKSPACE_VIA_ROUTE, route = route));
@@ -206,52 +191,43 @@ pub(super) fn describe_profile(profile: &Profile, routes: &RouteLabels<'_>) -> S
     detail
 }
 
-/// Both pickers keep partial matches, but Enter should prefer a complete destination.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(super) enum ConnectionRank {
-    Name,
-    Address,
-    Prefix,
-    Substring,
-    Detail,
+fn database_username(connection: &Connection) -> &str {
+    match connection {
+        Connection::Mysql(c) | Connection::Postgres(c) | Connection::ClickHouse(c) => &c.username,
+        Connection::Redis(c) => c.username.as_deref().unwrap_or_default(),
+        _ => "",
+    }
+}
+
+fn login_address(connection: &Connection, address: String, include_domain: bool) -> String {
+    let user = match connection {
+        Connection::Ssh(c) => c.username.as_str(),
+        Connection::Rdp(c) => c.username.as_str(),
+        other => database_username(other),
+    };
+    if user.is_empty() {
+        return address;
+    }
+    if include_domain
+        && let Connection::Rdp(c) = connection
+        && let Some(domain) = c.domain.as_deref().filter(|domain| !domain.is_empty())
+    {
+        return format!("{domain}\\{user}@{address}");
+    }
+    format!("{user}@{address}")
 }
 
 impl ConnectionRank {
-    pub(super) fn name(name: &str, query: &str) -> Self {
-        if query.is_empty() {
-            return Self::Detail;
-        }
-        let name = name.to_lowercase();
-        if name == query {
-            Self::Name
-        } else if name.starts_with(query) {
-            Self::Prefix
-        } else if name.contains(query) {
-            Self::Substring
-        } else {
-            Self::Detail
-        }
-    }
-
     pub(super) fn profile(profile: &Profile, query: &str) -> Self {
         let rank = Self::name(&profile.name, query);
         if query.is_empty() || rank == Self::Name {
             return rank;
         }
-        let address = target(&profile.connection).to_lowercase();
-        let host = without_port(&address);
-        let bare = host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(host);
-        if query.split_whitespace().any(|term| {
-            let value = term.rsplit_once('@').map_or(term, |(_, endpoint)| endpoint);
-            !value.is_empty() && (value == address || value == host || value == bare)
-        }) {
-            Self::Address
-        } else {
-            rank
+        let mut address = target(&profile.connection);
+        if query.contains('@') || query.contains(char::is_whitespace) {
+            address = login_address(&profile.connection, address, query.contains('\\'));
         }
+        rank.with_address(&address, query)
     }
 }
 
@@ -263,12 +239,8 @@ pub(super) fn matches_connection(query: &str, profile: &Profile, name: &str, det
     }
     // Some account names are searchable but omitted from the compact description.
     let account = match &profile.connection {
-        Connection::Mysql(c) | Connection::Postgres(c) | Connection::ClickHouse(c) => {
-            c.username.as_str()
-        }
-        Connection::Redis(c) => c.username.as_deref().unwrap_or_default(),
         Connection::Rdp(c) => c.domain.as_deref().unwrap_or_default(),
-        _ => "",
+        other => database_username(other),
     };
     let ungrouped = if profile.group.is_none() {
         tr(key::WORKSPACE_UNGROUPED)
@@ -276,19 +248,5 @@ pub(super) fn matches_connection(query: &str, profile: &Profile, name: &str, det
         ""
     };
     let text = format!("{name}\n{detail}\n{account}\n{ungrouped}").to_lowercase();
-    if text.contains(query) {
-        return true;
-    }
-    if !query.contains(char::is_whitespace) {
-        return false;
-    }
-    query.split_whitespace().all(|word| {
-        // In "Company A", the A must not match the middle of "Company B".
-        if matches!(word.as_bytes(), [letter] if letter.is_ascii_alphabetic()) {
-            text.split(|c: char| !c.is_alphanumeric())
-                .any(|part| part == word)
-        } else {
-            text.contains(word)
-        }
-    })
+    matches_terms(&text, query)
 }

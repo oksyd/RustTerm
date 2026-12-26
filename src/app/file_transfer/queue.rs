@@ -142,7 +142,7 @@ pub(super) struct TransferQueue {
     pub(super) rows: Vec<TransferRow>,
     pub(super) plans: TransferPlans,
     pub(super) summary_batch: Option<usize>,
-    pub(super) uploaded_directories: BTreeSet<String>,
+    pub(super) uploaded_paths: BTreeSet<String>,
 }
 
 impl TransferQueue {
@@ -174,6 +174,7 @@ impl TransferQueue {
             return false;
         }
         self.make_room(jobs.len());
+        // The batch ID is also the first job's ID, independent of display order.
         let batch = self.plans.next;
         self.summary_batch = Some(batch);
         for job in jobs {
@@ -248,7 +249,7 @@ impl TransferQueue {
                     row.retry = None;
                     let progress = transfer.progress();
                     row.transfer = Some(transfer);
-                    self.uploaded_directories
+                    self.uploaded_paths
                         .extend(row.update_progress(progress, &mut self.plans));
                     slots -= 1;
                 }
@@ -274,7 +275,7 @@ impl TransferQueue {
             if let Some(transfer) = &row.transfer {
                 let progress = transfer.progress();
                 if progress != row.progress {
-                    self.uploaded_directories
+                    self.uploaded_paths
                         .extend(row.update_progress(progress, &mut self.plans));
                     changed = true;
                 }

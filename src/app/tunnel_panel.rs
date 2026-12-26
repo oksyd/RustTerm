@@ -48,6 +48,11 @@ enum RuleDetail {
     Remove { rule: PortForward, epoch: u64 },
 }
 
+struct SourcePicker {
+    cursor: Option<usize>,
+    scroll: gpui::ScrollHandle,
+}
+
 // A panel may still show the previous status, and the editor can stay open
 // across many polls. Compare only the edited rule against its opening value.
 fn replace_rule<T: Clone + PartialEq>(
@@ -74,13 +79,13 @@ pub struct TunnelPanel {
     discovery: DiscoveryStatus,
     editor: Option<Entity<PortEditor>>,
     editor_subscription: Option<Subscription>,
-    choosing_connection: bool,
+    picker: Option<SourcePicker>,
     manual_source: bool,
     expanded: Option<Uuid>,
     rule_cursor: Option<Uuid>,
-    source_cursor: usize,
+    source_revision: u64,
     list_focus: FocusHandle,
-    scroll: gpui::ScrollHandle,
+    rules_scroll: gpui::ScrollHandle,
     detail: Option<RuleDetail>,
     error: Option<String>,
     focus: FocusHandle,
@@ -144,15 +149,15 @@ impl TunnelPanel {
             controller,
             state,
             rule_cursor: statuses.first().map(|status| status.rule.id),
-            source_cursor: selected_connection,
+            picker: None,
+            source_revision: 0,
             list_focus: cx.focus_handle().tab_stop(true),
-            scroll: gpui::ScrollHandle::new(),
+            rules_scroll: gpui::ScrollHandle::new(),
             statuses,
             settings,
             discovery,
             editor: None,
             editor_subscription: None,
-            choosing_connection: false,
             manual_source: false,
             expanded: None,
             detail: None,
@@ -198,10 +203,10 @@ impl TunnelPanel {
         }
         if selected.is_none() || (entering && self.editor.is_none()) {
             self.manual_source = false;
-            self.choosing_connection = false;
+            self.picker = None;
         }
         let requested = preferred
-            .filter(|_| !self.manual_source && !self.choosing_connection)
+            .filter(|_| !self.manual_source && self.picker.is_none())
             .filter(|_| self.editor.is_none())
             .filter(|source| !self.controller.same_instance(source))
             .and_then(|source| {
@@ -219,32 +224,61 @@ impl TunnelPanel {
         {
             return;
         }
-        self.source_cursor = self
-            .connections
-            .get(self.source_cursor)
-            .and_then(|old| {
-                connections
-                    .iter()
-                    .position(|new| new.controller.same_instance(&old.controller))
-            })
-            .or(selected)
-            .unwrap_or(0);
+        // A reconnect can replace the controller without changing a profile
+        // ID. Retire pending mouse presses when the source list changes.
+        self.source_revision = self.source_revision.wrapping_add(1);
+        // A highlighted connection is a pending choice. If it disappears,
+        // Enter must wait for the user to choose another source.
+        if connections.len() <= 1 {
+            self.picker = None;
+        } else if let Some(picker) = &mut self.picker {
+            picker.cursor = picker
+                .cursor
+                .and_then(|index| self.connections.get(index))
+                .and_then(|old| {
+                    connections
+                        .iter()
+                        .position(|new| new.controller.same_instance(&old.controller))
+                });
+        }
         connections.clone_into(&mut self.connections);
         if let Some(index) = requested {
             self.switch_connection(index);
         } else if let Some(selected) = selected {
             self.selected_connection = selected;
-            self.choosing_connection &= self.connections.len() > 1;
         } else {
             self.switch_connection(0);
         }
         cx.notify();
     }
 
+    fn list_scroll(&self) -> &gpui::ScrollHandle {
+        self.picker
+            .as_ref()
+            .map_or(&self.rules_scroll, |picker| &picker.scroll)
+    }
+
+    fn toggle_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.picker.take().is_none() {
+            self.detail = None;
+            let scroll = gpui::ScrollHandle::new();
+            scroll.scroll_to_item(self.selected_connection + 1);
+            self.picker = Some(SourcePicker {
+                cursor: Some(self.selected_connection),
+                scroll,
+            });
+        }
+        self.list_focus.focus(window, cx);
+        cx.notify();
+    }
+
     fn choose_source(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.manual_source = true;
-        self.switch_connection(index);
-        self.focus_rules(window, cx);
+        self.picker = None;
+        if index != self.selected_connection {
+            self.switch_connection(index);
+        }
+        self.list_focus.focus(window, cx);
         cx.notify();
     }
 
@@ -259,7 +293,7 @@ impl TunnelPanel {
         let statuses = self.controller.statuses();
         self.rule_cursor = None;
         self.set_statuses(statuses);
-        self.choosing_connection = false;
+        self.rules_scroll = gpui::ScrollHandle::new();
         self.expanded = None;
         self.editor = None;
         self.editor_subscription = None;
@@ -292,7 +326,7 @@ impl TunnelPanel {
             .iter()
             .position(|s| Some(s.rule.id) == self.rule_cursor)
         {
-            self.scroll.scroll_to_item(index + 1);
+            self.rules_scroll.scroll_to_item(index + 1);
         }
     }
 
@@ -321,18 +355,8 @@ impl TunnelPanel {
             return false;
         }
         let key = event.keystroke.key.as_str();
-        if matches!(key, "enter" | "return") {
-            if !event.is_held {
-                if self.choosing_connection {
-                    self.choose_source(self.source_cursor, window, cx);
-                } else if let Some(id) = self.rule_cursor {
-                    self.toggle_rule_details(id, window, cx);
-                }
-            }
-            return true;
-        }
-        let (current, len) = if self.choosing_connection {
-            (Some(self.source_cursor), self.connections.len())
+        let (current, len) = if let Some(picker) = &self.picker {
+            (picker.cursor, self.connections.len())
         } else {
             (
                 self.statuses
@@ -341,17 +365,27 @@ impl TunnelPanel {
                 self.statuses.len(),
             )
         };
-        let row_height = if self.choosing_connection {
-            ui::metrics::ROW
-        } else {
-            48.
-        };
-        let page = (f32::from(self.scroll.bounds().size.height) / row_height) as usize;
+        let scroll = self.list_scroll();
+        if matches!(key, "enter" | "return") {
+            if !event.is_held
+                && let Some(index) = current
+                && ui::popup::ensure_selection_visible(scroll, index + 1, cx)
+            {
+                if self.picker.is_some() {
+                    self.choose_source(index, window, cx);
+                } else {
+                    self.toggle_rule_details(self.statuses[index].rule.id, window, cx);
+                }
+            }
+            return true;
+        }
+        let page = scroll.bottom_item().saturating_sub(scroll.top_item());
         let Some(index) = ui::list_destination(key, current, len, page) else {
             return false;
         };
-        if self.choosing_connection {
-            self.source_cursor = index;
+        scroll.scroll_to_item(index + 1);
+        if let Some(picker) = &mut self.picker {
+            picker.cursor = Some(index);
         } else {
             let id = self.statuses[index].rule.id;
             if self.rule_cursor != Some(id) {
@@ -360,7 +394,6 @@ impl TunnelPanel {
             }
             self.rule_cursor = Some(id);
         }
-        self.scroll.scroll_to_item(index + 1);
         cx.notify();
         true
     }

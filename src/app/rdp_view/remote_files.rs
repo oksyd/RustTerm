@@ -93,6 +93,12 @@ struct FileClipboard {
 impl gpui::Global for FileClipboard {}
 
 impl RdpView {
+    pub(super) fn incoming_transfer(&mut self, offer_id: u64) -> Option<&mut Transfer> {
+        self.incoming_files
+            .as_mut()
+            .filter(|transfer| transfer.offer_id == offer_id)
+    }
+
     pub(in crate::app) fn transfer_activity(&self) -> Option<crate::app::transfer::Activity> {
         use crate::app::transfer::{Activity, Source, progress};
         if self.closed || self.state != State::Connected {
@@ -480,21 +486,17 @@ impl RdpView {
         directory: Arc<TempDir>,
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         if self.window_state.is_locked() {
             self.cancel_remote_file_receive(cx);
-            return;
+            return false;
         }
-        let Some(transfer) = self
-            .incoming_files
-            .as_mut()
-            .filter(|transfer| transfer.offer_id == offer_id)
-        else {
-            return;
+        let Some(transfer) = self.incoming_transfer(offer_id) else {
+            return false;
         };
         let Some(export) = transfer.export.clone().filter(|export| export.is_current()) else {
             self.remote_file_error(offer_id, ExportError::Changed, cx);
-            return;
+            return false;
         };
         transfer.received = transfer.total;
         transfer.stage = Stage::PublishingPaths;
@@ -529,11 +531,7 @@ impl RdpView {
                     .detach();
             }
             let _ = this.update(cx, |this, cx| {
-                let Some(transfer) = this
-                    .incoming_files
-                    .as_mut()
-                    .filter(|transfer| transfer.offer_id == offer_id)
-                else {
+                let Some(transfer) = this.incoming_transfer(offer_id) else {
                     return;
                 };
                 match result {
@@ -552,14 +550,11 @@ impl RdpView {
             });
         })
         .detach();
+        true
     }
 
     fn remote_file_error(&mut self, offer_id: u64, error: ExportError, cx: &mut Context<Self>) {
-        if self
-            .incoming_files
-            .as_ref()
-            .is_some_and(|transfer| transfer.offer_id == offer_id)
-        {
+        if self.incoming_transfer(offer_id).is_some() {
             self.cancel_remote_file_receive(cx);
             self.clipboard.feedback = Some(clipboard::Feedback::FileFailed {
                 offer_id,

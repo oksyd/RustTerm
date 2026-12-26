@@ -17,9 +17,17 @@ mod profile_picker {
         app: &mut gpui::TestAppContext,
         routes: bool,
     ) -> (Entity<ProfileForm>, &mut gpui::VisualTestContext, Uuid) {
+        picker_for(app, routes, ["North", "South", "West", "East"])
+    }
+
+    fn picker_for<'a>(
+        app: &'a mut gpui::TestAppContext,
+        routes: bool,
+        companies: [&str; 4],
+    ) -> (Entity<ProfileForm>, &'a mut gpui::VisualTestContext, Uuid) {
         let mut groups = vec![];
         let mut profiles = vec![];
-        for company in ["North", "South", "West", "East"] {
+        for company in companies {
             let parent = Group::new(company);
             let mut project = Group::new("Office");
             project.parent = Some(parent.id);
@@ -61,6 +69,117 @@ mod profile_picker {
         });
         cx.run_until_parked();
         (view, cx, expected)
+    }
+
+    #[gpui::test]
+    fn profile_chooser_distinguishes_company_initials_in_groups_and_tunnels(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for routes in [false, true] {
+            let (view, cx, expected) =
+                picker_for(app, routes, ["Company B", "Company A", "West", "East"]);
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input("Company A / Office");
+            cx.simulate_keystrokes("enter");
+            view.read_with(cx, |form, _| {
+                assert_eq!(
+                    if routes { form.ssh_profile } else { form.group },
+                    Some(expected)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn profile_chooser_rejected_paste_requires_reselecting_the_group_or_tunnel(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for routes in [false, true] {
+            let (view, cx, expected) = picker(app, routes);
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input("south office");
+            crate::app::text_input::paste_oversized_text(cx);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("profile-picker").is_some());
+            assert!(cx.debug_bounds("input-validation-error").is_some());
+            cx.simulate_keystrokes("down enter");
+            view.read_with(cx, |form, _| {
+                assert_eq!(
+                    if routes { form.ssh_profile } else { form.group },
+                    Some(expected)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn profile_chooser_prefers_the_exact_name_to_an_earlier_partial_match(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, expected) =
+            picker_for(app, false, ["Preproduction", "Production", "West", "East"]);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("production / office");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(view.read_with(cx, |form, _| form.group), Some(expected));
+    }
+
+    #[gpui::test]
+    fn exact_login_in_the_route_picker_beats_an_earlier_username_suffix(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, expected) = picker(app, true);
+        view.update(cx, |form, _| {
+            for (profile, user) in form.ssh_profiles.iter_mut().zip(["devops", "ops"]) {
+                let rustterm::config::Connection::Ssh(ssh) = &mut profile.connection else {
+                    panic!("expected SSH")
+                };
+                ssh.username = user.into();
+            }
+        });
+        for query in ["ops gateway.example", "ops@gateway.example"] {
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input(query);
+            cx.simulate_keystrokes("enter");
+            assert_eq!(
+                view.read_with(cx, |form, _| form.ssh_profile),
+                Some(expected),
+                "{query}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn profile_chooser_prefers_the_exact_tunnel_host_and_accepts_ipv6_ports(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _) = picker(app, true);
+        view.update(cx, |form, _| {
+            for (profile, host) in
+                form.ssh_profiles
+                    .iter_mut()
+                    .zip(["192.0.2.10", "192.0.2.1", "2001:db8::42"])
+            {
+                let rustterm::config::Connection::Ssh(ssh) = &mut profile.connection else {
+                    panic!("expected SSH")
+                };
+                ssh.host = host.to_owned();
+                ssh.port = 22;
+            }
+        });
+        for (query, index) in [("192.0.2.1", 1), ("[2001:db8::42]:22", 2)] {
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input(query);
+            cx.simulate_keystrokes("enter");
+            view.read_with(cx, |form, _| {
+                assert_eq!(
+                    form.ssh_profile,
+                    Some(form.ssh_profiles[index].id),
+                    "{query}"
+                );
+            });
+        }
     }
 
     #[gpui::test]
@@ -118,6 +237,40 @@ mod profile_picker {
             assert!(form.tunnel_focus.is_focused(window));
             assert_eq!(form.ssh_profile, Some(id));
         });
+    }
+
+    #[gpui::test]
+    fn profile_chooser_reveals_a_hidden_group_or_tunnel_before_accepting(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for routes in [false, true] {
+            let (view, cx, _) = picker(app, routes);
+            cx.simulate_keystrokes("enter end");
+            cx.run_until_parked();
+            let anchor = cx.debug_bounds("profile-picker").unwrap();
+            cx.simulate_event(gpui::ScrollEvent {
+                position: anchor.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(600.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("profile-option-0").is_some());
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            view.read_with(cx, |form, _| {
+                assert_eq!(form.group, None);
+                assert_eq!(form.ssh_profile, None);
+            });
+            assert!(cx.debug_bounds("profile-picker").is_some());
+            cx.simulate_keystrokes("enter");
+            view.read_with(cx, |form, _| {
+                if routes {
+                    assert_eq!(form.ssh_profile, Some(form.ssh_profiles.last().unwrap().id));
+                } else {
+                    assert_eq!(form.group, Some(form.groups.last().unwrap().0));
+                }
+            });
+        }
     }
 
     #[gpui::test]
@@ -350,6 +503,65 @@ fn database_form(
 }
 
 #[gpui::test]
+fn testing_a_saved_anyconnect_without_a_password_opens_the_visible_gateway_input(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{AppConfig, CstpGateway, VpnGateway, VpnProfile};
+    let id = Uuid::new_v4();
+    let config = AppConfig {
+        vpn_gateways: vec![VpnProfile {
+            id,
+            name: "Office".into(),
+            gateway: VpnGateway::AnyConnect(CstpGateway {
+                url: "https://vpn.example.test".into(),
+                username: "employee".into(),
+                credential: None,
+            }),
+        }],
+        ..Default::default()
+    };
+    for kind in [ProfileKind::Ssh, ProfileKind::Rdp] {
+        let (view, cx) = database_form(app, kind, None);
+        view.update_in(cx, |form, window, cx| {
+            window.activate_window();
+            form.set_vpn_library(&config);
+            form.focus_route(window, cx);
+            let index = form
+                .route_choices()
+                .iter()
+                .position(|c| c.title == "Office")
+                .unwrap();
+            form.select_route(index, cx);
+            let Err(error) = form.gateway_for_test(&[], cx) else {
+                panic!("missing gateway password should be reported");
+            };
+            assert!(form.reveal_validation_error(&error, window, cx));
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |form, window, cx| {
+            assert!(
+                form.inputs(cx).contains(&form.vpn_password),
+                "{kind:?} focused a hidden gateway password"
+            );
+            assert!(form.vpn_password.read(cx).focus_handle().is_focused(window));
+            assert!(form.vpn_password.read(cx).validation_message().is_some());
+            assert_eq!(form.vpn_editor_id(), Some(id));
+            assert!(form.return_to_connection());
+        });
+        cx.simulate_keystrokes("a b c");
+        view.update_in(cx, |form, window, cx| {
+            assert!(form.vpn_password.read(cx).validation_message().is_none());
+            let (gateway, secret) = form.gateway_for_test(&[], cx).unwrap();
+            assert_eq!(gateway, config.vpn_gateways[0].gateway);
+            assert_eq!(secret.unwrap().expose(), "abc");
+            form.close_vpn_editor(None, window, cx);
+            assert!(form.tunnel_focus.is_focused(window));
+            assert!(form.gateway_for_test(&[], cx).is_err());
+        });
+    }
+}
+
+#[gpui::test]
 fn shared_proxy_edit_drops_the_old_credential_when_disabling_authentication(
     app: &mut gpui::TestAppContext,
 ) {
@@ -440,6 +652,147 @@ fn shared_proxy_edit_drops_the_old_credential_when_disabling_authentication(
         assert!(gateway.credential().is_none());
         assert!(secret.is_none());
         assert_eq!(form.profile(&[], cx).unwrap().vpn_profile, Some(id));
+    });
+}
+
+#[gpui::test]
+fn pasted_endpoint_is_one_undoable_edit_for_saving_and_testing(app: &mut gpui::TestAppContext) {
+    use rustterm::config::Connection;
+    let (view, cx) = database_form(app, ProfileKind::Telnet, None);
+    cx.simulate_resize(size(px(540.), px(580.)));
+    view.update_in(cx, |form, window, cx| {
+        window.activate_window();
+        form.fields
+            .field(i18n_key::WORKSPACE_HOST)
+            .update(cx, |input, cx| {
+                input.set_value("old.example", cx);
+                input.focus_handle().focus(window, cx);
+            });
+        form.fields
+            .field(i18n_key::WORKSPACE_PORT)
+            .update(cx, |input, cx| input.set_value("2323", cx));
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            " [2001:db8::1]:8023 ".into(),
+        ));
+    });
+    cx.run_until_parked();
+    for (keys, host, port, separate) in [
+        ("ctrl-a ctrl-v", "2001:db8::1", 8023, false),
+        ("ctrl-z", "old.example", 2323, true),
+        ("ctrl-shift-z", "2001:db8::1", 8023, false),
+    ] {
+        cx.simulate_keystrokes(keys);
+        view.update(cx, |form, cx| {
+            assert_eq!(form.proxy_test_target(cx).unwrap(), (host.into(), port));
+            let Connection::Telnet(settings) = form.profile(&[], cx).unwrap().connection else {
+                panic!("expected Telnet")
+            };
+            assert_eq!((settings.host, settings.port), (host.into(), port));
+            assert_eq!(
+                form.inputs(cx)
+                    .contains(form.fields.field(i18n_key::WORKSPACE_PORT)),
+                separate
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn inline_addresses_reach_every_host_form_without_guessing_ipv6_ports(
+    app: &mut gpui::TestAppContext,
+) {
+    use ProfileKind::*;
+    use rustterm::config::Connection;
+    for kind in [Ssh, Rdp, Redis, Mysql, Postgres, ClickHouse] {
+        let (view, cx) = database_form(app, kind, None);
+        view.update(cx, |form, cx| {
+            if matches!(kind, Ssh | Rdp) {
+                form.fields
+                    .field(i18n_key::WORKSPACE_USERNAME)
+                    .update(cx, |input, cx| input.set_value("alex", cx));
+            }
+            let host = form.fields.field(i18n_key::WORKSPACE_HOST);
+            let port = form.fields.field(i18n_key::WORKSPACE_PORT);
+            port.update(cx, |input, cx| input.set_value("2345", cx));
+            for (text, expected, number) in [
+                ("server.example:1234", "server.example", 1234),
+                ("192.0.2.1:4321", "192.0.2.1", 4321),
+                ("2001:db8::22", "2001:db8::22", 2345),
+                ("  server.example  ", "server.example", 2345),
+                ("  2001:db8::22  ", "2001:db8::22", 2345),
+            ] {
+                host.update(cx, |input, cx| input.set_value(text, cx));
+                assert_eq!(form.inputs(cx).contains(port), number == 2345);
+                let actual = match form.profile(&[], cx).unwrap().connection {
+                    Connection::Ssh(c) => (c.host, c.port),
+                    Connection::Rdp(c) => (c.host, c.port),
+                    Connection::Redis(c) => (c.host, c.port),
+                    Connection::Mysql(c) | Connection::Postgres(c) | Connection::ClickHouse(c) => {
+                        (c.host, c.port)
+                    }
+                    _ => panic!("unexpected connection kind"),
+                };
+                assert_eq!(actual, (expected.into(), number));
+                assert_eq!(form.proxy_test_target(cx).unwrap(), actual);
+                assert_eq!(host.read(cx).value(), text, "preserve the raw edit");
+            }
+            for invalid in [
+                "host:65536",
+                "host:0",
+                "host:+22",
+                "user@host:22",
+                "https://host:443",
+                "server .example",
+                "   ",
+            ] {
+                host.update(cx, |input, cx| input.set_value(invalid, cx));
+                assert!(form.profile(&[], cx).is_err(), "{invalid}");
+                assert!(form.proxy_test_target(cx).is_err(), "{invalid}");
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn inline_port_excludes_a_rejected_separate_port_until_the_user_needs_it_again(
+    app: &mut gpui::TestAppContext,
+) {
+    for kind in [ProfileKind::Ssh, ProfileKind::Rdp] {
+        let (view, cx) = database_form(app, kind, None);
+        view.update_in(cx, |form, _, cx| {
+            let port = form.fields.field(i18n_key::WORKSPACE_PORT).clone();
+            port.update(cx, |field, cx| {
+                field.show_rejection(i18n_key::REDIS_TEXT_IS_LIMITED_TO_64_KIB, cx)
+            });
+            let host = form.fields.field(i18n_key::WORKSPACE_HOST).clone();
+            host.update(cx, |field, cx| field.set_value("office.example:2222", cx));
+            assert!(form.reveal_rejected_edit(cx).is_none());
+            assert_eq!(form.proxy_test_target(cx).unwrap().1, 2222);
+            host.update(cx, |field, cx| field.set_value("office.example", cx));
+            assert!(form.proxy_test_target(cx).is_err());
+            assert_eq!(form.reveal_rejected_edit(cx), Some(port));
+        });
+    }
+}
+
+#[gpui::test]
+fn malformed_inline_port_points_to_the_edited_address(app: &mut gpui::TestAppContext) {
+    let (view, cx) = database_form(app, ProfileKind::Rdp, None);
+    view.update_in(cx, |form, window, cx| {
+        let host = form.fields.field(i18n_key::WORKSPACE_HOST).clone();
+        let port = form.fields.field(i18n_key::WORKSPACE_PORT).clone();
+        port.update(cx, |input, cx| input.clear(cx));
+        for edit in ["office.example:70000", "office.example:", "[2001:db8::1]:"] {
+            host.update(cx, |input, cx| input.set_value(edit, cx));
+            assert!(
+                !form.inputs(cx).contains(&port),
+                "editing an inline port must not bring back the other port field"
+            );
+            let error = form.profile(&[], cx).unwrap_err();
+            assert!(form.reveal_validation_error(&error, window, cx));
+            assert!(host.read(cx).focus_handle().is_focused(window));
+            assert!(error.to_string().contains("65535"));
+        }
     });
 }
 

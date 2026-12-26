@@ -17,6 +17,14 @@ impl Draft {
         }
     }
 
+    // The editor displays LF. Keep the saved line endings on a rename.
+    fn same_text(&self, edited: &str) -> bool {
+        let original = self.fields().1;
+        original == edited
+            || original.contains('\r')
+                && crate::app::text_input::normalize_line_endings(original) == edited
+    }
+
     fn conflicted(&self, commands: &[QuickCommand]) -> bool {
         matches!(self, Self::Saved(original) if !commands.contains(original))
     }
@@ -81,7 +89,8 @@ impl CommandNames {
 impl Palette {
     pub(in crate::app::workspace) fn has_command_edits(&self, cx: &App) -> bool {
         self.editing.as_ref().is_some_and(|draft| {
-            draft.fields() != (self.name.read(cx).value(), self.command.read(cx).value())
+            draft.fields().0 != self.name.read(cx).value()
+                || !draft.same_text(self.command.read(cx).value())
         })
     }
 }
@@ -221,6 +230,13 @@ impl Workspace {
             cx.notify();
             return;
         }
+        // A rejected paste leaves the previous field value intact.
+        for field in [&panel.name, &panel.command] {
+            if field.read(cx).edit_rejected() {
+                field.read(cx).focus_handle().focus(window, cx);
+                return;
+            }
+        }
         let name = panel.name.read(cx).value().trim().to_owned();
         let command = panel.command.read(cx).value().to_owned();
         let invalid_name = name.is_empty() || name.len() > 256;
@@ -259,7 +275,9 @@ impl Workspace {
                 return;
             };
             existing.name = name;
-            existing.command = command;
+            if !draft.same_text(&command) {
+                existing.command = command;
+            }
         } else {
             if candidate.quick_commands.len() >= 256 {
                 panel.name.update(cx, |input, cx| {

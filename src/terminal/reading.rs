@@ -511,9 +511,12 @@ impl Terminal {
     }
 
     pub(crate) fn begin_search_navigation(&mut self) {
+        // A retained run can be revisited many times during one Find.
         let position = match self.search_navigation {
-            SearchNavigation::Restoring(position) => position,
-            _ => SearchPosition {
+            SearchNavigation::Searching(position) | SearchNavigation::Restoring(position) => {
+                position
+            }
+            SearchNavigation::Closed => SearchPosition {
                 row: self.viewport_anchor,
                 fraction: self.scroll_fraction,
                 evicted: self.viewport_evicted,

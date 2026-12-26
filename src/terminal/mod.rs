@@ -142,6 +142,7 @@ pub struct Snapshot {
     pub columns: u16,
     pub rows: u16,
     pub lines: Vec<VisualLine>,
+    link_edges: links::LinkEdges,
     pub cursor: Cursor,
     pub alternate_screen: bool,
     pub display_offset: usize,

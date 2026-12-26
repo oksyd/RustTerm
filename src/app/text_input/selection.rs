@@ -1,4 +1,5 @@
 use super::*;
+use std::time::Instant;
 
 #[derive(Clone, Copy)]
 pub(super) enum Unit {
@@ -15,23 +16,33 @@ pub(super) enum Motion {
     Drag {
         unit: Unit,
         origin: Range<usize>,
+        edge: Option<(Point<Pixels>, Instant)>,
     },
 }
 
 impl Motion {
-    pub(super) fn vertical_offset(&self, text: &str, cursor: usize, down: bool) -> (usize, usize) {
+    pub(super) fn vertical_offset(
+        &self,
+        text: &str,
+        cursor: usize,
+        down: bool,
+        rows: usize,
+    ) -> (usize, usize) {
         let current = line_range(text, cursor);
         let column = match self {
             Self::Column(column) => *column,
             _ => text[current.start..cursor].graphemes(true).count(),
         };
-        let next = if down && current.end < text.len() {
-            line_range(text, current.end + 1)
-        } else if !down && current.start > 0 {
-            line_range(text, current.start - 1)
-        } else {
-            return (cursor, column);
-        };
+        let mut next = current;
+        for _ in 0..rows {
+            next = if down && next.end < text.len() {
+                line_range(text, next.end + 1)
+            } else if !down && next.start > 0 {
+                line_range(text, next.start - 1)
+            } else {
+                break;
+            };
+        }
         let target = text[next.clone()]
             .grapheme_indices(true)
             .nth(column)
@@ -41,6 +52,38 @@ impl Motion {
 }
 
 impl TextInput {
+    pub(super) fn move_vertical(
+        &mut self,
+        motion: Motion,
+        key: &str,
+        extend: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let down = matches!(key, "down" | "pagedown" | "page-down");
+        let rows = if matches!(key, "up" | "down") {
+            1
+        } else {
+            let Some(bounds) = self.bounds else { return };
+            // Keep a line of context and move the viewport with the caret.
+            let height = self.line_height(bounds);
+            let rows = (f32::from(bounds.size.height) / f32::from(height))
+                .floor()
+                .max(2.)
+                - 1.;
+            let delta = height * rows;
+            self.scroll_y += if down { delta } else { -delta };
+            if self.read_only && !extend {
+                self.reveal_cursor = false;
+                cx.notify();
+                return;
+            }
+            rows as usize
+        };
+        let (target, column) = motion.vertical_offset(&self.content, self.cursor, down, rows);
+        self.motion = Motion::Column(column);
+        self.move_cursor(target, extend, cx);
+    }
+
     pub(super) fn horizontal_offset(&self, forward: bool, by_word: bool) -> usize {
         if !by_word {
             let mut boundaries = self.content.grapheme_indices(true).map(|(i, _)| i);
@@ -103,23 +146,127 @@ impl TextInput {
             origin = self.anchor..self.anchor;
         }
         self.anchor = origin.start;
-        self.motion = Motion::Drag { unit, origin };
+        self.motion = Motion::Drag {
+            unit,
+            origin,
+            edge: None,
+        };
         self.move_cursor(cursor, true, cx);
     }
 
-    pub(super) fn extend_selection(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
-        let Motion::Drag { unit, origin } = &self.motion else {
+    // A drag belongs to its starting field, including moves outside its hitbox.
+    pub(super) fn capture_selection(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.motion, Motion::Drag { .. }) {
             return;
+        }
+        let input = cx.weak_entity();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != gpui::DispatchPhase::Capture {
+                return;
+            }
+            let Some(input) = input.upgrade() else { return };
+            input.update(cx, |this, cx| {
+                let Motion::Drag { edge, .. } = &mut this.motion else {
+                    return;
+                };
+                if event.pressed_button != Some(MouseButton::Left)
+                    || !window.is_window_active()
+                    || !this.focus.is_focused(window)
+                {
+                    this.motion = Motion::Idle;
+                    cx.notify();
+                    return;
+                }
+                let position = event.position;
+                let outside = this
+                    .bounds
+                    .is_some_and(|bounds| !bounds.contains(&position));
+                if outside {
+                    let tracking =
+                        edge.get_or_insert_with(|| (position, cx.background_executor().now()));
+                    tracking.0 = position;
+                } else {
+                    *edge = None;
+                }
+                if this.extend_selection(position) || outside {
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            });
+        });
+    }
+
+    pub(super) fn finish_selection(
+        &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(self.motion, Motion::Drag { .. }) {
+            return;
+        }
+        if window.is_window_active() && self.focus.is_focused(window) {
+            self.extend_selection(event.position);
+        }
+        self.motion = Motion::Idle;
+        cx.notify();
+    }
+
+    pub(super) fn extend_selection(&mut self, position: Point<Pixels>) -> bool {
+        let Motion::Drag { unit, origin, .. } = &self.motion else {
+            return false;
         };
+        let Some(bounds) = self.bounds else {
+            return false;
+        };
+        // The lower edge is the start of the first row outside the viewport.
+        let mut end = bounds.bottom_right();
+        end.y = (end.y - px(1.)).max(bounds.top());
+        let position = position.clamp(&bounds.origin, &end);
         let target = self.unit_at(position, *unit);
         let (anchor, cursor) = if target.start < origin.start {
             (origin.end, target.start)
         } else {
             (origin.start, target.end)
         };
-        if (anchor, cursor) != (self.anchor, self.cursor) {
-            self.anchor = anchor;
-            self.move_cursor(cursor, true, cx);
+        if (anchor, cursor) == (self.anchor, self.cursor) {
+            return false;
         }
+        self.anchor = anchor;
+        self.cursor = cursor;
+        self.reveal_cursor = false;
+        true
+    }
+
+    // Only an active drag with more text to reveal requests another frame.
+    pub(super) fn scroll_selection(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        max_y: Pixels,
+        window: &mut Window,
+        cx: &App,
+    ) -> Option<Point<Pixels>> {
+        let Motion::Drag {
+            edge: Some((pointer, last)),
+            ..
+        } = &mut self.motion
+        else {
+            return None;
+        };
+        let pointer = *pointer;
+        let now = cx.background_executor().now();
+        let seconds = now.saturating_duration_since(*last).as_secs_f32().min(0.05);
+        *last = now;
+        let distance = pointer - pointer.clamp(&bounds.origin, &bounds.bottom_right());
+        let speed = distance.map(|d| (d * 14.).clamp(px(-2200.), px(2200.)));
+        let offset = point(self.scroll_x, self.scroll_y);
+        let limit = point(self.horizontal_scroll_limit(bounds), max_y);
+        let next = (offset + speed * seconds).clamp(&Point::default(), &limit);
+        self.scroll_x = next.x;
+        self.scroll_y = next.y;
+        if next != (next + distance).clamp(&Point::default(), &limit) {
+            window.request_animation_frame();
+        }
+        Some(pointer)
     }
 }

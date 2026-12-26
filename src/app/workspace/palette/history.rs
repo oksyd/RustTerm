@@ -60,19 +60,40 @@ pub(super) fn history_items(
     if query.is_empty() {
         return Vec::new();
     }
-    records
-        .iter()
-        .rev()
-        .filter(|command| command.command.to_lowercase().contains(query))
-        .take(32)
+    // The terminal already bounds its history. Keep the most recent command
+    // match first, even when a newer execution matches by directory alone.
+    let mut direct = Vec::new();
+    let mut contextual = Vec::new();
+    for record in records.iter().rev() {
+        let text = record.command.to_lowercase();
+        if text.contains(query) {
+            direct.push(record);
+        } else if let Some(cwd) = &record.cwd {
+            let cwd = cwd.to_lowercase();
+            if query
+                .split_whitespace()
+                .all(|word| text.contains(word) || cwd.contains(word))
+            {
+                contextual.push(record);
+            }
+        }
+    }
+    direct
+        .into_iter()
+        .chain(contextual)
         .map(|command| {
             let status = command.exit_status.map_or_else(
                 || tr(i18n_key::WORKSPACE_RUNNING).to_owned(),
                 |code| format!("{} {code}", tr(i18n_key::WORKSPACE_EXIT_STATUS)),
             );
+            let mut detail = format!("#{} · {status}", command.id);
+            if let Some(cwd) = &command.cwd {
+                detail.push_str(" · ");
+                detail.push_str(cwd);
+            }
             Item {
                 label: command.command.replace(['\r', '\n'], " ↵ ").into(),
-                detail: format!("#{} · {status}", command.id).into(),
+                detail: detail.into(),
                 action: Action::History(HistoryRecord::new(run, command, can_insert)),
             }
         })
@@ -169,6 +190,54 @@ impl Workspace {
 mod tests {
     use super::*;
     use rustterm::terminal::Terminal;
+
+    #[test]
+    fn history_search_reaches_the_oldest_retained_execution() {
+        let mut terminal = Terminal::new(80, 24, 100);
+        for _ in 0..40 {
+            terminal.feed(
+                b"\x1b]133;A\x07$ \x1b]133;B\x07make check\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
+            );
+        }
+        let run = Uuid::new_v4();
+        let records = terminal.command_history();
+        assert_eq!(records.len(), 40);
+        let rows = history_items(run, &records, "make check", true);
+        assert_eq!(rows.len(), records.len());
+        for (row, command) in rows.iter().zip(records.iter().rev()) {
+            let execution = row.history_record().unwrap();
+            assert_eq!(
+                execution.resolve(Some(run), &records).unwrap().id,
+                command.id
+            );
+        }
+    }
+
+    #[test]
+    fn history_search_tells_identical_commands_apart_by_directory() {
+        let mut terminal = Terminal::new(80, 24, 100);
+        for (path, command) in [("Web", "git status"), ("Api", "git status"), ("Git", "pwd")] {
+            terminal.feed(format!(
+                "\x1b]7;file://host/srv/{path}\x07\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]133;C\x07output-only\r\n\x1b]133;D;0\x07"
+            ).as_bytes());
+        }
+        let run = Uuid::new_v4();
+        let records = terminal.command_history();
+        let find = |query| history_items(run, &records, query, true);
+        for query in ["web git status", "git /srv/web", "/srv/web"] {
+            let rows = find(query);
+            assert_eq!(rows.len(), 1, "{query}");
+            assert_eq!(rows[0].label, "git status");
+            assert!(rows[0].detail.contains("/srv/Web"));
+            assert_eq!(rows[0].history_record().unwrap().id, records[0].id);
+        }
+        let rows = find("git");
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].detail.contains("/srv/Api"));
+        assert!(rows[1].detail.contains("/srv/Web"));
+        assert_eq!(rows[2].label, "pwd", "directory hits follow command hits");
+        assert!(find("output-only").is_empty());
+    }
 
     #[test]
     fn search_shows_each_execution_once_and_leaves_empty_search_to_the_history_entry() {

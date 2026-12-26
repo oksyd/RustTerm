@@ -48,14 +48,11 @@ pub(super) fn spans(text: &str, theme: &Theme) -> Vec<Span> {
     let mut colors = vec![None; text.len()];
     let mut underlines = vec![false; text.len()];
 
-    for found in rules.url.find_iter(text) {
-        let range = trimmed_token(text, found.range(), false);
-        if left_boundary(text, range.start, "./\\@-") && valid_url(&text[range.clone()]) {
-            if super::super::links::is_web_url(&text[range.clone()]) {
-                underlines[range.clone()].fill(true);
-            }
-            paint(&mut colors, range, theme.url);
+    for range in url_ranges(text) {
+        if is_web_url(&text[range.clone()]) {
+            underlines[range.clone()].fill(true);
         }
+        paint(&mut colors, range, theme.url);
     }
     for found in rules.email.find_iter(text) {
         if token_boundary(text, &found.range(), "@/\\-", "@/\\-") && valid_email(found.as_str()) {
@@ -268,6 +265,29 @@ fn valid_email(value: &str) -> bool {
         && domain
             .split('.')
             .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-'))
+}
+
+// Ctrl+click uses the same byte ranges as decoration, even when colors are off.
+fn url_ranges(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    RULES.url.find_iter(text).filter_map(|found| {
+        let range = trimmed_token(text, found.range(), false);
+        (left_boundary(text, range.start, "./\\@-") && valid_url(&text[range.clone()]))
+            .then_some(range)
+    })
+}
+
+fn is_web_url(value: &str) -> bool {
+    url::Url::parse(value)
+        .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.host_str().is_some())
+}
+
+pub(in crate::terminal) fn web_url_at(text: &str, hit: usize) -> Option<&str> {
+    if !text.contains("://") {
+        return None;
+    }
+    let range = url_ranges(text).find(|range| range.contains(&hit))?;
+    let url = &text[range];
+    is_web_url(url).then_some(url)
 }
 
 fn valid_url(value: &str) -> bool {

@@ -395,16 +395,30 @@ impl Workspace {
                     }
                 },
             ))
-            .capture_key_down(
-                cx.listener(|this, event, window, cx| this.workspace_shortcuts(event, window, cx)),
-            )
-            .when(cx.compositor_name() == "X11", |root| {
-                let shortcuts = host.state.shortcuts.clone();
-                // Native prompts and other windows can receive the matching key-up.
-                if !window.is_window_active() || !host.ui.root.contains_focused(window, cx) {
-                    shortcuts.clear();
+            .capture_key_down(ui::root_key_listener(cx, Self::workspace_shortcuts))
+            .map(|root| {
+                let navigation = self.navigation_keys.clone();
+                let shortcuts =
+                    (cx.compositor_name() == "X11").then(|| host.state.shortcuts.clone());
+                // A native prompt may receive key-up. A switch between session
+                // windows, however, must keep the navigation press alive.
+                if let Some(keys) = &shortcuts {
+                    if !window.is_window_active() || !host.ui.root.contains_focused(window, cx) {
+                        keys.clear();
+                    }
+                    if cx.active_window().is_none() {
+                        navigation.clear();
+                    }
                 }
-                root.capture_key_up(move |event, _, _| shortcuts.release(&event.keystroke.key))
+                root.capture_key_up(move |event, _, _| {
+                    let key = &event.keystroke.key;
+                    if matches!(key.as_str(), "enter" | "escape") {
+                        navigation.release(key);
+                    }
+                    if let Some(keys) = &shortcuts {
+                        keys.release(key);
+                    }
+                })
             })
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
                 if this.lock_screen.locked {
@@ -427,7 +441,10 @@ impl Workspace {
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.drag_resize(event, window, cx)
             }))
-            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_drag))
+            // A divider owns its release even over a child that consumes mouse-up.
+            .capture_any_mouse_up(cx.listener(Self::release_divider))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_divider))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_selection))
             .on_key_down(cx.listener(Self::window_key))
             .child(self.activity_listener(cx))
     }

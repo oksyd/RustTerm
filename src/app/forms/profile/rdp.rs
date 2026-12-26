@@ -17,12 +17,6 @@ use rustterm::{
     i18n::tr,
 };
 
-const FIELDS: &[&str] = &[
-    i18n_key::WORKSPACE_HOST,
-    i18n_key::WORKSPACE_PORT,
-    i18n_key::WORKSPACE_USERNAME,
-    i18n_key::RDP_DOMAIN_OPTIONAL,
-];
 const REMOTE_APP: &[&str] = &[
     i18n_key::RDP_REMOTE_APP_PROGRAM,
     i18n_key::RDP_REMOTE_APP_ARGUMENTS,
@@ -352,8 +346,7 @@ impl ProfileForm {
         }
         settings.ssh_profile = self.ssh_profile;
         settings.vpn = self.vpn_config(current_profiles, cx)?;
-        settings.host = get(i18n_key::WORKSPACE_HOST);
-        settings.port = parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?;
+        (settings.host, settings.port) = self.host_and_port(cx)?;
         settings.username = get(i18n_key::WORKSPACE_USERNAME);
         settings.domain = (!domain.is_empty()).then_some(domain);
         if settings.remote_app.is_none() {

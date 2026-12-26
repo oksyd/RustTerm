@@ -289,7 +289,10 @@ fn the_filter_picker_fits_a_split_and_supports_the_keyboard(app: &mut gpui::Test
         popup.left() >= px(0.) && popup.right() <= px(356.) && popup.bottom() <= px(360.),
         "{popup:?}"
     );
-    cx.simulate_keystrokes("down enter");
+    cx.simulate_keystrokes("down ctrl-enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("table-filter-picker").is_some());
+    cx.simulate_keystrokes("enter");
     view.read_with(cx, |view, _| {
         let table = view.table_workspace().unwrap();
         assert!(table.picker.is_none());

@@ -235,7 +235,10 @@ impl SettingsForm {
             .iter()
             .map(|input| {
                 cx.subscribe(input, |this, input, event, cx| {
-                    if matches!(event, InputEvent::Changed) {
+                    if let InputEvent::Rejected(reason) = event {
+                        input.update(cx, |field, cx| field.show_rejection(reason, cx));
+                        cx.notify();
+                    } else if matches!(event, InputEvent::Changed) {
                         this.clear_related_error(&input, cx);
                         this.refresh_lock_inputs(cx);
                         cx.notify();
@@ -297,7 +300,32 @@ impl SettingsForm {
     }
 
     pub fn inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
-        match self.section {
+        if self.section == SettingsSection::Updates && !self.update_proxy_expanded {
+            return Vec::new();
+        }
+        self.section_inputs(self.section, cx)
+    }
+
+    pub(in crate::app) fn reveal_rejected_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<TextInput>> {
+        for section in SettingsSection::ALL {
+            // Filtering shortcuts and connecting a repository do not edit the saved settings.
+            if matches!(section, SettingsSection::Shortcuts | SettingsSection::Sync) {
+                continue;
+            }
+            if let Some(input) = super::rejected_input(self.section_inputs(section, cx), cx) {
+                self.select_section(section, window, cx);
+                return Some(input);
+            }
+        }
+        None
+    }
+
+    fn section_inputs(&self, section: SettingsSection, cx: &App) -> Vec<Entity<TextInput>> {
+        match section {
             SettingsSection::General => Vec::new(),
             SettingsSection::Shortcuts => vec![self.shortcut_editor.filter.clone()],
             SettingsSection::Appearance => {
@@ -308,10 +336,7 @@ impl SettingsForm {
             SettingsSection::Terminal => self.fields.selected_inputs(TERMINAL_FIELDS),
             SettingsSection::Security => self.security_inputs(cx),
             SettingsSection::Sync => self.sync_inputs(cx),
-            SettingsSection::Updates if self.update_proxy_expanded => {
-                self.fields.selected_inputs(&[i18n_key::UPDATES_PROXY])
-            }
-            SettingsSection::Updates => Vec::new(),
+            SettingsSection::Updates => self.fields.selected_inputs(&[i18n_key::UPDATES_PROXY]),
         }
     }
 

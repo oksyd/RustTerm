@@ -57,7 +57,7 @@ impl Workspace {
             if !ws.command_notices.contains(&notice) || ws.input_composing(window, cx) {
                 return;
             }
-            ws.reveal_session(notice.pane, window, cx);
+            ws.focus_pane(notice.pane, window, cx);
             if let Some(Pane::Terminal(view)) = ws.panes.get(&notice.pane) {
                 view.update(cx, |view, cx| {
                     view.reveal_completed_command(notice.run, notice.command, window, cx);

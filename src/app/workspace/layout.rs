@@ -159,19 +159,6 @@ impl Workspace {
         }
     }
 
-    /// A request to inspect output should uncover it without hiding a docked tool.
-    pub(super) fn reveal_session(
-        &mut self,
-        id: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.window_dock(window).overlay {
-            self.hide_session_tool(window);
-        }
-        self.focus_pane(id, window, cx);
-    }
-
     pub(super) fn focus_pane(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         // A background focus notification must never dismiss a picker.
         if !self.ui_for(window).palette.is_open() {
@@ -262,6 +249,13 @@ impl Workspace {
                     if handle == self.primary.state.handle {
                         self.sidebar_overlay_requested = false;
                     }
+                    // Switching panes remounts the dock automatically. Reselecting
+                    // the same pane must also uncover it in a narrow window.
+                    if self.window_focus(destination) == pane
+                        && self.window_dock(destination).overlay
+                    {
+                        self.hide_session_tool(destination);
+                    }
                     self.select_tab(tab, Some(pane), destination, cx);
                 }
             }
@@ -293,7 +287,9 @@ impl Workspace {
             return;
         };
         let index = index.min(host.tabs.len().saturating_sub(1));
-        let changed = host.active != index;
+        // Explicitly locating a session also reveals an already active, folded tab.
+        // Reapplying a window's saved selection must preserve its collapsed groups.
+        let reveal = pane.is_some() || host.active != index;
         if let Some(tab) = host.tabs.get_mut(index) {
             if let Some(focus) = pane {
                 tab.focused = focus;
@@ -301,7 +297,7 @@ impl Workspace {
             host.history.visit(tab.id);
         }
         host.active = index;
-        host.regroup(profiles, changed);
+        host.regroup(profiles, reveal);
         self.sync_tab_selection(true, window, cx);
     }
 
@@ -311,15 +307,23 @@ impl Workspace {
             return;
         }
         self.sync_session_title(window);
-        if activate && let Some(tab) = self.host(window).selected() {
-            self.acknowledge_command(tab.focused);
+        if activate {
+            if let Some(tab) = self.host(window).selected() {
+                self.acknowledge_command(tab.focused);
+            }
             self.activate_pane(window, cx);
         }
     }
 
     pub(super) fn input_composing(&self, window: &Window, cx: &App) -> bool {
-        self.active_authentication(window, cx)
-            .is_some_and(|prompt| prompt.read(cx).is_composing(cx))
+        self.ui_for(window)
+            .menu
+            .search
+            .as_ref()
+            .is_some_and(|search| search.composing(cx))
+            || self
+                .active_authentication(window, cx)
+                .is_some_and(|prompt| prompt.read(cx).is_composing(cx))
             || self
                 .active_ports(window)
                 .is_some_and(|ports| ports.read(cx).input_composing(cx))
@@ -383,8 +387,8 @@ impl Workspace {
             tab.zoomed = !tab.zoomed;
             self.mark_workspace_dirty(cx);
         }
+        // Keep typing in the same field while zoom hides or restores neighbouring panes.
         self.sync_visibility(cx);
-        self.restore_focus(window, cx);
         cx.notify();
     }
     // A single terminal keeps its header outside the pane tree. When the tree
@@ -479,15 +483,30 @@ impl Workspace {
         actions
     }
 
-    pub(super) fn finish_drag(
+    fn finish_resize(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.ui_for_mut(window).dragging.take().is_some() {
+            self.mark_workspace_dirty(cx);
+            cx.stop_propagation();
+        }
+    }
+
+    pub(super) fn release_divider(
         &mut self,
         event: &MouseUpEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.ui_for_mut(window).dragging.take().is_some() {
-            self.mark_workspace_dirty(cx);
+        if event.button == MouseButton::Left {
+            self.finish_resize(window, cx);
         }
+    }
+
+    pub(super) fn finish_selection(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window)) {
             terminal.update(cx, |view, cx| {
                 view.drag_selection(event.position, true, window, cx)
@@ -501,6 +520,13 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The compositor can deliver the release to a different window.
+        if self.ui_for(window).dragging.is_some()
+            && (!event.dragging() || !window.is_window_active())
+        {
+            self.finish_resize(window, cx);
+            return;
+        }
         if let Some(DragTarget::Panel {
             panel,
             start_x,
@@ -550,6 +576,7 @@ impl Workspace {
                 tab.layout.set_ratio(id, ratio, extent, &leaf);
             }
             cx.notify();
+            return;
         }
         let focused = self.window_focus(window);
         if let Some(Pane::Terminal(p)) = self.panes.get(&focused) {
@@ -670,8 +697,7 @@ impl Workspace {
             .id("compact-pane-switcher")
             .debug_selector(|| "compact-pane-switcher".into())
             .track_focus(&self.ui_for(window).switcher)
-            .overflow_x_scroll()
-            .map(ui::preserve_scroll_axes);
+            .overflow_x_scroll();
         ui::scrollable(strip, Some(scroll)).into_any_element()
     }
     pub(super) fn render_node(
@@ -810,7 +836,91 @@ pub(super) fn split_ratio(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::workspace;
     use super::*;
+    use gpui::{point, size};
+
+    #[gpui::test]
+    fn split_release_outside_the_window_cannot_resize_on_hover(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        cx.simulate_resize(size(px(1600.), px(800.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.split(Axis::Horizontal, window, cx);
+        });
+        cx.run_until_parked();
+        let divider = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                let ws = owner.read(cx);
+                let PaneNode::Split { id, ratio, .. } = ws.split_layout(window, cx).unwrap().tree
+                else {
+                    panic!("expected a split");
+                };
+                let (_, bounds) = ws.ui_for(window).split_bounds[&id];
+                point(
+                    bounds.left() + bounds.size.width * ratio + px(2.),
+                    bounds.center().y,
+                )
+            })
+        };
+        for outside_release in [true, false] {
+            let start = divider(cx);
+            let end = point(start.x + px(60.), start.y);
+            cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert!(divider(cx).x > start.x + px(50.));
+            if outside_release {
+                cx.simulate_mouse_up(point(end.x, px(-2.)), MouseButton::Left, Default::default());
+            }
+            let released = divider(cx);
+            cx.simulate_mouse_move(start, None, Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                divider(cx),
+                released,
+                "resized on hover, outside release={outside_release}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn compact_panes_are_reachable_with_a_vertical_mouse_wheel(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        cx.simulate_resize(size(px(1960.), px(900.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let first = ws.primary.focused();
+            ws.split(Axis::Horizontal, window, cx);
+            ws.split(Axis::Vertical, window, cx);
+            for id in ws.primary.selected().unwrap().layout.leaves() {
+                let mut profile = ws.pane_profiles.get(&id).unwrap().clone();
+                profile.name = format!("Long project workspace session {id}");
+                ws.pane_profiles.bind(id, profile, &[]);
+            }
+            ws.focus_pane(first, window, cx);
+        });
+        cx.simulate_resize(size(px(390.), px(300.)));
+        cx.run_until_parked();
+        let strip = cx.debug_bounds("compact-pane-switcher").unwrap();
+        let first = owner.read_with(cx, |ws, _| ws.primary.focused());
+        assert!(cx.debug_bounds("compact-pane-2").unwrap().right() > strip.right());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: strip.center(),
+            delta: gpui::ScrollDelta::Lines(point(0., -20.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let last = cx.debug_bounds("compact-pane-2").unwrap();
+        assert!(
+            last.right() <= strip.right(),
+            "last pane stayed out of reach"
+        );
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), first);
+        cx.simulate_click(last.center(), Default::default());
+        assert_ne!(owner.read_with(cx, |ws, _| ws.primary.focused()), first);
+    }
+
     #[test]
     fn mixed_split_reserves_the_minimum_for_each_view() {
         let terminal = (200., 100.);

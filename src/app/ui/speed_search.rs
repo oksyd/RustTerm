@@ -1,5 +1,5 @@
 use super::{self as ui, Icon};
-use crate::app::text_input::TextInput;
+use crate::app::text_input::{InputEvent, TextInput};
 use gpui::{AnyElement, App, AppContext, Entity, Window, div, prelude::*, px, rgb};
 use rustterm::i18n::{messages as i18n_key, tr};
 use std::ops::Range;
@@ -9,13 +9,38 @@ pub(crate) fn input(cx: &mut App) -> Entity<TextInput> {
         let mut input = TextInput::new("", false, cx);
         input.set_borderless(true, cx);
         input.set_compact(true, cx);
+        cx.subscribe_self(|field, event, cx| {
+            if let InputEvent::Rejected(reason) = event {
+                field.show_rejection(reason, cx);
+            }
+        })
+        .detach();
         input
     })
 }
 
 pub(crate) fn active(query: &Entity<TextInput>, window: &Window, cx: &App) -> bool {
     let input = query.read(cx);
-    input.focus_handle().is_focused(window) && (!input.value().is_empty() || input.is_composing())
+    input.focus_handle().is_focused(window)
+        && (!input.value().is_empty() || input.is_composing() || input.edit_rejected())
+}
+
+// A failed replacement leaves the previous query visible. Only a new edit
+// or explicit navigation confirms that the old matches are still wanted.
+pub(crate) fn blocks_activation(
+    query: &Entity<TextInput>,
+    event: &gpui::KeyDownEvent,
+    cx: &mut App,
+) -> bool {
+    if !query.read(cx).edit_rejected() {
+        return false;
+    }
+    let key = event.keystroke.key.as_str();
+    if !event.is_held && !event.keystroke.modifiers.modified() && navigation_key(key) {
+        query.update(cx, |field, cx| field.clear_validation_error(cx));
+    }
+    matches!(key, "enter" | "return" | "menu" | "f10")
+        || (key == "space" && query.read(cx).value().is_empty())
 }
 
 pub(crate) fn field(
@@ -36,7 +61,7 @@ pub(crate) fn field(
         .items_center()
         .when(active, |d| {
             d.right_2()
-                .h(px(32.))
+                .min_h(px(32.))
                 .rounded(px(4.))
                 .border_1()
                 .border_color(rgb(if count == 0 {

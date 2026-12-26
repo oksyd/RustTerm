@@ -1,4 +1,5 @@
 use super::super::connection_kind::{ConnectionRank, describe_profile, matches_connection};
+use super::super::targets::saved_target_changed;
 use super::*;
 use crate::app::route_labels::RouteLabels;
 use std::cell::OnceCell;
@@ -178,6 +179,29 @@ fn ranked_connections(
         .collect()
 }
 impl Workspace {
+    // A second window can edit a destination between a key press and a redraw.
+    // Keep harmless renames and moves selected, but never open a different host.
+    pub(in crate::app::workspace) fn reconcile_palette_targets(&mut self, next: &AppConfig) {
+        let stale = |action: &Action| match action {
+            Action::Connect { id, .. } | Action::EditRoute { id, .. } => {
+                saved_target_changed(*id, &self.config.profiles, &next.profiles)
+            }
+            _ => false,
+        };
+        for host in std::iter::once(&mut self.primary).chain(self.detached.values_mut()) {
+            let panel = &mut host.ui.palette;
+            if let Some(displayed) = &panel.displayed_items
+                && let Some(item) = panel.selected.and_then(|index| displayed.items.get(index))
+                && stale(&item.action)
+            {
+                panel.selected = None;
+            }
+            if matches!(&panel.pressed, Some(Pressed::Mouse(action)) if stale(action)) {
+                panel.pressed = None;
+            }
+        }
+    }
+
     pub(super) fn picker_sessions(
         &self,
         profile: Option<Uuid>,

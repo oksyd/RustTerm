@@ -101,12 +101,6 @@ impl ProfileForm {
         let Some((field, message)) = validation_details(error) else {
             return false;
         };
-        if field == i18n_key::CONNECTIONS_PROXY_PASSWORD
-            && self.library.selected.is_some()
-            && !self.editing_vpn()
-        {
-            self.open_vpn_editor(true, window, cx);
-        }
         if field == i18n_key::CONNECTIONS_PORT_FORWARDS_SEMICOLON_SEPARATED {
             return self.reveal_pending_forward(window, cx);
         }
@@ -136,6 +130,9 @@ impl ProfileForm {
             #[cfg(feature = "rdp-enterprise")]
             i18n_key::RDP_GATEWAY_PASSWORD => self.rdp_view.gateway_password.clone(),
             i18n_key::CONNECTIONS_CSTP_PASSWORD | i18n_key::CONNECTIONS_PROXY_PASSWORD => {
+                if self.library.selected.is_some() && !self.editing_vpn() {
+                    self.open_vpn_editor(true, window, cx);
+                }
                 self.vpn_password.clone()
             }
             _ => {
@@ -146,20 +143,24 @@ impl ProfileForm {
                 input.clone()
             }
         };
+        // A gateway check can validate different fields than a destination check.
+        // Do not discard rejected edits in the rest of the draft.
+        let mut clear = |field: &gpui::Entity<super::TextInput>| {
+            if !field.read(cx).edit_rejected() {
+                field.update(cx, |field, cx| field.clear_validation_error(cx));
+            }
+        };
         for (_, field) in &self.fields.0 {
-            field.update(cx, |field, cx| field.clear_validation_error(cx));
+            clear(field);
         }
-        self.credentials
-            .input
-            .update(cx, |input, cx| input.clear_validation_error(cx));
-        self.vpn_password
-            .update(cx, |input, cx| input.clear_validation_error(cx));
+        clear(&self.credentials.input);
+        clear(&self.vpn_password);
         #[cfg(feature = "rdp-enterprise")]
-        self.rdp_view
-            .gateway_password
-            .update(cx, |field, cx| field.clear_validation_error(cx));
+        clear(&self.rdp_view.gateway_password);
         self.reveal_field_page(field, cx);
-        input.update(cx, |input, cx| input.set_validation_error(message, cx));
+        if !input.read(cx).edit_rejected() {
+            input.update(cx, |input, cx| input.set_validation_error(message, cx));
+        }
         input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
         true

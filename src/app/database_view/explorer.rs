@@ -483,9 +483,9 @@ impl DatabaseView {
             return;
         };
         let count = dialect::sections(engine, &menu.table).len() + 2;
-        match event.keystroke.key.as_str() {
-            "escape" => self.close_object_menu(window, cx),
-            "up" | "down" | "tab" | "home" | "end" => {
+        match ui::popup::command_key(event) {
+            Some("escape") => self.close_object_menu(window, cx),
+            Some("up" | "down" | "tab" | "home" | "end") => {
                 let enabled: Vec<_> = (0..count)
                     .map(|i| {
                         if i + 2 < count {
@@ -500,7 +500,7 @@ impl DatabaseView {
                     self.menu_scroll.scroll_to_item(index);
                 }
             }
-            "enter" | "return" | "space" => {
+            Some("enter" | "return" | "space") => {
                 let selected = menu.selected;
                 self.activate_object_menu(selected, window, cx);
             }

@@ -226,9 +226,11 @@ impl DatabaseView {
             return false;
         };
         let count = picker.field.count(table);
-        match event.keystroke.key.as_str() {
-            "escape" => self.close_filter_picker(None, window, cx),
-            "enter" | "space" => self.close_filter_picker(Some(picker.index), window, cx),
+        match ui::popup::command_key(event) {
+            Some("escape") => self.close_filter_picker(None, window, cx),
+            Some("enter" | "return" | "space") => {
+                self.close_filter_picker(Some(picker.index), window, cx)
+            }
             _ => {
                 if let Some(index) = ui::popup::next_index(event, picker.index, &vec![true; count])
                     && let Some(picker) = self.table_workspace_mut().and_then(|t| t.picker.as_mut())

@@ -115,9 +115,9 @@ impl DatabaseView {
             return;
         };
         let actions = self.grid_actions(menu);
-        match event.keystroke.key.as_str() {
-            "escape" => self.grid_menu = None,
-            "space" | "enter" => {
+        match ui::popup::command_key(event) {
+            Some("escape") => self.grid_menu = None,
+            Some("space" | "enter" | "return") => {
                 if let Some(&action) = actions.get(menu.selected) {
                     self.run_grid_action(action, window, cx);
                 }

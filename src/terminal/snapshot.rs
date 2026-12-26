@@ -40,7 +40,8 @@ impl Style {
     }
 }
 impl Terminal {
-    /// Copies visible cells only. Hidden sessions must not call this on output.
+    /// Copies visible cells and bounded text across soft-wrapped edges.
+    /// Hidden sessions must not call this on output.
     pub fn snapshot(&self) -> Snapshot {
         let grid = self.term.grid();
         let viewport = self.viewport();
@@ -218,6 +219,7 @@ impl Terminal {
             version: self.version,
             columns: self.size.columns,
             rows: self.size.rows,
+            link_edges: self.link_edges(&lines),
             lines,
             cursor: Cursor {
                 row: cursor_row,

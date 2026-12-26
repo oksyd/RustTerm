@@ -11,6 +11,15 @@ use gpui::{AnyElement, App, Context, Div, Entity, Window, div, prelude::*, px, r
 use rustterm::i18n::{Message, tr};
 use std::str::FromStr;
 
+pub(super) fn rejected_input(
+    inputs: Vec<Entity<TextInput>>,
+    cx: &App,
+) -> Option<Entity<TextInput>> {
+    inputs
+        .into_iter()
+        .find(|input| input.read(cx).edit_rejected())
+}
+
 /// Plain named fields remain useful for the small group editor. Keep the raw
 /// initial text, so invalid drafts are still recognized as unsaved changes.
 pub struct Fields(pub Vec<(&'static str, Entity<TextInput>)>, Vec<String>);

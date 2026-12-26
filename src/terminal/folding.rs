@@ -259,14 +259,19 @@ impl Terminal {
         Some(text)
     }
 
-    pub(super) fn complete_command_block(&mut self, exit_status: Option<i32>, duration: Duration) {
-        if let Some(block) = self.blocks.items.last_mut().filter(|b| b.end.is_none()) {
-            Arc::make_mut(&mut block.details).result = CommandResult::Finished {
-                exit_status,
-                duration,
-            };
-        }
+    pub(super) fn complete_command_block(
+        &mut self,
+        exit_status: Option<i32>,
+        duration: Duration,
+    ) -> Option<u64> {
+        let block = self.blocks.items.last_mut().filter(|b| b.end.is_none())?;
+        Arc::make_mut(&mut block.details).result = CommandResult::Finished {
+            exit_status,
+            duration,
+        };
+        let id = block.id;
         self.finish_command_block();
+        Some(id)
     }
 
     pub(super) fn command_block_range(&self, id: u64) -> Option<Range<usize>> {

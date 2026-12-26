@@ -130,6 +130,10 @@ impl RdpView {
             if resume {
                 self.control = KeyboardControl::Suspended;
             }
+        } else {
+            // A local toolbar drag can outlive remote keyboard control. Its
+            // mouse-up may go to another window while this one is inactive.
+            self.cancel_toolbar_drag();
         }
     }
 

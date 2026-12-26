@@ -2,7 +2,7 @@ use super::navigation::finish_listing;
 use super::*;
 use crate::app::workspace::test_support;
 
-fn select_report(files: &Entity<FileTransferView>, cx: &mut gpui::VisualTestContext) {
+pub(super) fn select_report(files: &Entity<FileTransferView>, cx: &mut gpui::VisualTestContext) {
     finish_listing(files, cx);
     files.update_in(cx, |view, window, cx| {
         view.focus_handle(cx).focus(window, cx);
@@ -12,6 +12,248 @@ fn select_report(files: &Entity<FileTransferView>, cx: &mut gpui::VisualTestCont
     files.read_with(cx, |view, _| {
         assert_eq!(view.selected_entries()[0].path, "/data/report.txt")
     });
+}
+
+#[gpui::test]
+fn sftp_history_recovers_from_a_failed_refresh_without_enabling_file_actions(
+    app: &mut gpui::TestAppContext,
+) {
+    use gpui::NavigationDirection::{Back, Forward};
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    let client = files.read_with(cx, |view, _| view.client.clone());
+    server.block_on(client.mkdir("/data/team")).unwrap();
+    files.update_in(cx, |view, _, cx| view.navigate("/data/team".into(), cx));
+    finish_listing(&files, cx);
+
+    for via_menu in [false, true] {
+        server
+            .block_on(client.rename("/data/team", "/data/moved"))
+            .unwrap();
+        cx.simulate_keystrokes("f5");
+        finish_listing(&files, cx);
+        files.read_with(cx, |view, _| {
+            assert!(view.visible_error().is_some());
+            assert!(view.entries.is_empty() && view.listing_unavailable().is_some());
+        });
+        if via_menu {
+            files.update_in(cx, |view, window, cx| {
+                view.set_width(360., cx);
+                view.open_panel_menu(window, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+        } else {
+            cx.simulate_keystrokes("alt-left");
+        }
+        finish_listing(&files, cx);
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.directory, "/data");
+            assert!(view.visible_error().is_none());
+            assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
+            assert_eq!(view.history.destination(Back), Some("/srv/build"));
+            assert_eq!(view.history.destination(Forward), Some("/data/team"));
+        });
+        server
+            .block_on(client.rename("/data/moved", "/data/team"))
+            .unwrap();
+        cx.simulate_keystrokes("alt-right");
+        finish_listing(&files, cx);
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.directory, "/data/team");
+            assert!(view.directory_ready && view.selected.is_empty());
+        });
+    }
+}
+
+#[gpui::test]
+fn sftp_refresh_keeps_the_head_or_the_first_surviving_visible_file(app: &mut gpui::TestAppContext) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    let (client, scroll) = files.read_with(cx, |view, _| {
+        (
+            view.client.clone(),
+            view.scroll.0.borrow().base_handle.clone(),
+        )
+    });
+    for i in 0..40 {
+        server
+            .block_on(client.mkdir(&format!("/data/batch-{i:02}")))
+            .unwrap();
+    }
+    cx.simulate_keystrokes("f5");
+    finish_listing(&files, cx);
+    assert_eq!(
+        scroll.offset().y,
+        px(0.),
+        "new folders should be visible at the top"
+    );
+
+    let offset = 8. * FILE_ROW_HEIGHT + 5.;
+    cx.simulate_event(gpui::ScrollEvent {
+        position: scroll.bounds().center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-offset))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert_eq!(scroll.offset().y, px(-offset));
+    for i in [8, 9] {
+        server
+            .block_on(client.rename(&format!("/data/batch-{i:02}"), &format!("/data/old-{i}")))
+            .unwrap();
+    }
+    cx.simulate_keystrokes("f5");
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| {
+        assert_eq!(view.entries[8].name, "batch-10");
+        assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
+    });
+    assert_eq!(
+        scroll.offset().y,
+        px(-offset + 2. * FILE_ROW_HEIGHT),
+        "batch-10 should stay at the same screen position"
+    );
+}
+
+#[gpui::test]
+fn sftp_rejected_search_paste_cannot_download_the_previous_match(app: &mut gpui::TestAppContext) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    cx.simulate_input("report");
+    crate::app::text_input::paste_oversized_text(cx);
+    cx.simulate_keystrokes("ctrl-down enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("picker-accept").is_none());
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("picker-filename").is_some());
+    cx.simulate_keystrokes("escape");
+}
+
+#[gpui::test]
+fn sftp_search_refresh_does_not_activate_a_different_match_when_the_preview_disappears(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    let client = files.read_with(cx, |view, _| view.client.clone());
+    for path in ["/data/build-a", "/data/build-b"] {
+        server.block_on(client.mkdir(path)).unwrap();
+    }
+    cx.simulate_keystrokes("f5");
+    finish_listing(&files, cx);
+    cx.simulate_input("build-");
+    cx.simulate_keystrokes("down");
+    files.read_with(cx, |view, _| {
+        assert_eq!(view.entries[view.search.current().unwrap()].name, "build-b");
+    });
+    server
+        .block_on(client.rename("/data/build-b", "/data/archive"))
+        .unwrap();
+    for _ in 0..2 {
+        cx.simulate_keystrokes("f5");
+        finish_listing(&files, cx);
+    }
+    cx.simulate_keystrokes("enter");
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, cx| {
+        assert_eq!(view.directory, "/data", "Enter opened the wrong folder");
+        assert_eq!(view.search.query.read(cx).value(), "build-");
+        assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
+    });
+    cx.simulate_keystrokes("shift-f10");
+    files.read_with(cx, |view, _| assert!(view.menu.is_none()));
+    cx.simulate_input("a");
+    files.read_with(cx, |view, _| {
+        assert_eq!(view.entries[view.search.current().unwrap()].name, "build-a");
+    });
+    cx.simulate_keystrokes("enter");
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| assert_eq!(view.directory, "/data/build-a"));
+}
+
+#[gpui::test]
+fn sftp_double_click_cannot_open_a_folder_inserted_between_clicks(app: &mut gpui::TestAppContext) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    let (client, scroll) = files.read_with(cx, |view, _| {
+        (
+            view.client.clone(),
+            view.scroll.0.borrow().base_handle.clone(),
+        )
+    });
+    let point = scroll.bounds().origin + gpui::point(px(40.), px(FILE_ROW_HEIGHT / 2.));
+    cx.simulate_click(point, Default::default());
+    server.block_on(client.mkdir("/data/archive")).unwrap();
+    cx.simulate_keystrokes("f5");
+    finish_listing(&files, cx);
+    assert_eq!(
+        files.read_with(cx, |view, _| view.entries[0].path.clone()),
+        "/data/archive"
+    );
+    second_click(cx, point);
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| {
+        assert_eq!(view.directory, "/data");
+        assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
+    });
+    cx.simulate_click(point, Default::default());
+    // A refresh that leaves the same entry under the pointer is harmless.
+    cx.simulate_keystrokes("f5");
+    finish_listing(&files, cx);
+    second_click(cx, point);
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| assert_eq!(view.directory, "/data/archive"));
+}
+
+fn second_click(cx: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+    cx.simulate_event(MouseDownEvent {
+        position,
+        button: MouseButton::Left,
+        modifiers: Default::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_mouse_up(position, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn sftp_double_click_after_scrolling_cannot_download_a_replacement_row(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    let scroll = long_listing(&files, cx);
+    let point = scroll.bounds().origin + gpui::point(px(40.), px(FILE_ROW_HEIGHT / 2.));
+    cx.simulate_click(point, Default::default());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: point,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-600.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(scroll.offset().y < px(-400.));
+    second_click(cx, point);
+    assert!(cx.debug_bounds("picker-filename").is_none());
+    files.read_with(cx, |view, _| {
+        assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
+        assert!(!view.prompt_pending);
+    });
+    cx.simulate_click(point, Default::default());
+    second_click(cx, point);
+    assert!(cx.debug_bounds("picker-filename").is_some());
+    cx.simulate_keystrokes("escape");
 }
 
 #[gpui::test]
@@ -36,6 +278,46 @@ fn file_menu_will_not_upload_into_a_different_directory_on_release(app: &mut gpu
         );
         assert!(view.menu.is_none());
     });
+}
+
+#[gpui::test]
+fn sftp_file_menu_targets_the_search_hit_instead_of_a_previous_batch(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    let client = files.read_with(cx, |view, _| view.client.clone());
+    server.block_on(client.mkdir("/data/archive")).unwrap();
+    cx.simulate_keystrokes("f5");
+    finish_listing(&files, cx);
+    for (searching, pointer) in [(false, false), (true, false), (true, true)] {
+        cx.simulate_keystrokes("ctrl-a");
+        if searching {
+            cx.simulate_input("report");
+            assert!(cx.debug_bounds("sftp-search-preview").is_some());
+        }
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(String::new())));
+        if pointer {
+            let hit = cx.debug_bounds("sftp-search-preview").unwrap().center();
+            cx.simulate_mouse_down(hit, MouseButton::Right, Default::default());
+            cx.simulate_mouse_up(hit, MouseButton::Right, Default::default());
+        } else {
+            cx.simulate_keystrokes("shift-f10");
+        }
+        cx.simulate_keystrokes("home down enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        let paths = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        let expected = if searching {
+            "/data/report.txt"
+        } else {
+            "/data/archive\n/data/report.txt"
+        };
+        assert_eq!(paths.as_deref(), Some(expected));
+    }
 }
 
 #[gpui::test]
@@ -117,13 +399,22 @@ fn file_list_keeps_selection_until_enter_opens_the_download_picker(app: &mut gpu
     let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
-    for key in ["f4", "f2", "delete", "backspace"] {
+    for key in [
+        "f4",
+        "f2",
+        "delete",
+        "backspace",
+        "ctrl-enter",
+        "alt-enter",
+        "shift-enter",
+    ] {
         cx.simulate_keystrokes(key);
         cx.run_until_parked();
+        assert!(cx.debug_bounds("picker-accept").is_none(), "{key}");
         files.update_in(cx, |view, window, cx| {
             assert!(view.search.query.read(cx).focus_handle().is_focused(window));
             assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
-            assert_eq!(view.unavailable_reason(true), None, "{key}");
+            assert_eq!(view.listing_unavailable(), None, "{key}");
             assert!(view.menu.is_none());
             assert!(view.visible_error().is_none());
         });
@@ -137,6 +428,34 @@ fn file_list_keeps_selection_until_enter_opens_the_download_picker(app: &mut gpu
         assert!(!view.prompt_pending);
         assert!(view.queue.rows.is_empty());
     });
+}
+
+#[gpui::test]
+fn holding_alt_up_visits_only_one_parent_folder(app: &mut gpui::TestAppContext) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    let client = files.read_with(cx, |view, _| view.client.clone());
+    server.block_on(client.mkdir("/data/team")).unwrap();
+    files.update_in(cx, |view, _, cx| view.navigate("/data/team".into(), cx));
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| assert_eq!(view.directory, "/data/team"));
+
+    for is_held in [false, true] {
+        cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("alt-up").unwrap(),
+            is_held,
+            prefer_character_input: false,
+        });
+        finish_listing(&files, cx);
+        files.read_with(cx, |view, _| assert_eq!(view.directory, "/data"));
+    }
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("alt-up").unwrap(),
+    });
+    cx.simulate_keystrokes("alt-up");
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| assert_eq!(view.directory, "/"));
 }
 
 #[gpui::test]
@@ -198,6 +517,117 @@ fn enter_downloads_the_whole_selection_only_after_choosing_a_directory(
             assert_eq!(row.remote, format!("/data/{}", row.name));
         }
     });
+}
+
+#[gpui::test]
+fn sftp_new_batch_reveals_the_first_queued_job_without_opening_a_folded_queue(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    let source = dir.path().join("report.txt");
+    std::fs::write(&source, "local").unwrap();
+    files.update_in(cx, |view, _, cx| {
+        view.enqueue_upload("/data".into(), &vec![source; 8], cx);
+    });
+    poll_until(&files, cx, |view| view.pending_conflict().is_some());
+    let conflict = files.read_with(cx, |view, _| view.pending_conflict().unwrap().0.id);
+    let jobs = (0..6)
+        .map(|i| dir.path().join(format!("new-{i}")))
+        .collect::<Vec<_>>();
+    for path in &jobs {
+        std::fs::write(path, "queued").unwrap();
+    }
+    files.update_in(cx, |view, _, cx| {
+        view.enqueue_upload("/data".into(), &jobs, cx)
+    });
+    cx.run_until_parked();
+    let cancel = cx
+        .debug_bounds("cancel-transfer-8")
+        .expect("new upload should be visible");
+    let header = cx.debug_bounds("toggle-file-transfers").unwrap();
+    let badge = cx.debug_bounds("background-transfers").unwrap();
+    assert!(cancel.top() >= header.bottom() && cancel.bottom() <= badge.top());
+    cx.simulate_click(cancel.center(), Default::default());
+    cx.run_until_parked();
+    files.read_with(cx, |view, _| {
+        assert!(matches!(
+            view.queue.rows[8].progress.state,
+            SftpTransferState::Cancelled
+        ));
+        assert!(matches!(
+            view.queue.rows[9].progress.state,
+            SftpTransferState::Queued
+        ));
+        assert_eq!(view.pending_conflict().unwrap().0.id, conflict);
+        assert_eq!(view.selected_entries()[0].path, "/data/report.txt");
+    });
+    let toggle = cx.debug_bounds("toggle-file-transfers").unwrap().center();
+    cx.simulate_click(toggle, Default::default());
+    cx.run_until_parked();
+    files.update_in(cx, |view, window, cx| view.download_selection(window, cx));
+    cx.run_until_parked();
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            dir.path().to_str().unwrap().to_owned(),
+        ));
+    });
+    cx.simulate_keystrokes("ctrl-l ctrl-v enter");
+    cx.run_until_parked();
+    let accept = cx.debug_bounds("picker-accept").unwrap().center();
+    cx.simulate_click(accept, Default::default());
+    cx.run_until_parked();
+    files.read_with(cx, |view, _| {
+        assert!(view.transfers_collapsed);
+        assert!(matches!(view.queue.rows[14].direction, Direction::Download));
+    });
+    let page = cx.debug_bounds("transfer-queue").unwrap().center();
+    cx.simulate_click(page, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("revealed-file-transfer-14").is_some());
+}
+
+fn click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let button = cx.debug_bounds(selector).unwrap();
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn sftp_unfold_follows_the_new_transfer_to_failures_unless_a_page_is_chosen(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    finish_listing(&files, cx);
+    let source = dir.path().join("report.txt");
+    std::fs::write(&source, "local").unwrap();
+    files.update_in(cx, |view, _, cx| {
+        view.enqueue_upload("/data".into(), &[source], cx)
+    });
+    poll_until(&files, cx, |view| view.pending_conflict().is_some());
+    let fail_while_folded = |cx: &mut gpui::VisualTestContext, count: usize| {
+        click(cx, "toggle-file-transfers");
+        files.update_in(cx, |view, _, cx| {
+            let missing = dir.path().join(format!("missing-{count}"));
+            view.enqueue_upload("/data".into(), &[missing], cx);
+        });
+        poll_until(&files, cx, |view| view.queue.failed_jobs().count() == count);
+        assert!(cx.debug_bounds("restart-transfer-1").is_none());
+    };
+    fail_while_folded(cx, 1);
+    click(cx, "toggle-file-transfers");
+    assert!(
+        cx.debug_bounds("revealed-file-transfer-1").is_some(),
+        "expanding returned to the old upload instead of the new failure"
+    );
+    assert!(cx.debug_bounds("restart-transfer-1").is_some());
+
+    fail_while_folded(cx, 2);
+    click(cx, "transfer-queue");
+    assert!(cx.debug_bounds("cancel-transfer-0").is_some());
+    assert!(cx.debug_bounds("restart-transfer-2").is_none());
 }
 
 #[gpui::test]
@@ -341,6 +771,43 @@ fn batch_cancel_requires_consent_and_never_cancels_new_downloads(app: &mut gpui:
 }
 
 #[gpui::test]
+fn merged_upload_refreshes_the_open_subfolder_without_losing_selection(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+    finish_listing(&files, cx);
+    let client = files.read_with(cx, |view, _| view.client.clone());
+    for folder in ["/data/logs", "/data/logs/team", "/data/logs/team/keep"] {
+        server.block_on(client.mkdir(folder)).unwrap();
+    }
+    let logs = dir.path().join("logs");
+    std::fs::create_dir_all(logs.join("team/new")).unwrap();
+    files.update_in(cx, |view, _, cx| {
+        view.enqueue_upload("/data".into(), &[logs], cx);
+    });
+    poll_until(&files, cx, |view| view.pending_conflict().is_some());
+    files.update_in(cx, |view, _, cx| {
+        view.reveal_upload("/data/logs/team".into(), "keep".into(), cx);
+    });
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| {
+        assert_eq!(view.selected_entries()[0].name, "keep");
+        assert_eq!(view.entries.len(), 1);
+        let (_, question) = view.pending_conflict().unwrap();
+        assert!(question.answer(SftpDecision::Merge, true));
+    });
+    poll_until(&files, cx, |view| !view.queue.has_work());
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| {
+        assert_eq!(view.queue.rows[0].uploaded_name(), Some("logs"));
+        assert_eq!(view.directory, "/data/logs/team");
+        assert_eq!(view.selected_entries()[0].name, "keep");
+        assert!(view.entries.iter().any(|entry| entry.name == "new"));
+    });
+}
+
+#[gpui::test]
 fn completed_upload_appears_while_another_waits_for_a_decision(app: &mut gpui::TestAppContext) {
     let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
@@ -356,7 +823,7 @@ fn completed_upload_appears_while_another_waits_for_a_decision(app: &mut gpui::T
     while files.update_in(cx, |view, _, cx| {
         view.poll_transfers(cx);
         assert!(
-            view.unavailable_reason(true).is_none(),
+            view.listing_unavailable().is_none(),
             "uploads must not block the list"
         );
         view.pending_conflict().is_none()
@@ -532,11 +999,6 @@ fn retry_failed_uploads_applies_one_conflict_choice_per_original_batch(
         3
     );
     std::fs::write(source, b"new report").unwrap();
-    let click = |cx: &mut gpui::VisualTestContext, selector: &'static str| {
-        let button = cx.debug_bounds(selector).unwrap();
-        cx.simulate_click(button.center(), Default::default());
-        cx.run_until_parked();
-    };
     click(cx, "retry-failed-transfers");
     poll_until(&files, cx, |view| view.pending_conflict().is_some());
     click(cx, "sftp-conflict-apply");
@@ -683,6 +1145,55 @@ fn occupy_slots(view: &mut FileTransferView, directory: &std::path::Path, count:
 }
 
 #[gpui::test]
+fn sftp_transfer_pages_keep_the_visible_job_while_the_queue_changes(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    files.update_in(cx, |view, _, cx| {
+        occupy_slots(view, dir.path(), 14);
+        view.queue.cancel(0);
+        view.reveal_transfer(7, cx);
+    });
+    cx.run_until_parked();
+    let position = cx.debug_bounds("name-download-7").unwrap().center();
+    let check_job = |cx: &mut gpui::VisualTestContext| {
+        assert_eq!(
+            cx.debug_bounds("name-download-7")
+                .map(|bounds| bounds.center()),
+            Some(position),
+            "the transfer under the pointer changed"
+        );
+    };
+    let cancel = |id, cx: &mut gpui::VisualTestContext| {
+        files.update_in(cx, |view, _, cx| {
+            view.queue.cancel(id);
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    cancel(1, cx);
+    check_job(cx);
+    click(cx, "transfer-history");
+    cancel(2, cx);
+    assert!(
+        cx.debug_bounds("transfer-name-2").unwrap().top()
+            < cx.debug_bounds("transfer-name-1").unwrap().top(),
+        "the top of history should keep showing the newest job"
+    );
+    click(cx, "transfer-queue");
+    check_job(cx);
+    // The first partially visible row also finishes. Keep the other jobs
+    // under the pointer while there is still room to scroll back.
+    cancel(5, cx);
+    check_job(cx);
+    files.update_in(cx, |view, _, cx| view.reveal_transfer(13, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("name-download-13").is_some());
+}
+
+#[gpui::test]
 fn download_batch_checks_space_before_picking_and_keeps_the_destination_if_space_changes(
     app: &mut gpui::TestAppContext,
 ) {
@@ -819,4 +1330,75 @@ fn upload_picker_keeps_the_selection_until_queue_space_is_available(
             .collect::<Vec<_>>();
         assert_eq!(uploads, ["a", "b"]);
     });
+}
+
+fn long_listing(
+    files: &Entity<FileTransferView>,
+    cx: &mut gpui::VisualTestContext,
+) -> gpui::ScrollHandle {
+    let scroll = files.update_in(cx, |view, _, cx| {
+        let template = view.selected_entries()[0].clone();
+        view.entries.extend((0..60).map(|i| SftpEntry {
+            name: format!("z{i}"),
+            path: format!("/data/z{i}"),
+            ..template.clone()
+        }));
+        cx.notify();
+        view.scroll.0.borrow().base_handle.clone()
+    });
+    cx.run_until_parked();
+    scroll
+}
+
+#[gpui::test]
+fn hidden_download_needs_a_visible_confirmation(app: &mut gpui::TestAppContext) {
+    let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+    let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+    select_report(&files, cx);
+    let scroll = long_listing(&files, cx);
+    for (keys, count) in [("home", 1), ("home shift-down", 2)] {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-1500.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(scroll.offset().y < px(-400.));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("picker-accept").is_none(), "{keys}");
+        assert!(scroll.offset().y > px(-120.));
+        files.read_with(cx, |view, _| assert_eq!(view.selected.len(), count));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("picker-accept").is_some());
+        assert_eq!(cx.debug_bounds("picker-filename").is_some(), count == 1);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+
+    // Both ends of the selection are offscreen, but the middle is visible.
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_event(gpui::ScrollEvent {
+        position: scroll.bounds().center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-500.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let offset = scroll.offset();
+    files.read_with(cx, |view, _| {
+        assert_eq!(view.selected.len(), view.entries.len());
+        assert!(offset.y < px(-FILE_ROW_HEIGHT));
+        assert!(
+            offset.y + px(FILE_ROW_HEIGHT) * (view.entries.len() - 1) > scroll.bounds().size.height
+        );
+    });
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("picker-accept").is_some());
+    assert!(cx.debug_bounds("picker-filename").is_none());
+    assert_eq!(scroll.offset(), offset);
+    cx.simulate_keystrokes("escape");
 }

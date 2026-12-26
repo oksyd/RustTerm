@@ -16,7 +16,17 @@ pub enum VpnGateway {
     Proxy(ProxyGateway),
 }
 
-/// Gateways require brackets around IPv6 and exclude URL components and userinfo.
+/// Parse an explicit host:port pair. IPv6 requires brackets so its last
+/// segment can never be mistaken for a port.
+pub fn parse_host_port(value: &str) -> Option<(String, u16)> {
+    let (host, port) = value.rsplit_once(':')?;
+    if port.len() > 5 || !port.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let port = port.parse::<std::num::NonZeroU16>().ok()?;
+    Some((gateway_host(host)?, port.get()))
+}
+
 pub(super) fn gateway_host(host: &str) -> Option<String> {
     if let Some(literal) = host.strip_prefix('[') {
         let ip = literal

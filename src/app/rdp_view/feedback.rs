@@ -68,14 +68,20 @@ pub(super) struct Presentation {
 impl RdpView {
     fn clipboard_item(&self) -> Option<Item> {
         let feedback = self.clipboard.feedback.as_ref()?;
+        // Keep a usable recovery action until it is taken, dismissed or the
+        // file offer changes, even while a menu temporarily disables input.
+        let can_offer_share = matches!(feedback, Feedback::NoFileRead)
+            && self.config.clipboard
+            && self.clipboard.files_ready()
+            && self.can_share_session_folder();
         let kind = match feedback {
             Feedback::Rejected(_) | Feedback::FileFailed { .. } => Kind::Error,
             Feedback::ReadingFiles
             | Feedback::Waiting
             | Feedback::WaitingForRead
             | Feedback::Requesting => Kind::Progress,
-            Feedback::NoFileRead => Kind::Hint,
-            Feedback::RemoteEmpty => Kind::Warning,
+            Feedback::NoFileRead if !can_offer_share => Kind::Hint,
+            Feedback::RemoteEmpty | Feedback::NoFileRead => Kind::Warning,
             Feedback::Message(i18n_key::COMMON_FILE_TRANSFER_CANCELLED) => Kind::Hint,
             Feedback::Message(_) => Kind::Warning,
         };
@@ -96,9 +102,7 @@ impl RdpView {
                 {
                     Some(FeedbackAction::RetryCopy)
                 }
-                Feedback::NoFileRead
-                    if self.clipboard.files_ready() && self.can_share_session_folder() =>
-                {
+                Feedback::NoFileRead if can_offer_share => {
                     item.text = tr(i18n_key::RDP_CLIPBOARD_NOT_READ_YET).to_owned();
                     Some(FeedbackAction::ShareFolder)
                 }
@@ -252,7 +256,10 @@ impl RdpView {
                     this.focus.focus(window, cx);
                     match action {
                         FeedbackAction::RetryCopy => this.copy_clipboard(cx),
-                        FeedbackAction::ShareFolder => this.choose_session_folder(window, cx),
+                        FeedbackAction::ShareFolder => {
+                            this.dismiss_item(&expected, cx);
+                            this.choose_session_folder(window, cx);
+                        }
                     }
                 }
             })));
@@ -289,13 +296,7 @@ impl RdpView {
             return None;
         }
         let item = self.active_item();
-        // An indicator alone doesn't expose the action. Give the user time
-        // to act once they reveal the bar.
-        self.schedule_hint_expiry(
-            item.as_ref()
-                .filter(|item| expanded || item.action.is_none()),
-            cx,
-        );
+        self.schedule_hint_expiry(item.as_ref(), cx);
         // Active range reads carry real byte counts. A clipboard offer alone
         // has no transfer activity, and errors retain their own actions.
         let transfer = item
@@ -313,9 +314,6 @@ impl RdpView {
                 Kind::Progress => (Icon::History, ui::colors().accent),
                 Kind::Hint => match message.source {
                     Source::ReceivedFiles(_) => (Icon::Check, ui::colors().success),
-                    Source::Clipboard(_) if message.action.is_some() => {
-                        (Icon::Warning, ui::colors().warning)
-                    }
                     Source::Clipboard(_) => (Icon::Copy, message.color()),
                     _ => (Icon::Desktop, message.color()),
                 },
@@ -540,6 +538,14 @@ mod tests {
             .debug_bounds("rdp-share-instead")
             .expect("share folder in the unanswered paste hint");
         assert!(cx.debug_bounds("picker-cancel").is_none());
+        cx.simulate_mouse_move(share.center(), None, Default::default());
+        cx.background_executor.advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("rdp-share-instead"),
+            Some(share),
+            "the alternative disappeared while reading its tooltip"
+        );
         cx.simulate_click(share.center(), Default::default());
         cx.run_until_parked();
         let cancel = cx
@@ -547,6 +553,7 @@ mod tests {
             .expect("local read-only folder picker");
         cx.simulate_click(cancel.center(), Default::default());
         cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-share-instead").is_none());
         desktop.read_with(cx, |view, _| {
             assert!(!view.window_state.prompts.is_busy());
             assert!(view.clipboard.files_ready());
@@ -554,6 +561,44 @@ mod tests {
             assert!(view.transfer_activity().is_none());
             assert!(view.config.shared_folders.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn a_menu_cannot_expire_the_file_paste_alternative(app: &mut gpui::TestAppContext) {
+        let (desktop, cx, _session) = test_support::connected_desktop(app);
+        let revision = desktop.update_in(cx, |view, window, cx| {
+            window.toggle_fullscreen();
+            view.toolbar_pinned = true;
+            view.update_shared_folders(true, Vec::new(), cx);
+            offer_files(view, window, cx, true, RdpClipboardEvent::PasteSent)
+        });
+        cx.run_until_parked();
+        for wait in [600, 3100] {
+            cx.background_executor
+                .advance_clock(Duration::from_millis(wait));
+            cx.run_until_parked();
+        }
+        let action = cx.debug_bounds("rdp-share-instead").unwrap();
+        assert!(cx.debug_bounds("rdp-dismiss").is_some());
+        let menu = cx.debug_bounds("rdp-actions").unwrap();
+        cx.simulate_click(menu.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-share-instead").is_none());
+        cx.background_executor.advance_clock(Duration::from_secs(6));
+        cx.run_until_parked();
+        cx.simulate_click(menu.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.debug_bounds("rdp-share-instead"),
+            Some(action),
+            "the alternative expired behind the actions menu"
+        );
+        desktop.update_in(cx, |view, window, cx| {
+            view.handle_event(transfer(revision, RdpFileStage::Reading, 40), window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-share-instead").is_none());
+        assert!(cx.debug_bounds("rdp-transfer-progress").is_some());
     }
 
     #[gpui::test]

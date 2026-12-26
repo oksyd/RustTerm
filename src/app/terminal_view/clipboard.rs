@@ -237,13 +237,11 @@ impl TerminalView {
         let Some(permit) = self.window_state.prompts.acquire() else {
             return;
         };
+        let scroll = gpui::ScrollHandle::new();
         let input = cx.new(|cx| {
             let mut input = crate::app::text_input::TextInput::new("", false, cx);
             input.set_terminal_paste(cx);
-            input.set_multiline_height(
-                (f32::from(window.viewport_size().height) * 0.45).clamp(100., 340.),
-                cx,
-            );
+            input.set_scroll_container(scroll.clone());
             input.set_value(&text, cx);
             input.select_prefix(0, cx);
             input
@@ -257,9 +255,7 @@ impl TerminalView {
                     }
                     _ => i18n_key::TERMINAL_PASTE_EDIT_UNSUPPORTED,
                 };
-                input.update(cx, |input, cx| {
-                    input.set_validation_error(reason.into(), cx)
-                });
+                input.update(cx, |input, cx| input.show_rejection(reason, cx));
             }
             if let Some(preview) = &mut this.paste_preview {
                 preview.send_error = None;
@@ -275,6 +271,9 @@ impl TerminalView {
         input.read(cx).focus_handle().focus(window, cx);
         self.paste_preview = Some(super::paste_preview::PastePreview {
             input,
+            cancel_focus: cx.focus_handle().tab_stop(true),
+            confirm_focus: cx.focus_handle().tab_stop(true),
+            scroll,
             permit,
             generation: self.generation,
             run: self.runs[self.viewed_run].id(),

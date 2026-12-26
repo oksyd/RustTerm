@@ -17,6 +17,48 @@ fn start_editor(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Worksp
 
 #[cfg(target_os = "linux")]
 #[gpui::test]
+fn history_search_shares_narrow_rows_with_the_working_directory(app: &mut gpui::TestAppContext) {
+    let (dir, owner, ref mut cx) = workspace(app, Default::default());
+    let path = "/srv/long-directory-name/another-component/environment/production/ProjectA";
+    let output = "\x1b]133;A\x07$ \x1b]133;B\x07cargo check --all-targets\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07";
+    let (_server, ssh, [session]) =
+        crate::app::test_ssh::with_session_outputs(dir.path(), [(path, output)], |_| {});
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let slot = ws.reserve_pane(None, None);
+        ws.add_session(
+            rustterm::config::Profile::ssh("Build", ssh),
+            Ok(session),
+            slot,
+            window,
+            cx,
+        );
+        ws.toggle_palette(PaletteScope::Commands, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("projecta cargo");
+    for width in [340., 400., 860.] {
+        cx.simulate_resize(gpui::size(px(width), px(560.)));
+        cx.run_until_parked();
+        let name = cx.debug_bounds("palette-name-0").unwrap();
+        let detail = cx.debug_bounds("palette-detail-0").unwrap();
+        let actions = cx.debug_bounds("palette-actions-0").unwrap();
+        assert!(
+            detail.size.width > px(0.) && name.size.width >= detail.size.width,
+            "a long directory crowded out the command: {name:?}, {detail:?}"
+        );
+        assert!(name.right() <= detail.left() && detail.right() <= actions.left());
+        assert!(actions.right() < px(width));
+    }
+    owner.update_in(cx, |ws, window, cx| {
+        let items = ws.palette_items(window, cx);
+        assert_eq!(items[0].label, "cargo check --all-targets");
+        assert!(items[0].detail.contains(path));
+    });
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
 fn palette_insert_waits_for_release_and_returns_typing_to_the_terminal(
     app: &mut gpui::TestAppContext,
 ) {
@@ -156,6 +198,40 @@ fn palette_empty_search_cannot_select_an_invisible_row(app: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn quick_command_paste_rejected_search_needs_a_new_selection(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.quick_commands = vec![QuickCommand {
+            name: "inspect-previous".into(),
+            ..saved()
+        }];
+        ws.toggle_palette(PaletteScope::Commands, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("inspect-previous");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("palette-name-0").is_some());
+    cx.cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "x".repeat(crate::app::text_input::MAX_INPUT_BYTES + 1),
+    ));
+    cx.simulate_keystrokes("ctrl-a ctrl-v enter");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        let panel = &ws.primary.ui.palette;
+        assert!(panel.is_open() && !panel.editing_command());
+        assert!(panel.query.read(cx).validation_message().is_some());
+        assert_eq!(panel.selected, None);
+    });
+    cx.simulate_keystrokes("down");
+    cx.run_until_parked();
+    assert_eq!(
+        owner.read_with(cx, |ws, _| ws.primary.ui.palette.selected),
+        Some(0)
+    );
+}
+
+#[gpui::test]
 fn palette_page_keys_follow_the_visible_height_and_skip_headings(app: &mut gpui::TestAppContext) {
     let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     cx.simulate_resize(gpui::size(px(440.), px(410.)));
@@ -185,6 +261,202 @@ fn palette_page_keys_follow_the_visible_height_and_skip_headings(app: &mut gpui:
     assert!(last >= 59);
     cx.simulate_keystrokes("pagedown");
     assert_eq!(index(cx), last);
+}
+
+#[gpui::test]
+fn quick_command_paste_accepts_windows_multiline_commands(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    owner.update_in(cx, |ws, window, cx| {
+        let cmd = saved();
+        ws.config.quick_commands = vec![cmd.clone()];
+        start_editor(ws, window, cx, cmd.id);
+    });
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.primary
+            .ui
+            .palette
+            .command
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
+    });
+    cx.cx
+        .write_to_clipboard(gpui::ClipboardItem::new_string("pwd\r\n\tls -a".into()));
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    owner.read_with(cx, |ws, cx| {
+        let panel = &ws.primary.ui.palette;
+        assert_eq!(panel.name.read(cx).value(), "List");
+        assert_eq!(panel.command.read(cx).value(), "pwd\n\tls -a");
+    });
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert!(!ws.primary.ui.palette.is_open());
+        assert_eq!(ws.config.quick_commands[0].command, "pwd\n\tls -a");
+    });
+}
+
+#[gpui::test]
+fn quick_command_paste_keeps_an_existing_windows_command_clean(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let cmd = QuickCommand {
+        command: "pwd\r\nls".into(),
+        ..saved()
+    };
+    owner.update_in(cx, |ws, window, cx| {
+        ws.config.quick_commands = vec![cmd.clone()];
+        start_editor(ws, window, cx, cmd.id);
+    });
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.primary.ui.palette.command.read(cx).value(), "pwd\nls");
+    });
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(
+        !cx.cx.has_pending_prompt(),
+        "opening a command is not an edit"
+    );
+    owner.read_with(cx, |ws, _| {
+        assert!(!ws.primary.ui.palette.is_open());
+        assert_eq!(ws.config.quick_commands[0], cmd);
+    });
+    owner.update_in(cx, |ws, window, cx| start_editor(ws, window, cx, cmd.id));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Inspect");
+    let save = cx.debug_bounds("save-command").unwrap();
+    cx.simulate_click(save.center(), Default::default());
+    owner.read_with(cx, |ws, _| {
+        assert_eq!(ws.config.quick_commands[0].name, "Inspect");
+        assert_eq!(ws.config.quick_commands[0].command, cmd.command);
+    });
+}
+
+#[gpui::test]
+fn quick_command_paste_rejection_keeps_the_draft_until_corrected(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let cmd = saved();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.config.quick_commands = vec![cmd.clone()];
+        start_editor(ws, window, cx, cmd.id);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Inspect");
+    owner.update_in(cx, |ws, window, cx| {
+        ws.primary
+            .ui
+            .palette
+            .command
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
+    });
+    for invalid in [
+        "\x1b[32mpwd\x1b[0m".to_owned(),
+        "x".repeat(crate::app::text_input::MAX_INPUT_BYTES + 1),
+    ] {
+        cx.cx
+            .write_to_clipboard(gpui::ClipboardItem::new_string(invalid));
+        cx.simulate_keystrokes("ctrl-a ctrl-v ctrl-enter");
+        cx.run_until_parked();
+        let save = cx.debug_bounds("save-command").unwrap();
+        cx.simulate_click(save.center(), Default::default());
+        owner.read_with(cx, |ws, cx| {
+            let panel = &ws.primary.ui.palette;
+            assert!(panel.is_open(), "a rejected paste saved the old command");
+            assert_eq!(panel.name.read(cx).value(), "Inspect");
+            assert_eq!(panel.command.read(cx).value(), "ls");
+            assert!(panel.command.read(cx).validation_message().is_some());
+            assert_eq!(ws.config.quick_commands[0], cmd);
+        });
+    }
+    cx.cx
+        .write_to_clipboard(gpui::ClipboardItem::new_string("pwd".into()));
+    cx.simulate_keystrokes("ctrl-a ctrl-v ctrl-enter");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert!(!ws.primary.ui.palette.is_open());
+        assert_eq!(ws.config.quick_commands[0].name, "Inspect");
+        assert_eq!(ws.config.quick_commands[0].command, "pwd");
+    });
+}
+
+#[gpui::test]
+fn quick_command_paste_rejects_an_oversized_name_without_overwriting_the_old_entry(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let cmd = saved();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.config.quick_commands = vec![cmd.clone()];
+        start_editor(ws, window, cx, cmd.id);
+    });
+    cx.run_until_parked();
+    cx.cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+        "x".repeat(crate::app::text_input::MAX_INPUT_BYTES + 1),
+    ));
+    cx.simulate_keystrokes("ctrl-a ctrl-v tab ctrl-a");
+    cx.simulate_input("pwd");
+    cx.simulate_keystrokes("ctrl-enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        let panel = &ws.primary.ui.palette;
+        assert_eq!(ws.config.quick_commands[0], cmd);
+        assert_eq!(panel.command.read(cx).value(), "pwd");
+        assert!(panel.name.read(cx).validation_message().is_some());
+        assert!(panel.name.read(cx).focus_handle().is_focused(window));
+    });
+    // The original name is valid if the user explicitly pastes it again.
+    cx.cx
+        .write_to_clipboard(gpui::ClipboardItem::new_string(cmd.name.clone()));
+    cx.simulate_keystrokes("ctrl-a ctrl-v tab ctrl-enter");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert!(!ws.primary.ui.palette.is_open());
+        assert_eq!(ws.config.quick_commands[0].command, "pwd");
+    });
+}
+
+#[gpui::test]
+fn quick_command_paste_guard_allows_retry_after_a_duplicate_is_removed(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.quick_commands = vec![saved()];
+        ws.toggle_palette(PaletteScope::Commands, window, cx);
+        ws.edit_quick_command(None, "pwd".into(), window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("List");
+    cx.simulate_keystrokes("tab ctrl-enter");
+    cx.run_until_parked();
+    owner.update(cx, |ws, cx| {
+        assert!(
+            ws.primary
+                .ui
+                .palette
+                .name
+                .read(cx)
+                .validation_message()
+                .is_some()
+        );
+        ws.config.quick_commands.clear();
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let save = cx.debug_bounds("save-command").unwrap();
+    cx.simulate_click(save.center(), Default::default());
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert!(!ws.primary.ui.palette.is_open());
+        assert_eq!(ws.config.quick_commands[0].command, "pwd");
+    });
 }
 
 #[gpui::test]
@@ -317,6 +589,32 @@ fn quick_command_existing_duplicates_are_distinct_and_remain_editable(
         assert!(!ws.primary.ui.palette.is_open());
         assert_eq!(ws.config.quick_commands[0], first);
         assert_eq!(ws.config.quick_commands[1].command, "ls -l");
+    });
+}
+
+#[gpui::test]
+fn quick_open_backdrop_protects_an_unsaved_command(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let cmd = saved();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.config.quick_commands = vec![cmd.clone()];
+        start_editor(ws, window, cx, cmd.id);
+        ws.primary
+            .ui
+            .palette
+            .command
+            .update(cx, |input, cx| input.set_value("ls -l", cx));
+    });
+    cx.run_until_parked();
+    cx.simulate_click(gpui::point(px(6.), px(6.)), Default::default());
+    cx.run_until_parked();
+    assert!(cx.cx.has_pending_prompt());
+    cx.cx
+        .simulate_prompt_answer(tr(i18n_key::WORKSPACE_KEEP_EDITING));
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert!(ws.primary.ui.palette.editing_command());
+        assert_eq!(ws.primary.ui.palette.command.read(cx).value(), "ls -l");
     });
 }
 

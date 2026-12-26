@@ -211,7 +211,7 @@ impl TerminalView {
             focus,
             menu_focus,
             menu: None,
-            menu_keys_down: Default::default(),
+            local_keys_down: Default::default(),
             layout_actions: Default::default(),
             selected_pane_action: super::chrome::PaneMenuAction::Pane(
                 crate::app::pane::PaneCommand::Split(crate::app::layout::Axis::Horizontal),
@@ -1079,7 +1079,7 @@ impl TerminalView {
             self.selection_drag = None;
             self.selection_pointer = None;
         } else if self.menu.is_some() && !window.is_window_active() {
-            self.cancel_menu(window, cx);
+            self.close_menu_restoring_focus(window, cx);
         }
         let surface_visible = self.visible
             && self.window_state.visibility.is_visible()
@@ -1667,25 +1667,17 @@ mod tests {
         use rustterm::terminal::SearchHighlight;
 
         let dir = tempfile::tempdir().unwrap();
-        let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let output = format!("Ready\r\nReady\r\n{}", "line\r\n".repeat(80));
         let (_server, config, [first, second]) =
             crate::app::test_ssh::with_output::<2>(dir.path(), &output);
         let original = first.id();
-        app.background_executor.allow_parking();
-        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
-            let mut view = TerminalView::new(
-                2,
-                "Build".into(),
-                Ok(first),
-                &Settings::default(),
-                WindowState::new(window, &paths),
-                window,
-                cx,
-            );
-            view.set_profile(&rustterm::config::Profile::ssh("Build", config), cx);
-            view
-        });
+        let (pane, ref mut cx) = super::super::test_support::terminal_pane(
+            app,
+            first,
+            &dir,
+            2,
+            Some(rustterm::config::Profile::ssh("Build", config)),
+        );
         pane.update_in(cx, |view, window, cx| {
             window.activate_window();
             view.open_search(window, cx);
@@ -1794,24 +1786,83 @@ mod tests {
             assert!(view.search_origin.is_none());
             assert_eq!(view.runs[view.viewed_run].id(), original);
         });
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            cx.run_until_parked();
-            if pane.update_in(cx, |view, window, cx| {
-                view.poll(window, cx);
-                let snapshot = view.snapshot.as_ref().unwrap();
-                snapshot.search.query.is_empty()
-                    && snapshot.is_read_only
-                    && snapshot.display_offset == 0
-            }) {
-                break;
+        for archived in [true, false] {
+            // The replacement shell joined while Find was open. Revisiting it
+            // after Escape should follow live output again, not the old hit.
+            if !archived {
+                pane.update_in(cx, |view, window, cx| view.choose_run(1, window, cx));
             }
-            assert!(
-                Instant::now() < deadline,
-                "Escape did not return to the original viewport"
-            );
-            std::thread::sleep(Duration::from_millis(5));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                cx.run_until_parked();
+                if pane.update_in(cx, |view, window, cx| {
+                    view.poll(window, cx);
+                    let snapshot = view.snapshot.as_ref().unwrap();
+                    snapshot.search.query.is_empty()
+                        && snapshot.is_read_only == archived
+                        && snapshot.display_offset == 0
+                }) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "Escape did not restore the viewport (archived={archived})"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
+        pane.update_in(cx, |view, _, cx| view.close(cx));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn cancelling_retained_search_restores_the_live_prompt_when_returning_from_history(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let output = format!("start build\r\n{}done", "line\r\n".repeat(80));
+        let (_server, _, [first, second]) = crate::app::test_ssh::with_session_outputs(
+            dir.path(),
+            [("/srv/one", "archive"), ("/srv/two", &output)],
+            |_| {},
+        );
+        let (pane, ref mut cx) = super::super::test_support::terminal(app, first, &dir);
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.reconnect(second, cx);
+            view.choose_run(0, window, cx);
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("start build");
+        let history = cx.debug_bounds("search-retained-runs").unwrap();
+        cx.simulate_click(history.center(), Default::default());
+        cx.simulate_keystrokes("enter");
+        let wait = |cx: &mut gpui::VisualTestContext, hit: Option<usize>| {
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                cx.run_until_parked();
+                let snapshot = pane.update_in(cx, |view, window, cx| {
+                    view.poll(window, cx);
+                    view.snapshot.clone().unwrap()
+                });
+                if !snapshot.is_read_only
+                    && snapshot.search.current == hit
+                    && snapshot.search.query.is_empty() == hit.is_none()
+                {
+                    return snapshot.display_offset;
+                }
+                assert!(Instant::now() < deadline, "{:?}", snapshot.search);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(wait(cx, Some(0)) > 0);
+        cx.simulate_keystrokes("escape");
+        pane.update_in(cx, |view, window, cx| {
+            assert!(view.viewing_archive());
+            view.run_connection_action(window, cx);
+        });
+        assert_eq!(wait(cx, None), 0, "the live shell stayed on the old hit");
         pane.update_in(cx, |view, _, cx| view.close(cx));
     }
 
@@ -1819,23 +1870,15 @@ mod tests {
     #[gpui::test]
     fn search_shortcuts_follow_focus_between_the_bar_and_ssh(app: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
-        let paths = rustterm::config::AppPaths::discover(Some(dir.path().to_owned())).unwrap();
         let output = format!("match\r\nmatch\r\nmatch\r\n{}", "line\r\n".repeat(80));
         let (_server, config, [session]) = crate::app::test_ssh::with_output(dir.path(), &output);
-        app.background_executor.allow_parking();
-        let (pane, ref mut cx) = crate::app::test_window(app, |window, cx| {
-            let mut view = TerminalView::new(
-                0,
-                "Build".into(),
-                Ok(session),
-                &Settings::default(),
-                WindowState::new(window, &paths),
-                window,
-                cx,
-            );
-            view.set_profile(&rustterm::config::Profile::ssh("Build", config), cx);
-            view
-        });
+        let (pane, ref mut cx) = super::super::test_support::terminal_pane(
+            app,
+            session,
+            &dir,
+            0,
+            Some(rustterm::config::Profile::ssh("Build", config)),
+        );
         pane.update_in(cx, |view, window, cx| {
             window.activate_window();
             view.open_search(window, cx);

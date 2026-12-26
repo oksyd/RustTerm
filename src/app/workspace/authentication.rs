@@ -23,7 +23,7 @@ impl Authentication {
             move |ws, prompt, _, window, cx| {
                 if !ws.lock_screen.locked && pane.is_none_or(|id| ws.window_focus(window) == id) {
                     if prompt.read(cx).is_active() {
-                        ws.ui_for_mut(window).menu.open = None;
+                        ws.ui_for_mut(window).menu.close();
                     } else if prompt.read(cx).owns_focus(window, cx) || window.focused(cx).is_none()
                     {
                         ws.restore_focus(window, cx);

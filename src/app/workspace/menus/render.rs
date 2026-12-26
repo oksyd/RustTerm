@@ -31,7 +31,8 @@ impl Workspace {
     ) -> Option<AnyElement> {
         let menu = self.menu_in(window)?;
         let parent = menu.root();
-        let items = self.menu_items(parent, cx);
+        let searching = self.ui_for(window).menu.searching(window, cx);
+        let items = self.menu_rows(parent, searching && parent == menu, cx);
         if !self.align_live_menu(parent, &items, window, cx) {
             return None;
         }
@@ -43,7 +44,7 @@ impl Workspace {
                 (content.size.height - px(ui::TITLE_HEIGHT + 2. * MENU_GAP)).max(px(1.)),
             ),
         );
-        let requested = self.menu_size(parent, &items, limits.size);
+        let requested = self.menu_size(parent, &items, limits.size, searching && parent == menu);
         let parent_bounds = if let Some(index) = menu.button_index() {
             let trigger = self.ui_for(window).menu.button_bounds[index]?;
             ui::popup::at_button(trigger, requested, limits, menu.category().is_none())
@@ -80,7 +81,7 @@ impl Workspace {
             cx,
         ));
         if let Menu::Child(child) = menu {
-            let children = self.menu_items(menu, cx);
+            let children = self.menu_rows(menu, searching, cx);
             if !self.align_live_menu(menu, &children, window, cx) {
                 return None;
             }
@@ -93,7 +94,7 @@ impl Workspace {
             let child_bounds = place_submenu(
                 parent_bounds,
                 row_y,
-                self.menu_size(menu, &children, limits.size),
+                self.menu_size(menu, &children, limits.size, searching),
                 limits,
             );
             backdrop = backdrop.child(self.render_menu_popup(
@@ -108,7 +109,13 @@ impl Workspace {
         Some(backdrop.into_any_element())
     }
 
-    fn menu_size(&self, menu: Menu, items: &[MenuItem], available: Size<Pixels>) -> Size<Pixels> {
+    fn menu_size(
+        &self,
+        menu: Menu,
+        items: &[MenuItem],
+        available: Size<Pixels>,
+        searching: bool,
+    ) -> Size<Pixels> {
         let width = match menu {
             Menu::Tab(_) => 240.,
             Menu::Notices(_) => 460.,
@@ -123,7 +130,7 @@ impl Workspace {
             Menu::Child(_) | Menu::Profile(_) | Menu::Group(_) => 300.,
             _ => 380.,
         };
-        let header = if menu.profile(&self.config.profiles).is_some() {
+        let header = if searching || menu.profile(&self.config.profiles).is_some() {
             HEADER_HEIGHT
         } else {
             0.
@@ -193,6 +200,25 @@ impl Workspace {
                     .child(div().truncate().child(profile.name.clone())),
             );
         }
+        if active && let Some(search) = &state.search {
+            let visible = state.searching(window, cx);
+            let matches = state.match_indices().unwrap_or_default();
+            let position = matches.binary_search(&state.index).map_or(0, |i| i + 1);
+            popup = popup.child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .h(px(if visible { HEADER_HEIGHT } else { 0. }))
+                    .child(ui::speed_search::field(
+                        ui::RenderPolicy::for_window(window, cx),
+                        &search.input,
+                        visible,
+                        position,
+                        matches.len(),
+                        0.,
+                    )),
+            );
+        }
         let mut items = div()
             .when(
                 matches!(
@@ -221,7 +247,7 @@ impl Workspace {
             let disabled = self.action_disabled_reason(action, window, cx);
             let enabled = disabled.is_none();
             let selected = if active {
-                index == state.index
+                index == state.index && state.matches_row(index)
             } else {
                 matches!(action, MenuAction::OpenChild(child) if state.open == Some(Menu::Child(child)))
             };
@@ -256,14 +282,16 @@ impl Workspace {
             let dynamic_label = matches!(item.label, std::borrow::Cow::Owned(_));
             let caption = if dynamic_label { label } else { tr(label) }.to_owned();
             let tab = match (menu, action) {
-                (Menu::Tabs(host), MenuAction::ActivateTab(id)) => {
+                (Menu::Tabs(host), MenuAction::ActivateTab { tab: id, .. }) => {
                     self.window_tabs(host).0.iter().find(|tab| tab.id == id)
                 }
                 _ => None,
             };
             let checked = match action {
                 MenuAction::FilterType(kind) => self.connection_type == kind,
-                MenuAction::ActivateTab(id) => self.tab_is_active(id),
+                MenuAction::ActivateTab { tab, pane } => {
+                    self.window_focus(window) == pane && self.tab_is_active(tab)
+                }
                 MenuAction::LineNumbers => self.config.settings.line_numbers,
                 MenuAction::LineTimestamps => self.config.settings.line_timestamps,
                 MenuAction::Highlight => self.config.settings.highlight,
@@ -273,9 +301,17 @@ impl Workspace {
                 }
                 _ => false,
             };
-            let title = match tab {
-                Some(tab) => self.workspace_tab_label(tab, self.pane_protected(tab.focused, cx)),
-                None => div()
+            let title = match (tab, action) {
+                (Some(tab), MenuAction::ActivateTab { pane, .. })
+                    if state.match_indices().is_some() =>
+                {
+                    self.pane_label(pane, &tab.title, self.pane_protected(pane, cx))
+                        .into_any_element()
+                }
+                (Some(tab), _) => {
+                    self.workspace_tab_label(tab, self.pane_protected(tab.focused, cx))
+                }
+                _ => div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
@@ -287,15 +323,15 @@ impl Workspace {
                     // GPUI carries the press across renders. Rows that move must
                     // keep their own identity until the matching mouse release.
                     .id(match action {
-                        MenuAction::ActivateTab(id) => ("switch-to-tab", id).into(),
+                        MenuAction::ActivateTab { pane, .. } => ("switch-to-pane", pane).into(),
                         MenuAction::ReopenClosedTab(id) => ("reopen-tab", id).into(),
                         MenuAction::ShowTransfers(target) => target.element_id(),
                         MenuAction::ReviewRdpFiles => "review-rdp-files".into(),
-                        MenuAction::DisconnectDesktop(id) => {
-                            gpui::ElementId::from(("disconnect-desktop", id))
+                        MenuAction::DisconnectDesktop(target) => {
+                            target.element_id("disconnect-desktop")
                         }
-                        MenuAction::ReconnectDesktop(id) => {
-                            gpui::ElementId::from(("reconnect-desktop", id))
+                        MenuAction::ReconnectDesktop(target) => {
+                            target.element_id("reconnect-desktop")
                         }
                         _ => (if child { "submenu-item" } else { "menu-item" }, index).into(),
                     })
@@ -347,7 +383,9 @@ impl Workspace {
                                 {
                                     if submenu {
                                         this.menu_action(action, window, cx);
-                                    } else if this.ui_for(window).menu.index != index {
+                                    } else if this.ui_for(window).menu.index != index
+                                        && this.ui_for(window).menu.matches_row(index)
+                                    {
                                         this.ui_for_mut(window).menu.select(index, action);
                                         cx.notify();
                                     }
@@ -368,11 +406,11 @@ impl Workspace {
                                         MenuAction::ShowTransfers(target) => {
                                             Some(target.source.icon())
                                         }
-                                        MenuAction::ActivateTab(_) => tab
-                                            .and_then(|tab| self.pane_profiles.get(&tab.focused))
-                                            .map(|profile| {
+                                        MenuAction::ActivateTab { pane, .. } => {
+                                            self.pane_profiles.get(&pane).map(|profile| {
                                                 Icon::for_connection(&profile.connection)
-                                            }),
+                                            })
+                                        }
                                         _ => None,
                                     },
                                     |d, glyph| d.child(icon(glyph)),

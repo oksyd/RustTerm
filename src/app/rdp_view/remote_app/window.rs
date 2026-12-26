@@ -486,7 +486,7 @@ impl ApplicationWindow {
         }
         self.sync_layout(cx);
         let key = &event.keystroke;
-        if self.clipboard && super::super::input::copy_shortcut(&key.key, key.modifiers) {
+        if self.clipboard && super::super::input::starts_remote_copy(event) {
             let _ = self.owner.update(cx, |owner, cx| {
                 owner.applications.active = Some(self.remote.id);
                 owner.start_remote_copy(cx)

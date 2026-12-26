@@ -151,17 +151,69 @@ pub fn row(id: impl Into<ElementId>, enabled: bool, selected: bool) -> Stateful<
         })
 }
 
+/// A wheel gesture can leave the keyboard selection offscreen. Reveal it and
+/// wait for a fresh key press before letting the caller activate the row.
+pub fn ensure_selection_visible<T: 'static>(
+    scroll: &gpui::ScrollHandle,
+    row: usize,
+    cx: &mut gpui::Context<T>,
+) -> bool {
+    let viewport = scroll.bounds();
+    if !viewport.is_empty()
+        && let Some(bounds) = scroll.bounds_for_item(row).map(|item| item + scroll.offset())
+        // A wrapped command or an expanded rule can be taller than the viewport.
+        && (super::fully_visible(bounds, viewport)
+            || bounds.top() <= viewport.top() && bounds.bottom() >= viewport.bottom())
+    {
+        return true;
+    }
+    scroll.scroll_to_item(row);
+    cx.notify();
+    false
+}
+
+/// Menu shortcuts must not be interpreted as plain navigation or activation.
+pub fn accepts_modifiers(key: &gpui::Keystroke) -> bool {
+    !key.modifiers.modified() || (key.key == "tab" && key.modifiers == gpui::Modifiers::shift())
+}
+
+/// Single-press actions must not fire from a shortcut or an auto-repeat.
+/// Navigation keys may repeat, including Shift+Tab.
+pub fn command_key(event: &KeyDownEvent) -> Option<&str> {
+    let key = event.keystroke.key.as_str();
+    if !accepts_modifiers(&event.keystroke)
+        || (event.is_held
+            && matches!(
+                key,
+                "enter" | "return" | "space" | "escape" | "delete" | "f2"
+            ))
+    {
+        return None;
+    }
+    Some(key)
+}
+
 /// Shared navigation for menu variants. Disabled entries never receive activation.
 pub fn next_index(event: &KeyDownEvent, current: usize, enabled: &[bool]) -> Option<usize> {
+    command_key(event)?;
+    navigation_index(&event.keystroke, current, enabled)
+}
+
+pub fn navigation_index(
+    stroke: &gpui::Keystroke,
+    current: usize,
+    enabled: &[bool],
+) -> Option<usize> {
+    let key = stroke.key.as_str();
     let indices: Vec<_> = enabled
         .iter()
         .enumerate()
         .filter_map(|(i, enabled)| enabled.then_some(i))
         .collect();
-    match event.keystroke.key.as_str() {
+    match key {
         "home" => indices.first().copied(),
         "end" => indices.last().copied(),
-        "up" | "tab" if event.keystroke.key == "up" || event.keystroke.modifiers.shift => indices
+        "up" | "tab" if key == "up" || stroke.modifiers.shift => indices
             .iter()
             .rev()
             .find(|i| **i < current)
@@ -208,6 +260,9 @@ mod tests {
         assert_eq!(next_index(&key("down"), 0, &[false; 3]), None);
         assert_eq!(next_index(&key("home"), 0, &[]), None);
         assert_eq!(next_index(&key("enter"), 1, &enabled), None);
+        for shortcut in ["ctrl-end", "ctrl-tab", "alt-up", "shift-down"] {
+            assert_eq!(next_index(&key(shortcut), 1, &enabled), None, "{shortcut}");
+        }
     }
 
     #[test]

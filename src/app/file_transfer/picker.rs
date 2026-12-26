@@ -182,7 +182,7 @@ impl FileTransferView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.unavailable_reason(false).is_some() {
+        if self.session_unavailable().is_some() {
             return;
         }
         let Some(row) = self
@@ -260,7 +260,7 @@ impl FileTransferView {
         row.policy = SftpConflictPolicy::ask();
         self.editor = None;
         self.error = None;
-        self.drive_queue(cx);
+        self.drive_queue(Some(id), cx);
         self.focus_handle(cx).focus(window, cx);
     }
 
@@ -270,7 +270,7 @@ impl FileTransferView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.unavailable_reason(true).is_some() {
+        if self.listing_unavailable().is_some() {
             return;
         }
         let Some(permit) = self.prompts.acquire() else {

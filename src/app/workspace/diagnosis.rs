@@ -68,14 +68,23 @@ impl Workspace {
             })
     }
 
+    fn review_window_available(&self, review: ReviewedAttempt, cx: &App) -> bool {
+        // The primary window hosts the editor itself. A detached window can
+        // independently start a different interaction while it is open.
+        self.detached.get(&review.origin).is_none_or(|host| {
+            !host.ui.blocks_session_change()
+                && !host.state.prompts.is_busy()
+                && !self.awaiting_verification(host.focused(), cx)
+        })
+    }
+
     pub(super) fn return_from_review(&self, review: ReviewedAttempt, cx: &mut App) {
         // Keep the original tab and input untouched, including any new work
         // started in the detached window while the editor was open.
         if cx.active_window() == Some(self.primary.state.handle)
             && let Some(host) = self.detached.get(&review.origin)
             && host.focused() == review.pane
-            && !host.ui.blocks_session_change()
-            && !host.state.prompts.is_busy()
+            && self.review_window_available(review, cx)
         {
             let _ = host
                 .state
@@ -84,7 +93,7 @@ impl Workspace {
         }
     }
 
-    pub(super) fn retry_on_save(&self, cx: &App) -> Option<ReviewedAttempt> {
+    fn current_review(&self, cx: &App) -> Option<ReviewedAttempt> {
         let Modal::Profile {
             retry: Some(retry), ..
         } = self.primary.ui.dialog.modal.as_ref()?
@@ -95,8 +104,13 @@ impl Workspace {
             .filter(|current| current == retry)
     }
 
+    pub(super) fn retry_on_save(&self, cx: &App) -> Option<ReviewedAttempt> {
+        self.current_review(cx)
+            .filter(|review| self.review_window_available(*review, cx))
+    }
+
     pub(super) fn reviewing_connection(&self, id: usize, cx: &App) -> bool {
-        self.retry_on_save(cx)
+        self.current_review(cx)
             .is_some_and(|review| review.pane == id)
     }
 
@@ -107,6 +121,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let id = retry.pane;
+        // Saving is asynchronous. Check again before activating another window.
+        if self.failed_attempt(id, cx) != Some(retry) || !self.review_window_available(retry, cx) {
+            return;
+        }
         self.in_pane_window(id, window, cx, move |ws, window, cx| {
             if ws.failed_attempt(id, cx) == Some(retry)
                 && !ws.input_composing(window, cx)

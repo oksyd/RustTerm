@@ -347,6 +347,22 @@ impl Workspace {
             .flat_map(|tab| tab.layout.pane_ids())
     }
 
+    fn next_primary_window(&self, cx: &App) -> Option<AnyWindowHandle> {
+        let active = cx.active_window();
+        // Keep the existing window order as the tie-breaker for unvisited windows.
+        self.detached
+            .values()
+            .rev()
+            .max_by_key(|host| {
+                let visited = self
+                    .pane_ui
+                    .get(&host.focused())
+                    .and_then(|ui| ui.last_visit);
+                (Some(host.state.handle) == active, visited)
+            })
+            .map(|host| host.state.handle)
+    }
+
     // A native window must be released only after the close callback returns.
     fn schedule_window_close(
         &mut self,
@@ -355,10 +371,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let host = if closing == self.primary.state.handle {
-            let Some(next) = self.detached.values().next() else {
+            let Some(next) = self.next_primary_window(cx) else {
                 return;
             };
-            next.state.handle
+            next
         } else {
             closing
         };

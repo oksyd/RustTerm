@@ -215,14 +215,13 @@ impl SettingsForm {
         })
     }
 
-    pub(super) fn update_proxy<'a>(&self, cx: &'a App) -> anyhow::Result<&'a str> {
-        let proxy = self
-            .fields
-            .field(i18n_key::UPDATES_PROXY)
-            .read(cx)
-            .value()
-            .trim();
-        update::validate_proxy(proxy)?;
+    pub(super) fn update_proxy<'a>(&self, cx: &'a App) -> Result<&'a str, Message> {
+        let field = self.fields.field(i18n_key::UPDATES_PROXY).read(cx);
+        if let Some(reason) = field.rejection() {
+            return Err(reason.clone());
+        }
+        let proxy = field.value().trim();
+        update::validate_proxy(proxy).map_err(|_| Message::new(i18n_key::UPDATES_INVALID_PROXY))?;
         Ok(proxy)
     }
 
@@ -240,6 +239,7 @@ impl SettingsForm {
     fn update_proxy_row(&self, cx: &Context<Self>) -> Div {
         let palette = ui::colors();
         let expanded = self.update_proxy_expanded;
+        let input = self.fields.field(i18n_key::UPDATES_PROXY);
         let (summary, invalid) = match self.update_proxy(cx) {
             Ok("") => (tr(i18n_key::UPDATES_DIRECT), false),
             Ok(proxy) => (proxy, false),
@@ -282,16 +282,17 @@ impl SettingsForm {
                     this.expand_update_proxy(window, cx);
                 } else {
                     this.update_proxy_expanded = false;
-                    this.focus_handle(cx).focus(window, cx);
                     cx.notify();
                 }
             }));
         column().child(toggle).when(expanded, |body| {
-            body.child(div().child(self.fields.field(i18n_key::UPDATES_PROXY).clone()))
-                .child(if invalid {
-                    hint(i18n_key::UPDATES_INVALID_PROXY).text_color(rgb(palette.danger))
-                } else {
-                    hint(i18n_key::UPDATES_PROXY_HELP)
+            body.child(input.clone())
+                .when(!input.read(cx).edit_rejected(), |body| {
+                    body.child(if invalid {
+                        hint(i18n_key::UPDATES_INVALID_PROXY).text_color(rgb(palette.danger))
+                    } else {
+                        hint(i18n_key::UPDATES_PROXY_HELP)
+                    })
                 })
         })
     }
@@ -424,6 +425,17 @@ mod tests {
     }
 
     #[gpui::test]
+    fn rejected_proxy_does_not_allow_update_checks_with_the_old_address(app: &mut TestAppContext) {
+        let (form, cx) = updates_page(app);
+        cx.simulate_resize(size(px(900.), px(520.)));
+        cx.run_until_parked();
+        click(cx, "update-proxy-toggle");
+        cx.simulate_input("http://proxy.example:7890");
+        crate::app::text_input::paste_oversized_text(cx);
+        form.read_with(cx, |form, cx| assert!(form.update_proxy(cx).is_err()));
+    }
+
+    #[gpui::test]
     fn proxy_is_editable_across_the_updates_page(app: &mut TestAppContext) {
         let (form, cx) = updates_page(app);
         for (width, proxy) in [
@@ -470,6 +482,37 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[gpui::test]
+    fn collapsing_the_proxy_keeps_keyboard_navigation_on_its_toggle(app: &mut TestAppContext) {
+        let (form, cx) = updates_page(app);
+        cx.simulate_resize(size(px(640.), px(540.)));
+        cx.run_until_parked();
+        click(cx, "update-proxy-toggle");
+        let proxy = "http://proxy.example:8080";
+        cx.simulate_input(proxy);
+        click(cx, "update-proxy-toggle");
+        form.read_with(cx, |form, cx| assert!(form.inputs(cx).is_empty()));
+
+        // GPUI synthesizes the focused button's click on key-up.
+        let keystroke = gpui::Keystroke::parse("space").unwrap();
+        cx.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let form = form.read(cx);
+            let inputs = form.inputs(cx);
+            assert_eq!(inputs.len(), 1, "Space did not reopen the proxy editor");
+            assert!(inputs[0].read(cx).focus_handle().is_focused(window));
+            assert_eq!(inputs[0].read(cx).value(), proxy);
+        });
+        cx.simulate_keystrokes("ctrl-a backspace");
+        form.read_with(cx, |form, cx| assert!(!form.is_dirty(cx)));
     }
 
     #[gpui::test]

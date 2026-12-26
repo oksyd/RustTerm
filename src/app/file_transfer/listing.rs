@@ -5,10 +5,20 @@ use ui::{
     speed_search::{self, nearest_match},
 };
 
+struct SearchPreview {
+    entry: navigation::SavedEntry,
+    row: Option<usize>,
+}
+
+enum SearchChange {
+    Query,
+    Listing,
+}
+
 pub(super) struct FileSearch {
     pub(super) query: Entity<TextInput>,
     pub(super) matches: Vec<usize>,
-    preview: Option<(usize, navigation::SavedEntry)>,
+    preview: Option<SearchPreview>,
     origin: Option<navigation::ScrollPosition>,
     _subscriptions: Vec<Subscription>,
 }
@@ -19,7 +29,7 @@ impl FileSearch {
         let subscriptions = vec![
             cx.subscribe(&query, |this, _, event, cx| {
                 if matches!(event, InputEvent::Changed) {
-                    this.update_file_matches(cx);
+                    this.sync_file_search(SearchChange::Query, cx);
                 }
             }),
             cx.observe(&query, |_, _, cx| cx.notify()),
@@ -37,7 +47,7 @@ impl FileSearch {
     }
 
     pub(super) fn current(&self) -> Option<usize> {
-        self.preview.as_ref().map(|(row, _)| *row)
+        self.preview.as_ref()?.row
     }
 }
 
@@ -75,9 +85,8 @@ impl FileTransferView {
         self.search.origin = None;
         self.search.preview = None;
         self.search.matches.clear();
-        if !self.search.query.read(cx).value().is_empty()
-            || self.search.query.read(cx).is_composing()
-        {
+        let input = self.search.query.read(cx);
+        if !input.value().is_empty() || input.is_composing() || input.edit_rejected() {
             self.search.query.update(cx, |input, cx| input.clear(cx));
         }
     }
@@ -89,6 +98,10 @@ impl FileTransferView {
     }
 
     pub(super) fn update_file_matches(&mut self, cx: &mut Context<Self>) {
+        self.sync_file_search(SearchChange::Listing, cx);
+    }
+
+    fn sync_file_search(&mut self, change: SearchChange, cx: &mut Context<Self>) {
         let query = self.search.query.read(cx).value();
         self.search.matches = matching_files(&self.entries, query);
         if query.is_empty() {
@@ -98,23 +111,30 @@ impl FileTransferView {
             if self.search.origin.is_none() {
                 self.search.origin = Some(self.scroll_position());
             }
-            // Refresh and sort can move the preview independently of the selected files.
-            let current = self.search.preview.as_ref().and_then(|(_, saved)| {
-                self.search
+            if let Some(preview) = &mut self.search.preview {
+                preview.row = self
+                    .search
                     .matches
                     .iter()
                     .copied()
-                    .find(|&i| saved.matches(&self.entries[i]))
-            });
-            self.preview_match(
-                current.or_else(|| nearest_match(&self.search.matches, self.cursor)),
-            );
+                    .find(|&i| preview.entry.matches(&self.entries[i]));
+            }
+            // A refresh may find the first match but must not replace a vanished
+            // target. Only editing the query or navigating may choose another.
+            if let Some(index) = self.search.current() {
+                self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+            } else if self.search.preview.is_none() || matches!(change, SearchChange::Query) {
+                self.preview_match(nearest_match(&self.search.matches, self.cursor));
+            }
         }
         cx.notify();
     }
 
     pub(super) fn preview_match(&mut self, index: Option<usize>) {
-        self.search.preview = index.map(|i| (i, navigation::SavedEntry::capture(&self.entries[i])));
+        self.search.preview = index.map(|i| SearchPreview {
+            entry: navigation::SavedEntry::capture(&self.entries[i]),
+            row: Some(i),
+        });
         if let Some(index) = index {
             self.scroll.scroll_to_item(index, ScrollStrategy::Center);
         }

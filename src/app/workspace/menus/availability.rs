@@ -1,4 +1,4 @@
-use super::{Menu, MenuAction, Pane, PaneCommand, Workspace};
+use super::{DesktopTarget, Menu, MenuAction, Pane, PaneCommand, Workspace};
 use crate::app::terminal_view::TerminalAction;
 use gpui::{App, Window};
 use rustterm::config::Connection;
@@ -136,10 +136,10 @@ impl Workspace {
                 Some(key::WORKSPACE_TOOL_NEEDS_SSH)
             }
             DisconnectDesktop(target) => (!matches!(pane, Pane::Rdp(view)
-                if view.entity_id() == target && view.read(cx).is_running()))
+                if DesktopTarget::new(view, cx) == target && view.read(cx).is_running()))
             .then_some(key::WORKSPACE_ACTION_NOT_SUPPORTED),
             ReconnectDesktop(target) => (!matches!(pane, Pane::Rdp(view)
-                if view.entity_id() == target && view.read(cx).can_retry_now()))
+                if DesktopTarget::new(view, cx) == target && view.read(cx).can_retry_now()))
             .then_some(key::WORKSPACE_ACTION_NOT_SUPPORTED),
             Disconnect
                 if matches!(pane, Pane::Rdp(_))

@@ -1,5 +1,5 @@
 use super::{
-    forms::{Fields, field_error, validation_details},
+    forms::{Fields, field_error, rejected_input, validation_details},
     interaction::PromptGate,
     text_input::{InputEvent, TextInput},
     ui,
@@ -106,10 +106,12 @@ impl PortEditor {
             .inputs()
             .iter()
             .map(|input| {
-                cx.subscribe(input, |this, _, event, cx| {
-                    if matches!(event, InputEvent::Changed) {
-                        this.changed(cx);
+                cx.subscribe(input, |this, input, event, cx| match event {
+                    InputEvent::Rejected(reason) => {
+                        input.update(cx, |field, cx| field.show_rejection(reason, cx))
                     }
+                    InputEvent::Changed => this.changed(cx),
+                    InputEvent::Submit => {}
                 })
             })
             .collect();
@@ -252,6 +254,10 @@ impl PortEditor {
             || self.prompts.is_busy()
             || self.input_composing(cx)
         {
+            return;
+        }
+        if let Some(input) = rejected_input(self.inputs(), cx) {
+            input.read(cx).focus_handle().focus(window, cx);
             return;
         }
         match self.value(cx) {

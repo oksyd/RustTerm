@@ -158,6 +158,11 @@ pub(super) fn copy_shortcut(key: &str, mods: Modifiers) -> bool {
         || (mods == (Modifiers::control() | Modifiers::shift()) && key == "c")
 }
 
+// Forward normal key repeats to the desktop without restarting the pending copy.
+pub(super) fn starts_remote_copy(event: &KeyDownEvent) -> bool {
+    !event.is_held && copy_shortcut(&event.keystroke.key, event.keystroke.modifiers)
+}
+
 pub(super) fn paste_shortcut(
     key: &str,
     mods: Modifiers,
@@ -474,6 +479,8 @@ impl RdpView {
             && window.is_window_active()
             && !self.closed
         {
+            // Keep Home repeats with this shortcut even if Ctrl and Alt are released first.
+            self.menu_keys_down.insert(key.key.clone(), mods);
             let resume = self.menu_control();
             self.release_control(cx);
             self.toolbar_focus.resume_remote = resume;
@@ -534,7 +541,7 @@ impl RdpView {
             }
             return;
         }
-        if self.config.clipboard && copy_shortcut(&key.key, mods) && !self.start_remote_copy(cx) {
+        if self.config.clipboard && starts_remote_copy(event) && !self.start_remote_copy(cx) {
             return;
         }
         // AltGr text must not be interpreted as a Ctrl+Alt remote shortcut.
@@ -767,19 +774,28 @@ impl RdpView {
         let Some(bounds) = self.bounds else {
             return;
         };
+        let limits = self.pan_limits(bounds);
         let modifiers = event.modifiers;
         let (dx, dy) = if modifiers.control && modifiers.shift {
             local_pan_delta(event.delta, modifiers.alt)
-        } else if matches!(self.control, control::KeyboardControl::Released)
-            && !modifiers.modified()
-        {
+        } else if !matches!(self.control, control::KeyboardControl::Released) {
+            return;
+        } else if modifiers == Modifiers::shift() {
+            local_pan_delta(event.delta, true)
+        } else if !modifiers.modified() {
             let delta = event.delta.pixel_delta(px(40.));
-            (f32::from(delta.x), f32::from(delta.y))
+            // Only redirect discrete wheel ticks when the entire height fits.
+            // Keep touchpad axes intact, even at the top or bottom edge.
+            if limits.1 == 0. && delta.x == px(0.) && matches!(event.delta, ScrollDelta::Lines(_)) {
+                (f32::from(delta.y), 0.)
+            } else {
+                (f32::from(delta.x), f32::from(delta.y))
+            }
         } else {
             return;
         };
         let delta = (dx * self.device_scale, dy * self.device_scale);
-        if self.pan.scroll(delta, self.pan_limits(bounds)) {
+        if self.pan.scroll(delta, limits) {
             self.pan_changed(cx);
         }
         cx.stop_propagation();

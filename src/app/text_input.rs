@@ -3,12 +3,17 @@
 //! to the clipboard, IME surrounding text or emitted events.
 
 use rustterm::i18n::messages as i18n_key;
+mod history;
+#[cfg(test)]
+mod history_tests;
+mod menu;
 mod password_ime;
 mod selection;
 #[cfg(test)]
 mod selection_tests;
 mod sql;
 
+use self::history::{Edit, History, Snapshot};
 use crate::app::ui;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler,
@@ -17,12 +22,23 @@ use gpui::{
     Subscription, TextRun, UTF16Selection, Window, canvas, div, fill, font, point, prelude::*, px,
     rgb, size,
 };
-use rustterm::i18n::tr;
+use rustterm::i18n::{Message, tr};
 use std::ops::Range;
 use unicode_segmentation::UnicodeSegmentation;
 use zeroize::Zeroizing;
 
 pub(super) const MAX_INPUT_BYTES: usize = 65_536;
+pub(super) const MIN_MULTILINE_HEIGHT: f32 = 80.;
+
+#[cfg(test)]
+pub(super) fn paste_oversized_text(cx: &mut gpui::VisualTestContext) {
+    cx.update(|_, cx| {
+        let oversized = "x".repeat(MAX_INPUT_BYTES + 1);
+        cx.write_to_clipboard(ClipboardItem::new_string(oversized));
+    });
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    cx.run_until_parked();
+}
 
 pub(super) fn can_edit_literal(value: &str) -> bool {
     value.len() <= MAX_INPUT_BYTES && supports_literal_text(value, true)
@@ -45,6 +61,13 @@ pub enum InputEvent {
     Changed,
     Submit,
     Rejected(&'static str),
+}
+
+enum FieldError {
+    // A rejected edit leaves the previous value in the field. Submitting
+    // that value is different from rechecking a form against updated data.
+    Rejected(Message),
+    Validation(Message),
 }
 
 struct InputLine {
@@ -80,7 +103,9 @@ pub struct TextInput {
     anchor: usize,
     cursor: usize,
     marked: Option<Range<usize>>,
-    original: Option<(Zeroizing<String>, usize, usize)>,
+    original: Option<Snapshot>,
+    history: History,
+    menu: Option<Box<menu::Menu>>,
     bounds: Option<Bounds<Pixels>>,
     layout: Vec<InputLine>,
     scroll_x: Pixels,
@@ -92,7 +117,7 @@ pub struct TextInput {
     activation_subscription: Option<Subscription>,
     scroll_container: Option<gpui::ScrollHandle>,
     scroll_on_focus: bool,
-    validation_error: Option<rustterm::i18n::Message>,
+    validation_error: Option<FieldError>,
     invalid: bool,
     sql: Option<sql::Editor>,
 }
@@ -126,6 +151,8 @@ impl TextInput {
             cursor: 0,
             marked: None,
             original: None,
+            history: History::default(),
+            menu: None,
             bounds: None,
             layout: Vec::new(),
             scroll_x: px(0.),
@@ -147,7 +174,7 @@ impl TextInput {
     pub fn value(&self) -> &str {
         self.original
             .as_ref()
-            .map(|original| original.0.as_str())
+            .map(|original| original.text.as_str())
             .unwrap_or(&self.content)
     }
 
@@ -190,7 +217,7 @@ impl TextInput {
     }
 
     pub fn set_multiline_height(&mut self, height: f32, cx: &mut Context<Self>) {
-        let height = height.clamp(80., 2000.);
+        let height = height.clamp(MIN_MULTILINE_HEIGHT, 2000.);
         if (self.multiline_height - height).abs() > 0.5 {
             self.multiline_height = height;
             self.reveal_edit_cursor();
@@ -272,6 +299,7 @@ impl TextInput {
         let Some(text) = self.prepare(value) else {
             return;
         };
+        self.menu = None;
         self.motion = selection::Motion::Idle;
         self.content = text;
         self.hide_password();
@@ -282,25 +310,42 @@ impl TextInput {
         self.anchor = self.cursor;
         self.marked = None;
         self.original = None;
+        self.history = History::default();
         if let Some(editor) = &mut self.sql {
             editor.refresh(&self.content);
-            editor.history = sql::History::default();
         }
         cx.notify();
     }
 
-    pub fn set_validation_error(
-        &mut self,
-        message: rustterm::i18n::Message,
-        cx: &mut Context<Self>,
-    ) {
-        self.validation_error = Some(message);
+    pub fn set_validation_error(&mut self, message: Message, cx: &mut Context<Self>) {
+        self.show_error(FieldError::Validation(message), cx);
+    }
+
+    pub(super) fn show_rejection(&mut self, reason: &'static str, cx: &mut Context<Self>) {
+        self.show_error(FieldError::Rejected(reason.into()), cx);
+    }
+
+    fn show_error(&mut self, error: FieldError, cx: &mut Context<Self>) {
+        self.validation_error = Some(error);
         self.scroll_on_focus = true;
         cx.notify();
     }
 
-    pub(super) fn validation_message(&self) -> Option<&rustterm::i18n::Message> {
-        self.validation_error.as_ref()
+    pub(super) fn edit_rejected(&self) -> bool {
+        self.rejection().is_some()
+    }
+
+    pub(super) fn rejection(&self) -> Option<&Message> {
+        match self.validation_error.as_ref()? {
+            FieldError::Rejected(reason) => Some(reason),
+            FieldError::Validation(_) => None,
+        }
+    }
+
+    pub(super) fn validation_message(&self) -> Option<&Message> {
+        match self.validation_error.as_ref()? {
+            FieldError::Rejected(message) | FieldError::Validation(message) => Some(message),
+        }
     }
 
     pub fn clear_validation_error(&mut self, cx: &mut Context<Self>) {
@@ -337,7 +382,9 @@ impl TextInput {
 
     pub fn set_read_only(&mut self, read_only: bool, cx: &mut Context<Self>) {
         if self.read_only != read_only {
+            self.menu = None;
             if read_only {
+                self.history = History::default();
                 self.password_ime = None;
                 self.cancel_composition();
                 self.hide_password();
@@ -409,6 +456,10 @@ impl TextInput {
     /// Literal data rejects unsupported control characters instead of normalizing them.
     /// Set this before assigning a value; ordinary form fields keep their existing policy.
     pub fn set_literal(&mut self, multiline: bool, cx: &mut Context<Self>) {
+        if self.multiline && !multiline {
+            // A single-line editor must never restore multiline snapshots.
+            self.history = History::default();
+        }
         self.literal = true;
         self.multiline = multiline && !self.password;
         if self.size == InputSize::Inline {
@@ -454,10 +505,10 @@ impl TextInput {
     }
 
     fn cancel_composition(&mut self) {
-        if let Some((content, anchor, cursor)) = self.original.take() {
-            self.content = content;
-            self.anchor = anchor;
-            self.cursor = cursor;
+        if let Some(original) = self.original.take() {
+            self.content = original.text;
+            self.anchor = original.anchor;
+            self.cursor = original.cursor;
         }
         self.marked = None;
         self.reveal_edit_cursor();
@@ -491,24 +542,31 @@ impl TextInput {
     }
 
     fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
+        self.menu = None;
         self.password_ime = None;
         self.cancel_composition();
         self.motion = selection::Motion::Idle;
-        if let Some(editor) = &mut self.sql {
-            editor.history.boundary();
-        }
+        self.history.boundary();
         cx.notify();
     }
 
     fn replace(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) -> bool {
-        self.apply_edit(range, text, false, cx)
+        self.apply_edit(range, text, Edit::Single, cx)
+    }
+
+    fn unsupported_text(&self) -> &'static str {
+        if self.terminal_paste {
+            i18n_key::COMMON_COMMANDS_WITH_CONTROL_CHARACTERS_CANNOT_BE_INSERTED
+        } else {
+            i18n_key::REDIS_THIS_TEXT_CONTAINS_CONTROL_CHARACTERS_USE_ESCAPED_TEXT_TO_PRESERVE
+        }
     }
 
     fn apply_edit(
         &mut self,
         range: Range<usize>,
         text: &str,
-        preedit: bool,
+        edit: Edit,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.read_only {
@@ -525,7 +583,7 @@ impl TextInput {
                 if self.size == InputSize::Inline && text.contains(['\n', '\r', '\t']) {
                     i18n_key::DATABASE_USE_THE_EXPANDED_EDITOR_FOR_MULTILINE_TEXT
                 } else {
-                    i18n_key::REDIS_THIS_TEXT_CONTAINS_CONTROL_CHARACTERS_USE_ESCAPED_TEXT_TO_PRESERVE
+                    self.unsupported_text()
                 },
             ));
             return false;
@@ -540,28 +598,8 @@ impl TextInput {
         next.push_str(&self.content[..range.start]);
         next.push_str(&text);
         next.push_str(&self.content[range.end..]);
-        if let Some(editor) = &mut self.sql
-            && self.original.is_none()
-            && next != self.content.as_str()
-        {
-            editor.history.record(
-                sql::Snapshot {
-                    text: self.content.to_string(),
-                    anchor: self.anchor,
-                    cursor: self.cursor,
-                },
-                range.start + text.len(),
-                range.is_empty() && text.chars().count() == 1 && !text.contains('\n'),
-            );
-        }
-        // Neither a cancelled preedit nor an empty deletion corrects a rejected edit.
-        if !preedit && self.validation_error.is_some() && next != self.value() {
-            self.validation_error = None;
-        }
+        self.commit_text(next, range.start + text.len(), edit, cx);
         self.motion = selection::Motion::Idle;
-        self.content = Zeroizing::new(next); // The replaced allocation is cleared before release.
-        self.cursor = range.start + text.len();
-        self.anchor = self.cursor;
         self.reveal_cursor = true;
         if let Some(editor) = &mut self.sql {
             let completing = editor.completion.is_some() && self.original.is_none();
@@ -573,11 +611,40 @@ impl TextInput {
         true
     }
 
+    fn commit_text(&mut self, next: String, cursor: usize, edit: Edit, cx: &Context<Self>) {
+        self.menu = None;
+        let previous = Snapshot {
+            text: std::mem::replace(&mut self.content, Zeroizing::new(next)),
+            anchor: self.anchor,
+            cursor: self.cursor,
+        };
+        self.cursor = cursor;
+        self.anchor = cursor;
+        if edit == Edit::Preedit {
+            self.original.get_or_insert(previous);
+            return;
+        }
+        // A committed composition replaces the original selection in one step.
+        let before = self.original.take().unwrap_or(previous);
+        // A valid replacement confirms the previous value even if it is identical.
+        if self.content == before.text {
+            if self.edit_rejected() {
+                self.validation_error = None;
+            }
+            return;
+        }
+        self.validation_error = None;
+        if !self.password {
+            self.history
+                .record(before, edit, cursor, cx.background_executor().now());
+        }
+    }
+
     fn move_cursor(&mut self, offset: usize, extend: bool, cx: &mut Context<Self>) {
         if let Some(editor) = &mut self.sql {
             editor.completion = None;
-            editor.history.boundary();
         }
+        self.history.boundary();
         self.cursor = offset;
         self.reveal_cursor = true;
         if !extend {
@@ -606,7 +673,7 @@ impl TextInput {
         // Linux does not commit Ctrl+Alt text automatically. Handle the actual
         // character before its normalized key can trigger a clipboard shortcut.
         if let Some(text) = alt_gr_text(&event.keystroke) {
-            if self.replace(selected, text, cx) {
+            if self.apply_edit(selected, text, Edit::Typing, cx) {
                 cx.emit(InputEvent::Changed);
                 cx.notify();
             }
@@ -615,7 +682,9 @@ impl TextInput {
             return;
         }
         let command = modifiers.control || modifiers.platform;
-        if self.sql_key_down(key, command, modifiers.shift, modifiers.alt, cx) {
+        if self.sql_key_down(key, command, modifiers.shift, modifiers.alt, cx)
+            || self.edit_shortcut(&event.keystroke, window, cx)
+        {
             cx.stop_propagation();
             window.prevent_default();
             return;
@@ -624,39 +693,25 @@ impl TextInput {
             && !modifiers.platform
             && !modifiers.alt
             && matches!(key, "left" | "right" | "backspace" | "delete");
+        let submit = if command {
+            self.literal && !modifiers.shift && !modifiers.alt
+        } else {
+            !self.multiline
+        };
+        if key == "enter" && submit {
+            // A held key can outlive the menu that consumed the initial press.
+            if !self.read_only && !event.is_held {
+                cx.emit(InputEvent::Submit);
+            }
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
+        }
         if command && !by_word {
             match key {
-                "enter" if self.literal && !modifiers.shift && !modifiers.alt => {
-                    if !self.read_only {
-                        cx.emit(InputEvent::Submit);
-                    }
-                }
                 "home" if self.multiline => self.move_cursor(0, modifiers.shift, cx),
                 "end" if self.multiline => {
                     self.move_cursor(self.content.len(), modifiers.shift, cx)
-                }
-                "a" => self.select_all(cx),
-                "c" | "x" => {
-                    if !self.password && !selected.is_empty() {
-                        crate::app::clipboard::write(
-                            cx,
-                            ClipboardItem::new_string(self.content[selected.clone()].to_owned()),
-                        );
-                        if key == "x" && self.replace(selected, "", cx) {
-                            cx.emit(InputEvent::Changed);
-                            cx.notify();
-                        }
-                    }
-                }
-                "v" => {
-                    if !self.read_only
-                        && let Some(text) =
-                            crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx)
-                        && self.replace(selected, &text, cx)
-                    {
-                        cx.emit(InputEvent::Changed);
-                        cx.notify();
-                    }
                 }
                 _ => return,
             }
@@ -665,21 +720,16 @@ impl TextInput {
             return;
         }
         match key {
-            "enter" => {
-                if self.multiline {
-                    if self.replace(selected, "\n", cx) {
-                        cx.emit(InputEvent::Changed);
-                        cx.notify();
-                    }
-                } else if !self.read_only {
-                    cx.emit(InputEvent::Submit);
+            "enter" if self.multiline => {
+                if self.replace(selected, "\n", cx) {
+                    cx.emit(InputEvent::Changed);
+                    cx.notify();
                 }
             }
-            "up" | "down" if self.multiline => {
-                let (target, column) =
-                    motion.vertical_offset(&self.content, self.cursor, key == "down");
-                self.motion = selection::Motion::Column(column);
-                self.move_cursor(target, modifiers.shift, cx);
+            "up" | "down" | "pageup" | "page-up" | "pagedown" | "page-down"
+                if self.multiline && !modifiers.alt =>
+            {
+                self.move_vertical(motion, key, modifiers.shift, cx);
             }
             "left" | "right" => {
                 let forward = key == "right";
@@ -709,13 +759,20 @@ impl TextInput {
                 self.move_cursor(end, modifiers.shift, cx);
             }
             "backspace" | "delete" => {
+                let edit = if !selected.is_empty() || by_word {
+                    Edit::Single
+                } else if key == "delete" {
+                    Edit::Delete
+                } else {
+                    Edit::Backspace
+                };
                 let range = if selected.is_empty() {
                     let end = self.horizontal_offset(key == "delete", by_word);
                     self.cursor.min(end)..self.cursor.max(end)
                 } else {
                     selected
                 };
-                if !range.is_empty() && self.replace(range, "", cx) {
+                if !range.is_empty() && self.apply_edit(range, "", edit, cx) {
                     cx.emit(InputEvent::Changed);
                     cx.notify();
                 }
@@ -797,7 +854,7 @@ impl TextInput {
         line.shaped.x_for_index(byte)
     }
 
-    fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window) {
+    fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
         self.bounds = Some(bounds);
         let empty = self.content.is_empty();
         let height = self.line_height(bounds);
@@ -823,10 +880,9 @@ impl TextInput {
                 .max(y + height - bounds.size.height)
                 .max(px(0.));
         }
-        self.scroll_y = self.scroll_y.clamp(
-            px(0.),
-            (height * line_count as f32 - bounds.size.height).max(px(0.)),
-        );
+        let max_y = (height * line_count as f32 - bounds.size.height).max(px(0.));
+        self.scroll_y = self.scroll_y.clamp(px(0.), max_y);
+        let pointer = self.scroll_selection(bounds, max_y, window, cx);
         let first = (f32::from(self.scroll_y) / f32::from(height)).max(0.) as usize;
         let visible = (f32::from(bounds.size.height) / f32::from(height)).ceil() as usize + 1;
         self.layout.clear();
@@ -906,10 +962,9 @@ impl TextInput {
                 .max(cursor_x - bounds.size.width + px(3.))
                 .max(px(0.));
         }
-        if empty {
-            self.scroll_x = px(0.);
-        } else if !self.multiline {
-            self.scroll_x = self.scroll_x.min(self.horizontal_scroll_limit(bounds));
+        self.scroll_x = self.scroll_x.min(self.horizontal_scroll_limit(bounds));
+        if let Some(pointer) = pointer {
+            self.extend_selection(pointer);
         }
     }
 
@@ -920,6 +975,9 @@ impl TextInput {
         let width = self
             .layout
             .iter()
+            .take_while(|line| {
+                self.line_height(bounds) * (line.row as f32) < self.scroll_y + bounds.size.height
+            })
             .map(|line| line.shaped.width + if self.terminal_paste { px(16.) } else { px(0.) })
             .max()
             .unwrap_or(px(0.));
@@ -1191,6 +1249,7 @@ impl Render for TextInput {
             })
             .when(caps_lock, |field| field.flex().items_center().gap_1())
             .on_key_down(cx.listener(Self::key_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
             .on_scroll(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1201,24 +1260,13 @@ impl Render for TextInput {
                     cx.stop_propagation();
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if event.pressed_button == Some(MouseButton::Left) {
-                    this.extend_selection(event.position, cx);
-                }
-            }))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.motion = selection::Motion::Idle),
-            )
-            .on_mouse_up_out(
-                MouseButton::Left,
-                cx.listener(|this, _, _, _| this.motion = selection::Motion::Idle),
-            )
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::finish_selection))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::finish_selection))
             .child(
                 canvas(
                     move |bounds, window, cx| {
                         input.update(cx, |this, cx| {
-                            this.layout(bounds, window);
+                            this.layout(bounds, window, cx);
                             if this.validation_error.is_none() {
                                 this.scroll_into_view(bounds, window, cx);
                             }
@@ -1226,6 +1274,7 @@ impl Render for TextInput {
                     },
                     move |bounds, _, window, cx| {
                         paint_input.update(cx, |this, cx| {
+                            this.capture_selection(window, cx);
                             if !this.read_only {
                                 this.protect_password_input(window, cx);
                                 window.handle_input(
@@ -1324,8 +1373,9 @@ impl Render for TextInput {
                     })),
                 )
             })
-            .children(completions);
-        if let Some(message) = &self.validation_error {
+            .children(completions)
+            .children(self.edit_menu(window, cx));
+        if let Some(message) = self.validation_message() {
             let error_input = cx.entity();
             div()
                 .relative()
@@ -1426,23 +1476,17 @@ impl EntityInputHandler for TextInput {
             cx.notify();
             return;
         }
-        let composition =
-            self.sql
-                .as_ref()
-                .and(self.original.as_ref())
-                .map(|(text, anchor, cursor)| sql::Snapshot {
-                    text: text.to_string(),
-                    anchor: *anchor,
-                    cursor: *cursor,
-                });
-        if self.replace(range, text, cx) {
-            if let Some(snapshot) = composition
-                && let Some(editor) = &mut self.sql
-            {
-                editor.history.record(snapshot, self.cursor, false);
-            }
+        let edit = if self.original.is_none()
+            && !explicit_range
+            && text.chars().take(2).count() == 1
+            && text != "\n"
+        {
+            Edit::Typing
+        } else {
+            Edit::Single
+        };
+        if self.apply_edit(range, text, edit, cx) {
             self.marked = None;
-            self.original = None;
             cx.emit(InputEvent::Changed);
             cx.notify();
         }
@@ -1460,9 +1504,7 @@ impl EntityInputHandler for TextInput {
         }
         if text.chars().any(char::is_control) {
             if self.literal {
-                cx.emit(InputEvent::Rejected(
-                    i18n_key::REDIS_THIS_TEXT_CONTAINS_CONTROL_CHARACTERS_USE_ESCAPED_TEXT_TO_PRESERVE,
-                ));
+                cx.emit(InputEvent::Rejected(self.unsupported_text()));
             }
             return;
         }
@@ -1475,25 +1517,8 @@ impl EntityInputHandler for TextInput {
             .map(|range| from_utf16(&self.content, range))
             .or(self.marked.clone())
             .unwrap_or_else(|| self.selection());
-        // Reject an oversized preedit before taking a rollback snapshot. Otherwise value()
-        // would keep returning that stale snapshot although no composition was installed.
-        if text.len() > MAX_INPUT_BYTES
-            || self.content.len() - range.len() + text.len() > MAX_INPUT_BYTES
-        {
-            cx.emit(InputEvent::Rejected(
-                i18n_key::REDIS_TEXT_IS_LIMITED_TO_64_KIB,
-            ));
-            return;
-        }
-        if self.original.is_none() {
-            self.original = Some((
-                Zeroizing::new(self.content.to_string()),
-                self.anchor,
-                self.cursor,
-            ));
-        }
         let start = range.start;
-        if self.apply_edit(range, text, true, cx) {
+        if self.apply_edit(range, text, Edit::Preedit, cx) {
             self.marked = Some(start..start + text.len());
             if let Some(selected) = selected {
                 let selected = from_utf16(text, selected);
@@ -1890,7 +1915,7 @@ mod tests {
     fn multiline_navigation_keeps_graphemes_and_line_edges() {
         let vertical_offset = |text: &str, cursor, down| {
             selection::Motion::Idle
-                .vertical_offset(text, cursor, down)
+                .vertical_offset(text, cursor, down, 1)
                 .0
         };
         let text = "a😀中\ne\u{301}z\n\nlast";

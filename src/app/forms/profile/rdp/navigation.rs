@@ -91,6 +91,7 @@ pub(in crate::app::forms::profile) struct RdpFormView {
     #[cfg(feature = "rdp-enterprise")]
     pub gateway_password_cleared: bool,
     pub custom_dimensions: bool,
+    pub(super) inactive_display: display::InactiveDisplay,
     pub displays: Vec<rustterm::rdp::monitors::Display>,
     #[cfg(feature = "rdp-enterprise")]
     pub(super) cards: Vec<(String, String)>,
@@ -123,6 +124,7 @@ impl RdpFormView {
             devices: Default::default(),
             custom_dimensions: !display::RESOLUTIONS
                 .contains(&(state.settings.width, state.settings.height)),
+            inactive_display: Default::default(),
             custom_quality: state.settings.quality() == RdpQuality::Custom,
             expanded: Default::default(),
             scroll: std::array::from_fn(|_| ScrollHandle::new()),
@@ -144,9 +146,52 @@ impl ProfileForm {
     }
 
     pub(in crate::app::forms::profile) fn rdp_inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
-        match self.rdp_view.page {
+        self.rdp_page_inputs(self.rdp_view.page, false, cx)
+    }
+
+    pub(in crate::app::forms::profile) fn rejected_rdp_input(
+        &mut self,
+        cx: &App,
+    ) -> Option<Entity<TextInput>> {
+        for page in RdpPage::ALL {
+            let inputs = self.rdp_page_inputs(page, true, cx);
+            if let Some(input) = crate::app::forms::rejected_input(inputs, cx) {
+                self.rdp_view.page = page;
+                if let Some(section) = SECTIONS.iter().find(|section| {
+                    section.page == page
+                        && section
+                            .fields
+                            .iter()
+                            .any(|key| self.fields.field(key) == &input)
+                }) {
+                    self.rdp_view.expanded.insert(section.id);
+                }
+                return Some(input);
+            }
+        }
+        None
+    }
+
+    fn rdp_page_inputs(
+        &self,
+        page: RdpPage,
+        include_collapsed: bool,
+        cx: &App,
+    ) -> Vec<Entity<TextInput>> {
+        let append_options = |inputs: &mut Vec<_>| {
+            for section in SECTIONS {
+                if section.page == page
+                    && (include_collapsed || self.rdp_view.expanded.contains(section.id))
+                {
+                    inputs.extend(self.fields.selected_inputs(section.fields));
+                }
+            }
+        };
+        match page {
             RdpPage::Connection => {
-                let mut inputs = self.fields.selected_inputs(FIELDS);
+                let mut keys = self.address_fields(cx);
+                keys.extend([i18n_key::WORKSPACE_USERNAME, i18n_key::RDP_DOMAIN_OPTIONAL]);
+                let mut inputs = self.fields.selected_inputs(&keys);
                 #[cfg(feature = "rdp-enterprise")]
                 if self.rdp.settings.security.kerberos() {
                     inputs.push(self.fields.field(i18n_key::RDP_KDC).clone());
@@ -156,7 +201,7 @@ impl ProfileForm {
                 }
                 if self.rdp.settings.remote_app.is_some() {
                     inputs.push(self.fields.field(REMOTE_APP[0]).clone());
-                    self.append_expanded_inputs(&mut inputs);
+                    append_options(&mut inputs);
                 }
                 inputs.push(self.fields.field(i18n_key::COMMON_NAME).clone());
                 inputs
@@ -173,7 +218,7 @@ impl ProfileForm {
             RdpPage::Resources => self.fields.selected_inputs(DEVICE_FIELDS),
             RdpPage::Session if self.rdp.settings.remote_app.is_none() => {
                 let mut inputs = Vec::new();
-                self.append_expanded_inputs(&mut inputs);
+                append_options(&mut inputs);
                 inputs
             }
             RdpPage::Advanced => {
@@ -191,7 +236,7 @@ impl ProfileForm {
                         }
                     }
                 }
-                self.append_expanded_inputs(&mut inputs);
+                append_options(&mut inputs);
                 inputs
             }
             _ => Vec::new(),
@@ -291,7 +336,7 @@ impl ProfileForm {
             .when(self.rdp.imported, |body| {
                 body.child(hint(i18n_key::RDP_FILE_NOTICE))
             })
-            .child(self.host_port())
+            .child(self.host_port(cx))
             .child(self.fields.selected_rows(&[i18n_key::WORKSPACE_USERNAME]))
             .child(self.authentication_options(cx))
             .when(self.rdp_requires_password(cx), |body| {
@@ -329,14 +374,6 @@ impl ProfileForm {
             })
             .child(self.profile_details(cx))
             .into_any_element()
-    }
-
-    fn append_expanded_inputs(&self, inputs: &mut Vec<Entity<TextInput>>) {
-        for section in SECTIONS {
-            if section.page == self.rdp_view.page && self.rdp_view.expanded.contains(section.id) {
-                inputs.extend(self.fields.selected_inputs(section.fields));
-            }
-        }
     }
 
     pub(super) fn rdp_disclosure(
@@ -456,6 +493,30 @@ mod tests {
             assert!(index(i18n_key::RDP_NETWORK_KEEPALIVE_SECONDS) < index(i18n_key::RDP_GATEWAY));
             assert!(index(i18n_key::RDP_GATEWAY) < index(i18n_key::RDP_KDC));
             assert!(index(i18n_key::RDP_KDC) < index(i18n_key::RDP_GATEWAY_USER));
+        });
+    }
+
+    #[gpui::test]
+    fn rejected_rdp_edit_reopens_the_collapsed_section(app: &mut gpui::TestAppContext) {
+        let (form, cx) = app.add_window_view(|_, cx| {
+            ProfileForm::new(
+                None,
+                crate::app::forms::ProfileKind::Rdp,
+                vec![],
+                vec![],
+                None,
+                Default::default(),
+                cx,
+            )
+        });
+        form.update_in(cx, |form, _, cx| {
+            let license = form.fields.field(i18n_key::RDP_LICENSE_CODE_PAGE).clone();
+            license.update(cx, |field, cx| {
+                field.show_rejection(i18n_key::REDIS_TEXT_IS_LIMITED_TO_64_KIB, cx)
+            });
+            assert!(!form.inputs(cx).contains(&license));
+            assert_eq!(form.reveal_rejected_edit(cx), Some(license.clone()));
+            assert!(form.inputs(cx).contains(&license));
         });
     }
 

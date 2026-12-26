@@ -16,7 +16,7 @@ use rustterm::{
     },
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ops::Range,
     sync::{
         Arc,
@@ -205,7 +205,7 @@ pub struct RdpView {
     menu_focus: FocusHandle,
     menu: Option<menu::OpenMenu>,
     prompt_resume: Option<control::ResumeControl>,
-    menu_keys_down: BTreeSet<String>,
+    menu_keys_down: BTreeMap<String, Modifiers>,
     menu_page: menu::Page,
     menu_anchors: [Option<Bounds<Pixels>>; 4],
     windowed_fullscreen_button: Option<Bounds<Pixels>>,
@@ -213,6 +213,7 @@ pub struct RdpView {
     menu_index: usize,
     menu_scroll: gpui::ScrollHandle,
     state: State,
+    session_epoch: u64,
     start_fullscreen: bool,
     applications: remote_app::Applications,
     sender: Option<RdpSender>,
@@ -344,7 +345,7 @@ impl RdpView {
             menu_focus,
             menu: None,
             prompt_resume: None,
-            menu_keys_down: BTreeSet::new(),
+            menu_keys_down: BTreeMap::new(),
             menu_page: menu::Page::Actions,
             menu_anchors: [None; 4],
             windowed_fullscreen_button: None,
@@ -352,6 +353,7 @@ impl RdpView {
             menu_index: 0,
             menu_scroll: gpui::ScrollHandle::new(),
             state: State::Connecting,
+            session_epoch: 0,
             start_fullscreen: launch.config.session.fullscreen
                 && launch.config.remote_app.is_none()
                 && launch.reconnect.is_none(),
@@ -689,6 +691,10 @@ impl RdpView {
         )
     }
 
+    pub(in crate::app) fn session_epoch(&self) -> u64 {
+        self.session_epoch
+    }
+
     pub fn has_unread(&self) -> bool {
         self.unread
     }
@@ -919,6 +925,7 @@ impl RdpView {
         let Some(permit) = self.begin_local_prompt(resume, cx) else {
             return;
         };
+        let session_epoch = self.session_epoch;
         let mut warnings = Vec::new();
         direction.append_warning(&mut warnings);
         transfer::confirm_disconnect(
@@ -928,7 +935,9 @@ impl RdpView {
             window,
             cx,
             move |view, decision, window, cx| {
-                if view.window_state.handle != window.window_handle() {
+                if view.window_state.handle != window.window_handle()
+                    || view.session_epoch != session_epoch
+                {
                     return;
                 }
                 if decision == transfer::DisconnectDecision::Cancel {

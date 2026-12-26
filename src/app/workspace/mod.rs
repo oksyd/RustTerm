@@ -40,7 +40,7 @@ mod window_ui;
 use crate::app::command_view::CommandHistoryView;
 use crate::app::file_transfer::FileTransferView;
 use crate::app::forms::{Fields, ProfileForm, SettingsForm};
-use crate::app::interaction::WindowState;
+use crate::app::interaction::{ShortcutKeys, WindowState};
 use crate::app::layout::{Axis, DockPanel, PaneNode};
 use crate::app::pane::{Pane, SessionTool};
 use crate::app::text_input::{InputEvent, TextInput};
@@ -99,7 +99,8 @@ enum Modal {
     },
     Settings(Entity<SettingsForm>),
     Group {
-        editing: Option<Uuid>,
+        id: Uuid,
+        creating: bool,
         parent: Option<Uuid>,
         fields: Fields,
     },
@@ -159,6 +160,8 @@ pub struct Workspace {
     panes: HashMap<usize, Pane>,
     pane_ui: HashMap<usize, window_ui::PaneUi>,
     last_visited_pane: Option<usize>,
+    // Quick open can move focus to another window before key-up.
+    navigation_keys: std::rc::Rc<ShortcutKeys>,
     pane_profiles: targets::PaneProfiles,
     session_names: session_names::SessionNames,
     subscriptions: HashMap<usize, Subscription>,
@@ -234,28 +237,16 @@ impl Workspace {
             input.set_borderless(true, cx);
             input
         });
-        let filter_subscription = Self::subscribe_hosted(
-            |ws| Some(ws.primary.state.handle),
-            &session_filter,
-            cx,
-            |this, _, event, window, cx| {
-                if matches!(event, InputEvent::Changed) {
-                    this.connection_filter_changed(cx);
-                    return;
+        let filter_subscription =
+            cx.subscribe(&session_filter, |this, field, event, cx| match event {
+                InputEvent::Changed => this.connection_filter_changed(cx),
+                InputEvent::Rejected(message) => {
+                    this.library_selection = None;
+                    field.update(cx, |input, cx| input.show_rejection(message, cx));
+                    cx.notify();
                 }
-                if matches!(event, InputEvent::Submit)
-                    && !this.lock_screen.locked
-                    && this.primary.ui.dialog.modal.is_none()
-                    && !this.session_filter.read(cx).is_composing()
-                {
-                    let profile = this.selected_filtered_profile(cx);
-                    if let Some(profile) = profile {
-                        this.open_or_focus_profile(profile, window, cx);
-                    }
-                }
-                cx.notify();
-            },
-        );
+                InputEvent::Submit => {}
+            });
         let window_state = WindowState::new(window, &paths);
         #[cfg(windows)]
         {
@@ -314,6 +305,7 @@ impl Workspace {
             panes: HashMap::new(),
             pane_ui: HashMap::new(),
             last_visited_pane: None,
+            navigation_keys: Default::default(),
             pane_profiles: targets::PaneProfiles::default(),
             session_names: session_names::SessionNames::default(),
             subscriptions: HashMap::new(),
@@ -404,7 +396,7 @@ impl Workspace {
             );
             return false;
         }
-        self.primary.ui.menu.open = None;
+        self.primary.ui.menu.close();
         if self.confirming_close {
             return false;
         }

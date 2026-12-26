@@ -100,8 +100,6 @@ terminal-enable-shell-integration = 启用 Shell 集成…
 
 terminal-enter-a-name = 输入名称
 
-terminal-enter-a-query = 输入查询
-
 terminal-enter-a-valid-remote-path = 请输入有效的远端路径。
 
 terminal-existing-files-are-protected-double-click-to-open-ctrl-shift = 同名文件不会覆盖 · 双击打开 · Ctrl/Shift 多选
@@ -190,6 +188,12 @@ terminal-copy-command = 复制命令
 
 terminal-copy-command-output = 复制输出
 
+terminal-copy-link-address = 复制链接地址
+
+terminal-open-link = 在浏览器中打开
+
+terminal-reveal-remote-path = 在文件侧栏中定位
+
 
 terminal-main-buffer = 主缓冲
 
@@ -266,7 +270,7 @@ terminal-scroll-to-bottom = 回到底部
 
 terminal-scroll-to-bottom-and-resume-following = 回到底部并恢复跟随
 
-terminal-search-current-connection-output = 搜索当前连接输出
+terminal-search-current-connection-output = 搜索终端
 
 terminal-search-paused-in-alternate-screen = 备用屏幕中暂停搜索
 
@@ -402,6 +406,7 @@ terminal-return-to-command = 回到命令行
 terminal-search-command = 当前命令
 
 terminal-search-query-too-long = 搜索词过长
+terminal-search-no-matches = 未找到匹配
 terminal-search-retained = 含历史
 terminal-search-retained-help = 搜索本标签保留的所有连接记录。按 Enter 或 Shift+Enter 切换结果。
 
@@ -415,6 +420,7 @@ terminal-search-scope-help = 限定到选中的命令或当前查看的命令。
 terminal-block-running = 执行中
 terminal-block-result = 退出 { $status } · { $duration } 秒
 terminal-remove-trailing-newlines = 移除末尾换行
+terminal-trim-newlines-compact = 移除末尾 ↵
 terminal-open-link-hint = Ctrl+点击打开 { $target }
 
 terminal-production-paste-review = 请预览并确认多行粘贴内容，再发送至生产会话。

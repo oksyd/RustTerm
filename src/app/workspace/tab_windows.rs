@@ -89,6 +89,14 @@ impl SessionWindow {
             .filter(move |id| single.is_none_or(|only| *id == only))
     }
 
+    pub(super) fn insert_preserving_selection(&mut self, tab: Tab, position: usize) {
+        let index = insert_at(&mut self.tabs, tab, position);
+        // The old pane still owns keyboard input until activation completes.
+        if index <= self.active && self.tabs.len() > 1 {
+            self.active += 1;
+        }
+    }
+
     fn remove_panes(&mut self, ids: &[usize], order: rustterm::config::TabSwitchOrder) {
         let previous: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
         self.tabs = std::mem::take(&mut self.tabs)
@@ -131,15 +139,19 @@ fn take_tab(tabs: &mut Vec<Tab>, active: &mut usize, id: usize) -> Option<Tab> {
     Some(tab)
 }
 
-pub(super) fn insert_tab(tabs: &mut Vec<Tab>, tab: Tab, before: Option<usize>) -> usize {
-    let prefix = tabs.iter().take_while(|t| t.pinned).count();
+fn insert_tab(tabs: &mut Vec<Tab>, tab: Tab, before: Option<usize>) -> usize {
     let index = before
         .and_then(|id| tabs.iter().position(|t| t.id == id))
         .unwrap_or(tabs.len());
+    insert_at(tabs, tab, index)
+}
+
+fn insert_at(tabs: &mut Vec<Tab>, tab: Tab, index: usize) -> usize {
+    let prefix = tabs.iter().take_while(|t| t.pinned).count();
     let index = if tab.pinned {
         index.min(prefix)
     } else {
-        index.max(prefix)
+        index.clamp(prefix, tabs.len())
     };
     tabs.insert(index, tab);
     index
@@ -375,11 +387,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.lock_screen.locked {
-            return;
-        }
-        if let Some(index) = self.host(window).tabs.iter().position(|tab| tab.id == id) {
-            self.set_active(index, window, cx);
+        if let Some(tab) = self.host(window).tabs.iter().find(|tab| tab.id == id) {
+            let pane = tab.focused;
+            self.dismiss_menu(window, cx);
+            self.focus_pane(pane, window, cx);
         }
     }
 
@@ -609,6 +620,7 @@ impl Workspace {
         };
         let old_index = origin.active;
         let old_active = origin.selected().map(|tab| tab.id);
+        let old_focus = origin.focused();
         let previous = (source_id != destination)
             .then(|| origin.tabs.iter().map(|t| t.id).collect::<Vec<_>>());
         plan.remove_source(&mut origin.tabs, &mut origin.active, drag.tab());
@@ -616,6 +628,8 @@ impl Workspace {
             origin.restore_selection(order, &previous, old_index);
             origin.regroup(profiles, false);
         }
+        let activate_source =
+            origin.focused() != old_focus && (source_id == main || origin.selected().is_some());
         let Some((target, profiles)) = self.host_and_profiles(destination) else {
             return;
         };
@@ -640,11 +654,7 @@ impl Workspace {
             });
         }
         if source_id != destination {
-            if source_id == main
-                || self
-                    .host_by_id(source_id)
-                    .is_some_and(|host| host.selected().is_some())
-            {
+            if activate_source {
                 let _ = with_window(source, window, cx, |w, cx| self.activate_pane(w, cx));
             }
             self.remove_empty_host(source_id, window, cx);
@@ -655,7 +665,7 @@ impl Workspace {
                 self.activate_pane(w, cx);
             });
         }
-        self.ui_for_mut(window).menu.open = None;
+        self.ui_for_mut(window).menu.close();
         self.sync_visibility(cx);
         self.mark_workspace_dirty(cx);
         cx.notify();

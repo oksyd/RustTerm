@@ -226,14 +226,19 @@ impl CommandHistoryView {
         match pressed {
             Pressed::Close if self.menu.is_some() => self.close_menu(window, cx),
             Pressed::Close => cx.emit(CommandHistoryEvent::Close),
-            Pressed::Reveal(target) if self.focus.is_focused(window) => {
+            Pressed::Reveal(target)
+                if self.focus.is_focused(window)
+                    && self.selection_target() == Some(target)
+                    && self.ensure_command_visible(cx) =>
+            {
                 self.run_action(target, Action::Reveal, window, cx);
             }
             Pressed::Menu { menu, .. }
                 if self.menu_focus.is_focused(window)
                     && self.menu.is_some_and(|current| {
                         current.target == menu.target && current.index == menu.index
-                    }) =>
+                    })
+                    && ui::popup::ensure_selection_visible(&self.menu_scroll, menu.index, cx) =>
             {
                 self.run_action(menu.target, ACTIONS[menu.index].0, window, cx);
             }

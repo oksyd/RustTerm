@@ -4,7 +4,6 @@ use crate::app::route_labels::RouteLabels;
 use crate::app::workspace::{
     connection_kind::ConnectionKind,
     panes::{ProfileOpen, profile_for_launch},
-    tab_windows::insert_tab,
     targets::TargetChange,
 };
 
@@ -17,11 +16,47 @@ pub(super) struct ClosedTab {
     // The live SSH label belongs to history. Keep the saved title for reopening.
     display_title: String,
     details: Vec<String>,
-    // Adjacent tabs can close together and reopen in a different order.
-    following: Vec<usize>,
+    neighbours: TabNeighbours,
     tab: SavedTab,
     panes: Vec<PanePosition>,
     skipped: SkippedPanes,
+}
+
+// Adjacent tabs can close together and reopen in any order. Prefer the
+// original right neighbour, then the left one before newly appended tabs.
+struct TabNeighbours {
+    left: Vec<usize>,
+    right: Vec<usize>,
+}
+
+impl TabNeighbours {
+    fn capture(order: &[usize], id: usize) -> Option<Self> {
+        let index = order.iter().position(|&other| other == id)?;
+        Some(Self {
+            left: order[..index].to_vec(),
+            right: order[index + 1..].to_vec(),
+        })
+    }
+
+    fn insertion_index(&self, tabs: impl ExactSizeIterator<Item = usize> + Clone) -> usize {
+        let locate = |id: &usize| tabs.clone().position(|tab| tab == *id);
+        self.right
+            .iter()
+            .find_map(locate)
+            .or_else(|| self.left.iter().rev().find_map(locate).map(|i| i + 1))
+            .unwrap_or(tabs.len())
+    }
+
+    fn replace(&mut self, old: usize, new: usize) {
+        if let Some(id) = self
+            .left
+            .iter_mut()
+            .chain(&mut self.right)
+            .find(|id| **id == old)
+        {
+            *id = new;
+        }
+    }
 }
 
 impl Workspace {
@@ -43,36 +78,45 @@ impl Workspace {
         }
         let (positions, panes) =
             self.snapshot_positions(tab.layout.pane_ids(), &self.config.profiles, cx);
-        // Never retain an obsolete target. Count stale positions for the confirmation,
-        // but continue to exclude splits containing ephemeral consoles.
-        let mut skipped = SkippedPanes::default();
-        for id in tab
-            .layout
-            .pane_ids()
-            .filter(|id| !positions.contains_key(id))
-        {
-            match self.pane_profiles.change(id, &self.config.profiles)? {
-                TargetChange::Deleted => skipped.missing += 1,
-                TargetChange::Edited => skipped.changed += 1,
-            }
-        }
         let profile = self.pane_profiles.get(&tab.focused);
+        let display_title = match profile {
+            Some(p) if self.session_names.contains(tab.focused) => {
+                self.session_names.name(tab.focused, &p.name)
+            }
+            _ => tab.title.clone(),
+        };
+        // Reopening targets a whole tab. Both search surfaces must find it
+        // through any restorable pane without indexing a removed target.
+        let mut skipped = SkippedPanes::default();
+        let mut details = Vec::new();
+        for pane in tab.layout.pane_ids() {
+            if !positions.contains_key(&pane) {
+                // Count stale panes for confirmation and reject ephemeral consoles.
+                match self.pane_profiles.change(pane, &self.config.profiles)? {
+                    TargetChange::Deleted => skipped.missing += 1,
+                    TargetChange::Edited => skipped.changed += 1,
+                }
+                continue;
+            }
+            if tab.layout.is_split()
+                && let Some(name) = self.pane_display_name(pane)
+                && name != display_title
+            {
+                details.push(name);
+            }
+            details.extend(self.tab_details(pane, Some(groups), routes, cx));
+        }
+        if tab.layout.is_split() && details.len() > 1 {
+            // Truncate the row as a whole instead of squeezing each field.
+            details = vec![details.join(" · ")];
+        }
         Some(ClosedTab {
             id: tab.id,
             window,
             kind: profile.map(|p| ConnectionKind::of(&p.connection)),
-            display_title: match profile {
-                Some(p) if self.session_names.contains(tab.focused) => {
-                    self.session_names.name(tab.focused, &p.name)
-                }
-                _ => tab.title.clone(),
-            },
-            details: if positions.contains_key(&tab.focused) {
-                self.tab_details(tab.focused, Some(groups), routes, cx)
-            } else {
-                Vec::new()
-            },
-            following: order[order.iter().position(|id| *id == tab.id)? + 1..].to_vec(),
+            display_title,
+            details,
+            neighbours: TabNeighbours::capture(order, tab.id)?,
             tab: tab.saved(&positions)?,
             panes,
             skipped,
@@ -98,11 +142,7 @@ impl Workspace {
             .rev()
             .filter(|entry| entry.window == window)
         {
-            let index = entry
-                .following
-                .iter()
-                .find_map(|id| order.iter().position(|next| next == id))
-                .unwrap_or(order.len());
+            let index = entry.neighbours.insertion_index(order.iter().copied());
             order.insert(index, entry.id);
         }
         let groups = std::cell::LazyCell::new(|| self.tab_group_paths());
@@ -327,23 +367,17 @@ impl Workspace {
             self.install_pending(id, pane.profile, pane.position, cx);
         }
         // The reopened tab has a fresh identity. Keep it as a placement anchor
-        // for earlier tabs without reusing any old menu or pane event targets.
+        // for other tabs without reusing any old menu or pane event targets.
         for closed in &mut self.recovery.closed {
-            if let Some(anchor) = closed
-                .following
-                .iter_mut()
-                .find(|anchor| **anchor == entry.id)
-            {
-                *anchor = tab.id;
-            }
+            closed.neighbours.replace(entry.id, tab.id);
         }
         let host = self.host_mut(window);
-        let before = entry
-            .following
-            .into_iter()
-            .find(|id| host.tabs.iter().any(|tab| tab.id == *id));
-        let index = insert_tab(&mut host.tabs, tab, before);
-        self.set_active(index, window, cx);
+        let position = entry
+            .neighbours
+            .insertion_index(host.tabs.iter().map(|t| t.id));
+        let focus = tab.focused;
+        host.insert_preserving_selection(tab, position);
+        self.focus_pane(focus, window, cx);
         self.enqueue_restore(ids, cx);
         self.mark_workspace_dirty(cx);
     }

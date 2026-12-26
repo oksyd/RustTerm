@@ -10,7 +10,7 @@ pub(super) struct Target {
 
 impl FileTransferView {
     pub(super) fn accepts_drop(&self, cx: &App) -> bool {
-        self.unavailable_reason(true).is_none()
+        self.listing_unavailable().is_none()
             && self.menu.is_none()
             && !self.editing_path(cx)
             && !self.input_composing(cx)

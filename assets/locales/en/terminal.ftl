@@ -108,8 +108,6 @@ terminal-enable-shell-integration = Enable shell integration…
 
 terminal-enter-a-name = Enter a name
 
-terminal-enter-a-query = Enter a query
-
 terminal-enter-a-valid-remote-path = Enter a valid remote path.
 
 terminal-existing-files-are-protected-double-click-to-open-ctrl-shift = Existing files are protected · Double-click to open · Ctrl/Shift to select
@@ -198,6 +196,12 @@ terminal-copy-command = Copy command
 
 terminal-copy-command-output = Copy output
 
+terminal-copy-link-address = Copy link address
+
+terminal-open-link = Open in browser
+
+terminal-reveal-remote-path = Show in Files
+
 
 terminal-main-buffer = Main buffer
 
@@ -278,7 +282,7 @@ terminal-scroll-to-bottom = Scroll to bottom
 
 terminal-scroll-to-bottom-and-resume-following = Scroll to bottom and resume following
 
-terminal-search-current-connection-output = Search current connection output
+terminal-search-current-connection-output = Find in terminal
 
 terminal-search-paused-in-alternate-screen = Search paused in alternate screen
 
@@ -441,6 +445,7 @@ terminal-return-to-command = Return to command
 terminal-search-command = Current command
 
 terminal-search-query-too-long = Query too long
+terminal-search-no-matches = No matches
 terminal-search-retained = Include history
 terminal-search-retained-help = Search all retained connections in this tab. Enter and Shift+Enter move between results.
 
@@ -454,6 +459,7 @@ terminal-search-scope-help = Limit search to the selected command or the command
 terminal-block-running = Running
 terminal-block-result = Exit { $status } · { $duration } s
 terminal-remove-trailing-newlines = Remove trailing newlines
+terminal-trim-newlines-compact = Trim ↵
 terminal-open-link-hint = Ctrl+click to open { $target }
 
 terminal-production-paste-review = Review and confirm this multi-line paste before sending it to the production session.

@@ -200,6 +200,18 @@ impl TerminalView {
         let _ = cx;
     }
 
+    pub(super) fn cell_origin(
+        &self,
+        bounds: Bounds<Pixels>,
+        row: usize,
+        column: usize,
+    ) -> gpui::Point<Pixels> {
+        point(
+            bounds.left() + px(PADDING) + self.gutter_width() + self.cell_width * column as f32,
+            bounds.top() + px(PADDING) + self.line_height * row as f32 - self.scroll_offset(),
+        )
+    }
+
     pub(super) fn cursor_bounds(&self) -> Option<Bounds<Pixels>> {
         let bounds = self.bounds?;
         let snapshot = self.snapshot.as_ref()?;
@@ -209,10 +221,7 @@ impl TerminalView {
             .min(snapshot.columns.saturating_sub(1) as usize);
         let row = cursor.row.min(snapshot.lines.len().saturating_sub(1));
         Some(Bounds::new(
-            point(
-                bounds.left() + px(PADDING) + self.gutter_width() + self.cell_width * column as f32,
-                bounds.top() + px(PADDING) + self.line_height * row as f32 - self.scroll_offset(),
-            ),
+            self.cell_origin(bounds, row, column),
             size(self.cell_width * f32::from(cursor.width), self.line_height),
         ))
     }
@@ -230,17 +239,13 @@ pub(super) fn paint_terminal(
         return;
     };
     let theme = view.settings.theme.clone();
-    let colors = CellColors::new(
-        &theme,
-        view.settings.highlight_selection_matches,
-        window.is_window_active()
-            && (view.focus.contains_focused(window, cx) || view.header_owns_focus(window, cx)),
-    );
-    let origin = bounds.origin
-        + point(
-            px(PADDING) + view.gutter_width(),
-            px(PADDING) - view.scroll_offset(),
-        );
+    let active = window.is_window_active()
+        && (view.focus.contains_focused(window, cx) || view.header_owns_focus(window, cx));
+    let mut colors = CellColors::new(&theme, view.settings.highlight_selection_matches, active);
+    // A cached snapshot can outlive the query that produced its highlights.
+    colors.search_highlights =
+        snapshot.search.matches == 0 || view.is_current_search(&snapshot.search, cx);
+    let origin = view.cell_origin(bounds, 0, 0);
     // A previous snapshot may be larger than the live viewport during a drag.
     // Clip work before shaping, not just after issuing draw commands.
     let visible_rows = (f32::from(bounds.bottom() - origin.y) / f32::from(view.line_height))
@@ -357,8 +362,8 @@ pub(super) fn paint_terminal(
             columns: visible_columns,
             theme: view.settings.theme.clone(),
             selection_matches: view.settings.highlight_selection_matches,
-            active: window.is_window_active()
-                && (view.focus.contains_focused(window, cx) || view.header_owns_focus(window, cx)),
+            search_highlights: colors.search_highlights,
+            active,
         };
         let cursor = (cursor_shape == CursorShape::Block).then_some((
             snapshot.cursor.row,
@@ -522,6 +527,7 @@ struct CellColors<'a> {
     selection: u32,
     selection_foreground: std::cell::Cell<Option<(u32, u32)>>,
     selection_matches: bool,
+    search_highlights: bool,
     search_match: u32,
     current_match: u32,
 }
@@ -540,6 +546,7 @@ impl<'a> CellColors<'a> {
             },
             selection_foreground: std::cell::Cell::new(None),
             selection_matches,
+            search_highlights: true,
             search_match: rustterm::color::mix(theme.background, current_match, 25),
             current_match,
         }
@@ -565,7 +572,9 @@ impl<'a> CellColors<'a> {
             self.selection_foreground
                 .set(Some((cell.foreground, foreground)));
             foreground
-        } else if let Some(highlight) = cell.search_highlight {
+        } else if let Some(highlight) = cell.search_highlight
+            && self.search_highlights
+        {
             rustterm::color::readable_on(cell.foreground, self.search_background(highlight))
         } else if self.selection_matches && cell.selection_match {
             rustterm::color::readable_on(
@@ -582,7 +591,9 @@ impl<'a> CellColors<'a> {
             self.theme.cursor
         } else if cell.selected {
             self.selection
-        } else if let Some(highlight) = cell.search_highlight {
+        } else if let Some(highlight) = cell.search_highlight
+            && self.search_highlights
+        {
             self.search_background(highlight)
         } else if self.selection_matches && cell.selection_match {
             selection_match_background(cell.background, self.theme.selection)
@@ -615,6 +626,41 @@ mod tests {
         config::Theme,
         terminal::{SelectionKind, Terminal},
     };
+
+    #[gpui::test]
+    fn find_bar_hides_stale_highlights_before_the_next_snapshot(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{connected_pair, terminal};
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, ref mut cx) = terminal(app, session, &dir);
+        let mut grid = Terminal::new(80, 24, 100);
+        grid.feed(b"error");
+        grid.start_search("error".into(), false);
+        assert!(grid.search_step(32).complete);
+        assert!(grid.search_next(false));
+        let snapshot = Arc::new(grid.snapshot());
+        pane.update_in(cx, |view, window, cx| view.open_search(window, cx));
+        for (query, visible) in [("error", true), ("warning", false), ("error", true)] {
+            cx.update(|window, cx| {
+                let highlight = pane.update(cx, |view, cx| {
+                    view.snapshot = Some(snapshot.clone());
+                    view.search_input
+                        .update(cx, |input, cx| input.set_value(query, cx));
+                    cx.notify();
+                    CellColors::new(&view.settings.theme, true, true).current_match
+                });
+                window.draw(cx).clear(cx);
+                assert_eq!(
+                    window
+                        .painted_quads()
+                        .iter()
+                        .any(|quad| quad.background == rgb(highlight).into()),
+                    visible,
+                    "{query}"
+                );
+            });
+        }
+    }
 
     #[gpui::test]
     fn alternate_screen_reclaims_the_gutter_and_keeps_cursor_and_mouse_aligned(

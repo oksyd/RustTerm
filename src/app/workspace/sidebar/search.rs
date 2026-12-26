@@ -1,3 +1,4 @@
+use super::super::targets::saved_target_changed;
 use super::{LibraryItem, LibraryPosition, LibraryRow, Workspace, library_sections};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::ui;
@@ -18,8 +19,12 @@ impl LibrarySearch {
         let query = ui::speed_search::input(cx);
         let subscriptions = vec![
             cx.subscribe(&query, |this, _, event, cx| {
-                if matches!(event, InputEvent::Changed) && !this.lock_screen.locked {
-                    this.update_library_match(cx);
+                if !this.lock_screen.locked {
+                    match event {
+                        InputEvent::Changed => this.update_library_match(cx),
+                        InputEvent::Rejected(_) => this.library_selection = None,
+                        InputEvent::Submit => {}
+                    }
                 }
             }),
             // Preedit also reveals the temporary field; only committed text
@@ -81,6 +86,34 @@ impl Workspace {
             .read(cx)
             .focus_handle()
             .focus(window, cx);
+    }
+
+    pub(in crate::app::workspace) fn reconcile_library_targets(
+        &mut self,
+        next: &rustterm::config::AppConfig,
+    ) {
+        // Esc must not restore a stale target saved before a filter or speed search.
+        let reconcile = |selection: &mut Option<LibraryItem>| {
+            if let Some(LibraryItem::Profile(id)) = selection
+                && saved_target_changed(*id, &self.config.profiles, &next.profiles)
+            {
+                *selection = None;
+            }
+        };
+        reconcile(&mut self.library_selection);
+        for origin in [
+            self.library_filter_origin.as_mut(),
+            self.library_search.origin.as_mut(),
+            self.library_folds
+                .type_view
+                .as_mut()
+                .and_then(|view| view.origin.as_mut()),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            reconcile(&mut origin.selection);
+        }
     }
 
     pub(super) fn cancel_library_search(&mut self, cx: &mut Context<Self>) {

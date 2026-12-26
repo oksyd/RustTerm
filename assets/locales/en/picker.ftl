@@ -13,13 +13,16 @@ picker-home = Home
 picker-downloads = Downloads
 picker-filesystem = File system
 picker-edit-path = Edit full path
+picker-invalid-path = Enter a single path without control characters.
 picker-filename = File name
 picker-remote-folder = Remote folder
 picker-save-to = Save to
 picker-shared-folder = Shared folder
 picker-confirm-path-first = Press Enter to open the folder first.
+picker-folder-unavailable = The selected folder is unavailable. Choose a folder again.
 picker-over-capacity = { $selected } selected · { $available } available in queue
 picker-select-folder = Select folder
+picker-clear-selection = Clear selection
 picker-total-size = Total { $size }
 picker-upload-files =
     { $count ->

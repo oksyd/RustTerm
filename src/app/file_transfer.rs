@@ -37,7 +37,7 @@ use rustterm::session::{
     SftpTransferState, local_transfer_path, sftp_filename_parts,
 };
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     path::PathBuf,
     time::{Duration, Instant},
 };
@@ -209,7 +209,7 @@ impl TransferRow {
             }
         }
         self.progress = progress;
-        self.uploaded_name().map(|_| remote_parent(&self.remote))
+        self.uploaded_path().map(std::borrow::Cow::into_owned)
     }
 
     fn uploaded_name(&self) -> Option<&str> {
@@ -223,6 +223,15 @@ impl TransferRow {
         }
     }
 
+    fn uploaded_path(&self) -> Option<std::borrow::Cow<'_, str>> {
+        let name = self.uploaded_name()?;
+        Some(if name == self.name {
+            self.remote.as_str().into()
+        } else {
+            remote_join(&remote_parent(&self.remote), name).into()
+        })
+    }
+
     fn path_hint(&self) -> String {
         let local = self.download_location.as_ref().map_or(
             match &self.local {
@@ -233,13 +242,8 @@ impl TransferRow {
             },
             DownloadLocation::path,
         );
-        let renamed;
-        let remote = if let Some(name) = self.uploaded_name().filter(|name| *name != self.name) {
-            renamed = remote_join(&remote_parent(&self.remote), name);
-            &renamed
-        } else {
-            &self.remote
-        };
+        let uploaded = self.uploaded_path();
+        let remote = uploaded.as_deref().unwrap_or(&self.remote);
         let local = format!(
             "{} · {}",
             tr(i18n_key::SFTP_LOCAL_PATH),
@@ -330,6 +334,7 @@ pub struct FileTransferView {
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
     cursor: Option<usize>,
+    first_click: Option<navigation::SavedEntry>,
     generation: usize,
     loading: bool,
     directory_ready: bool,
@@ -351,10 +356,10 @@ pub struct FileTransferView {
     progress_task: Option<Task<()>>,
     queue: TransferQueue,
     scroll: UniformListScrollHandle,
-    transfer_scroll: UniformListScrollHandle,
+    transfer_lists: HashMap<TransferPage, transfers::TransferList>,
     transfer_page: TransferPage,
     transfers_collapsed: bool,
-    revealed_transfer: Option<Highlight>,
+    revealed_transfer: Option<transfers::TransferReveal>,
     reviewing_conflict: Option<usize>,
     apply_conflict: Option<SftpConflict>,
 }
@@ -402,6 +407,7 @@ impl FileTransferView {
             selected: BTreeSet::new(),
             anchor: None,
             cursor: None,
+            first_click: None,
             generation: 0,
             loading: false,
             directory_ready: false,
@@ -423,7 +429,7 @@ impl FileTransferView {
             progress_task: None,
             queue: TransferQueue::default(),
             scroll: UniformListScrollHandle::default(),
-            transfer_scroll: UniformListScrollHandle::default(),
+            transfer_lists: HashMap::new(),
             transfer_page: TransferPage::Queue,
             transfers_collapsed: false,
             revealed_transfer: None,
@@ -451,6 +457,7 @@ impl FileTransferView {
 
     fn detach_transport(&mut self, cx: &mut Context<Self>) {
         self.cancel_file_search(cx);
+        self.first_click = None;
         self.reviewing_conflict = None;
         self.apply_conflict = None;
         self.drop_target = None;
@@ -558,6 +565,7 @@ impl FileTransferView {
 
     pub fn rehost(&mut self, prompts: &PromptGate, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_file_search(cx);
+        self.first_click = None;
         self.drop_target = None;
         self.prompts = prompts.clone();
         self.menu = None;
@@ -758,15 +766,32 @@ impl FileTransferView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if generation != self.generation || self.unavailable_reason(true).is_some() {
+        let first = self.first_click.take();
+        if generation != self.generation || self.listing_unavailable().is_some() {
             return;
+        }
+        let Some(entry) = self.entries.get(index) else {
+            return;
+        };
+        cx.stop_propagation();
+        let extend = event.modifiers.shift;
+        let toggle = event.modifiers.control || event.modifiers.platform;
+        if event.click_count == 2 && !extend && !toggle {
+            // The pointer can stay still while a refresh or a scroll moves the rows.
+            if first.is_some_and(|saved| saved.matches(entry)) && self.selected.contains(&index) {
+                self.open_entry(index, window, cx);
+            }
+            return;
+        }
+        if event.click_count == 1 && !extend && !toggle {
+            self.first_click = Some(navigation::SavedEntry::capture(entry));
         }
         self.finish_file_search(cx);
         self.focus_handle(cx).focus(window, cx);
         self.cursor = Some(index);
-        if event.modifiers.shift {
+        if extend {
             self.select_range(index, index, event.modifiers);
-        } else if event.modifiers.control || event.modifiers.platform {
+        } else if toggle {
             if !self.selected.remove(&index) {
                 self.selected.insert(index);
             }
@@ -774,14 +799,6 @@ impl FileTransferView {
         } else {
             self.select_one(index);
         }
-        if event.click_count == 2
-            && !event.modifiers.shift
-            && !event.modifiers.control
-            && !event.modifiers.platform
-        {
-            self.open_entry(index, window, cx);
-        }
-        cx.stop_propagation();
         cx.notify();
     }
 
@@ -815,8 +832,64 @@ impl FileTransferView {
         cx.notify();
     }
 
+    fn selected_row(&self) -> Option<usize> {
+        let current = self
+            .cursor
+            .filter(|i| self.selected.contains(i))
+            .or_else(|| self.selected.first().copied())?;
+        // A batch can span many pages. Keep a visible member in view even
+        // when the active end of the selection has scrolled offscreen.
+        let visible = ui::visible_uniform_rows(&self.scroll, px(FILE_ROW_HEIGHT));
+        if visible.contains(&current) {
+            return Some(current);
+        }
+        self.selected
+            .range(visible)
+            .next()
+            .copied()
+            .or(Some(current))
+    }
+
+    fn activate_listing(&mut self, menu: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.listing_unavailable().is_some() {
+            return;
+        }
+        let searching = ui::speed_search::active(&self.search.query, window, cx);
+        let index = if searching {
+            let Some(row) = self.search.current() else {
+                return;
+            };
+            Some(row)
+        } else {
+            self.selected_row()
+        };
+        if let Some(row) = index
+            && !ui::ensure_uniform_selection_visible(&self.scroll, row, px(FILE_ROW_HEIGHT), cx)
+        {
+            return;
+        }
+        if menu {
+            let scroll = self.scroll.0.borrow().base_handle.clone();
+            let y = index.map_or(px(12.), |i| {
+                scroll.offset().y + px((i as f32 + 0.5) * FILE_ROW_HEIGHT)
+            });
+            let position = scroll.bounds().origin + gpui::point(px(12.), y);
+            self.open_listing_menu(index, self.generation, position, window, cx);
+        } else if let Some(row) = index {
+            if searching {
+                self.finish_file_search(cx);
+                self.select_one(row);
+            }
+            if self.selected.len() > 1 {
+                self.download_selection(window, cx);
+            } else {
+                self.open_entry(row, window, cx);
+            }
+        }
+    }
+
     fn open_entry(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.unavailable_reason(true).is_some() {
+        if self.listing_unavailable().is_some() {
             return;
         }
         let Some(entry) = self.entries.get(index).cloned() else {
@@ -854,7 +927,7 @@ impl FileTransferView {
     }
 
     fn begin_name(&mut self, rename: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.unavailable_reason(true).is_some() {
+        if self.listing_unavailable().is_some() {
             return;
         }
         let action = if rename {
@@ -1162,11 +1235,11 @@ impl FileTransferView {
         }
         self.error = None;
         self.notice = None;
-        self.drive_queue(cx);
+        self.drive_queue(self.queue.summary_batch, cx);
     }
 
-    fn drive_queue(&mut self, cx: &mut Context<Self>) {
-        self.select_transfer_page(TransferPage::Queue);
+    fn drive_queue(&mut self, target: Option<usize>, cx: &mut Context<Self>) {
+        self.select_transfer_page(TransferPage::Queue, target);
         self.queue
             .poll(self.client.is_connected().then_some(&self.client));
         self.progress_task = Some(cx.spawn(async move |this, cx| {
@@ -1273,8 +1346,13 @@ impl FileTransferView {
             return;
         }
         let list_focused = self.search.query.read(cx).focus_handle().is_focused(window);
-        let searching = list_focused && !self.search.query.read(cx).value().is_empty();
+        let searching = ui::speed_search::active(&self.search.query, window, cx);
         if crate::app::text_input::alt_gr_text(&event.keystroke).is_some() {
+            return;
+        }
+        if searching && ui::speed_search::blocks_activation(&self.search.query, event, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
             return;
         }
         if key == "escape" {
@@ -1310,64 +1388,41 @@ impl FileTransferView {
         } else if (modifiers.control || modifiers.platform) && key == "l" {
             self.begin_path_edit(window, cx);
         } else if list_focused
-            && ((key == "menu" && modifiers == gpui::Modifiers::default())
+            && ((key == "menu" && !modifiers.modified())
                 || (key == "f10" && modifiers == gpui::Modifiers::shift()))
         {
-            if !event.is_held && (!searching || self.search.current().is_some()) {
-                let index = self.search.current().or_else(|| {
-                    self.cursor
-                        .filter(|i| self.selected.contains(i))
-                        .or_else(|| self.selected.first().copied())
-                });
-                let scroll = self.scroll.0.borrow().base_handle.clone();
-                let y = index.map_or(px(12.), |i| {
-                    scroll.offset().y + px((i as f32 + 0.5) * FILE_ROW_HEIGHT)
-                });
-                let position = scroll.bounds().origin + gpui::point(px(12.), y);
-                self.open_listing_menu(index, self.generation, position, window, cx);
+            if !event.is_held {
+                self.activate_listing(true, window, cx);
             }
         } else if list_focused && key == "f5" && modifiers == gpui::Modifiers::default() {
             if !event.is_held && !self.loading {
                 self.refresh_directory(cx);
             }
+        } else if list_focused && matches!(key, "enter" | "return") {
+            if !event.is_held && !modifiers.modified() {
+                self.activate_listing(false, window, cx);
+            }
         } else if searching {
-            if modifiers != gpui::Modifiers::default() || self.loading || self.mutating {
+            if modifiers.modified()
+                || self.loading
+                || self.mutating
+                || !ui::speed_search::navigation_key(key)
+            {
                 return;
             }
-            match key {
-                key if ui::speed_search::navigation_key(key) => {
-                    let index = ui::speed_search::destination(
-                        key,
-                        &self.search.matches,
-                        self.search.current(),
-                        ui::page_rows(&self.scroll, FILE_ROW_HEIGHT),
-                    );
-                    self.preview_match(index);
-                    cx.notify();
-                }
-                "enter" => {
-                    if !event.is_held
-                        && self.unavailable_reason(true).is_none()
-                        && let Some(index) = self.search.current()
-                    {
-                        self.finish_file_search(cx);
-                        self.select_one(index);
-                        self.open_entry(index, window, cx);
-                    }
-                }
-                _ => return,
-            }
+            let index = ui::speed_search::destination(
+                key,
+                &self.search.matches,
+                self.search.current(),
+                ui::page_rows(&self.scroll, FILE_ROW_HEIGHT),
+            );
+            self.preview_match(index);
+            cx.notify();
         } else if list_focused && !self.loading && !self.mutating {
             match key {
-                "enter" if event.is_held => {}
                 _ if opens_parent_folder(&event.keystroke) => {
-                    self.navigate(remote_parent(&self.directory), cx)
-                }
-                "enter" => {
-                    if self.selected.len() > 1 {
-                        self.download_selection(window, cx);
-                    } else if let Some(&index) = self.selected.first() {
-                        self.open_entry(index, window, cx);
+                    if !event.is_held {
+                        self.navigate(remote_parent(&self.directory), cx);
                     }
                 }
                 "a" if modifiers.control || modifiers.platform => {
@@ -1387,14 +1442,12 @@ impl FileTransferView {
                     else {
                         return;
                     };
-                    if !modifiers.shift {
-                        self.selected.clear();
-                        self.anchor = Some(index);
-                        self.selected.insert(index);
-                    } else {
+                    if modifiers.shift {
                         self.select_range(current, index, modifiers);
+                        self.cursor = Some(index);
+                    } else {
+                        self.select_one(index);
                     }
-                    self.cursor = Some(index);
                     self.scroll.scroll_to_item(index, ScrollStrategy::Center);
                     cx.notify();
                 }
@@ -1407,7 +1460,7 @@ impl FileTransferView {
         window.prevent_default();
     }
 
-    fn unavailable_reason(&self, needs_directory: bool) -> Option<&'static str> {
+    fn session_unavailable(&self) -> Option<&'static str> {
         if self.closed || !self.client.is_connected() {
             Some(i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED)
         } else if self.prompt_pending || self.prompts.is_busy() || self.prompts.is_blocked() {
@@ -1416,13 +1469,22 @@ impl FileTransferView {
             Some(i18n_key::COMMON_WAIT_FOR_THE_CURRENT_FILE_OPERATION_TO_FINISH)
         } else if self.editor.is_some() {
             Some(i18n_key::SFTP_FINISH_EDITING_BEFORE_CHANGING_FOLDERS)
-        } else if needs_directory && self.loading {
-            Some(i18n_key::COMMON_LOADING_DIRECTORY)
-        } else if needs_directory && !self.directory_ready {
-            Some(i18n_key::COMMON_OPEN_A_REMOTE_DIRECTORY_FIRST)
         } else {
             None
         }
+    }
+
+    // Back and Forward require an idle session, even when the current
+    // folder has disappeared. File actions also require a valid listing.
+    fn busy_or_unavailable(&self) -> Option<&'static str> {
+        self.session_unavailable()
+            .or_else(|| self.loading.then_some(i18n_key::COMMON_LOADING_DIRECTORY))
+    }
+
+    fn listing_unavailable(&self) -> Option<&'static str> {
+        self.busy_or_unavailable().or_else(|| {
+            (!self.directory_ready).then_some(i18n_key::COMMON_OPEN_A_REMOTE_DIRECTORY_FIRST)
+        })
     }
 }
 
@@ -1450,7 +1512,7 @@ impl FileTransferView {
         rendering: ui::RenderPolicy,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let navigation_unavailable = self.unavailable_reason(false);
+        let navigation_unavailable = self.session_unavailable();
         let active_search = ui::speed_search::active(&self.search.query, window, cx);
         let match_number = self
             .search

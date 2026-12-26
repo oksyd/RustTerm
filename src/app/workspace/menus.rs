@@ -1,6 +1,9 @@
 use rustterm::i18n::messages as i18n_key;
 mod availability;
 mod render;
+mod search;
+
+pub(super) use search::TabSearch;
 mod tabs;
 
 use super::connection_kind::ConnectionKind;
@@ -9,6 +12,7 @@ use super::{Modal, Workspace};
 use crate::app::forms::{Fields, SettingsSection};
 use crate::app::layout::Axis;
 use crate::app::pane::{Pane, PaneCommand, PaneEvent, SessionTool};
+use crate::app::rdp_view::RdpView;
 use crate::app::ui;
 use gpui::{App, Context, KeyDownEvent, Pixels, Window};
 use rustterm::config::{Connection, Profile, Uuid};
@@ -52,10 +56,34 @@ pub(super) const APPLICATION_MENUS: [(Menu, &str); 5] = [
     (Menu::Session, i18n_key::WORKSPACE_CONNECTIONS),
     (Menu::Help, i18n_key::COMMON_HELP),
 ];
+
+/// Reconnecting can replace a pane's view. Server redirection reuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DesktopTarget {
+    view: gpui::EntityId,
+    epoch: u64,
+}
+
+impl DesktopTarget {
+    fn new(view: &gpui::Entity<RdpView>, cx: &App) -> Self {
+        Self {
+            view: view.entity_id(),
+            epoch: view.read(cx).session_epoch(),
+        }
+    }
+
+    fn element_id(self, action: &str) -> gpui::ElementId {
+        gpui::ElementId::NamedInteger(
+            format!("{action}-{}", self.epoch).into(),
+            self.view.as_u64(),
+        )
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum MenuAction {
     FilterType(Option<ConnectionKind>),
-    ActivateTab(usize),
+    ActivateTab { tab: usize, pane: usize },
     ShowTransfers(super::transfers::TransferTarget),
     ReviewRdpFiles,
     ShowNotice { id: u64, pane: Option<usize> },
@@ -88,8 +116,8 @@ pub(super) enum MenuAction {
     LineTimestamps,
     Highlight,
     Disconnect,
-    DisconnectDesktop(gpui::EntityId),
-    ReconnectDesktop(gpui::EntityId),
+    DisconnectDesktop(DesktopTarget),
+    ReconnectDesktop(DesktopTarget),
     Trust,
     Help,
     EditProfile,
@@ -382,8 +410,31 @@ impl Workspace {
             .collect()
     }
 
-    fn tab_menu_entries(&self, host: gpui::WindowId, cx: &App) -> Vec<MenuItem> {
+    fn tab_menu_entries(&self, host: gpui::WindowId, searching: bool, cx: &App) -> Vec<MenuItem> {
         let tabs = self.window_tabs(host).0;
+        let routes = crate::app::route_labels::RouteLabels::new(&self.config);
+        let groups = std::cell::LazyCell::new(|| self.tab_group_paths());
+        let row = |tab, pane, label: String, detailed: bool| MenuItem {
+            label: label.into(),
+            details: self.tab_details(pane, detailed.then(|| &*groups), &routes, cx),
+            shortcut: "",
+            action: MenuAction::ActivateTab { tab, pane },
+        };
+        // Search the split tree in layout order, including panes hidden by zoom
+        // or a narrow window. Browsing still takes exactly one row per tab.
+        if searching {
+            return tabs
+                .iter()
+                .flat_map(|tab| {
+                    tab.layout.pane_ids().map(move |pane| {
+                        let label = self
+                            .pane_display_name(pane)
+                            .unwrap_or_else(|| tab.title.clone());
+                        row(tab.id, pane, label, true)
+                    })
+                })
+                .collect();
+        }
         let names: Vec<_> = tabs
             .iter()
             .map(|tab| self.workspace_tab_title(tab))
@@ -392,28 +443,20 @@ impl Workspace {
         for name in &names {
             *counts.entry(name).or_insert(0usize) += 1;
         }
-        let groups = std::cell::LazyCell::new(|| self.tab_group_paths());
-        let routes = crate::app::route_labels::RouteLabels::new(&self.config);
         tabs.iter()
             .zip(&names)
             .map(|(tab, name)| {
-                let duplicate = counts.get(name).is_some_and(|count| *count > 1);
-                MenuItem {
-                    label: name.clone().into(),
-                    details: self.tab_details(
-                        tab.focused,
-                        duplicate.then(|| &*groups),
-                        &routes,
-                        cx,
-                    ),
-                    shortcut: "",
-                    action: MenuAction::ActivateTab(tab.id),
-                }
+                let detailed = counts.get(name).is_some_and(|count| *count > 1);
+                row(tab.id, tab.focused, name.clone(), detailed)
             })
             .collect()
     }
 
     fn menu_items(&self, menu: Menu, cx: &App) -> Vec<MenuItem> {
+        self.menu_rows(menu, false, cx)
+    }
+
+    fn menu_rows(&self, menu: Menu, searching: bool, cx: &App) -> Vec<MenuItem> {
         match menu {
             Menu::Session => {
                 let mut items = menu.items().to_vec();
@@ -422,17 +465,18 @@ impl Workspace {
                         .iter_mut()
                         .find(|item| item.action == MenuAction::Disconnect)
                 {
+                    let target = DesktopTarget::new(view, cx);
                     *item = if view.read(cx).is_running() {
                         MenuItem::new(
                             i18n_key::COMMON_DISCONNECT,
                             "",
-                            MenuAction::DisconnectDesktop(view.entity_id()),
+                            MenuAction::DisconnectDesktop(target),
                         )
                     } else {
                         MenuItem::new(
                             i18n_key::COMMON_RECONNECT,
                             "",
-                            MenuAction::ReconnectDesktop(view.entity_id()),
+                            MenuAction::ReconnectDesktop(target),
                         )
                     };
                 }
@@ -472,7 +516,7 @@ impl Workspace {
                 items
             }
             Menu::Child(ChildMenu::RecentlyClosed(_)) => self
-                .recent_tabs(false)
+                .recent_tabs(searching)
                 .map(|(id, label, details)| MenuItem {
                     label: label.into(),
                     details: details.to_vec(),
@@ -520,7 +564,7 @@ impl Workspace {
                     action: MenuAction::ReviewRdpFiles,
                 }))
                 .collect(),
-            Menu::Tabs(host) => self.tab_menu_entries(host, cx),
+            Menu::Tabs(host) => self.tab_menu_entries(host, searching, cx),
             Menu::Profile(id) => {
                 let mut items = menu.items().to_vec();
                 let Some(delete) = items
@@ -570,13 +614,11 @@ impl Workspace {
         let fields = Fields::new(vec![(i18n_key::WORKSPACE_GROUP_NAME, name)], cx);
         fields.focus(window, cx);
         self.primary.ui.dialog.modal = Some(Modal::Group {
-            editing,
+            id: editing.unwrap_or_else(Uuid::new_v4),
+            creating: editing.is_none(),
             parent,
             fields,
         });
-        if let Some(parent) = parent {
-            self.expand_library_group(parent, cx);
-        }
         cx.notify();
     }
 
@@ -661,7 +703,7 @@ impl Workspace {
         state.open = Some(parent);
         state.select(index, MenuAction::OpenChild(child));
         state.scroll.scroll_to_item(index);
-        state.focus.focus(window, cx);
+        state.focus_popup(window, cx);
         cx.notify();
     }
 
@@ -698,7 +740,7 @@ impl Workspace {
 
     pub(super) fn dismiss_menu(&mut self, window: &mut Window, cx: &mut App) -> Option<Menu> {
         let menu = self.menu_in(window)?;
-        self.ui_for_mut(window).menu.open = None;
+        self.ui_for_mut(window).menu.close();
         self.restore_popup_focus(window, cx);
         Some(menu)
     }
@@ -745,7 +787,7 @@ impl Workspace {
                 state.select(index, item.action);
             }
             state.scroll.scroll_to_item(current.unwrap_or(0));
-            state.focus.focus(window, cx);
+            state.focus_popup(window, cx);
         }
         cx.notify();
     }
@@ -764,11 +806,19 @@ impl Workspace {
         };
         let state = &mut self.ui_for_mut(window).menu;
         if items.len() >= minimum
-            && let Some(action) = state.tracked
-            && let Some(index) = items.iter().position(|item| item.action == action)
+            && let Some(index) = state.tracked_index(items, cx)
         {
-            if state.index != index {
-                state.index = index;
+            let had_query = state.match_indices().is_some();
+            let index = state
+                .search
+                .as_mut()
+                .map_or(index, |s| s.locate(items, index, cx));
+            // Entering or leaving search changes row heights even for the same selection.
+            if state.index != index
+                || state.tracked != Some(items[index].action)
+                || had_query != state.match_indices().is_some()
+            {
+                state.select(index, items[index].action);
                 state.scroll_for(menu).scroll_to_item(index);
             }
             return true;
@@ -818,14 +868,30 @@ impl Workspace {
         let Some(menu) = self.menu_in(window) else {
             return false;
         };
-        if !self.ui_for(window).menu.focus.contains_focused(window, cx) {
+        let state = &self.ui_for(window).menu;
+        if !state.focus.contains_focused(window, cx) {
             return false;
         }
-        let modifiers = event.keystroke.modifiers;
-        if modifiers.control || modifiers.alt || modifiers.platform {
+        let key = event.keystroke.key.as_str();
+        if state
+            .search
+            .as_ref()
+            .is_some_and(|search| search.edits_text(event, cx))
+        {
+            // Keep the native text input and IME in charge of edits.
+            return true;
+        }
+        if !ui::popup::accepts_modifiers(&event.keystroke) {
             return false;
         }
-        let items = self.menu_items(menu, cx);
+        if let Some(search) = &state.search
+            && ui::speed_search::blocks_activation(&search.input, event, cx)
+        {
+            cx.stop_propagation();
+            window.prevent_default();
+            return true;
+        }
+        let items = self.menu_rows(menu, state.searching(window, cx), cx);
         if !self.align_live_menu(menu, &items, window, cx) {
             cx.stop_propagation();
             window.prevent_default();
@@ -837,21 +903,33 @@ impl Workspace {
             .menu
             .index
             .min(items.len().saturating_sub(1));
-        let enabled: Vec<_> = items
-            .iter()
-            .map(|item| self.action_enabled(item.action, window, cx))
-            .collect();
-        match event.keystroke.key.as_str() {
+        let state = &self.ui_for(window).menu;
+        match key {
+            "escape" if state.search.as_ref().is_some_and(|s| s.clear(cx)) => {}
             "escape" | "left" if matches!(menu, Menu::Child(_)) => {
                 self.return_to_parent_menu(window, cx);
             }
             "escape" => {
                 self.dismiss_menu(window, cx);
             }
-            "up" | "down" | "tab" | "home" | "end" => {
-                if let Some(index) =
-                    ui::popup::next_index(event, self.ui_for(window).menu.index, &enabled)
-                {
+            key @ ("up" | "down" | "tab" | "home" | "end" | "pageup" | "page-up" | "pagedown"
+            | "page-down") => {
+                let enabled = items.iter().enumerate().map(|(i, item)| {
+                    state.matches_row(i) && self.action_enabled(item.action, window, cx)
+                });
+                let next = if matches!(key, "pageup" | "page-up" | "pagedown" | "page-down") {
+                    // The menu can mix single-line tabs and taller rows with connection details.
+                    let scroll = state.scroll_for(menu);
+                    let page = scroll.bottom_item().saturating_sub(scroll.top_item());
+                    let choices: Vec<_> = enabled
+                        .enumerate()
+                        .filter_map(|(index, enabled)| enabled.then_some(index))
+                        .collect();
+                    ui::speed_search::destination(key, &choices, Some(state.index), page)
+                } else {
+                    ui::popup::next_index(event, state.index, &enabled.collect::<Vec<_>>())
+                };
+                if let Some(index) = next {
                     self.ui_for_mut(window)
                         .menu
                         .select(index, items[index].action);
@@ -887,7 +965,11 @@ impl Workspace {
                 self.menu_action(MenuAction::DeleteProfile, window, cx)
             }
             "enter" | "return" | "space" => {
-                if let Some(item) = items.get(self.ui_for(window).menu.index) {
+                if !event.is_held
+                    && state.matches_row(state.index)
+                    && let Some(item) = items.get(state.index)
+                    && ui::popup::ensure_selection_visible(state.scroll_for(menu), state.index, cx)
+                {
                     self.menu_action(item.action, window, cx);
                 }
             }
@@ -926,7 +1008,7 @@ impl Workspace {
                 state.open = Some(menu);
                 state.select(0, first.action);
                 state.submenu_scroll.scroll_to_item(0);
-                state.focus.focus(window, cx);
+                state.focus_popup(window, cx);
                 cx.notify();
             }
             return;
@@ -951,7 +1033,7 @@ impl Workspace {
                 | Disconnect
                 | DisconnectDesktop(_)
                 | ReconnectDesktop(_)
-                | Session(PaneCommand::Close | PaneCommand::Zoom)
+                | Session(PaneCommand::Close)
         ) {
             self.restore_focus(window, cx);
         }
@@ -968,7 +1050,16 @@ impl Workspace {
             ShowTransfers(id) => self.show_transfers(id, window, cx),
             ReviewRdpFiles => self.review_rdp_files(window, cx),
             ShowNotice { id, .. } => self.reveal_notice(id, window, cx),
-            ActivateTab(id) => self.select_hosted_tab(id, window, cx),
+            ActivateTab { tab, pane } => {
+                if self
+                    .host(window)
+                    .tabs
+                    .iter()
+                    .any(|t| t.id == tab && t.layout.contains(pane))
+                {
+                    self.focus_pane(pane, window, cx);
+                }
+            }
             NewTabSession | SessionAlias | SetTabPinned(_) | CloseTab | CloseOtherTabs
             | CloseTabsToRight | CloseTabGroup => {
                 return;
@@ -1128,23 +1219,64 @@ mod tests {
     use rustterm::config::LocalConfig;
 
     #[cfg(target_os = "linux")]
+    fn desktop_profile(port: u16) -> Profile {
+        Profile::rdp(
+            "Desktop",
+            rustterm::config::RdpConfig {
+                host: "127.0.0.1".into(),
+                port,
+                username: "test".into(),
+                ..Default::default()
+            },
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn session_menu_cannot_disconnect_a_redirected_desktop(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let profile = desktop_profile(listener.local_addr().unwrap().port());
+        let desktop = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_test_desktop(&profile, None, window, cx)
+        });
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            let _frames = desktop.update(cx, |v, _| v.simulate_desktop());
+            let disconnect = |ws: &Workspace, cx: &App| {
+                ws.menu_items(Menu::Session, cx)
+                    .into_iter()
+                    .find(|item| matches!(item.action, MenuAction::DisconnectDesktop(_)))
+                    .unwrap()
+                    .action
+            };
+            let old = disconnect(ws, cx);
+            assert!(ws.action_enabled(old, window, cx));
+            desktop.update(cx, |v, cx| v.simulate_redirection(window, cx));
+            ws.menu_action(old, window, cx);
+            assert!(
+                desktop.read(cx).is_running(),
+                "old workspace action disconnected a new desktop"
+            );
+            ws.menu_action(disconnect(ws, cx), window, cx);
+            assert!(!desktop.read(cx).is_running());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
     #[gpui::test]
     fn session_menu_binds_rdp_to_the_original_desktop_and_intent(app: &mut gpui::TestAppContext) {
         let (_dir, owner, ref mut cx) =
             super::super::test_support::workspace(app, Default::default());
-        let profile = Profile::rdp(
-            "Desktop",
-            rustterm::config::RdpConfig {
-                host: "127.0.0.1".into(),
-                username: "test".into(),
-                ..Default::default()
-            },
-        );
+        let profile = desktop_profile(3389);
         owner.update_in(cx, |ws, window, cx| {
             let first = ws.open_test_desktop(&profile, None, window, cx);
             let _frames = first.update(cx, |v, _| v.simulate_desktop());
-            let disconnect = MenuAction::DisconnectDesktop(first.entity_id());
-            let reconnect = MenuAction::ReconnectDesktop(first.entity_id());
+            let first = DesktopTarget::new(&first, cx);
+            let disconnect = MenuAction::DisconnectDesktop(first);
+            let reconnect = MenuAction::ReconnectDesktop(first);
             let offers = |ws: &Workspace, action, cx: &App| {
                 ws.menu_items(Menu::Session, cx)
                     .iter()
@@ -1159,18 +1291,82 @@ mod tests {
             let _other_frames = second.update(cx, |v, _| v.simulate_desktop());
             ws.menu_action(disconnect, window, cx);
             assert!(second.read(cx).is_running());
-            assert!(offers(
-                ws,
-                MenuAction::DisconnectDesktop(second.entity_id()),
-                cx
-            ));
+            let target = DesktopTarget::new(&second, cx);
+            assert!(offers(ws, MenuAction::DisconnectDesktop(target), cx));
             second.update(cx, |v, cx| v.disconnect_if_running(cx));
             assert!(!ws.action_enabled(reconnect, window, cx));
-            assert!(ws.action_enabled(
-                MenuAction::ReconnectDesktop(second.entity_id()),
+            assert!(ws.action_enabled(MenuAction::ReconnectDesktop(target), window, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn recently_closed_pages_over_tall_rows_without_reopening_them(app: &mut gpui::TestAppContext) {
+        use gpui::{px, size};
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        cx.simulate_resize(size(px(1280.), px(190.)));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            let mut panes = Vec::new();
+            for i in 0..7 {
+                let profile = Profile::ssh(
+                    "Build",
+                    rustterm::config::SshConfig {
+                        host: format!("build-{i}.example"),
+                        ..Default::default()
+                    },
+                );
+                ws.config.profiles.push(profile.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                panes.push(slot.id);
+            }
+            ws.remove_hosted_panes(&panes, window, cx);
+            ws.open_tab_menu(
+                ws.primary.tabs[0].id,
+                gpui::point(px(30.), px(50.)),
                 window,
-                cx
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("end right");
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| matches!(
+            ws.primary.ui.menu.open,
+            Some(Menu::Child(ChildMenu::RecentlyClosed(_)))
+        )));
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            let menu = &ws.primary.ui.menu;
+            let scroll = &menu.submenu_scroll;
+            let row = scroll.bounds_for_item(0).unwrap().size.height;
+            let page = (f32::from(scroll.bounds().size.height) / f32::from(row)).floor() as usize;
+            assert!((2..6).contains(&page));
+            assert_eq!(menu.index, page);
+            assert_eq!(ws.primary.tabs.len(), 1);
+            assert!(ui::fully_visible(
+                scroll.bounds_for_item(page).unwrap() + scroll.offset(),
+                scroll.bounds()
             ));
+        });
+        cx.simulate_input("build-5.example");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.ui.menu.index, 1);
+            assert_eq!(ws.primary.tabs.len(), 1);
+        });
+        cx.simulate_keystrokes("escape");
+        assert!(owner.read_with(cx, |ws, _| matches!(
+            ws.primary.ui.menu.open,
+            Some(Menu::Child(ChildMenu::RecentlyClosed(_)))
+        )));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert!(matches!(ws.primary.ui.menu.open, Some(Menu::Tab(_))))
         });
     }
 
@@ -1181,9 +1377,11 @@ mod tests {
         use rustterm::config::{Group, SshConfig};
         let (_dir, owner, ref mut cx) =
             super::super::test_support::workspace(app, Default::default());
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
         owner.update_in(cx, |ws, window, cx| {
             let mut panes = Vec::new();
-            for (name, project) in [("Build", "East"), ("Build", "West"), ("Logs", "East")] {
+            for (name, project) in [("Build", "East"), ("Build", "West"), ("Audit", "Archive")] {
                 let mut profile = Profile::ssh(
                     name,
                     SshConfig {
@@ -1199,6 +1397,7 @@ mod tests {
                 ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
                 panes.push(ws.primary.focused());
             }
+            ws.session_names.set_alias(panes[2], "Logs");
             ws.remove_hosted_panes(&panes, window, cx);
             let items = ws.menu_items(Menu::Child(ChildMenu::RecentlyClosed(None)), cx);
             assert_eq!(items.len(), 3);
@@ -1218,7 +1417,32 @@ mod tests {
                         .any(|d| d.contains(&format!("{}.example", group.to_lowercase())))
                 );
             }
+            ws.open_tab_menu(
+                ws.primary.tabs[0].id,
+                gpui::point(gpui::px(30.), gpui::px(50.)),
+                window,
+                cx,
+            );
         });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("end right");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.ui.menu.index), 2);
+        for query in ["archive.example", "audit"] {
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| {
+                assert_eq!(
+                    ws.primary.ui.menu.match_indices(),
+                    Some([0].as_slice()),
+                    "{query}"
+                );
+                assert_eq!(ws.primary.ui.menu.index, 0);
+            });
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1268,7 +1492,7 @@ mod tests {
             for (id, project) in tabs.iter().zip(["One", "Two"]) {
                 let item = entries
                     .iter()
-                    .find(|item| item.action == MenuAction::ActivateTab(*id))
+                    .find(|item| matches!(item.action, MenuAction::ActivateTab { tab, .. } if tab == *id))
                     .unwrap();
                 assert_eq!(item.label, "Build");
                 let tooltip = ws.tab_tooltip(*id, cx).unwrap();

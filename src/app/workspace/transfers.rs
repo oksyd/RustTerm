@@ -152,11 +152,7 @@ impl Workspace {
             if ws.input_composing(window, cx) || !ws.transfer_exists(target, cx) {
                 return;
             }
-            if matches!(target.source, Source::Sftp(_)) {
-                ws.focus_pane(target.pane, window, cx);
-            } else {
-                ws.reveal_session(target.pane, window, cx);
-            }
+            ws.focus_pane(target.pane, window, cx);
             match target.source {
                 Source::Sftp(id) => {
                     ws.open_session_tool(SessionTool::Files, window, cx);

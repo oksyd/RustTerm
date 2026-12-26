@@ -21,6 +21,8 @@ mod shell;
 mod snapshot;
 #[cfg(test)]
 mod test_support;
+#[cfg(test)]
+pub(super) use test_support::ready_terminal_pair;
 mod transfer;
 pub use render::TerminalHeader;
 #[cfg(test)]
@@ -95,7 +97,7 @@ pub struct TerminalView {
     focus: FocusHandle,
     menu_focus: FocusHandle,
     menu: Option<chrome::TerminalMenu>,
-    menu_keys_down: std::collections::BTreeSet<String>,
+    local_keys_down: std::collections::BTreeSet<String>,
     selected_pane_action: chrome::PaneMenuAction,
     layout_actions: crate::app::pane::LayoutActions,
     context_menu_index: usize,
@@ -315,7 +317,12 @@ impl TerminalView {
     }
 
     pub fn input_composing(&self, cx: &App) -> bool {
-        self.composing() || self.search_input.read(cx).is_composing()
+        self.composing()
+            || self.search_input.read(cx).is_composing()
+            || self
+                .paste_preview
+                .as_ref()
+                .is_some_and(|preview| preview.input.read(cx).is_composing())
     }
 
     pub fn metrics(&self) -> (usize, u64) {

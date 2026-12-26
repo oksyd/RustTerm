@@ -27,6 +27,101 @@ fn request_code(
     result
 }
 
+#[cfg(unix)]
+#[gpui::test]
+fn new_tab_shortcut_from_the_empty_window_and_connection_filter(app: &mut gpui::TestAppContext) {
+    let mut config = AppConfig {
+        profiles: vec![Profile::local(
+            "Test",
+            LocalConfig {
+                shell: "/bin/true".into(),
+                ..Default::default()
+            },
+        )],
+        ..Default::default()
+    };
+    config.settings.sidebar_visible = true;
+    let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+    cx.simulate_resize(size(px(1320.), px(820.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+    });
+    cx.run_until_parked();
+    assert!(owner.read_with(cx, |ws, _| ws.primary.tabs.is_empty()));
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert_eq!(ws.primary.tabs.len(), 1);
+        assert!(
+            ws.panes[&ws.primary.focused()]
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+    owner.update_in(cx, |ws, window, cx| {
+        ws.session_filter.read(cx).focus_handle().focus(window, cx);
+    });
+    cx.simulate_input("Test");
+    cx.simulate_keystrokes("ctrl-shift-t");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert_eq!(ws.session_filter.read(cx).value(), "Test");
+        assert_eq!(ws.primary.tabs.len(), 2);
+        assert!(
+            ws.panes[&ws.primary.focused()]
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+}
+
+#[gpui::test]
+fn detached_plus_opens_and_focuses_a_local_tab_in_its_own_window(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let first = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        let tab = ws.primary.tabs[0].id;
+        ws.open_profile(
+            Profile::local("Main", LocalConfig::default()),
+            None,
+            window,
+            cx,
+        );
+        ws.move_dragged_tab(tab, None, None, window, cx);
+        tab
+    });
+    cx.run_until_parked();
+    let (host, main) = owner.read_with(cx, |ws, _| {
+        (ws.host_of_tab(first).unwrap(), ws.primary.focused())
+    });
+    let mut other = gpui::VisualTestContext::from_window(host, cx);
+    other.update(|window, _| window.activate_window());
+    other.simulate_resize(size(px(430.), px(480.)));
+    other.run_until_parked();
+    let plus = other
+        .debug_bounds("new-workspace-tab")
+        .expect("new tab in detached titlebar");
+    other.simulate_click(plus.center(), Default::default());
+    other.run_until_parked();
+    let drag = other.debug_bounds("detached-window-drag-area").unwrap();
+    assert!(drag.left() >= other.debug_bounds("new-workspace-tab").unwrap().right());
+    assert!(drag.right() <= px(430.) && drag.size.width >= px(40.));
+    other.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert_eq!(ws.primary.tabs.len(), 1);
+        assert_eq!(ws.primary.focused(), main);
+        assert_eq!(ws.host(window).tabs.len(), 2);
+        assert_ne!(ws.host(window).selected().unwrap().id, first);
+        assert!(
+            ws.panes[&ws.window_focus(window)]
+                .focus_handle(cx)
+                .is_focused(window)
+        );
+    });
+}
+
 #[gpui::test]
 fn closing_the_focused_split_follows_its_replacement(app: &mut gpui::TestAppContext) {
     let (_dir, owner, ref mut cx) = workspace(app, 1);
@@ -460,6 +555,48 @@ fn interactive_authentication_moves_with_the_session_and_closing_it_cancels_the_
 }
 
 #[gpui::test]
+fn closing_the_original_window_keeps_workspace_controls_in_the_last_used_window(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut main) = workspace(app, 1);
+    let [first, second] = owner.update_in(main, |ws, window, cx| {
+        window.activate_window();
+        ws.open_profile(
+            Profile::local("Second", LocalConfig::default()),
+            None,
+            window,
+            cx,
+        );
+        let tabs = [ws.primary.tabs[0].id, ws.primary.tabs[1].id];
+        for tab in tabs {
+            ws.move_dragged_tab(tab, None, None, window, cx);
+        }
+        tabs
+    });
+    main.run_until_parked();
+    let [other, recent] = owner.read_with(main, |ws, _| {
+        assert!(ws.primary.tabs.is_empty());
+        [first, second].map(|id| ws.host_of_tab(id).unwrap())
+    });
+    for handle in [other, recent] {
+        let mut detached = gpui::VisualTestContext::from_window(handle, main);
+        detached.update(|window, _| window.activate_window());
+        detached.run_until_parked();
+    }
+    main.update(|window, _| window.activate_window());
+    main.run_until_parked();
+    assert!(!main.simulate_close());
+    main.run_until_parked();
+    let mut recent_cx = gpui::VisualTestContext::from_window(recent, main);
+    owner.read_with(&recent_cx, |ws, _| {
+        assert!(ws.primary.state.handle == recent);
+        assert!(ws.host_of_tab(first) == Some(other));
+        assert!(ws.host_of_tab(second) == Some(recent));
+    });
+    assert!(recent_cx.debug_bounds("new-workspace-tab").is_some());
+}
+
+#[gpui::test]
 fn closing_an_empty_original_window_keeps_the_other_window_and_its_sessions(
     app: &mut gpui::TestAppContext,
 ) {
@@ -720,6 +857,47 @@ fn quick_open_prefers_a_matching_tab_in_the_invoking_window(app: &mut gpui::Test
         assert_eq!(ws.primary.focused(), main);
         assert_eq!(ws.panes.len(), 4);
     });
+}
+
+#[gpui::test]
+fn quick_open_reveals_the_current_ssh_tab_without_expanding_it_on_cancel(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let pane = Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        window.activate_window();
+        let profile = Profile::ssh("Build", Default::default());
+        ws.config.profiles.push(profile.clone());
+        for _ in 0..2 {
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(
+                profile.clone(),
+                Err(anyhow::anyhow!("offline")),
+                slot,
+                window,
+                cx,
+            );
+        }
+        ws.primary.focused()
+    });
+    cx.run_until_parked();
+    let group = cx.debug_bounds("ssh-tab-group-expanded").unwrap();
+    cx.simulate_click(group.center(), Default::default());
+    cx.run_until_parked();
+    for key in ["escape", "enter"] {
+        assert!(cx.debug_bounds("ssh-tab-group-collapsed").is_some());
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.simulate_input("Build:2");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert!(!ws.primary.ui.palette.is_open());
+            assert_eq!(ws.primary.focused(), pane);
+        });
+    }
+    assert!(cx.debug_bounds("active-workspace-tab").is_some());
+    assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
 }
 
 #[gpui::test]
@@ -1021,6 +1199,47 @@ fn moving_tabs_between_two_detached_windows_ignores_an_unrelated_main_dialog(
         );
         assert_eq!(ws.detached[&destination].tabs.len(), 2);
         assert!(ws.modal_in(window).is_some());
+    });
+}
+
+#[gpui::test]
+fn detaching_a_background_tab_preserves_the_source_windows_connection_filter(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    cx.simulate_resize(size(px(1450.), px(850.)));
+    let (background, active) = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let background = ws.primary.tabs[0].id;
+        ws.open_profile(
+            Profile::local("Other", LocalConfig::default()),
+            None,
+            window,
+            cx,
+        );
+        (background, ws.primary.focused())
+    });
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        assert!(ws.sidebar_visible);
+        ws.session_filter.read(cx).focus_handle().focus(window, cx);
+    });
+    cx.simulate_input("prod");
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        ws.move_dragged_tab(background, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert_eq!(ws.detached.len(), 1);
+        assert_eq!(ws.primary.focused(), active);
+        assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+    });
+    cx.simulate_input("1");
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.session_filter.read(cx).value(), "prod1")
     });
 }
 
@@ -1351,6 +1570,87 @@ fn open_tab_list(
     cx.simulate_click(trigger.center(), Default::default());
     cx.run_until_parked();
     tabs
+}
+
+#[gpui::test]
+fn overflow_reveals_a_scrolled_away_selection_before_confirming_the_switch(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let (first, active) = open_tab_list(&owner, cx);
+    cx.simulate_resize(size(px(520.), px(176.)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("home");
+    cx.run_until_parked();
+    owner.update(cx, |ws, cx| {
+        let scroll = &ws.primary.ui.menu.scroll;
+        scroll.set_offset(gpui::point(px(0.), -scroll.max_offset().y));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let selection_visible = |ws: &Workspace| {
+        let scroll = &ws.primary.ui.menu.scroll;
+        let first = scroll.bounds_for_item(0).unwrap() + scroll.offset();
+        crate::app::ui::fully_visible(first, scroll.bounds())
+    };
+    assert!(!owner.read_with(cx, |ws, _| selection_visible(ws)));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert_eq!(ws.primary.selected().unwrap().id, active);
+        assert!(ws.primary.ui.menu.open.is_some());
+        assert!(selection_visible(ws));
+    });
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    cx.run_until_parked();
+    assert!(owner.read_with(cx, |ws, _| ws.primary.ui.menu.open.is_some()));
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(
+        owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().id),
+        first
+    );
+}
+
+#[gpui::test]
+fn overflow_pages_with_the_viewport_without_switching_until_enter(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let (_, active) = open_tab_list(&owner, cx);
+    cx.simulate_resize(size(px(520.), px(176.)));
+    cx.run_until_parked();
+    let page = owner.read_with(cx, |ws, _| {
+        let scroll = &ws.primary.ui.menu.scroll;
+        let row = scroll.bounds_for_item(0).unwrap().size.height;
+        (f32::from(scroll.bounds().size.height) / f32::from(row)).floor() as usize
+    });
+    assert!(
+        (2..5).contains(&page),
+        "expected a partial list, got {page} rows"
+    );
+    for (keys, expected) in [
+        ("pageup", 5 - page),
+        ("pageup pageup pageup", 0),
+        ("pagedown pagedown pagedown", 5),
+        ("home pagedown", page),
+    ] {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.selected().unwrap().id, active);
+            let menu = &ws.primary.ui.menu;
+            assert_eq!(menu.index, expected, "{keys}");
+            let scroll = &menu.scroll;
+            let row = scroll.bounds_for_item(expected).unwrap() + scroll.offset();
+            assert!(crate::app::ui::fully_visible(row, scroll.bounds()));
+        });
+    }
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(owner.read_with(cx, |ws, _| ws.primary.active), page);
 }
 
 #[gpui::test]
@@ -1789,6 +2089,37 @@ fn new_connections_return_to_the_requesting_window_after_authentication(
 }
 
 #[gpui::test]
+fn clicking_the_active_tab_uncovers_the_session_but_keeps_a_docked_tool(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    for (width, overlay) in [(450., true), (1480., false)] {
+        cx.simulate_resize(size(px(width), px(650.)));
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_session_tool(SessionTool::Commands, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-utility").is_some());
+        owner.read_with(cx, |ws, _| assert_eq!(ws.primary.dock.overlay, overlay));
+        let tab = cx.debug_bounds("active-workspace-tab").unwrap();
+        cx.simulate_click(tab.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("session-utility").is_none(), overlay);
+        if overlay {
+            cx.update(|window, cx| {
+                assert!(
+                    owner
+                        .read(cx)
+                        .session_focus(window, cx)
+                        .contains_focused(window, cx)
+                );
+            });
+        }
+    }
+}
+
+#[gpui::test]
 fn dock_selection_and_input_follow_the_session_but_width_stays_with_the_window(
     app: &mut gpui::TestAppContext,
 ) {
@@ -2161,6 +2492,43 @@ fn holding_a_pane_shortcut_cannot_repeat_zoom_split_or_new_tab(app: &mut gpui::T
     assert_eq!(layout(cx), (2, 1));
     press(cx, "ctrl-shift-t", true);
     assert_eq!(layout(cx), (2, 1));
+}
+
+#[gpui::test]
+fn split_zoom_keeps_the_search_input_focused_for_shortcut_and_menu(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    cx.simulate_resize(size(px(1580.), px(800.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.split(Axis::Horizontal, window, cx);
+        ws.panes[&ws.primary.focused()].open_search(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("report");
+    let search = cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert_eq!(ws.primary.visible_ids().count(), 2);
+        let focused = window.focused(cx).unwrap();
+        assert_ne!(&focused, ws.panes[&ws.primary.focused()].focus_handle(cx));
+        focused
+    });
+    cx.simulate_keystrokes("ctrl-shift-enter");
+    cx.run_until_parked();
+    assert_eq!(
+        owner.read_with(cx, |ws, _| ws.primary.visible_ids().count()),
+        1
+    );
+    assert!(cx.update(|window, _| search.is_focused(window)));
+    owner.update_in(cx, |ws, window, cx| ws.toggle_menu(Menu::View, window, cx));
+    cx.run_until_parked();
+    let zoom = cx.debug_bounds("menu-zoom").unwrap();
+    cx.simulate_click(zoom.center(), Default::default());
+    cx.run_until_parked();
+    assert_eq!(
+        owner.read_with(cx, |ws, _| ws.primary.visible_ids().count()),
+        2
+    );
+    assert!(cx.update(|window, _| search.is_focused(window)));
 }
 
 #[gpui::test]

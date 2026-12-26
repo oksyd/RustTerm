@@ -82,9 +82,9 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event.keystroke.key.as_str() {
-            "escape" => self.close_menu(window, cx),
-            "up" | "down" | "tab" | "home" | "end" => {
+        match ui::popup::command_key(event) {
+            Some("escape") => self.close_menu(window, cx),
+            Some("up" | "down" | "tab" | "home" | "end") => {
                 if let Some(index) = ui::popup::next_index(
                     event,
                     self.menu_index,
@@ -93,7 +93,7 @@ impl DatabaseView {
                     self.menu_index = index;
                 }
             }
-            "enter" | "return" | "space" => self.run_menu_action(self.menu_index, window, cx),
+            Some("enter" | "return" | "space") => self.run_menu_action(self.menu_index, window, cx),
             _ => {}
         }
         // The menu owns the keyboard until dismissed; editor shortcuts must not

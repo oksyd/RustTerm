@@ -11,6 +11,7 @@ pub(super) struct RowStyle {
     pub columns: usize,
     pub theme: rustterm::config::Theme,
     pub selection_matches: bool,
+    pub search_highlights: bool,
     pub active: bool,
 }
 
@@ -299,6 +300,7 @@ mod tests {
             columns,
             theme: Default::default(),
             selection_matches: true,
+            search_highlights: true,
             active: true,
         }
     }

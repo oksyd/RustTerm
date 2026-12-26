@@ -182,7 +182,7 @@ impl Workspace {
             && host.contains(pane)
             && !self.input_composing(window, cx)
         {
-            self.reveal_session(pane, window, cx);
+            self.focus_pane(pane, window, cx);
         }
     }
 

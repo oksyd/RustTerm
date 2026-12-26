@@ -14,6 +14,7 @@ pub(super) fn reference() -> Div {
             key::RDP_SHORTCUTS_BAR,
             &[
                 (key::RDP_SHORTCUTS_MOVE, "Tab / Shift+Tab"),
+                (key::RDP_SHORTCUTS_OPEN_MENU, "↓ / ↑"),
                 (key::RDP_SHORTCUTS_RETURN, "Esc"),
             ],
         ),

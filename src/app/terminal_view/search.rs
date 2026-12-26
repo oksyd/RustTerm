@@ -1,15 +1,14 @@
 //! The pane owns the query. Each run owns its grid, match anchors and viewport.
 use super::{MAX_RETAINED_RUNS, TerminalView};
-use crate::app::{
-    pane::PaneEvent,
-    ui::{self, Icon},
-};
-use gpui::{Context, Window, div, prelude::*, px, rgb};
+use crate::app::pane::PaneEvent;
+use gpui::{Context, Window};
 use rustterm::{
     i18n::{messages as i18n_key, tr},
     session::Command,
     terminal::{MAX_SEARCH_QUERY_BYTES, SearchScope, SearchStatus},
 };
+
+mod bar;
 
 pub(super) struct Origin {
     run: rustterm::config::Uuid,
@@ -50,6 +49,15 @@ pub(super) struct History {
     counts: Counts,
 }
 
+fn matches_query(
+    status: &SearchStatus,
+    query: &str,
+    case_sensitive: bool,
+    scope: SearchScope,
+) -> bool {
+    status.scope == scope && status.case_sensitive == case_sensitive && status.query == query
+}
+
 #[derive(Default, PartialEq)]
 struct Counts {
     matches: usize,
@@ -78,12 +86,18 @@ impl Counts {
 
     fn label(&self) -> String {
         if self.waiting {
+            if self.total == 0 {
+                return "…".into();
+            }
             return rustterm::trf!(
                 i18n_key::TERMINAL_SEARCH_PROGRESS,
                 scanned = self.scanned,
                 total = self.total,
                 matches = self.matches
             );
+        }
+        if self.matches == 0 && !self.truncated {
+            return tr(i18n_key::TERMINAL_SEARCH_NO_MATCHES).into();
         }
         let position = self
             .current
@@ -127,9 +141,13 @@ fn destination(
 }
 
 impl TerminalView {
+    fn begin_search_navigation(&mut self, cx: &mut Context<Self>) -> bool {
+        self.flush_motion(cx) && self.send_input(Command::BeginSearchNavigation, false, cx)
+    }
+
     pub(super) fn resume_search(&mut self, cx: &mut Context<Self>) {
         self.search_seed = Seed::Idle;
-        if self.search_origin.is_none() {
+        if self.search_origin.is_none() || !self.begin_search_navigation(cx) {
             return;
         }
         // Command ids are local to a grid and can recur after reconnect.
@@ -146,93 +164,10 @@ impl TerminalView {
             history.steps = 0;
             history.counts.current = None;
             self.search_seed = Seed::Idle;
+            self.begin_search_navigation(cx);
         } else {
             self.resume_search(cx);
         }
-    }
-
-    /// A pointer click keeps the edit and IME composition. Tab can still focus
-    /// any control independently for keyboard activation.
-    pub(super) fn search_button(
-        &self,
-        button: gpui::Stateful<gpui::Div>,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let query = self.search_input.read(cx).focus_handle();
-        button
-            .tab_index(0)
-            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-                window.prevent_default();
-                query.focus(window, cx);
-            })
-    }
-
-    pub(super) fn render_search_scope(&self, compact: bool, cx: &Context<Self>) -> gpui::Div {
-        let selected = match self.search_scope {
-            Scope::Command(id) => Some(id),
-            _ => None,
-        };
-        let retained = self.search_scope.includes_history();
-        let choice = |id, icon, label, hint, active| {
-            let button = if compact {
-                ui::icon_button((id, self.index), icon, hint)
-                    .size(px(24.))
-                    .when(active, |d| {
-                        d.bg(rgb(ui::colors().selected))
-                            .border_color(rgb(ui::colors().accent))
-                    })
-            } else {
-                ui::choice_button((id, self.index), label, active, true)
-                    .tooltip(ui::hint(tr(hint)))
-                    .h(px(24.))
-                    .px(px(6.))
-                    .text_size(px(11.))
-            };
-            self.search_button(button, cx)
-        };
-        div()
-            .flex()
-            .gap(px(4.))
-            .when_some(selected.or_else(|| self.search_command()), |row, id| {
-                let active = selected.is_some();
-                row.child(
-                    choice(
-                        "search-scope",
-                        Icon::Terminal,
-                        i18n_key::TERMINAL_SEARCH_COMMAND,
-                        i18n_key::TERMINAL_SEARCH_SCOPE_HELP,
-                        active,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let scope = if active {
-                            Scope::Session
-                        } else {
-                            Scope::Command(id)
-                        };
-                        this.change_search_scope(scope, window, cx);
-                    })),
-                )
-            })
-            .when(self.runs.len() > 1, |row| {
-                row.child(
-                    choice(
-                        "search-history",
-                        Icon::History,
-                        i18n_key::TERMINAL_SEARCH_RETAINED,
-                        i18n_key::TERMINAL_SEARCH_RETAINED_HELP,
-                        retained,
-                    )
-                    .debug_selector(|| "search-retained-runs".into())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let scope = if retained {
-                            Scope::Session
-                        } else {
-                            Scope::Retained(Default::default())
-                        };
-                        this.change_search_scope(scope, window, cx);
-                    })),
-                )
-            })
     }
 
     fn change_search_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
@@ -265,9 +200,10 @@ impl TerminalView {
         for (i, run) in self.runs.iter().enumerate() {
             if !history && i != self.viewed_run {
                 // A revisited grid with the same query keeps its cursor and offset.
-                if run.search_status().is_some_and(|s| {
-                    s.query != query || s.case_sensitive != self.search_case || s.scope != scope
-                }) {
+                if run
+                    .search_status()
+                    .is_some_and(|s| !matches_query(&s, query, self.search_case, scope))
+                {
                     let _ = run.send(Command::CancelSearch);
                 }
                 continue;
@@ -316,11 +252,10 @@ impl TerminalView {
         let mut lengths = [0; MAX_RETAINED_RUNS];
         let mut queries = [0; MAX_RETAINED_RUNS];
         for (i, run) in self.runs.iter().enumerate() {
-            let Some(status) = run.search_status().filter(|s| {
-                s.query == query
-                    && s.case_sensitive == self.search_case
-                    && s.scope == SearchScope::Session
-            }) else {
+            let Some(status) = run
+                .search_status()
+                .filter(|s| matches_query(s, query, self.search_case, SearchScope::Session))
+            else {
                 return;
             };
             counts.add(&status, i == self.viewed_run);
@@ -363,8 +298,8 @@ impl TerminalView {
         self.finish_search(None, cx);
     }
 
-    // Closing the bar keeps the result. Escape returns to the original run,
-    // even after reconnect or eviction has shifted its index in the list.
+    // Escape restores each visited grid, then returns to the run where Find
+    // opened. Closing the bar explicitly keeps the chosen results in place.
     pub(super) fn finish_search(
         &mut self,
         return_to_origin: Option<&Window>,
@@ -378,15 +313,12 @@ impl TerminalView {
         self.search_scope = Default::default();
         let mut restore = None;
         for (index, run) in self.runs.iter().enumerate() {
-            let command = if run.id() == origin.run {
+            if run.id() == origin.run {
                 restore = return_to_origin.map(|window| (index, window));
-                Command::FinishSearchNavigation {
-                    restore_position: restore.is_some(),
-                }
-            } else {
-                Command::CancelSearch
-            };
-            if let Err(error) = run.send(command) {
+            }
+            if let Err(error) = run.send(Command::FinishSearchNavigation {
+                restore_position: return_to_origin.is_some(),
+            }) {
                 self.notices
                     .report(rustterm::i18n::Message::from_error(error));
                 cx.emit(PaneEvent::Activity);
@@ -416,8 +348,7 @@ impl TerminalView {
             if self.show_final_alternate {
                 self.toggle_final_alternate(cx);
             }
-            if !self.flush_motion(cx) || !self.send_input(Command::BeginSearchNavigation, false, cx)
-            {
+            if !self.begin_search_navigation(cx) {
                 return;
             }
             self.search_origin = Some(origin);
@@ -478,13 +409,23 @@ impl TerminalView {
         self.search_seed = Seed::Reading { _request: request };
     }
 
+    pub(super) fn is_current_search(&self, status: &SearchStatus, cx: &gpui::App) -> bool {
+        self.search_origin.is_some()
+            && matches_query(
+                status,
+                self.search_input.read(cx).value(),
+                self.search_case,
+                self.search_scope.local(),
+            )
+    }
+
     pub(super) fn search_status_label(&self, cx: &Context<Self>) -> String {
         let query = self.search_input.read(cx).value();
         if query.len() > MAX_SEARCH_QUERY_BYTES {
             return tr(i18n_key::TERMINAL_SEARCH_QUERY_TOO_LONG).into();
         }
         if query.is_empty() {
-            return tr(i18n_key::TERMINAL_ENTER_A_QUERY).into();
+            return String::new();
         }
         if let Scope::Retained(history) = &self.search_scope {
             return history.counts.label();
@@ -493,6 +434,9 @@ impl TerminalView {
             return tr(i18n_key::TERMINAL_WAITING_FOR_TERMINAL).into();
         };
         let status = &snapshot.search;
+        if !self.is_current_search(status, cx) {
+            return "…".into();
+        }
         if status.scope_unavailable {
             return tr(i18n_key::TERMINAL_SEARCH_COMMAND_EXPIRED).into();
         }
@@ -510,7 +454,177 @@ impl TerminalView {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{connected_pair, terminal};
     use super::*;
+    use gpui::px;
+
+    #[gpui::test]
+    fn find_shortcut_reselects_the_query_from_the_editor_and_its_toolbar(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, ref mut cx) = terminal(app, session, &dir);
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error");
+        cx.simulate_keystrokes("left ctrl-shift-f");
+        cx.simulate_input("timeout");
+        cx.update(|window, cx| {
+            let input = pane.read(cx).search_input.read(cx);
+            assert_eq!(input.value(), "timeout");
+            window.focus_next(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                !pane
+                    .read(cx)
+                    .search_input
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+            );
+        });
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.update(|window, cx| {
+            let input = pane.read(cx).search_input.read(cx);
+            assert!(input.focus_handle().is_focused(window));
+            assert_eq!(input.selected_text(), Some("timeout"));
+        });
+    }
+
+    #[gpui::test]
+    fn narrow_find_keeps_the_query_readable_with_both_scopes_and_a_result(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use std::{
+            io::Write,
+            time::{Duration, Instant},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (first, _first_peer) = connected_pair();
+        let (second, mut peer) = connected_pair();
+        let (pane, ref mut cx) = terminal(app, first, &dir);
+        cx.simulate_resize(gpui::size(px(320.), px(420.)));
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.reconnect(second, cx);
+            view.choose_run(1, window, cx);
+            view.open_search(window, cx);
+        });
+        peer.write_all(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
+        )
+        .unwrap();
+        cx.run_until_parked();
+        cx.simulate_input("connection timeout");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if pane.update_in(cx, |view, _, cx| {
+                view.search_command().is_some()
+                    && view.search_status_label(cx) == tr(i18n_key::TERMINAL_SEARCH_NO_MATCHES)
+            }) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "command search did not settle");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.background_executor
+                .advance_clock(Duration::from_millis(30));
+        }
+        let input = cx.debug_bounds("terminal-search-input").unwrap();
+        assert!(
+            input.size.width >= px(120.),
+            "query field collapsed to {input:?}"
+        );
+        for button in [
+            "search-retained-runs",
+            "terminal-search-case",
+            "terminal-search-prev",
+            "terminal-search-next",
+            "terminal-search-close",
+        ] {
+            let bounds = cx.debug_bounds(button).unwrap();
+            assert!(
+                bounds.size.width >= px(24.) && bounds.right() <= px(320.),
+                "{button} {bounds:?}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn empty_find_bar_leaves_the_prompt_in_the_input_only(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, ref mut cx) = terminal(app, session, &dir);
+        cx.simulate_resize(gpui::size(px(352.), px(320.)));
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        pane.update_in(cx, |view, _, cx| {
+            assert!(view.search_status_label(cx).is_empty())
+        });
+        let field = cx.debug_bounds("terminal-search-input").unwrap();
+        assert!(field.size.width >= px(190.), "{field:?}");
+        assert!(cx.debug_bounds("terminal-search-close").unwrap().right() <= px(352.));
+    }
+
+    #[gpui::test]
+    fn find_bar_never_displays_a_previous_query_or_scope_count(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, ref mut cx) = terminal(app, session, &dir);
+        let mut grid = rustterm::terminal::Terminal::new(80, 24, 100);
+        grid.feed(b"error Error");
+        grid.start_search("error".into(), false);
+        assert!(grid.search_step(32).complete);
+        assert!(grid.search_next(false));
+        pane.update_in(cx, |view, window, cx| {
+            view.open_search(window, cx);
+            view.snapshot = Some(std::sync::Arc::new(grid.snapshot()));
+            view.search_input
+                .update(cx, |input, cx| input.set_value("error", cx));
+            assert_eq!(view.search_status_label(cx), "1/2");
+            // The next snapshot has not arrived yet.
+            view.search_input
+                .update(cx, |input, cx| input.set_value("warning", cx));
+            assert_eq!(view.search_status_label(cx), "…");
+            view.search_input
+                .update(cx, |input, cx| input.set_value("error", cx));
+            view.search_case = true;
+            assert_eq!(view.search_status_label(cx), "…");
+            view.search_case = false;
+            view.search_scope = Scope::Command(42);
+            assert_eq!(view.search_status_label(cx), "…");
+        });
+    }
+
+    #[test]
+    fn find_bar_distinguishes_no_matches_from_an_incomplete_scan() {
+        let complete = SearchStatus {
+            complete: true,
+            scanned_rows: 9,
+            total_rows: 9,
+            ..Default::default()
+        };
+        let mut counts = Counts::default();
+        counts.add(&complete, true);
+        assert_eq!(counts.label(), tr(i18n_key::TERMINAL_SEARCH_NO_MATCHES));
+        counts.add(
+            &SearchStatus {
+                total_rows: 2,
+                ..Default::default()
+            },
+            false,
+        );
+        assert_ne!(counts.label(), tr(i18n_key::TERMINAL_SEARCH_NO_MATCHES));
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]

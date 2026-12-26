@@ -50,8 +50,20 @@ impl Results {
             .or_else(|| self.second.get(index - self.first.len()))
     }
 
+    pub(super) fn match_index(&self, previous: &Self, index: usize) -> Option<usize> {
+        let action = &previous.get(index)?.action;
+        if self
+            .get(index)
+            .is_some_and(|item| action.same_target(&item.action))
+        {
+            return Some(index);
+        }
+        self.iter()
+            .position(|item| action.same_target(&item.action))
+    }
+
     // Section headings occupy their own visual row but never a selectable index.
-    pub(super) fn rows_through(&self, count: usize) -> usize {
+    fn rows_through(&self, count: usize) -> usize {
         if self.headings && count > 0 {
             count + 1 + usize::from(count > self.first.len())
         } else {
@@ -59,9 +71,13 @@ impl Results {
         }
     }
 
+    pub(super) fn item_row(&self, index: usize) -> usize {
+        self.rows_through(index + 1) - 1
+    }
+
     pub(super) fn reveal(&self, index: usize, scroll: &UniformListScrollHandle) {
         if index < self.len() {
-            scroll.scroll_to_item(self.rows_through(index + 1) - 1, ScrollStrategy::Center);
+            scroll.scroll_to_item(self.item_row(index), ScrollStrategy::Center);
         }
     }
 
@@ -75,6 +91,42 @@ impl Results {
             _ => (row - 2, false),
         };
         Some((index, self.get(index)?, heading))
+    }
+}
+
+impl Displayed {
+    // If a wheel scroll left the keyboard selection offscreen, keep the first
+    // visible result under the pointer when headings or row heights change.
+    pub(super) fn keep_browsing(
+        &self,
+        selected: Option<usize>,
+        items: &Results,
+        height: gpui::Pixels,
+        scroll: &UniformListScrollHandle,
+    ) -> bool {
+        let state = scroll.0.borrow();
+        let handle = &state.base_handle;
+        let offset = -handle.offset().y;
+        if state.deferred_scroll_to_item.is_some()
+            || selected.is_some_and(|index| {
+                let y = self.row_height * self.items.item_row(index) - offset;
+                y >= px(0.) && y + self.row_height <= handle.bounds().size.height
+            })
+        {
+            return false;
+        }
+        if offset > px(0.)
+            && let Some((index, _, _)) = self.items.row((offset / self.row_height).floor() as usize)
+            && let Some(next) = items.match_index(&self.items, index)
+        {
+            let row = self.items.item_row(index);
+            let new_row = items.item_row(next);
+            if height != self.row_height || row != new_row {
+                let clipped = (offset - self.row_height * row) / self.row_height;
+                handle.set_offset(gpui::point(px(0.), -(height * (new_row as f32 + clipped))));
+            }
+        }
+        true
     }
 }
 
@@ -106,7 +158,7 @@ impl PaletteScope {
         self != Self::Commands && window.viewport_size().width < px(560.)
     }
 
-    fn row_height(self, window: &Window) -> gpui::Pixels {
+    pub(super) fn row_height(self, window: &Window) -> gpui::Pixels {
         px(if self.stacked(window) { 56. } else { 38. })
     }
 }
@@ -140,7 +192,7 @@ impl Palette {
             (_, None) => Some(0),
             (_, Some(current)) => {
                 let page = ui::page_rows(&self.scroll, f32::from(self.scope.row_height(window)));
-                let row = items.rows_through(current + 1) - 1;
+                let row = items.item_row(current);
                 ui::list_destination(key, Some(row), items.rows_through(count), page).and_then(
                     |dest| {
                         let (index, _, heading) = items.row(dest)?;
@@ -177,7 +229,7 @@ impl Workspace {
                 range
                     .filter_map(|row| {
                         let (index, item, is_heading) = items.row(row)?;
-                        let container = div().h(height).flex().flex_col().justify_center();
+                        let container = div().w_full().h(height).flex().flex_col().justify_center();
                         if is_heading {
                             return Some(container.child(heading(item)).into_any_element());
                         }

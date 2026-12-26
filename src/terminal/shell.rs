@@ -38,6 +38,23 @@ pub struct ShellCommand {
 struct CommandAnchors {
     command: Option<reading::RowStamp>,
     output: Option<reading::SelectionAnchor>,
+    // Empty submissions can create blocks without creating history records.
+    block_id: Option<u64>,
+}
+
+impl Snapshot {
+    /// Navigation targets a visible command header. An explicit selection takes precedence.
+    pub fn focused_command_block(&self) -> Option<&CommandBlock> {
+        if self.has_selection {
+            return None;
+        }
+        let id = self.shell.focused_command?;
+        let record = self.shell.commands.iter().find(|record| record.id == id)?;
+        let block_id = record.anchors.block_id?;
+        self.command_blocks
+            .iter()
+            .find(|block| block.marker.id == block_id && block.header.is_some())
+    }
 }
 
 /// Shell integration state, with a prompt-scoped Readline fallback for Bash.
@@ -283,7 +300,8 @@ impl Terminal {
                     .split(';')
                     .nth(1)
                     .and_then(|status| status.parse().ok());
-                self.complete_command_block(exit_status, duration.unwrap_or_default());
+                let block_id =
+                    self.complete_command_block(exit_status, duration.unwrap_or_default());
                 let Some(command) = self
                     .shell
                     .active
@@ -318,6 +336,7 @@ impl Terminal {
                     anchors: Arc::new(CommandAnchors {
                         command: self.shell.command_start.take(),
                         output: output_anchor,
+                        block_id,
                     }),
                 };
                 let mut records = self.shell.snapshot.commands.to_vec();

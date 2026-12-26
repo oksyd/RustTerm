@@ -334,6 +334,9 @@ impl RdpView {
         if self.sender.is_none() {
             return;
         }
+        // Clipboard synchronization still updates the UI, but must not consume
+        // a hidden tab's first unread frame or suspend its display updates.
+        let mut marks_unread = true;
         match event {
             RdpEvent::ReconnectTicket(ticket) => {
                 self.reconnect_ticket = ticket;
@@ -410,6 +413,10 @@ impl RdpView {
                 return;
             }
             RdpEvent::Connecting => {
+                // Server redirection reuses the view and input mailbox. Retire
+                // both menu presses and outstanding confirmations at handoff.
+                self.session_epoch = self.session_epoch.wrapping_add(1);
+                self.return_from_menu(false, window, cx);
                 self.shares = Default::default();
                 self.relative = Default::default();
                 #[cfg(target_os = "linux")]
@@ -715,6 +722,7 @@ impl RdpView {
                 event: RdpClipboardEvent::Offer,
             } => {
                 self.receive_clipboard_offer(revision, window, cx);
+                marks_unread = false;
             }
             RdpEvent::FileTransfer {
                 offer_id,
@@ -734,62 +742,55 @@ impl RdpView {
                 reader,
             } => {
                 self.receive_remote_files(revision, offer_id, files, total_bytes, reader, cx);
+                marks_unread = self.incoming_transfer(offer_id).is_some();
             }
             RdpEvent::RemoteFilesProgress {
                 offer_id,
                 bytes_received,
                 ..
             } => {
-                if let Some(transfer) = &mut self.incoming_files
-                    && transfer.offer_id == offer_id
-                {
-                    transfer.received = bytes_received;
-                }
+                let Some(transfer) = self.incoming_transfer(offer_id) else {
+                    return;
+                };
+                transfer.received = bytes_received;
             }
             RdpEvent::RemoteFilesReady {
                 offer_id,
                 directory,
                 paths,
             } => {
-                self.publish_remote_files(offer_id, directory, paths, cx);
-            }
-            RdpEvent::RemoteFilesFailed { offer_id, error } => {
-                if self
-                    .incoming_files
-                    .as_ref()
-                    .is_some_and(|transfer| transfer.offer_id == offer_id)
-                {
-                    self.incoming_files = None;
-                    self.clipboard.feedback = Some(clipboard::Feedback::FileFailed {
-                        offer_id,
-                        message: Message::from_error(error),
-                    });
+                if !self.publish_remote_files(offer_id, directory, paths, cx) {
+                    return;
                 }
             }
+            RdpEvent::RemoteFilesFailed { offer_id, error } => {
+                if self.incoming_transfer(offer_id).is_none() {
+                    return;
+                }
+                self.incoming_files = None;
+                self.clipboard.feedback = Some(clipboard::Feedback::FileFailed {
+                    offer_id,
+                    message: Message::from_error(error),
+                });
+            }
             RdpEvent::RemoteFilesCancelled { offer_id } => {
-                if let Some(transfer) = &self.incoming_files
-                    && transfer.offer_id == offer_id
-                    && transfer.needs_remote_source()
-                {
-                    if !transfer.ready() {
-                        self.clipboard.feedback = Some(clipboard::Feedback::Message(
-                            i18n_key::COMMON_FILE_TRANSFER_CANCELLED,
-                        ));
-                    }
-                    self.incoming_files = None;
+                // Declined offers also produce a cancellation acknowledgement.
+                let Some(transfer) = self.incoming_files.take_if(|transfer| {
+                    transfer.offer_id == offer_id && transfer.needs_remote_source()
+                }) else {
+                    return;
+                };
+                if transfer.ready() {
+                    marks_unread = false;
+                } else {
+                    self.clipboard.feedback = Some(clipboard::Feedback::Message(
+                        i18n_key::COMMON_FILE_TRANSFER_CANCELLED,
+                    ));
                 }
             }
             RdpEvent::Clipboard { revision, event } => {
                 if self.window_state.is_locked() {
                     return;
-                }
-                if revision == self.clipboard.revision()
-                    && matches!(
-                        event,
-                        RdpClipboardEvent::PasteCancelled | RdpClipboardEvent::Rejected(_)
-                    )
-                {
-                    self.clipboard.pending_paste = None;
                 }
                 let received = matches!(
                     &event,
@@ -813,9 +814,22 @@ impl RdpView {
                     &event,
                     RdpClipboardEvent::Unavailable | RdpClipboardEvent::Rejected(_)
                 );
+                let failed = matches!(
+                    event,
+                    RdpClipboardEvent::PasteCancelled | RdpClipboardEvent::Rejected(_)
+                );
                 let mut pasted = matches!(event, RdpClipboardEvent::PasteSent);
                 let published = matches!(event, RdpClipboardEvent::Published);
                 let current = self.clipboard.receive(revision, event);
+                if current && failed {
+                    self.clipboard.pending_paste = None;
+                }
+                let empty_reply = unavailable
+                    && matches!(
+                        self.clipboard.feedback,
+                        Some(clipboard::Feedback::RemoteEmpty)
+                    );
+                marks_unread = current && (failed || empty_reply);
                 if current && (pasted || (published && self.clipboard.files_ready())) {
                     for shortcut in self.confirmed_pastes(window, cx) {
                         if !self.send(RdpCommand::PasteRemote(shortcut), cx) {
@@ -849,7 +863,7 @@ impl RdpView {
                 }
             }
         }
-        if !self.visible || !self.focus.is_focused(window) {
+        if marks_unread && (!self.visible || !self.focus.is_focused(window)) {
             self.set_unread(true);
         }
         cx.emit(PaneEvent::Activity);
@@ -1048,6 +1062,85 @@ mod tests {
         });
         cx.simulate_modifiers_change(Modifiers::default());
         cx.update(|_, cx| assert!(view.read(cx).pressed_keys.is_empty()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn switching_tabs_during_copy_only_badges_the_desktop_on_a_real_disconnect(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("host".into()));
+            view.update(cx, |view, _| {
+                view.control = control::KeyboardControl::LocalShortcuts;
+            });
+        });
+        cx.simulate_keystrokes("ctrl-c");
+        view.update_in(cx, |view, window, cx| {
+            assert!(view.clipboard.awaiting_copy_offer());
+            let revision = view.clipboard.revision();
+            view.set_visible(false, cx);
+            assert!(!view.has_unread());
+            for event in [
+                RdpClipboardEvent::Offer,
+                RdpClipboardEvent::Text("remote".into()),
+            ] {
+                view.handle_event(RdpEvent::Clipboard { revision, event }, window, cx);
+                assert!(!view.has_unread(), "late copy lit the inactive tab");
+            }
+            assert_eq!(view.read_clipboard(cx), Ok(Some("host".into())));
+            view.handle_event(RdpEvent::Failed(RdpError::Timeout), window, cx);
+            assert!(view.has_unread() && view.connection_failed());
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn switching_tabs_during_copy_does_not_badge_a_declined_file_offer(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{connected_desktop, file_offer};
+        let (view, cx, _session) = connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            view.set_visible(false, cx);
+            let revision = view.clipboard.revision();
+            view.handle_event(file_offer(revision, 7), window, cx);
+            assert!(!view.has_unread() && view.active_transfer().is_none());
+            view.handle_event(RdpEvent::RemoteFilesCancelled { offer_id: 7 }, window, cx);
+            assert!(
+                !view.has_unread(),
+                "file offer cleanup lit the inactive tab"
+            );
+            for late in [
+                RdpEvent::RemoteFilesProgress {
+                    offer_id: 7,
+                    bytes_received: 1,
+                    total_bytes: 2,
+                },
+                RdpEvent::RemoteFilesReady {
+                    offer_id: 7,
+                    directory: std::sync::Arc::new(tempfile::tempdir().unwrap()),
+                    paths: Vec::new(),
+                },
+                RdpEvent::RemoteFilesFailed {
+                    offer_id: 7,
+                    error: RdpError::ClipboardUnavailable,
+                },
+            ] {
+                view.handle_event(late, window, cx);
+                assert!(!view.has_unread(), "stale transfer lit the inactive tab");
+            }
+            view.handle_event(
+                RdpEvent::Clipboard {
+                    revision,
+                    event: RdpClipboardEvent::Rejected(RdpError::ClipboardUnavailable),
+                },
+                window,
+                cx,
+            );
+            assert!(view.has_unread());
+        });
     }
 
     #[cfg(target_os = "linux")]

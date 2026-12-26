@@ -60,3 +60,96 @@ impl<'a> RouteLabels<'a> {
         })
     }
 }
+
+pub(super) fn host(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+pub(super) fn without_port(address: &str) -> &str {
+    address
+        .rsplit_once(':')
+        .filter(|(_, port)| port.parse::<u16>().is_ok())
+        .map_or(address, |(host, _)| host)
+}
+
+/// Prefer the complete destination when a connection or route search is accepted.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ConnectionRank {
+    Name,
+    Login,
+    Address,
+    Prefix,
+    Substring,
+    Detail,
+}
+
+impl ConnectionRank {
+    pub(super) fn name(name: &str, query: &str) -> Self {
+        if query.is_empty() {
+            return Self::Detail;
+        }
+        let name = name.to_lowercase();
+        if name == query {
+            Self::Name
+        } else if name.starts_with(query) {
+            Self::Prefix
+        } else if name.contains(query) {
+            Self::Substring
+        } else {
+            Self::Detail
+        }
+    }
+
+    pub(super) fn with_address(self, address: &str, query: &str) -> Self {
+        if self == Self::Name {
+            return self;
+        }
+        let login = address.to_lowercase();
+        let (user, address) = login.rsplit_once('@').unwrap_or(("", &login));
+        let host = without_port(address);
+        let bare = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        let mut user_match = false;
+        let mut host_match = false;
+        for term in query.split_whitespace() {
+            if !user.is_empty() && (term == login || term == without_port(&login)) {
+                return Self::Login;
+            }
+            if term == address || term == host || term == bare {
+                host_match = true;
+            } else if term == user {
+                user_match = true;
+            }
+        }
+        match (host_match, user_match) {
+            (true, true) => Self::Login,
+            (true, false) => Self::Address,
+            (false, _) => self,
+        }
+    }
+}
+
+/// Both arguments are normalized to lowercase by the caller.
+pub(super) fn matches_terms(text: &str, query: &str) -> bool {
+    if text.contains(query) {
+        return true;
+    }
+    if !query.contains(char::is_whitespace) {
+        return false;
+    }
+    query.split_whitespace().all(|word| {
+        // In "Company A", the A must not match the middle of "Company B".
+        if matches!(word.as_bytes(), [letter] if letter.is_ascii_alphabetic()) {
+            text.split(|c: char| !c.is_alphanumeric())
+                .any(|part| part == word)
+        } else {
+            text.contains(word)
+        }
+    })
+}

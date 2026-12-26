@@ -47,6 +47,18 @@ fn typed_file_opens_its_parent_and_selects_the_exact_file() {
 }
 
 #[test]
+fn save_path_with_a_trailing_separator_requires_an_existing_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("reports");
+    let typed = folder.join("");
+    assert!(Directory::open(&typed, PickerMode::SaveFile).is_err());
+    fs::create_dir(&folder).unwrap();
+    let opened = Directory::open(&typed, PickerMode::SaveFile).unwrap();
+    assert_eq!(opened.path, folder);
+    assert!(opened.selection().is_empty());
+}
+
+#[test]
 fn location_uses_full_ancestor_paths_and_preserves_filename_spaces() {
     let temp = tempfile::tempdir().unwrap();
     let current = temp.path();

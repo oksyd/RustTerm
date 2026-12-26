@@ -56,6 +56,38 @@ fn read_config(view: &Entity<ProfileForm>, cx: &mut gpui::VisualTestContext, bod
 }
 
 #[gpui::test]
+fn importing_an_inline_alias_preserves_the_explicit_port_until_a_change_is_approved(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = form(app, false);
+    view.update(cx, |form, cx| {
+        form.fields
+            .field(key::WORKSPACE_HOST)
+            .update(cx, |input, cx| input.set_value("target:2222", cx));
+        form.fields
+            .field(key::WORKSPACE_USERNAME)
+            .update(cx, |input, cx| input.set_value("alex", cx));
+    });
+    read(&view, cx, "Port 2323");
+    assert!(cx.cx.has_pending_prompt());
+    view.read_with(cx, |form, cx| {
+        assert_eq!(form.proxy_test_target(cx).unwrap(), ("target".into(), 2222))
+    });
+    apply(cx);
+    view.read_with(cx, |form, cx| {
+        assert_eq!(form.proxy_test_target(cx).unwrap(), ("target".into(), 2323))
+    });
+    read(&view, cx, "HostName server.example");
+    apply(cx);
+    view.read_with(cx, |form, cx| {
+        assert_eq!(
+            form.proxy_test_target(cx).unwrap(),
+            ("server.example".into(), 2323)
+        )
+    });
+}
+
+#[gpui::test]
 fn invalid_merged_forwards_leave_all_fields_untouched(app: &mut gpui::TestAppContext) {
     let (view, cx) = form(app, true);
     let before = view.update(cx, |form, cx| {

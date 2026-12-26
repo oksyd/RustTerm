@@ -100,11 +100,17 @@ pub(super) struct ToolbarPosition {
     travel: f32,
 }
 
-struct TitlePress {
-    origin: Point<Pixels>,
-    offset_x: Pixels,
-    dragged: bool,
-    preview: Option<f32>,
+#[derive(Clone, Copy)]
+enum TitlePress {
+    Pending {
+        origin: Point<Pixels>,
+        offset_x: Pixels,
+    },
+    Dragging {
+        offset_x: Pixels,
+        preview: f32,
+    },
+    Cancelled,
 }
 
 impl ToolbarPosition {
@@ -118,30 +124,44 @@ impl ToolbarPosition {
     }
 
     fn grab(&mut self, pointer: Point<Pixels>) {
-        self.press = Some(TitlePress {
+        self.press = Some(TitlePress::Pending {
             origin: pointer,
             offset_x: pointer.x - self.bounds.left(),
-            dragged: false,
-            preview: None,
         });
     }
 
     fn move_to(&mut self, pointer: Point<Pixels>) -> bool {
-        let Some(press) = &mut self.press else {
-            return false;
-        };
         // GPUI distinguishes a click from a drag at two logical pixels.
-        press.dragged |= (pointer - press.origin).magnitude() > 2.;
-        if !press.dragged || self.travel <= 0. {
+        let offset_x = match self.press {
+            Some(TitlePress::Pending { origin, offset_x })
+                if (pointer - origin).magnitude() > 2. =>
+            {
+                offset_x
+            }
+            Some(TitlePress::Dragging { offset_x, .. }) => offset_x,
+            _ => return false,
+        };
+        if self.travel <= 0. {
+            self.press = Some(TitlePress::Cancelled);
             return false;
         }
-        let fraction =
-            ((f32::from(pointer.x - press.offset_x) - self.track_left) / self.travel).clamp(0., 1.);
-        press.preview.replace(fraction) != Some(fraction)
+        let preview =
+            ((f32::from(pointer.x - offset_x) - self.track_left) / self.travel).clamp(0., 1.);
+        let changed = self.preview() != Some(preview);
+        self.press = Some(TitlePress::Dragging { offset_x, preview });
+        changed
     }
 
     fn preview(&self) -> Option<f32> {
-        self.press.as_ref()?.preview
+        match self.press {
+            Some(TitlePress::Dragging { preview, .. }) => Some(preview),
+            _ => None,
+        }
+    }
+
+    pub(super) fn cancel_press(&mut self) {
+        // Consume the rest of the gesture locally, including the mouse-up.
+        self.press = Some(TitlePress::Cancelled);
     }
 
     pub(super) fn release(&mut self) {
@@ -179,7 +199,9 @@ impl RdpView {
     }
 
     pub(super) fn show_toolbar_metrics(&self, window: &Window) -> bool {
-        self.toolbar_metrics && window.viewport_size().width >= px(BAR_WIDTH)
+        self.toolbar_metrics
+            && self.has_live_desktop()
+            && window.viewport_size().width >= px(BAR_WIDTH)
     }
 
     fn render_toolbar_pin(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
@@ -266,11 +288,7 @@ impl RdpView {
         let can_switch = self.can_switch_desktop();
         let title = self.fullscreen_title();
         let tooltip_title = title.clone();
-        let dragged = self
-            .toolbar_position
-            .press
-            .as_ref()
-            .is_some_and(|press| press.dragged);
+        let dragged = self.toolbar_position.preview().is_some();
         div()
             .id(("rdp-toolbar-handle", self.index))
             .debug_selector(|| "rdp-session-title".into())
@@ -385,7 +403,7 @@ impl RdpView {
         if !event.is_held {
             self.toolbar_focus.activation = None;
         }
-        if modifiers.modified() && !(key == "tab" && modifiers == gpui::Modifiers::shift()) {
+        if !ui::popup::accepts_modifiers(&event.keystroke) {
             return false;
         }
         let next = match key {
@@ -397,6 +415,21 @@ impl RdpView {
             )),
             "home" => Some(ToolbarButton::Pin),
             "end" => Some(ToolbarButton::Exit),
+            "down" | "up" => {
+                let page = match button {
+                    ToolbarButton::Session => menu::Page::Sessions,
+                    ToolbarButton::Metrics => menu::Page::ConnectionInfo,
+                    ToolbarButton::Actions => menu::Page::Actions,
+                    _ => return false,
+                };
+                if !event.is_held && !self.toolbar_focus.escape_pressed {
+                    self.toggle_menu(page, window, cx);
+                    if key == "up" && self.menu_trigger() == Some(page) {
+                        self.select_last_menu_row();
+                    }
+                }
+                None
+            }
             "enter" | "space" => {
                 if !event.is_held && !self.toolbar_focus.escape_pressed {
                     self.toolbar_focus.activation = Some((button, key.to_owned()));
@@ -844,7 +877,7 @@ impl RdpView {
                     view.update(cx, |this, cx| {
                         let position = &mut this.toolbar_position;
                         position.move_to(event.position);
-                        let clicked = position.press.as_ref().is_some_and(|press| !press.dragged)
+                        let clicked = matches!(position.press, Some(TitlePress::Pending { .. }))
                             && position.handle_bounds.contains(&event.position);
                         this.finish_toolbar_drag(event.position, cx);
                         if clicked && this.can_switch_desktop() {
@@ -1306,6 +1339,42 @@ mod tests {
 
     #[cfg(not(windows))]
     #[gpui::test]
+    fn a_remote_drag_releases_over_the_pinned_toolbar_without_activating_it(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |view, cx| {
+                view.toolbar_pinned = true;
+                view.control = control::KeyboardControl::Limited(Message::new(
+                    i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
+                ));
+                cx.notify();
+            });
+        });
+        let start = view.read_with(cx, |v, _| v.bounds.unwrap().center());
+        let end = cx.debug_bounds("rdp-actions").unwrap().center();
+        let modifiers = gpui::Modifiers::default();
+        cx.simulate_mouse_down(start, MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(end, MouseButton::Left, modifiers);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.pressed_buttons.as_slice(), &[RdpMouseButton::Left]);
+        });
+        cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+        view.read_with(cx, |v, _| {
+            assert!(v.pressed_buttons.is_empty(), "the remote drag did not end");
+            assert!(v.physical_buttons.is_empty());
+            assert!(v.menu.is_none() && v.remote_input_enabled());
+        });
+        cx.simulate_click(end, modifiers);
+        view.read_with(cx, |v, _| {
+            assert!(v.menu_trigger() == Some(menu::Page::Actions))
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
     fn a_remote_drag_can_release_on_the_hidden_bar_then_reenter_to_reveal_it(
         app: &mut gpui::TestAppContext,
     ) {
@@ -1414,6 +1483,58 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn fullscreen_metrics_follow_the_live_frame_without_moving_the_controls(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            window.toggle_fullscreen();
+            view.toolbar_pinned = true;
+            cx.notify();
+        });
+        cx.background_executor.advance_clock(Duration::from_secs(8));
+        cx.run_until_parked();
+        let metrics = cx
+            .debug_bounds("rdp-toolbar-metrics")
+            .expect("idle desktop");
+        let pin = cx.debug_bounds("rdp-toolbar-pin").unwrap();
+        let exit = cx.debug_bounds("rdp-exit-fullscreen").unwrap();
+        session.frames.send_replace(None);
+        for event in [RdpEvent::Connecting, RdpEvent::Connected] {
+            view.update_in(cx, |view, window, cx| view.handle_event(event, window, cx));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("rdp-connection-state").is_some());
+            assert!(
+                cx.debug_bounds("rdp-toolbar-metrics").is_none(),
+                "old desktop"
+            );
+        }
+        session.paint_frame(&view, cx, 2, 44);
+        assert_eq!(cx.debug_bounds("rdp-toolbar-metrics"), Some(metrics));
+        view.update_in(cx, |view, window, cx| {
+            view.toolbar_focus
+                .handle(ToolbarButton::Metrics)
+                .focus(window, cx);
+            view.disconnect_if_running(cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-reconnect").is_some());
+        assert!(
+            cx.debug_bounds("rdp-toolbar-metrics").is_none(),
+            "disconnected"
+        );
+        assert_eq!(cx.debug_bounds("rdp-toolbar-pin"), Some(pin));
+        assert_eq!(cx.debug_bounds("rdp-exit-fullscreen"), Some(exit));
+        cx.update(|window, cx| {
+            assert_eq!(
+                view.read(cx).toolbar_focus.focused(window),
+                Some(ToolbarButton::Actions)
+            );
+        });
     }
 
     #[cfg(not(windows))]

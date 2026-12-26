@@ -826,25 +826,34 @@ fn evict_failed_history(owner: &Entity<Workspace>, id: usize, cx: &mut gpui::Vis
     });
 }
 
+fn review_detached(
+    owner: &Entity<Workspace>,
+    cx: &mut gpui::VisualTestContext,
+    id: usize,
+) -> (gpui::AnyWindowHandle, gpui::VisualTestContext) {
+    Workspace::in_test_window(owner, cx, |ws, window, cx| {
+        let tab = ws.primary.selected().unwrap().id;
+        ws.move_dragged_tab(tab, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    let other = owner.read_with(cx, |ws, _| ws.pane_window(id).unwrap());
+    let mut detached = gpui::VisualTestContext::from_window(other, cx);
+    Workspace::in_test_window(owner, &mut detached, |ws, window, cx| {
+        assert!(window.window_handle() != ws.primary.state.handle);
+        window.activate_window();
+        ws.review_connection(id, window, cx);
+    });
+    cx.run_until_parked();
+    (other, detached)
+}
+
 #[gpui::test]
 fn cancelling_a_detached_diagnosis_returns_only_to_the_original_session(
     app: &mut gpui::TestAppContext,
 ) {
     for switched in [false, true] {
         let (_dir, owner, ref mut cx, id, _socket) = failed_telnet(app);
-        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
-            let tab = ws.primary.selected().unwrap().id;
-            ws.move_dragged_tab(tab, None, None, window, cx);
-        });
-        cx.run_until_parked();
-        let other = owner.read_with(cx, |ws, _| ws.pane_window(id).unwrap());
-        let mut detached = gpui::VisualTestContext::from_window(other, cx);
-        Workspace::in_test_window(&owner, &mut detached, |ws, window, cx| {
-            assert!(window.window_handle() != ws.primary.state.handle);
-            window.activate_window();
-            ws.review_connection(id, window, cx);
-        });
-        cx.run_until_parked();
+        let (other, mut detached) = review_detached(&owner, cx, id);
         owner.read_with(cx, |ws, cx| {
             assert!(cx.active_window() == Some(ws.primary.state.handle));
             assert!(ws.retry_on_save(cx).is_some());
@@ -879,6 +888,48 @@ fn cancelling_a_detached_diagnosis_returns_only_to_the_original_session(
             }
         });
     }
+}
+
+#[gpui::test]
+fn a_busy_detached_window_keeps_its_draft_and_only_offers_save_during_diagnosis(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx, id, _socket) = failed_telnet(app);
+    let (other, mut detached) = review_detached(&owner, cx, id);
+    let retry = owner.read_with(cx, |ws, cx| ws.retry_on_save(cx).unwrap());
+    Workspace::in_test_window(&owner, &mut detached, |ws, window, cx| {
+        window.activate_window();
+        ws.edit_session_alias(id, window, cx);
+    });
+    detached.run_until_parked();
+    detached.simulate_input("build");
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        assert!(ws.reviewing_connection(id, cx));
+        assert!(
+            ws.retry_on_save(cx).is_none(),
+            "Save and retry cannot run behind a dialog"
+        );
+        ws.save_modal(window, cx);
+    });
+    await_result(cx, |cx| owner.read_with(cx, |ws, _| !ws.modal_saving));
+    // A retry scheduled before the other dialog opened must also leave it alone.
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        ws.retry_after_save(retry, window, cx)
+    });
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert!(cx.active_window() == Some(ws.primary.state.handle));
+        assert!(ws.primary.ui.dialog.modal.is_none());
+        assert!(ws.panes[&id].connection_failed(cx));
+        let Some(Modal::SessionAlias { input, .. }) =
+            &ws.detached[&other.window_id()].ui.dialog.modal
+        else {
+            panic!("lost the alias editor")
+        };
+        assert_eq!(input.read(cx).value(), "build");
+    });
 }
 
 #[gpui::test]

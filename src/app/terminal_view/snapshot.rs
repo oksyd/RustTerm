@@ -62,6 +62,9 @@ impl TerminalView {
             (s.columns, s.rows, search_support)
         };
         let details_changed = self.snapshot.as_deref().map(details) != Some(details(&snapshot));
+        if !snapshot.mouse_reporting {
+            self.mouse_button = None;
+        }
         self.notices.retain_warnings(Some(&snapshot));
         self.snapshot = Some(snapshot);
         if details_changed || previous_status != self.status_text() {

@@ -753,6 +753,190 @@ fn settings_drag_stays_in_the_window_and_resets_on_reopen(app: &mut TestAppConte
 }
 
 #[gpui::test]
+fn modal_rejected_host_paste_returns_save_and_test_to_the_field(app: &mut TestAppContext) {
+    let (_directory, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(930.), px(650.)));
+    let form = edit_ssh(&owner, cx);
+    let host = form.update_in(cx, |form, window, cx| {
+        let host = form
+            .inputs(cx)
+            .into_iter()
+            .find(|input| input.read(cx).value() == "host.example")
+            .unwrap();
+        host.read(cx).focus_handle().focus(window, cx);
+        host
+    });
+    crate::app::text_input::paste_oversized_text(cx);
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+    for test in [true, false] {
+        click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+        owner.update_in(cx, |ws, window, cx| {
+            if test {
+                ws.test_profile(ProbeScope::Destination, window, cx);
+            } else {
+                ws.save_modal(window, cx);
+            }
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(form.read(cx).test.is_none() && !owner.read(cx).modal_saving);
+            assert!(form.read(cx).inputs(cx).contains(&host));
+            assert!(host.read(cx).focus_handle().is_focused(window));
+            assert_eq!(host.read(cx).value(), "host.example");
+        });
+    }
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("host.example");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("input-validation-error").is_none());
+}
+
+#[gpui::test]
+fn modal_rejected_destination_does_not_block_or_disappear_during_gateway_validation(
+    app: &mut TestAppContext,
+) {
+    let (_directory, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(930.), px(760.)));
+    let form = edit_ssh(&owner, cx);
+    let host = form.update_in(cx, |form, window, cx| {
+        form.focus(window, cx);
+        form.inputs(cx).remove(0)
+    });
+    crate::app::text_input::paste_oversized_text(cx);
+    assert!(host.read_with(cx, |input, _| input.edit_rejected()));
+    click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+    click(cx, "ssh-tunnel");
+    cx.simulate_input("anyconnect");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("test-vpn-gateway").is_some());
+    owner.update_in(cx, |ws, window, cx| {
+        ws.test_profile(ProbeScope::Gateway, window, cx)
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let form = form.read(cx);
+        assert!(form.test.is_none());
+        assert!(
+            !form.inputs(cx).contains(&host),
+            "validate the empty gateway first"
+        );
+        assert!(
+            form.inputs(cx)
+                .iter()
+                .any(|input| input.read(cx).focus_handle().is_focused(window)
+                    && input.read(cx).validation_message().is_some())
+        );
+        assert!(host.read(cx).edit_rejected());
+    });
+}
+
+#[gpui::test]
+fn modal_rejected_setting_paste_cannot_save_the_old_value_from_another_section(
+    app: &mut TestAppContext,
+) {
+    let (_directory, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(940.), px(700.)));
+    let budget = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::Terminal, window, cx);
+        ws.primary.ui.dialog.inputs(cx).pop().unwrap()
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| budget.read(cx).focus_handle().focus(window, cx));
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("1024");
+    crate::app::text_input::paste_oversized_text(cx);
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+    owner.update_in(cx, |ws, window, cx| {
+        ws.open_settings(SettingsSection::Updates, window, cx);
+        ws.save_modal(window, cx);
+        assert!(!ws.modal_saving);
+        assert!(ws.primary.ui.dialog.inputs(cx).contains(&budget));
+        assert!(budget.read(cx).focus_handle().is_focused(window));
+        assert_eq!(budget.read(cx).value(), "1024");
+    });
+}
+
+#[gpui::test]
+fn modal_rejected_alias_paste_cannot_rename_the_session_to_the_previous_draft(
+    app: &mut TestAppContext,
+) {
+    let (_directory, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let pane = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let slot = ws.reserve_pane(None, None);
+        let profile = Profile::ssh("Server", Default::default());
+        ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+        ws.edit_session_alias(slot.id, window, cx);
+        slot.id
+    });
+    cx.run_until_parked();
+    cx.simulate_input("previous");
+    crate::app::text_input::paste_oversized_text(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        let Some(Modal::SessionAlias { input, .. }) = ws.modal_in(window) else {
+            panic!("rejected paste submitted the previous alias")
+        };
+        assert_eq!(input.read(cx).value(), "previous");
+        assert!(input.read(cx).focus_handle().is_focused(window));
+    });
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("corrected");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert!(ws.modal_in(window).is_none());
+        assert_eq!(ws.pane_display_name(pane).as_deref(), Some("corrected"));
+    });
+}
+
+#[gpui::test]
+fn modal_rejected_password_paste_blocks_enter_and_connect_until_corrected(
+    app: &mut TestAppContext,
+) {
+    let profile = Profile::rdp(
+        "Desktop",
+        RdpConfig {
+            host: "desktop.invalid".into(),
+            username: "operator".into(),
+            ..Default::default()
+        },
+    );
+    let mut config = AppConfig::default();
+    config.profiles.push(profile.clone());
+    let (_directory, owner, ref mut cx) = workspace(app, config);
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_profile(profile, None, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input("previous");
+    crate::app::text_input::paste_oversized_text(cx);
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    click(cx, "connection-auth-submit");
+    cx.update(|window, cx| {
+        let Some(Modal::Auth { secret, .. }) = owner.read(cx).modal_in(window) else {
+            panic!("rejected password replacement started a connection")
+        };
+        assert_eq!(secret.read(cx).value(), "previous");
+        secret.read(cx).focus_handle().focus(window, cx);
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("corrected");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("input-validation-error").is_none());
+    cx.update(|window, cx| assert!(owner.read(cx).modal_submit_enabled(window, cx)));
+}
+
+#[gpui::test]
 fn password_prompt_fits_the_window_and_keeps_actions_within_reach(app: &mut TestAppContext) {
     let profile = Profile::rdp(
         "Operations desktop with a very long connection name".repeat(3),

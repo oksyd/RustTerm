@@ -39,6 +39,20 @@ use rustterm::config::{Connection, SqlEngine};
 use rustterm::i18n::tr;
 use std::{borrow::Cow, time::Duration};
 
+/// GPUI still calls the first capture listener after a keystroke interceptor
+/// consumes an event. Keep the same boundary on windows and native prompts.
+pub(super) fn root_key_listener<T: 'static>(
+    cx: &Context<T>,
+    handler: impl Fn(&mut T, &gpui::KeyDownEvent, &mut Window, &mut Context<T>) + 'static,
+) -> impl Fn(&gpui::KeyDownEvent, &mut Window, &mut App) + 'static {
+    let listener = cx.listener(handler);
+    move |event, window, cx| {
+        if !window.default_prevented() {
+            listener(event, window, cx);
+        }
+    }
+}
+
 /// Keep native wheel axes distinct instead of GPUI's single-axis fallback.
 pub fn preserve_scroll_axes<E: Styled>(mut element: E) -> E {
     element.style().restrict_scroll_to_axis = Some(true);
@@ -915,7 +929,8 @@ pub(super) fn fully_visible(
     item: gpui::Bounds<gpui::Pixels>,
     viewport: gpui::Bounds<gpui::Pixels>,
 ) -> bool {
-    item.top() >= viewport.top()
+    !item.is_empty()
+        && item.top() >= viewport.top()
         && item.left() >= viewport.left()
         && item.bottom() <= viewport.bottom()
         && item.right() <= viewport.right()
@@ -942,6 +957,37 @@ pub(super) fn reveal_on_resize<T: 'static>(
             cx.defer(move |cx| cx.notify(view));
         }
     })
+}
+
+/// A virtual list only lays out its visible children. Exclude clipped rows
+/// at both edges so keyboard actions have a fully visible target.
+pub(super) fn visible_uniform_rows(
+    scroll: &gpui::UniformListScrollHandle,
+    height: gpui::Pixels,
+) -> std::ops::Range<usize> {
+    let list = scroll.0.borrow();
+    let viewport = list.base_handle.bounds();
+    if viewport.is_empty() {
+        return 0..0;
+    }
+    let top = -list.base_handle.offset().y;
+    let first = (top / height).ceil() as usize;
+    let end = ((top + viewport.size.height) / height).floor() as usize;
+    first..end.max(first)
+}
+
+pub(super) fn ensure_uniform_selection_visible<T: 'static>(
+    scroll: &gpui::UniformListScrollHandle,
+    row: usize,
+    height: gpui::Pixels,
+    cx: &mut gpui::Context<T>,
+) -> bool {
+    if visible_uniform_rows(scroll, height).contains(&row) {
+        return true;
+    }
+    scroll.scroll_to_item(row, gpui::ScrollStrategy::Center);
+    cx.notify();
+    false
 }
 
 pub(super) fn page_rows(scroll: &gpui::UniformListScrollHandle, row_height: f32) -> usize {
@@ -983,6 +1029,9 @@ mod list_navigation_tests {
         assert!(fully_visible(row, viewport));
         assert!(!fully_visible(row + point(px(0.), px(1.)), viewport));
         assert!(!fully_visible(row + point(px(-1.), px(0.)), viewport));
+        for collapsed in [size(px(100.), px(0.)), size(px(0.), px(32.))] {
+            assert!(!fully_visible(Bounds::new(row.origin, collapsed), viewport));
+        }
     }
 
     #[test]

@@ -686,6 +686,7 @@ fn command_effect(
         write = None;
     } else if follows_input {
         if connected {
+            terminal.clear_selection();
             terminal.scroll_to_bottom();
             if shared.local_echo.load(Ordering::Acquire)
                 && let Some(WriteCommand::UserInput(bytes)) = &write
@@ -1173,6 +1174,30 @@ mod tests {
             commands.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    #[test]
+    fn only_effective_user_input_clears_the_selection_for_copy_and_find() {
+        let (session, mut terminal, mut commands) = Session::create(20, 3, 0).unwrap();
+        session.shared.transition(LifecycleEvent::Connected);
+        terminal.feed(b"alpha beta\r\n");
+        terminal.begin_selection(7, 0, SelectionKind::Word);
+        terminal.feed(b"$ ");
+
+        // A wheel event queued by a full-screen program no longer produces input.
+        session.send(Command::AlternateScroll(-1)).unwrap();
+        let mut before = session.copy_selection().unwrap();
+        session.send(Command::Input(b"x".to_vec())).unwrap();
+        let mut after = session.copy_selection().unwrap();
+        let mut query = session.selection_search_query().unwrap();
+
+        let writes: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| command_effect(command, &mut terminal, &session.shared, true))
+            .collect();
+        assert!(matches!(writes.as_slice(), [WriteCommand::UserInput(bytes)] if bytes == b"x"));
+        assert_eq!(before.try_recv().unwrap().as_deref(), Some("beta"));
+        assert_eq!(after.try_recv().unwrap(), None);
+        assert_eq!(query.try_recv().unwrap(), None);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The group and route fields share one transient picker. Filtering never
 //! changes the profile draft. Only accepting a row applies its original index.
 use super::{ProfileForm, TextInput, Uuid, input, ui};
+use crate::app::route_labels::{ConnectionRank, matches_terms};
 use crate::app::text_input::InputEvent;
 use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Pixels, ScrollStrategy,
@@ -27,6 +28,7 @@ impl Field {
 pub(super) struct Choice {
     pub title: String,
     pub detail: Option<String>,
+    pub address: Option<String>,
 }
 
 impl Choice {
@@ -34,6 +36,7 @@ impl Choice {
         Self {
             title: title.into(),
             detail: None,
+            address: None,
         }
     }
 
@@ -42,6 +45,13 @@ impl Choice {
             Some(detail) => format!("{} · {detail}", self.title),
             None => self.title.clone(),
         }
+    }
+
+    fn rank(&self, query: &str) -> ConnectionRank {
+        let rank = ConnectionRank::name(&self.title, query);
+        self.address
+            .as_deref()
+            .map_or(rank, |address| rank.with_address(address, query))
     }
 }
 
@@ -93,17 +103,21 @@ impl Picker {
         } else {
             self.visible
                 .extend(self.options.iter().enumerate().filter_map(|(index, item)| {
-                    let text = item.caption().to_lowercase();
-                    query
-                        .split_whitespace()
-                        .all(|term| text.contains(term))
-                        .then_some(index)
+                    matches_terms(&item.caption().to_lowercase(), &query).then_some(index)
                 }));
-            [candidate, self.selected]
-                .into_iter()
-                .flatten()
-                .find_map(|index| self.visible.binary_search(&index).ok())
-                .or_else(|| (!self.visible.is_empty()).then_some(0))
+            // Keep tree order. Prefer the current candidate among equally
+            // ranked matches, but never over a more specific destination.
+            self.visible
+                .iter()
+                .enumerate()
+                .min_by_key(|&(_, &index)| {
+                    (
+                        self.options[index].rank(&query),
+                        Some(index) != candidate,
+                        Some(index) != self.selected,
+                    )
+                })
+                .map(|(row, _)| row)
         };
         self.highlight(cursor);
     }
@@ -175,12 +189,18 @@ impl ProfileForm {
         };
         let query = input(placeholder, "", cx);
         let changes = cx.subscribe(&query, |this, query, event, cx| {
-            if matches!(event, InputEvent::Changed)
-                && let Some(open) = &mut this.picker.open
-            {
-                open.filter(query.read(cx).value());
-                cx.notify();
+            let Some(open) = &mut this.picker.open else {
+                return;
+            };
+            match event {
+                InputEvent::Changed => open.filter(query.read(cx).value()),
+                InputEvent::Rejected(reason) => {
+                    open.highlight(None);
+                    query.update(cx, |field, cx| field.show_rejection(reason, cx));
+                }
+                InputEvent::Submit => return,
             }
+            cx.notify();
         });
         // Tab traverses the form before GPUI redraws the closed popup.
         query
@@ -238,13 +258,23 @@ impl ProfileForm {
             _ if event.keystroke.modifiers.modified() => return,
             "home" | "end" if !picker.query.read(cx).value().is_empty() => return,
             "up" | "down" | "home" | "end" | "pageup" | "page-up" | "pagedown" | "page-down" => {
+                picker
+                    .query
+                    .update(cx, |input, cx| input.clear_validation_error(cx));
                 picker.navigate(key);
                 cx.notify();
             }
             "escape" => self.finish_picker(None, window, cx),
             "enter" | "return" => {
                 if !event.is_held
-                    && let Some(index) = picker.candidate()
+                    && let Some(row) = picker.cursor
+                    && let Some(&index) = picker.visible.get(row)
+                    && ui::ensure_uniform_selection_visible(
+                        &picker.scroll,
+                        row,
+                        px(picker.row_height()),
+                        cx,
+                    )
                 {
                     self.finish_picker(Some(index), window, cx);
                 }

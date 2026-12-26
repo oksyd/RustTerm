@@ -22,6 +22,10 @@ pub(crate) enum PickerMode {
 }
 
 impl PickerMode {
+    pub(super) fn selects_sources(self) -> bool {
+        matches!(self, Self::Files | Self::FilesAndDirectories)
+    }
+
     pub(super) fn accepts(self, is_dir: bool) -> bool {
         match self {
             Self::Files | Self::RdpFile | Self::SaveFile => !is_dir,
@@ -55,13 +59,19 @@ pub(super) struct Directory {
     mode: PickerMode,
     selected: BTreeSet<usize>,
     anchor: Option<usize>,
-    proposed: Option<PathBuf>,
+    // A new filename or the current folder can be chosen without checking a row.
+    // No checked row and no such target means the user must choose again.
+    unlisted_target: Option<PathBuf>,
 }
 
 impl Directory {
     /// Blocking filesystem work. Typing a file path selects it in its parent.
     pub(super) fn open(path: &Path, mode: PickerMode) -> io::Result<Self> {
+        let requires_directory = path.to_string_lossy().ends_with(std::path::is_separator);
         let path = std::path::absolute(path)?;
+        if requires_directory {
+            return Self::browse(&path, mode);
+        }
         match fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_dir() => return Self::browse(&path, mode),
             Ok(metadata) if metadata.is_file() && mode.accepts(false) => {}
@@ -90,7 +100,7 @@ impl Directory {
         if let Some(index) = index {
             listing.toggle(index);
         } else if mode == PickerMode::SaveFile {
-            listing.proposed = Some(listing.path.join(name));
+            listing.unlisted_target = Some(listing.path.join(name));
         } else {
             return Err(io::ErrorKind::NotFound.into());
         }
@@ -133,13 +143,13 @@ impl Directory {
         }
         entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
         Ok(Self {
+            unlisted_target: (mode == PickerMode::Directory).then(|| directory.clone()),
             path: directory,
             order: (0..entries.len()).collect(),
             entries,
             mode,
             selected: BTreeSet::new(),
             anchor: None,
-            proposed: None,
         })
     }
 
@@ -163,7 +173,7 @@ impl Directory {
     /// Returning to an ancestor highlights the folder we came from. Only a
     /// file explicitly entered in the address bar starts out checked.
     pub(super) fn initial_cursor(&self, previous: Option<&Self>) -> Option<usize> {
-        if self.proposed.is_some() || !self.selected.is_empty() {
+        if self.has_file_input() {
             return (0..self.len()).find(|&row| self.is_selected(row));
         }
         let child = previous?
@@ -186,8 +196,12 @@ impl Directory {
         cursor: Option<usize>,
         top: usize,
     ) -> Option<(Option<usize>, usize)> {
-        if self.path != previous.path || self.proposed.is_some() || !self.selected.is_empty() {
+        if self.path != previous.path || self.has_file_input() {
             return None;
+        }
+        if self.mode == PickerMode::Directory {
+            // Losing a checked child must never expand a share to its parent.
+            self.unlisted_target.clone_from(&previous.unlisted_target);
         }
         let identity = |i: usize| previous.entries.get(i).map(Entry::identity);
         let selected: HashSet<_> = previous
@@ -241,6 +255,31 @@ impl Directory {
             .is_some_and(|i| self.selected.contains(i))
     }
 
+    // Entries stay in directory-first order even when the visible rows are sorted.
+    pub(super) fn source_indices(&self) -> std::ops::Range<usize> {
+        if !self.mode.selects_sources() {
+            return 0..0;
+        }
+        let first = if self.mode.accepts(true) {
+            0
+        } else {
+            self.entries.partition_point(|entry| entry.is_dir)
+        };
+        first..self.entries.len()
+    }
+
+    pub(super) fn set_all(&mut self, checked: bool) {
+        let sources = self.source_indices();
+        if sources.is_empty() {
+            return;
+        }
+        self.anchor = None;
+        self.selected.clear();
+        if checked {
+            self.selected.extend(sources);
+        }
+    }
+
     pub(super) fn toggle(&mut self, row: usize) {
         let Some(&index) = self.order.get(row) else {
             return;
@@ -248,16 +287,15 @@ impl Directory {
         if !self.mode.accepts(self.entries[index].is_dir) {
             return;
         }
-        self.proposed = None;
+        self.unlisted_target = None;
         self.anchor = Some(index);
         if !self.selected.remove(&index) {
-            if matches!(
-                self.mode,
-                PickerMode::Directory | PickerMode::SaveFile | PickerMode::RdpFile
-            ) {
+            if !self.mode.selects_sources() {
                 self.selected.clear();
             }
             self.selected.insert(index);
+        } else if self.mode == PickerMode::Directory {
+            self.unlisted_target = Some(self.path.clone());
         }
     }
 
@@ -290,21 +328,28 @@ impl Directory {
         );
     }
 
-    pub(super) fn selected_directory(&self) -> Option<&Path> {
-        (self.mode == PickerMode::Directory).then(|| {
-            self.selected
-                .first()
-                .and_then(|&i| self.entries.get(i))
-                .map_or(self.path.as_path(), |entry| entry.path.as_path())
-        })
+    fn has_file_input(&self) -> bool {
+        !self.selected.is_empty()
+            || (self.mode == PickerMode::SaveFile && self.unlisted_target.is_some())
+    }
+
+    pub(super) fn single_target(&self) -> Option<&Path> {
+        match &self.unlisted_target {
+            Some(path) => Some(path),
+            None => Some(&self.entries.get(*self.selected.first()?)?.path),
+        }
+    }
+
+    pub(super) fn save_filename(&self) -> Option<&str> {
+        if self.mode != PickerMode::SaveFile {
+            return None;
+        }
+        self.single_target()?.file_name()?.to_str()
     }
 
     pub(super) fn selection(&self) -> Vec<PathBuf> {
-        if let Some(path) = &self.proposed {
+        if let Some(path) = &self.unlisted_target {
             return vec![path.clone()];
-        }
-        if let Some(path) = self.selected_directory() {
-            return vec![path.to_owned()];
         }
         self.order
             .iter()
@@ -314,13 +359,11 @@ impl Directory {
     }
 
     pub(super) fn selected_count(&self) -> usize {
-        self.selected.len().max(usize::from(
-            self.proposed.is_some() || self.mode == PickerMode::Directory,
-        ))
+        self.selected.len() + usize::from(self.unlisted_target.is_some())
     }
 
     pub(super) fn selected_size(&self) -> Option<u64> {
-        if self.mode == PickerMode::Directory || self.proposed.is_some() {
+        if self.mode == PickerMode::Directory || self.unlisted_target.is_some() {
             return None;
         }
         self.selected.iter().try_fold(0u64, |total, &i| {

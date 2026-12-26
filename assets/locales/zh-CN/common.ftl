@@ -63,6 +63,7 @@ common-continue = 继续
 
 common-copy = 复制
 common-copy-error = 复制错误信息
+common-cut = 剪切
 common-error-copied = 错误信息已复制
 
 common-could-not-create-window-error = 窗口创建失败：{ $error }
@@ -167,6 +168,7 @@ common-reconnect = 重新连接
 
 common-reconnect-ssh-to-use-this-tool = 请重新连接 SSH 以使用此工具。
 
+common-redo = 重做
 common-refresh = 刷新
 
 common-resource-monitoring-is-not-available-for-this-connection = 此连接的资源监控当前不可用。
@@ -192,6 +194,7 @@ common-scroll-tabs-left = 向左滚动标签
 common-scroll-tabs-right = 向右滚动标签
 
 common-select-all = 全选
+common-undo = 撤销
 
 common-select-an-available-entry-first = 请先选择可用条目。
 

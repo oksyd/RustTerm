@@ -65,6 +65,19 @@ impl Workspace {
             }
             return;
         }
+        match scope {
+            ProbeScope::Gateway => {
+                if let Some(input) = form.read(cx).rejected_gateway_input(cx) {
+                    input.read(cx).focus_handle().focus(window, cx);
+                    return;
+                }
+            }
+            ProbeScope::Destination => {
+                if self.primary.ui.dialog.focus_rejected_edit(window, cx) {
+                    return;
+                }
+            }
+        }
         self.cancel_profile_test(cx);
         self.primary.ui.dialog.error = None;
         let id = self.id();

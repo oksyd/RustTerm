@@ -1,6 +1,7 @@
 //! Display-only semantic spans. Cache keys include exact text, so overwritten rows
 //! cannot inherit decoration. The grid's explicit ANSI foreground always wins.
 mod rules;
+pub(super) use rules::web_url_at;
 
 use super::{Snapshot, Terminal};
 use alacritty_terminal::{
@@ -14,7 +15,7 @@ use std::{
     sync::Arc,
 };
 
-const MAX_LINE_BYTES: usize = 16 * 1024;
+pub(super) const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_CACHE_BYTES: usize = 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 256;
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -8,6 +8,12 @@ pub(super) struct OpenMenu {
     scroll: ScrollHandle,
 }
 
+impl OpenMenu {
+    fn selected_index(&self, actions: &[FileAction]) -> Option<usize> {
+        actions.iter().position(|&a| Some(a) == self.selected)
+    }
+}
+
 fn activation_key(stroke: &gpui::Keystroke) -> Option<KeyboardButton> {
     match stroke.key.as_str() {
         "enter" | "return" => Some(KeyboardButton::Enter),
@@ -32,7 +38,7 @@ impl FileMenu {
         match self {
             Self::Panel { generation } => generation == view.generation,
             Self::Listing { generation, .. } => {
-                generation == view.generation && view.unavailable_reason(true).is_none()
+                generation == view.generation && view.listing_unavailable().is_none()
             }
         }
     }
@@ -84,10 +90,10 @@ impl FileAction {
     const DIRECTORY_ACTIONS: [Self; 2] = [Self::Upload, Self::NewFolder];
 
     fn unavailable(self, view: &FileTransferView) -> Option<&'static str> {
-        if self == Self::Disconnect {
-            None
-        } else {
-            view.unavailable_reason(true)
+        match self {
+            Self::Disconnect => None,
+            Self::Travel(_) => view.busy_or_unavailable(),
+            _ => view.listing_unavailable(),
         }
     }
 
@@ -166,9 +172,10 @@ fn copy_remote_paths(entries: &[SftpEntry], selected: &BTreeSet<usize>, cx: &mut
 impl FileTransferView {
     pub(super) fn history_buttons(&self, cx: &Context<Self>) -> [gpui::Stateful<gpui::Div>; 2] {
         FileAction::HISTORY.map(|direction| {
-            let (icon, label) = FileAction::Travel(direction).item();
-            let enabled = self.unavailable_reason(true).is_none()
-                && self.history.destination(direction).is_some();
+            let action = FileAction::Travel(direction);
+            let (icon, label) = action.item();
+            let enabled =
+                action.unavailable(self).is_none() && self.history.destination(direction).is_some();
             ui::icon_button_enabled(label, icon, label, enabled)
                 .on_click(cx.listener(move |this, _, _, cx| this.travel(direction, cx)))
         })
@@ -189,9 +196,17 @@ impl FileTransferView {
         if index.is_some_and(|i| i >= self.entries.len()) || !menu.is_current(self) {
             return;
         }
+        // As with Enter, a search result is an explicit target. The previous
+        // selection belongs to the list that Escape would have restored.
+        if let Some(row) = index
+            && !self.search.query.read(cx).value().is_empty()
+        {
+            self.select_one(row);
+        } else {
+            select_context_target(index, &mut self.selected, &mut self.anchor);
+            self.cursor = index;
+        }
         self.finish_file_search(cx);
-        select_context_target(index, &mut self.selected, &mut self.anchor);
-        self.cursor = index;
         self.open_menu(menu, window, cx);
     }
 
@@ -233,6 +248,14 @@ impl FileTransferView {
         cx.notify();
     }
 
+    fn ensure_menu_selection_visible(&self, cx: &mut Context<Self>) -> bool {
+        let Some(menu) = &self.menu else {
+            return false;
+        };
+        menu.selected_index(&menu.target.actions(self))
+            .is_some_and(|row| ui::popup::ensure_selection_visible(&menu.scroll, row, cx))
+    }
+
     fn activate_action(
         &mut self,
         target: FileMenu,
@@ -266,11 +289,12 @@ impl FileTransferView {
             return;
         }
         if let Some(button) = activation_key(&event.keystroke) {
-            if !event.is_held
-                && let Some(menu) = &mut self.menu
-            {
-                menu.pressed = (!event.keystroke.modifiers.modified() && menu.selected.is_some())
-                    .then_some(button);
+            if !event.is_held {
+                let ready =
+                    !event.keystroke.modifiers.modified() && self.ensure_menu_selection_visible(cx);
+                if let Some(menu) = &mut self.menu {
+                    menu.pressed = ready.then_some(button);
+                }
             }
             return;
         }
@@ -281,10 +305,7 @@ impl FileTransferView {
             .collect();
         let Some(menu) = &mut self.menu else { return };
         menu.pressed = None;
-        let current = actions
-            .iter()
-            .position(|&a| Some(a) == menu.selected)
-            .unwrap_or(usize::MAX);
+        let current = menu.selected_index(&actions).unwrap_or(usize::MAX);
         if let Some(index) = ui::popup::next_index(event, current, &enabled) {
             menu.selected = actions.get(index).copied();
             menu.scroll.scroll_to_item(index);
@@ -311,7 +332,9 @@ impl FileTransferView {
             && self.actions_focus.is_focused(window)
         {
             let target = menu.target;
-            self.activate_action(target, action, window, cx);
+            if self.ensure_menu_selection_visible(cx) {
+                self.activate_action(target, action, window, cx);
+            }
         }
     }
 
@@ -362,7 +385,7 @@ impl FileTransferView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let actions = menu.target.actions(self);
-        let index = actions.iter().position(|&a| Some(a) == menu.selected);
+        let index = menu.selected_index(&actions);
         let items = div()
             .when_some(index, |list, index| {
                 ui::reveal_on_resize(list, &menu.scroll, index, cx)
@@ -433,6 +456,64 @@ impl FileTransferView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn sftp_menu_reveals_an_offscreen_action_before_accepting_enter(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        super::super::interaction_tests::select_report(&files, cx);
+        let height = files.read_with(cx, |view, _| {
+            view.scroll.0.borrow().base_handle.bounds().size.height
+        });
+        cx.simulate_resize(gpui::size(
+            px(1480.),
+            px(780.) - height + px(ui::metrics::ROW * 2.5),
+        ));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-f10 end up");
+        cx.run_until_parked();
+        let scroll = files.read_with(cx, |view, _| {
+            let menu = view.menu.as_ref().unwrap();
+            assert_eq!(menu.selected, Some(FileAction::Rename));
+            menu.scroll.clone()
+        });
+        let release = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+            cx.run_until_parked();
+        };
+        for during_press in [false, true] {
+            assert!(scroll.offset().y < px(0.), "Rename should be visible");
+            if during_press {
+                cx.simulate_keystrokes("enter");
+            }
+            cx.simulate_event(gpui::ScrollEvent {
+                position: scroll.bounds().center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(400.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert_eq!(scroll.offset().y, px(0.));
+            if !during_press {
+                cx.simulate_keystrokes("enter");
+            }
+            release(cx);
+            files.read_with(cx, |view, _| {
+                assert!(view.editor.is_none(), "activated an offscreen Rename");
+                assert!(view.menu.is_some());
+            });
+        }
+        cx.simulate_keystrokes("enter");
+        release(cx);
+        files.read_with(cx, |view, _| {
+            assert!(view.editor.is_some() && view.menu.is_none())
+        });
+    }
 
     #[test]
     fn right_click_preserves_a_selected_group_or_targets_only_the_clicked_row() {

@@ -328,6 +328,23 @@ impl WheelState {
 }
 
 impl TerminalView {
+    fn handle_search_shortcut(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.settings.shortcuts.action(&event.keystroke)
+            != Some(rustterm::config::ShortcutAction::Search)
+        {
+            return false;
+        }
+        if self.window_state.shortcuts.consume(event, window, cx) {
+            self.open_search(window, cx);
+        }
+        true
+    }
+
     pub(super) fn search_key(
         &mut self,
         event: &KeyDownEvent,
@@ -346,6 +363,9 @@ impl TerminalView {
         let input_focused = self.search_input.read(cx).focus_handle().is_focused(window);
         if input_focused {
             self.search_seed = super::search::Seed::Idle;
+        }
+        if self.handle_search_shortcut(event, window, cx) {
+            return;
         }
         let key = &event.keystroke;
         let modifiers = key.modifiers;
@@ -456,14 +476,11 @@ impl TerminalView {
         if !self.preedit.is_empty() || self.paste_preview.is_some() {
             return;
         }
-        let key = &event.keystroke;
-        let mods = key.modifiers;
-        if self.settings.shortcuts.action(key) == Some(rustterm::config::ShortcutAction::Search) {
-            if self.window_state.shortcuts.consume(event, window, cx) {
-                self.open_search(window, cx);
-            }
+        if self.handle_search_shortcut(event, window, cx) {
             return;
         }
+        let key = &event.keystroke;
+        let mods = key.modifiers;
         if mods.platform {
             return;
         }
@@ -896,18 +913,16 @@ impl TerminalView {
         modifiers: Modifiers,
         cx: &mut Context<Self>,
     ) {
-        let releasing_capture = !pressed && !motion && self.mouse_button == Some(button);
-        if !pressed && !motion && button < 3 && !releasing_capture {
+        // GPUI reports a held button even when the drag began in another pane.
+        let releasing_capture = !pressed && !motion;
+        if (releasing_capture || (motion && pressed)) && self.mouse_button != Some(button) {
             return;
         }
-        if !pressed && !motion && !releasing_capture {
-            return;
+        if releasing_capture {
+            self.mouse_button = None;
         }
         if (modifiers.shift && !releasing_capture)
-            || !self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.modes.mouse_click || s.modes.mouse_drag || s.modes.mouse_motion)
+            || !self.snapshot.as_ref().is_some_and(|s| s.mouse_reporting)
         {
             return;
         }
@@ -920,11 +935,8 @@ impl TerminalView {
         if motion && self.last_mouse == (column, row) {
             return;
         }
-        self.last_mouse = (column, row);
-        if !motion && button < 3 {
-            self.mouse_button = pressed.then_some(button);
-        }
-        self.send(
+        self.flush_motion(cx);
+        if self.send_input(
             Command::Mouse {
                 button,
                 column,
@@ -935,8 +947,14 @@ impl TerminalView {
                 alt: modifiers.alt,
                 ctrl: modifiers.control,
             },
+            false,
             cx,
-        );
+        ) {
+            self.last_mouse = (column, row);
+            if pressed && !motion && button < 3 {
+                self.mouse_button = Some(button);
+            }
+        }
     }
 
     pub(super) fn scroll(
@@ -959,11 +977,8 @@ impl TerminalView {
             // has enabled mouse reporting or alternate-screen scrolling.
             return;
         }
-        let reporting = !event.modifiers.shift
-            && self
-                .snapshot
-                .as_ref()
-                .is_some_and(|s| s.modes.mouse_click || s.modes.mouse_drag || s.modes.mouse_motion);
+        let reporting =
+            !event.modifiers.shift && self.snapshot.as_ref().is_some_and(|s| s.mouse_reporting);
         let target = if reporting {
             WheelTarget::Mouse
         } else if let Some(snapshot) = &self.snapshot
@@ -1159,6 +1174,70 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn mouse_reporting_only_drags_when_the_press_reached_the_application(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use std::{
+            io::{Read, Write},
+            time::{Duration, Instant},
+        };
+        let sent = super::super::test_support::capture_terminal_input(app, |view, cx, mut peer| {
+            let mut writer = peer;
+            let mut set_mode =
+                |cx: &mut gpui::VisualTestContext,
+                 data: &[u8],
+                 ready: fn(&rustterm::terminal::Modes) -> bool| {
+                    writer.write_all(data).unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    loop {
+                        cx.run_until_parked();
+                        if view.read_with(cx, |view, _| {
+                            !view.resize.is_pending()
+                                && view.snapshot.as_ref().is_some_and(|s| ready(&s.modes))
+                        }) {
+                            break;
+                        }
+                        assert!(Instant::now() < deadline, "mouse mode did not update");
+                        std::thread::sleep(Duration::from_millis(5));
+                        cx.background_executor
+                            .advance_clock(Duration::from_millis(30));
+                    }
+                };
+            set_mode(cx, b"\x1b[?1002h\x1b[?1006h", |m| {
+                m.mouse_drag && m.sgr_mouse
+            });
+            let (gutter, start, end) = view.read_with(cx, |view, _| {
+                let bounds = view.bounds.unwrap();
+                let cell = view.cell_origin(bounds, 1, 2);
+                let y = cell.y + view.line_height * 0.5;
+                (
+                    gpui::point(bounds.left() + px(2.), y),
+                    gpui::point(cell.x + view.cell_width * 0.5, y),
+                    gpui::point(cell.x + view.cell_width * 3.5, y),
+                )
+            });
+            for origin in [gutter, start] {
+                cx.simulate_mouse_down(origin, MouseButton::Left, Modifiers::default());
+                cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+                cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::shift());
+            }
+            // A different application enabling mouse reporting must not inherit the drag.
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            // Let the peer receive the press before it disables drag reporting.
+            const EXPECTED: &[u8] = b"\x1b[<0;3;2M\x1b[<32;6;2M\x1b[<0;6;2m\x1b[<0;3;2M";
+            let mut received = [0; EXPECTED.len()];
+            peer.read_exact(&mut received).unwrap();
+            assert_eq!(&received, EXPECTED);
+            set_mode(cx, b"\x1b[?1002l", |m| !m.mouse_drag);
+            set_mode(cx, b"\x1b[?1003h", |m| m.mouse_motion);
+            cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_move(end, None, Modifiers::default());
+        });
+        assert_eq!(sent, b"\x1b[<35;6;2M");
+    }
+
+    #[gpui::test]
     fn paste_shortcuts_send_once_per_press(app: &mut gpui::TestAppContext) {
         let sent = captured_input(app, |cx| {
             for (shortcut, text) in [("ctrl-shift-v", "a"), ("shift-insert", "b")] {
@@ -1183,6 +1262,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn closing_find_or_paste_review_keeps_escape_repeats_out_of_the_shell(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            let escape = gpui::Keystroke::parse("escape").unwrap();
+            for review in [false, true] {
+                pane.update_in(cx, |view, window, cx| {
+                    if review {
+                        view.paste_text("first\nsecond\n".into(), window, cx);
+                        assert!(view.paste_preview.is_some());
+                    } else {
+                        view.open_search(window, cx);
+                        assert!(view.search_origin.is_some());
+                    }
+                });
+                cx.run_until_parked();
+                for is_held in [false, true, true] {
+                    cx.simulate_event(KeyDownEvent {
+                        keystroke: escape.clone(),
+                        is_held,
+                        prefer_character_input: false,
+                    });
+                    cx.run_until_parked();
+                }
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: escape.clone(),
+                });
+                cx.update(|window, cx| assert!(pane.read(cx).focus.is_focused(window)));
+            }
+            cx.simulate_keystrokes("escape");
+        });
+        assert_eq!(sent, b"\x1b");
+    }
+
+    #[gpui::test]
     fn search_escape_first_cancels_ime_and_preserves_the_query_selection(
         app: &mut gpui::TestAppContext,
     ) {
@@ -1202,6 +1316,11 @@ mod tests {
             assert!(input.is_composing());
         });
         cx.simulate_keystrokes("escape");
+        cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("escape").unwrap(),
+            is_held: true,
+            prefer_character_input: false,
+        });
         cx.update(|window, cx| {
             assert!(
                 pane.read(cx).search_origin.is_some(),

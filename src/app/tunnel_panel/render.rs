@@ -110,16 +110,15 @@ impl Render for TunnelPanel {
                 }
                 if let Some(editor) = &this.editor {
                     editor.update(cx, |editor, cx| editor.cancel(window, cx));
-                    cx.stop_propagation();
-                    return;
-                } else if this.choosing_connection {
-                    this.choosing_connection = false;
-                } else if this.detail.take().is_none() && this.expanded.take().is_none() {
+                } else if this.picker.is_some() {
+                    this.toggle_picker(window, cx);
+                } else if this.detail.take().is_some() || this.expanded.take().is_some() {
+                    this.focus_rules(window, cx);
+                    cx.notify();
+                } else {
                     return;
                 }
-                this.focus_rules(window, cx);
                 cx.stop_propagation();
-                cx.notify();
             }));
         if let Some(source) = self.selected_source() {
             let multiple = self.connections.len() > 1 && self.editor.is_none();
@@ -149,23 +148,14 @@ impl Render for TunnelPanel {
                                 .cursor_pointer()
                                 .hover(|s| s.bg(rgb(ui::colors().hover)))
                                 .focus(|s| s.bg(rgb(ui::colors().selected)))
-                                .child(ui::icon(if self.choosing_connection {
+                                .child(ui::icon(if self.picker.is_some() {
                                     ui::Icon::ChevronUp
                                 } else {
                                     ui::Icon::ChevronDown
                                 }))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     if !this.state.is_locked() {
-                                        this.detail = None;
-                                        this.choosing_connection = !this.choosing_connection;
-                                        this.source_cursor = this.selected_connection;
-                                        if this.choosing_connection {
-                                            this.list_focus.focus(window, cx);
-                                            this.scroll.scroll_to_item(this.source_cursor + 1);
-                                        } else {
-                                            this.focus_rules(window, cx);
-                                        }
-                                        cx.notify();
+                                        this.toggle_picker(window, cx);
                                     }
                                 }))
                         }),
@@ -177,7 +167,7 @@ impl Render for TunnelPanel {
                 return panel.child(ui::empty_state(ui::Icon::Link, tr(key::WORKSPACE_NO_PORTS)));
             }
             panel = panel.child(ui::feedback(tr(key::PORTS_SOURCE_UNAVAILABLE), true));
-        } else if !self.choosing_connection
+        } else if self.picker.is_none()
             && let Some(error) = &self.error
         {
             panel = panel
@@ -186,18 +176,19 @@ impl Render for TunnelPanel {
         if let Some(editor) = &self.editor {
             return panel.child(editor.clone());
         }
+        let revision = self.source_revision;
         let mut list = div()
-            .id(if self.choosing_connection {
-                "port-sources"
+            .id(if self.picker.is_some() {
+                ("port-sources", revision)
             } else {
-                "port-rules"
+                ("port-rules", 0)
             })
             .flex_1()
             .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
             .track_focus(&self.list_focus);
-        if self.choosing_connection {
+        if let Some(picker) = &self.picker {
             list = list
                 .child(ui::dock_section(
                     tr(key::PORTS_CONNECTION),
@@ -207,8 +198,9 @@ impl Render for TunnelPanel {
                     ui::popup::row(
                         ("ports-connection", index),
                         true,
-                        self.source_cursor == index && self.list_focus.is_focused(window),
+                        picker.cursor == Some(index) && self.list_focus.is_focused(window),
                     )
+                    .debug_selector(move || format!("port-source-row-{index}"))
                     .when(source.detail.is_some(), |row| row.h(px(42.)))
                     .tooltip(ui::hint(source.label()))
                     .child(source.content())
@@ -216,7 +208,10 @@ impl Render for TunnelPanel {
                         d.child(ui::icon(ui::Icon::Check))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        if !this.state.is_locked() {
+                        if this.picker.is_some()
+                            && !this.state.is_locked()
+                            && this.source_revision == revision
+                        {
                             this.choose_source(index, window, cx);
                         }
                     }))
@@ -247,7 +242,7 @@ impl Render for TunnelPanel {
                 list = list.child(ui::feedback(error.clone(), true));
             }
         }
-        panel.child(ui::scrollable(list, Some(self.scroll.clone())))
+        panel.child(ui::scrollable(list, Some(self.list_scroll().clone())))
     }
 }
 
@@ -288,6 +283,7 @@ impl TunnelPanel {
             .child(
                 div()
                     .id(("port-rule", index))
+                    .debug_selector(move || format!("port-rule-row-{index}"))
                     .min_w_0()
                     .px_3()
                     .py_2()

@@ -139,6 +139,9 @@ fn fullscreen_desktop_shows_pinned_toolbar_above_the_frame() -> Result<()> {
         }
         assert!(ink(frame, 319..480, 12..58) > 120, "desktop title");
     }
+    // Only the live desktop has telemetry between the title and the menu.
+    assert!(ink(&image, 550..820, 14..54) > 120, "live metrics");
+    assert_eq!(ink(&disconnected, 550..820, 14..54), 0, "stale metrics");
     assert_eq!(image.get_pixel(640, 180).0, [0, 0, 255, 255]);
     assert_eq!(
         disconnected.get_pixel(220, 52),

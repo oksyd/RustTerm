@@ -72,11 +72,40 @@ fn comparison_row(
         )
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) enum TransferPage {
     Queue,
     Failed,
     History,
+}
+
+#[derive(Default)]
+pub(super) struct TransferList {
+    scroll: UniformListScrollHandle,
+    order: Vec<usize>,
+}
+
+impl TransferList {
+    fn update(&mut self, ids: impl Iterator<Item = usize> + Clone) {
+        let scroll = &self.scroll.0.borrow().base_handle;
+        let viewport = navigation::RowViewport::read(scroll);
+        let visible = viewport.visible(&self.order);
+        let offset = viewport.restore(
+            visible
+                .iter()
+                .map(|&job| ids.clone().position(|id| id == job)),
+        );
+        if offset != viewport.offset {
+            scroll.set_offset(gpui::point(px(0.), px(-offset)));
+        }
+        self.order.clear();
+        self.order.extend(ids);
+    }
+}
+
+pub(super) enum TransferReveal {
+    Pending(usize),
+    Visible(Highlight),
 }
 
 impl TransferPage {
@@ -187,7 +216,7 @@ impl TransferRow {
             connected && (failed || matches!(self.progress.state, SftpTransferState::Cancelled));
         let cancel = !waiting && !self.cancel_requested && !finished(&self.progress.state);
         [
-            (waiting && view.unavailable_reason(false).is_none()).then_some(Name),
+            (waiting && view.session_unavailable().is_none()).then_some(Name),
             waiting.then_some(Skip),
             cancel.then_some(Cancel),
             (retry && self.transfer.is_some()).then_some(Resume),
@@ -195,7 +224,7 @@ impl TransferRow {
             failed.then_some(Details),
             failed.then_some(Dismiss),
             (self.uploaded_name().is_some()
-                && view.unavailable_reason(false).is_none()
+                && view.session_unavailable().is_none()
                 && !view.editing_path(cx)
                 && !view.input_composing(cx))
             .then_some(ShowUpload),
@@ -242,10 +271,12 @@ impl TransferAction {
 }
 
 impl FileTransferView {
-    pub(super) fn select_transfer_page(&mut self, page: TransferPage) {
+    pub(super) fn select_transfer_page(&mut self, page: TransferPage, target: Option<usize>) {
+        if page == self.transfer_page && target.is_none() {
+            return;
+        }
         self.transfer_page = page;
-        self.transfer_scroll = UniformListScrollHandle::default();
-        self.revealed_transfer = None;
+        self.revealed_transfer = target.map(TransferReveal::Pending);
     }
 
     pub(in crate::app) fn reveal_transfer(&mut self, id: usize, cx: &mut Context<Self>) {
@@ -253,22 +284,13 @@ impl FileTransferView {
             return;
         };
         let page = TransferPage::of(row);
-        let indices = page.indices(&self.queue.rows);
-        let Some(index) = indices.iter().position(|&i| self.queue.rows[i].id == id) else {
-            return;
-        };
         if row.pending_conflict().is_some() && self.reviewing_conflict != Some(id) {
             self.reviewing_conflict = Some(id);
             self.apply_conflict = None;
             cx.emit(FileTransferEvent::Updated);
         }
         self.transfers_collapsed = false;
-        self.select_transfer_page(page);
-        self.transfer_scroll
-            .scroll_to_item_strict(index, ScrollStrategy::Center);
-        self.revealed_transfer = Some(Highlight::new(Source::Sftp(id), cx, |view| {
-            view.revealed_transfer = None;
-        }));
+        self.select_transfer_page(page, Some(id));
         cx.notify();
     }
 
@@ -637,18 +659,12 @@ impl FileTransferView {
     }
 
     fn submit_retry(&mut self, retry: Retry, cx: &mut Context<Self>) {
-        let target = match &retry {
-            Retry::Resume(id) | Retry::Restart(id) => Some(*id),
-            Retry::Failures(_) => None,
-        };
+        let target = retry.ids().first().copied();
         if self.queue_actions_allowed()
             && self.client.is_connected()
             && retry.apply(&mut self.queue)
         {
-            self.drive_queue(cx);
-            if let Some(id) = target {
-                self.reveal_transfer(id, cx);
-            }
+            self.drive_queue(target, cx);
         }
     }
 
@@ -704,7 +720,7 @@ impl FileTransferView {
             .child(count.to_string())
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.transfers_collapsed = false;
-                view.select_transfer_page(page);
+                view.select_transfer_page(page, None);
                 cx.notify();
             }))
     }
@@ -849,10 +865,18 @@ impl FileTransferView {
                 (count > 0).then_some((page, count))
             })
             .collect();
-        if !pages.iter().any(|(page, _)| *page == self.transfer_page)
+        self.transfer_lists
+            .retain(|page, _| pages.iter().any(|(active, _)| active == page));
+        // A job can finish or fail before its first paint, especially while
+        // folded. Follow its ID only until it is shown or the user picks a page.
+        if let Some(TransferReveal::Pending(id)) = self.revealed_transfer
+            && let Some(row) = self.queue.rows.iter().find(|row| row.id == id)
+        {
+            self.transfer_page = TransferPage::of(row);
+        } else if !pages.iter().any(|(page, _)| *page == self.transfer_page)
             && let Some(&(page, _)) = pages.first()
         {
-            self.select_transfer_page(page);
+            self.select_transfer_page(page, None);
         }
         // Conflict decisions must remain available even when the row list is folded.
         let dock = div()
@@ -866,6 +890,17 @@ impl FileTransferView {
             return dock;
         }
         let indices = self.transfer_page.indices(&self.queue.rows);
+        let page = self.transfer_lists.entry(self.transfer_page).or_default();
+        page.update(indices.iter().map(|&i| self.queue.rows[i].id));
+        if let Some(TransferReveal::Pending(id)) = self.revealed_transfer {
+            self.revealed_transfer = page.order.iter().position(|&job| job == id).map(|index| {
+                page.scroll
+                    .scroll_to_item_strict(index, ScrollStrategy::Center);
+                TransferReveal::Visible(Highlight::new(Source::Sftp(id), cx, |view| {
+                    view.revealed_transfer = None;
+                }))
+            });
+        }
         let count = indices.len();
         let list = uniform_list(
             "file-transfers",
@@ -883,7 +918,7 @@ impl FileTransferView {
         .w_full()
         .min_w_0()
         .h_full()
-        .track_scroll(&self.transfer_scroll);
+        .track_scroll(&page.scroll);
         dock.child(
             div()
                 .relative()
@@ -895,7 +930,7 @@ impl FileTransferView {
                 .child(ui::scrollbars(
                     "sftp-transfers-scrollbar",
                     None,
-                    Some(self.transfer_scroll.0.borrow().base_handle.clone()),
+                    Some(page.scroll.0.borrow().base_handle.clone()),
                 )),
         )
     }
@@ -920,9 +955,7 @@ impl FileTransferView {
             .id(("transfer", id))
             .when(reviewing, |row| row.bg(rgb(ui::colors().selected)))
             .when(
-                self.revealed_transfer
-                    .as_ref()
-                    .is_some_and(|mark| mark.source == Source::Sftp(id)),
+                matches!(&self.revealed_transfer, Some(TransferReveal::Visible(mark)) if mark.source == Source::Sftp(id)),
                 |row| {
                     row.debug_selector(move || format!("revealed-file-transfer-{id}"))
                         .bg(rgb(ui::colors().selected))
@@ -930,7 +963,7 @@ impl FileTransferView {
             )
             .w_full()
             .min_w_0()
-            .h(px(28.))
+            .h(px(FILE_ROW_HEIGHT))
             .flex()
             .items_center()
             .gap(px(4.))

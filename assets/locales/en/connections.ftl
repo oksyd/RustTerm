@@ -229,7 +229,9 @@ connections-invalid-connection-test-settings = Invalid connection test settings
 connections-invalid-credential-reference = Invalid credential reference
 
 
-connections-invalid-hostname-use-the-ascii-form-of-internationalized-domain-names = Invalid hostname; use the ASCII form of internationalized domain names and enter the port separately
+connections-host-example = Host or host:port
+connections-invalid-host-address = Use host:port or [IPv6]:port with a port from 1 to 65535.
+connections-invalid-hostname-use-the-ascii-form-of-internationalized-domain-names = Invalid hostname. Use the ASCII form of internationalized domain names.
 
 connections-invalid-number-of-trusted-host-public-keys = Invalid number of trusted host public keys
 

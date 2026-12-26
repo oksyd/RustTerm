@@ -186,6 +186,10 @@ impl ProfileForm {
             })
     }
 
+    pub(in crate::app) fn rejected_gateway_input(&self, cx: &App) -> Option<Entity<TextInput>> {
+        super::super::rejected_input(self.advanced_field_inputs(&[], cx), cx)
+    }
+
     pub fn gateway_for_test(
         &self,
         profiles: &[Profile],

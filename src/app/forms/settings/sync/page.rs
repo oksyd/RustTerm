@@ -74,12 +74,12 @@ impl SettingsForm {
         style: ButtonStyle,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let enabled = self.allows_sync(action, cx);
-        let reason = (!enabled).then(|| match action {
-            SyncAction::Recovery => key::SYNC_RECOVERY_AUTH,
-            _ => self.sync_input_required(cx).unwrap_or(key::SYNC_BUSY),
-        });
-        ui::text_button_with_reason(id, label, style, reason)
+        let reason = self.sync_blocker(action, cx);
+        let enabled = reason.is_none();
+        ui::text_button_enabled(id, label, style, enabled)
+            .when_some(reason, |button, reason| {
+                button.tooltip(ui::hint(reason.render()))
+            })
             .debug_selector(move || id.into())
             .when(enabled, |button| {
                 button

@@ -45,12 +45,9 @@ impl TerminalView {
         let scrollbar_terminal = cx.entity().downgrade();
         let scrollbar_metrics = scrollbar_terminal.clone();
         let markers = self.snapshot.as_ref().filter(|snapshot| {
-            self.search_origin.is_some()
-                && !self.show_final_alternate
+            !self.show_final_alternate
                 && !snapshot.search_markers.rows.is_empty()
-                && snapshot.search.scope == self.search_scope.local()
-                && snapshot.search.case_sensitive == self.search_case
-                && snapshot.search.query == self.search_input.read(cx).value()
+                && self.is_current_search(&snapshot.search, cx)
         });
         ui::scrollbar(
             ("terminal-history-scrollbar", self.index),
@@ -296,7 +293,6 @@ impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let paint_entity = entity.clone();
-        let pane_index = self.index;
         let mut body = div()
             .id(("terminal-body", self.index))
             .relative()
@@ -499,8 +495,8 @@ impl Render for TerminalView {
             .bg(rgb(self.settings.theme.background))
             .text_color(rgb(ui::colors().text))
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::menu_key_down))
-            .capture_key_up(cx.listener(Self::menu_key_up))
+            .capture_key_down(cx.listener(Self::capture_key_down))
+            .capture_key_up(cx.listener(Self::capture_key_up))
             .on_key_down(cx.listener(Self::key_down))
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui::ModifiersChangedEvent, window, cx| {
@@ -520,119 +516,14 @@ impl Render for TerminalView {
             })
             .children(self.recovery_banner(cx))
             .children(self.render_transfer(cx))
-            .when(self.search_origin.is_some(), |d| {
-                // Window resize precedes pane measurement. Respect both constraints
-                // so the search input stays usable during a resize or split.
-                let viewport = window.viewport_size().width;
-                let compact = self
-                    .header_bounds
-                    .map_or(viewport, |b| b.size.width.min(viewport))
-                    < px(520.);
-                let search_button = |button| self.search_button(button, cx);
-                d.child(
-                    div()
-                        .capture_key_down(cx.listener(Self::search_key))
-                        .h(px(ui::SEARCH_HEIGHT))
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .px(px(8.))
-                        .bg(rgb(ui::colors().raised))
-                        .border_b_1()
-                        .border_color(rgb(ui::colors().border))
-                        .when(!compact, |bar| {
-                            bar.child(
-                                ui::icon(Icon::Search)
-                                    .size(px(14.))
-                                    .text_color(rgb(ui::colors().muted)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .debug_selector(|| "terminal-search-input".into())
-                                .flex_1()
-                                .min_w_0()
-                                .child(self.search_input.clone()),
-                        )
-                        .child(
-                            div()
-                                .id(("search-count", pane_index))
-                                .max_w(px(if compact { 48. } else { 124. }))
-                                .truncate()
-                                .text_color(rgb(ui::colors().muted))
-                                .text_size(px(10.))
-                                .map(|label| {
-                                    let text = self.search_status_label(cx);
-                                    label.tooltip(ui::hint(text.clone())).child(text)
-                                }),
-                        )
-                        .child(self.render_search_scope(compact, cx))
-                        .child(
-                            div()
-                                .id(("case", pane_index))
-                                .debug_selector(|| "terminal-search-case".into())
-                                .map(search_button)
-                                .h(px(24.))
-                                .min_w(px(28.))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .text_size(px(11.))
-                                .text_color(rgb(if self.search_case {
-                                    ui::colors().accent
-                                } else {
-                                    ui::colors().muted
-                                }))
-                                .when(self.search_case, |d| d.bg(rgb(ui::colors().surface)))
-                                .hover(|s| {
-                                    s.bg(rgb(ui::colors().surface))
-                                        .text_color(rgb(ui::colors().text))
-                                })
-                                .tooltip(|_, cx| {
-                                    cx.new(|_| {
-                                        ui::Tooltip(tr(i18n_key::TERMINAL_MATCH_CASE).to_owned())
-                                    })
-                                    .into()
-                                })
-                                .child("Aa")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.search_case = !this.search_case;
-                                    this.sync_search(cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            pane_button("prev", pane_index, Icon::ChevronUp)
-                                .debug_selector(|| "terminal-search-prev".into())
-                                .map(search_button)
-                                .on_click(cx.listener(|this, _, _, cx| this.next_match(true, cx))),
-                        )
-                        .child(
-                            pane_button("next", pane_index, Icon::ChevronDown)
-                                .debug_selector(|| "terminal-search-next".into())
-                                .map(search_button)
-                                .on_click(cx.listener(|this, _, _, cx| this.next_match(false, cx))),
-                        )
-                        .child(
-                            pane_button("search-close", pane_index, Icon::Close)
-                                .debug_selector(|| "terminal-search-close".into())
-                                .tab_index(0)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.close_search(cx);
-                                    this.focus.focus(window, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                )
+            .when(self.search_origin.is_some(), |root| {
+                root.child(self.render_search_bar(window, cx))
             })
             .child(body);
         root.when(!self.header_external, |root| {
             root.children(self.render_menu(cx))
         })
-        .children(self.render_paste_preview(cx))
+        .children(self.render_paste_preview(window, cx))
     }
 }
 
@@ -657,14 +548,14 @@ impl Render for TerminalHeader {
             .flex_shrink_0()
             .w_full()
             .capture_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                let _ = this
-                    .terminal
-                    .update(cx, |terminal, cx| terminal.menu_key_down(event, window, cx));
+                let _ = this.terminal.update(cx, |terminal, cx| {
+                    terminal.capture_key_down(event, window, cx)
+                });
             }))
             .capture_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, window, cx| {
-                let _ = this
-                    .terminal
-                    .update(cx, |terminal, cx| terminal.menu_key_up(event, window, cx));
+                let _ = this.terminal.update(cx, |terminal, cx| {
+                    terminal.capture_key_up(event, window, cx)
+                });
             }))
             .when_some(content, |root, (header, menu)| {
                 root.child(header).children(menu.map(gpui::deferred))

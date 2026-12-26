@@ -86,7 +86,7 @@ pub(super) struct Palette {
     pressed: Option<Pressed>,
     scroll: gpui::UniformListScrollHandle,
     focus: FocusHandle,
-    _subscriptions: Vec<Subscription>,
+    _subscriptions: [Subscription; 3],
 }
 
 enum Pressed {
@@ -98,6 +98,7 @@ struct Displayed {
     query: String,
     items: Results,
     viewport: gpui::Size<gpui::Pixels>,
+    row_height: gpui::Pixels,
 }
 
 #[derive(Clone)]
@@ -216,25 +217,19 @@ impl Palette {
     fn display(&mut self, items: &Results, window: &Window, cx: &App) {
         let query = self.query.read(cx).value();
         let viewport = window.viewport_size();
+        let row_height = self.scope.row_height(window);
         if items.is_empty() {
             self.selected = None;
         } else if let Some(displayed) = &self.displayed_items
             && displayed.query == query
-            && let Some(index) = self.selected
-            && let Some(previous) = displayed.items.get(index)
         {
             // Never replace a vanished selection with the action now at its index.
-            if !items
-                .get(index)
-                .is_some_and(|item| previous.action.same_target(&item.action))
-            {
-                self.selected = items
-                    .iter()
-                    .position(|item| previous.action.same_target(&item.action));
-            }
-            if let Some(next) = self.selected
+            let previous = self.selected;
+            self.selected = previous.and_then(|index| items.match_index(&displayed.items, index));
+            if !displayed.keep_browsing(previous, items, row_height, &self.scroll)
+                && let (Some(index), Some(next)) = (previous, self.selected)
                 && (viewport != displayed.viewport
-                    || items.rows_through(next + 1) != displayed.items.rows_through(index + 1))
+                    || items.item_row(next) != displayed.items.item_row(index))
             {
                 items.reveal(next, &self.scroll);
             }
@@ -243,6 +238,7 @@ impl Palette {
             query: query.to_owned(),
             items: items.clone(),
             viewport,
+            row_height,
         });
     }
 
@@ -285,43 +281,12 @@ impl Palette {
         let name = cx.new(|cx| TextInput::new(i18n_key::WORKSPACE_COMMAND_NAME, false, cx));
         let command = cx.new(|cx| {
             let mut input = TextInput::new(i18n_key::WORKSPACE_COMMAND_TEXT, false, cx);
-            input.set_literal(true, cx);
+            input.set_terminal_paste(cx);
             input
         });
-        let subscriptions = vec![
-            Workspace::subscribe_hosted(
-                move |_| Some(host),
-                &query,
-                cx,
-                |this, field, event, window, cx| {
-                    if !this.ui_for(window).palette.is_open() || this.lock_screen.locked {
-                        return;
-                    }
-                    match event {
-                        InputEvent::Changed => {
-                            this.ui_for_mut(window).palette.select_first();
-                            cx.notify();
-                        }
-                        InputEvent::Submit => this.run_palette_selection(window, cx),
-                        InputEvent::Rejected(message) => {
-                            field.update(cx, |input, cx| {
-                                input.set_validation_error((*message).into(), cx)
-                            });
-                        }
-                    }
-                },
-            ),
-            Workspace::subscribe_hosted(
-                move |_| Some(host),
-                &command,
-                cx,
-                |this, _, event, window, cx| {
-                    if matches!(event, InputEvent::Submit) {
-                        this.save_quick_command(window, cx);
-                    }
-                },
-            ),
-        ];
+        let subscriptions = [&query, &name, &command].map(|input| {
+            Workspace::subscribe_hosted(move |_| Some(host), input, cx, Workspace::palette_input)
+        });
         Self {
             open: false,
             scope: PaletteScope::Commands,
@@ -340,6 +305,41 @@ impl Palette {
     }
 }
 impl Workspace {
+    fn palette_input(
+        &mut self,
+        field: &Entity<TextInput>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.lock_screen.locked {
+            return;
+        }
+        let panel = &mut self.ui_for_mut(window).palette;
+        let searching = field == &panel.query;
+        if !panel.is_open() || searching == panel.editing_command() {
+            return;
+        }
+        match event {
+            InputEvent::Changed if searching => {
+                panel.select_first();
+                cx.notify();
+            }
+            InputEvent::Submit if searching => self.run_palette_selection(window, cx),
+            InputEvent::Submit if field == &panel.command => self.save_quick_command(window, cx),
+            InputEvent::Rejected(message) => {
+                if searching {
+                    // A rejected replacement leaves the previous query in the field.
+                    panel.selected = None;
+                    panel.pressed = None;
+                }
+                field.update(cx, |input, cx| input.show_rejection(message, cx));
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn toggle_palette(
         &mut self,
         scope: PaletteScope,
@@ -367,7 +367,7 @@ impl Workspace {
         }
         self.remember_popup_focus(window, cx);
         let ui = self.ui_for_mut(window);
-        ui.menu.open = None;
+        ui.menu.close();
         let panel = &mut ui.palette;
         panel.open = true;
         panel.displayed_items = None;
@@ -408,6 +408,28 @@ impl Workspace {
         });
     }
 
+    fn navigation_has_focus(&self, window: &Window, cx: &App) -> bool {
+        let ui = self.ui_for(window);
+        if ui.palette.is_open() {
+            return !ui.palette.editing_command() && !ui.palette.is_composing(cx);
+        }
+        if ui.menu.open.is_some() {
+            return ui.menu.focus.contains_focused(window, cx)
+                && !ui
+                    .menu
+                    .search
+                    .as_ref()
+                    .is_some_and(|search| search.composing(cx));
+        }
+        window.window_handle() == self.primary.state.handle
+            && [&self.session_filter, &self.library_search.query]
+                .into_iter()
+                .any(|field| {
+                    let input = field.read(cx);
+                    input.focus_handle().is_focused(window) && !input.is_composing()
+                })
+    }
+
     pub(super) fn workspace_shortcuts(
         &mut self,
         event: &KeyDownEvent,
@@ -415,6 +437,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let key = &event.keystroke;
+        if matches!(key.key.as_str(), "enter" | "escape")
+            && self.navigation_keys.navigation_repeat(
+                event,
+                self.navigation_has_focus(window, cx),
+                cx,
+            )
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         let cycling = key.key == "tab"
             && key.modifiers.control
             && !key.modifiers.alt
@@ -483,9 +516,19 @@ impl Workspace {
             if !event.is_held || self.host(window).history.preview().is_some() {
                 self.preview_tab_switch(modifiers.shift, window, cx);
             }
-        } else if let Some(command @ (PaneCommand::NextPane | PaneCommand::Zoom)) =
-            PaneCommand::from_key(&event.keystroke)
+        } else if let Some(
+            command @ (PaneCommand::NextPane | PaneCommand::Zoom | PaneCommand::NewTab),
+        ) = PaneCommand::from_key(&event.keystroke)
         {
+            // A focused session owns its keystrokes, including remote consoles.
+            if command == PaneCommand::NewTab
+                && self
+                    .panes
+                    .get(&self.window_focus(window))
+                    .is_some_and(|pane| pane.focus_handle(cx).contains_focused(window, cx))
+            {
+                return false;
+            }
             if let Some(action) = command.key_event(
                 event,
                 self.window_focus(window),
@@ -585,7 +628,7 @@ impl Workspace {
                 _ => return,
             };
             if started {
-                self.ui_for_mut(window).menu.open = None;
+                self.ui_for_mut(window).menu.close();
                 cx.notify();
             }
             window.prevent_default();
@@ -844,7 +887,7 @@ impl Workspace {
             _ => true,
         }
     }
-    fn palette_selection(&mut self, window: &Window, cx: &App) -> Option<Action> {
+    fn palette_selection(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<Action> {
         let panel = &self.ui_for(window).palette;
         if !panel.is_open()
             || panel.editing.is_some()
@@ -855,6 +898,17 @@ impl Workspace {
             return None;
         }
         let index = panel.selected?;
+        if let Some(displayed) = &panel.displayed_items
+            && displayed.query == panel.query.read(cx).value()
+            && !ui::ensure_uniform_selection_visible(
+                &panel.scroll,
+                displayed.items.item_row(index),
+                panel.scope.row_height(window),
+                cx,
+            )
+        {
+            return None;
+        }
         Some(
             self.palette_navigation_items(window, cx)
                 .get(index)?
@@ -1102,12 +1156,35 @@ impl Workspace {
             });
         let detail = div()
             .debug_selector(move || format!("palette-detail-{index}"))
-            .when(connection, |detail| detail.flex_1().min_w_0())
-            .when(!connection, |detail| detail.max_w(gpui::relative(0.65)))
+            .min_w_0()
             .truncate()
             .text_size(px(11.))
             .text_color(rgb(ui::colors().muted))
             .child(item.detail.clone());
+        if let Some(record) = item.history_record() {
+            // Reserve the actions first. Only the remaining width is shared
+            // between the command and its execution details.
+            let details = detail.max_w(gpui::relative(0.4)).text_ellipsis_middle();
+            let buttons = self
+                .history_buttons(record, selected, cx)
+                .debug_selector(move || format!("palette-actions-{index}"))
+                .when(!selected, |buttons| {
+                    buttons
+                        .opacity(0.)
+                        .group_hover("palette-history-row", |style| style.opacity(1.))
+                });
+            return div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(title.flex_1().min_w_0().child(details))
+                .child(buttons);
+        }
+        let detail = if connection {
+            detail.flex_1()
+        } else {
+            detail.max_w(gpui::relative(0.65))
+        };
         let new_session = (scope == PaletteScope::Connections && saved_ssh.is_some()).then(|| {
             div()
                 .flex_shrink_0()
@@ -1116,7 +1193,7 @@ impl Workspace {
                 .text_color(rgb(ui::colors().accent))
                 .child(tr(i18n_key::WORKSPACE_QUICK_OPEN_NEW_SSH))
         });
-        let row = if scope.stacked(window) {
+        if scope.stacked(window) {
             div().flex().flex_col().gap_1().child(title).child(
                 div()
                     .flex()
@@ -1128,17 +1205,7 @@ impl Workspace {
             )
         } else {
             title.child(detail).children(new_session)
-        };
-        row.when_some(item.history_record(), |row, record| {
-            row.child(
-                self.history_buttons(record, selected, cx)
-                    .when(!selected, |buttons| {
-                        buttons
-                            .opacity(0.)
-                            .group_hover("palette-history-row", |style| style.opacity(1.))
-                    }),
-            )
-        })
+        }
     }
 
     pub(super) fn render_palette(
@@ -1155,6 +1222,7 @@ impl Workspace {
         }
         let mut card = div()
             .id("command-palette-card")
+            .occlude()
             .w(px(640.))
             .max_w_full()
             .max_h_full()
@@ -1172,11 +1240,12 @@ impl Workspace {
             let items = self.palette_items(window, cx);
             self.ui_for_mut(window).palette.display(&items, window, cx);
             let panel = &self.ui_for(window).palette;
-            let selected_hint =
-                panel
-                    .selected
-                    .and_then(|index| items.get(index))
-                    .and_then(|item| {
+            let selected_hint = panel
+                .selected
+                .and_then(|index| items.get(index))
+                .map_or_else(
+                    || Some(tr(i18n_key::WORKSPACE_PICK_AGAIN).to_owned()),
+                    |item| {
                         if panel.query.read(cx).validation_message().is_some() {
                             return None;
                         }
@@ -1198,7 +1267,8 @@ impl Workspace {
                             item.history_record()
                                 .map(|record| tr(record.hint()).to_owned())
                         }
-                    });
+                    },
+                );
             let sessions_only = matches!(panel.scope, PaletteScope::Sessions(_));
             let query = div()
                 .flex()
@@ -1218,15 +1288,6 @@ impl Workspace {
                 })
                 .child(div().flex_1().min_w_0().child(panel.query.clone()));
             card = card.child(query);
-            if panel.selected.is_none() && !items.is_empty() {
-                card = card.child(
-                    div()
-                        .px_3()
-                        .text_size(px(11.))
-                        .text_color(rgb(ui::colors().muted))
-                        .child(tr(i18n_key::WORKSPACE_PICK_AGAIN)),
-                );
-            }
             if items.is_empty() {
                 card = card.child(
                     div()
@@ -1316,6 +1377,18 @@ impl Workspace {
                     cx.stop_propagation();
                 }
             }))
+            .child(
+                div()
+                    .id("palette-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.host_state(window).prompts.is_busy() {
+                            this.request_palette_close(window, cx);
+                        }
+                        cx.stop_propagation();
+                    })),
+            )
             .child(card)
             .into_any_element()
     }
@@ -1325,6 +1398,252 @@ impl Workspace {
 mod shortcut_tests {
     use super::*;
     use gpui::{Keystroke, Modifiers};
+
+    #[gpui::test]
+    fn held_quick_open_keys_never_reach_the_terminal_draft(app: &mut gpui::TestAppContext) {
+        use std::io::{BufRead, BufReader};
+
+        let profile = rustterm::config::Profile::telnet("Console", Default::default());
+        let config = AppConfig {
+            profiles: vec![profile.clone()],
+            ..Default::default()
+        };
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        let (session, peer) = crate::app::terminal_view::ready_terminal_pair();
+        let mut reader = BufReader::new(peer);
+        let id = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(profile, Ok(session), slot, window, cx);
+            slot.id
+        });
+        cx.run_until_parked();
+        cx.simulate_input("draft!");
+        let mut bytes = Vec::new();
+        reader.read_until(b'!', &mut bytes).unwrap();
+        assert!(bytes.ends_with(b"draft!"));
+        let repeat_and_release = |cx: &mut gpui::VisualTestContext, key| {
+            let keystroke = Keystroke::parse(key).unwrap();
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: true,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        };
+        for key in ["enter", "escape"] {
+            cx.simulate_keystrokes("ctrl-shift-space");
+            cx.simulate_input("Console");
+            cx.run_until_parked();
+            assert!(owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| {
+                assert!(!ws.primary.ui.palette.is_open());
+                assert_eq!(ws.primary.focused(), id);
+            });
+            repeat_and_release(cx, key);
+            cx.simulate_input("x!");
+            bytes.clear();
+            reader.read_until(b'!', &mut bytes).unwrap();
+            assert_eq!(bytes, b"x!", "held {key} leaked into the terminal");
+        }
+        cx.simulate_keystrokes("enter");
+        repeat_and_release(cx, "enter");
+        cx.simulate_input("!");
+        bytes.clear();
+        reader.read_until(b'!', &mut bytes).unwrap();
+        assert_eq!(
+            bytes, b"\r\n\r\n!",
+            "the terminal owns a new press and its repeats"
+        );
+
+        owner.update_in(cx, |ws, window, cx| {
+            ws.move_dragged_tab(ws.primary.selected().unwrap().id, None, None, window, cx);
+        });
+        cx.run_until_parked();
+        let handle = owner.read_with(cx, |ws, _| ws.pane_window(id).unwrap());
+        let mut detached = gpui::VisualTestContext::from_window(handle, cx);
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.simulate_input("Console");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |_, cx| cx.active_window() == Some(handle)));
+        repeat_and_release(&mut detached, "enter");
+        detached.simulate_input("x!");
+        bytes.clear();
+        reader.read_until(b'!', &mut bytes).unwrap();
+        assert_eq!(
+            bytes, b"x!",
+            "held Enter followed the session across windows"
+        );
+    }
+
+    #[gpui::test]
+    fn quick_open_uncovers_the_target_session_in_a_narrow_detached_window(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::pane::SessionTool;
+        let (_dir, owner, ref mut main) =
+            super::super::test_support::workspace(app, Default::default());
+        let pane = owner.update_in(main, |ws, window, cx| {
+            window.activate_window();
+            let profile = rustterm::config::Profile::ssh("Build host", Default::default());
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+            let tab = ws.primary.selected().unwrap().id;
+            ws.move_dragged_tab(tab, None, None, window, cx);
+            slot.id
+        });
+        main.run_until_parked();
+        let handle = owner.read_with(main, |ws, _| ws.pane_window(pane).unwrap());
+        let mut other = gpui::VisualTestContext::from_window(handle, main);
+        other.simulate_resize(gpui::size(gpui::px(450.), gpui::px(600.)));
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
+            window.activate_window();
+            ws.open_session_tool(SessionTool::Commands, window, cx);
+        });
+        other.run_until_parked();
+        assert!(other.debug_bounds("session-utility").is_some());
+        Workspace::in_test_window(&owner, main, |ws, window, cx| {
+            window.activate_window();
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+        });
+        main.run_until_parked();
+        main.simulate_input("Build host");
+        main.run_until_parked();
+        main.simulate_keystrokes("enter");
+        main.run_until_parked();
+        other.run_until_parked();
+        owner.read_with(main, |ws, cx| {
+            assert!(!ws.primary.ui.palette.is_open());
+            assert!(cx.active_window() == Some(handle));
+        });
+        other.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert_eq!(ws.window_focus(window), pane);
+            assert!(!ws.window_dock(window).overlay);
+            assert!(ws.session_focus(window, cx).contains_focused(window, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn quick_open_backdrop_restores_focus_and_clicking_the_card_keeps_it_open(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let mut config = AppConfig::default();
+        config.settings.sidebar_visible = true;
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        cx.simulate_resize(gpui::size(px(1320.), px(820.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("no-such-host");
+        cx.run_until_parked();
+        let empty = cx.debug_bounds("palette-empty").unwrap();
+        cx.simulate_click(empty.center(), Default::default());
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
+        cx.simulate_click(gpui::point(px(30.), px(600.)), Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(!ws.ui_for(window).palette.is_open());
+            assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+        });
+    }
+
+    #[test]
+    fn quick_open_identifies_same_named_database_accounts() {
+        use rustterm::config::{Profile, RedisConfig, SqlConfig};
+        let mut config = AppConfig::default();
+        for username in ["reader", "admin"] {
+            config.profiles.push(Profile::mysql(
+                "Orders",
+                SqlConfig {
+                    host: "sql.test".into(),
+                    username: username.into(),
+                    database: "orders".into(),
+                    ..SqlConfig::mysql()
+                },
+            ));
+            config.profiles.push(Profile::redis(
+                "Cache",
+                RedisConfig {
+                    host: "cache.test".into(),
+                    username: Some(username.into()),
+                    ..Default::default()
+                },
+            ));
+        }
+        let found = connection_items(&config, &[], "reader", PaletteScope::Connections);
+        assert_eq!(found.len(), 2);
+        assert!(
+            found
+                .iter()
+                .any(|item| item.detail.contains("reader@sql.test:3306 / orders"))
+        );
+        assert!(
+            found
+                .iter()
+                .any(|item| item.detail.contains("reader@cache.test:6379"))
+        );
+    }
+
+    #[gpui::test]
+    fn quick_open_requires_a_new_choice_when_the_saved_destination_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::{Profile, SshConfig};
+        let profile = Profile::ssh(
+            "Reports",
+            SshConfig {
+                host: "before.test".into(),
+                ..Default::default()
+            },
+        );
+        let config = AppConfig {
+            profiles: vec![profile],
+            ..Default::default()
+        };
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.run_until_parked();
+        cx.simulate_input("Reports");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(matches!(
+                ws.palette_selection(window, cx),
+                Some(Action::Connect { .. })
+            ));
+            let mut config = ws.config.clone();
+            let Connection::Ssh(ssh) = &mut config.profiles[0].connection else {
+                panic!("expected SSH");
+            };
+            ssh.host = "after.test".into();
+            ws.adopt_committed_config(config, true, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.palette_selection(window, cx).is_none());
+        });
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(matches!(
+                ws.palette_selection(window, cx),
+                Some(Action::Connect { .. })
+            ));
+        });
+    }
 
     #[gpui::test]
     fn a_held_workspace_shortcut_cannot_reopen_or_dismiss_a_panel(app: &mut gpui::TestAppContext) {
@@ -2230,6 +2549,108 @@ mod shortcut_tests {
                     .is_none()
             );
         });
+    }
+
+    #[gpui::test]
+    fn quick_open_reveals_an_offscreen_target_before_opening_its_login(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::{Profile, SshConfig};
+        let config = AppConfig {
+            profiles: (0..32)
+                .map(|i| {
+                    Profile::ssh(
+                        format!("Build {i:02}"),
+                        SshConfig {
+                            host: "build.example".into(),
+                            username: "dev".into(),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+        let scroll = owner.read_with(cx, |ws, _| {
+            ws.primary.ui.palette.scroll.0.borrow().base_handle.clone()
+        });
+        assert!(scroll.offset().y < px(0.));
+        cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(2000.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("palette-name-31").is_none());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
+        assert!(cx.debug_bounds("palette-name-31").is_some());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
+    }
+
+    #[gpui::test]
+    fn quick_open_keeps_the_browsed_connection_when_the_list_reflows(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::Profile;
+        let config = AppConfig {
+            profiles: (0..64)
+                .map(|i| Profile::local(format!("build-{i:02}"), Default::default()))
+                .collect(),
+            ..Default::default()
+        };
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        cx.simulate_resize(gpui::size(px(960.), px(680.)));
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.run_until_parked();
+        let scroll = owner.read_with(cx, |ws, _| {
+            ws.primary.ui.palette.scroll.0.borrow().base_handle.clone()
+        });
+        cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-502.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("palette-name-13").is_some());
+        assert!(cx.debug_bounds("palette-name-0").is_none());
+
+        // A narrow window switches to two-line rows. The user is reading
+        // build-13, not the keyboard selection at the top of the list.
+        cx.simulate_resize(gpui::size(px(440.), px(560.)));
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("palette-name-13").is_some(),
+            "resizing lost the browsed connection"
+        );
+        assert!(cx.debug_bounds("palette-name-0").is_none());
+        let before = cx.debug_bounds("palette-name-13").unwrap();
+        owner.update_in(cx, |ws, _, cx| {
+            let mut config = ws.config.clone();
+            config
+                .profiles
+                .insert(0, Profile::local("another", Default::default()));
+            ws.adopt_committed_config(config, true, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("palette-name-14"), Some(before));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
+        assert!(cx.debug_bounds("palette-name-1").is_some());
     }
 
     #[gpui::test]

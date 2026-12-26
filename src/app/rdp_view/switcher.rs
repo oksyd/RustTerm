@@ -154,9 +154,16 @@ impl RdpView {
                     .iter()
                     .position(|session| Some(session.pane) == selected)
                     .unwrap_or_else(|| self.current_session_row());
-                self.select_menu_item(menu::Page::Sessions, index);
+                // Replacing a connection invalidates a held Enter, but is not
+                // keyboard navigation. Keep a wheel-scrolled list in place.
+                if index == self.menu_index {
+                    self.set_menu_highlight(menu::Page::Sessions, index);
+                } else {
+                    self.select_menu_item(menu::Page::Sessions, index);
+                }
             } else {
-                self.close_menu(window, cx);
+                // A background window closing must not redirect the next key to the desktop.
+                self.close_menu_to_toolbar(window, cx);
             }
         }
         if !self.can_switch_desktop()

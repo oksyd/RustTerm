@@ -143,12 +143,13 @@ impl DatabaseView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        match event.keystroke.key.as_str() {
-            "escape" => self.close_database_picker(window, cx),
-            "enter" | "return" => self.change_database(window, cx),
-            "up" => self.move_database_choice(true, window, cx),
-            "down" => self.move_database_choice(false, window, cx),
-            "tab" => self.move_database_choice(event.keystroke.modifiers.shift, window, cx),
+        match ui::popup::command_key(event) {
+            Some("escape") => self.close_database_picker(window, cx),
+            Some("enter" | "return") => self.change_database(window, cx),
+            Some("up") => self.move_database_choice(true, window, cx),
+            Some("down") => self.move_database_choice(false, window, cx),
+            Some("tab") => self.move_database_choice(event.keystroke.modifiers.shift, window, cx),
+            None if matches!(event.keystroke.key.as_str(), "enter" | "return") => {}
             _ => return,
         }
         cx.stop_propagation();

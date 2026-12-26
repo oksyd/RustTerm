@@ -545,10 +545,14 @@ impl Workspace {
         matches!(self.panes.get(&id), Some(Pane::Terminal(view)) if view.read(cx).production_protected())
     }
 
-    pub(super) fn workspace_tab_label(&self, tab: &Tab, show_protection: bool) -> AnyElement {
-        self.session_label(tab.focused, &tab.title)
+    pub(super) fn pane_label(&self, pane: usize, title: &str, show_protection: bool) -> Div {
+        self.session_label(pane, title)
             .flex_1()
             .when(show_protection, |label| label.child(ui::production_badge()))
+    }
+
+    pub(super) fn workspace_tab_label(&self, tab: &Tab, show_protection: bool) -> AnyElement {
+        self.pane_label(tab.focused, &tab.title, show_protection)
             .when_some(tab.additional_panes(), |label, count| {
                 label.child(
                     div()
@@ -606,10 +610,11 @@ impl Workspace {
     ) -> Vec<String> {
         let mut details = Vec::new();
         if let Some(profile) = self.pane_profiles.get(&pane) {
-            if let Some(groups) = groups
-                && let Some(path) = profile.group.and_then(|group| groups.get(&group))
-            {
-                details.push(path.clone());
+            if let Some(groups) = groups {
+                details.extend(self.original_name_if_aliased(pane));
+                if let Some(path) = profile.group.and_then(|group| groups.get(&group)) {
+                    details.push(path.clone());
+                }
             }
             if self.pane_profiles.previous_target(pane)
                 || (groups.is_some() && !matches!(profile.connection, Connection::Local(_)))
@@ -633,10 +638,6 @@ impl Workspace {
             let mut line = self
                 .pane_display_name(pane)
                 .unwrap_or_else(|| tab.title.clone());
-            if let Some(original) = self.original_name_if_aliased(pane) {
-                line.push_str(" · ");
-                line.push_str(&original);
-            }
             if self.pane_protected(pane, cx) {
                 line.push_str(" · ");
                 line.push_str(tr(i18n_key::CONNECTIONS_PRODUCTION));
@@ -1003,6 +1004,11 @@ impl Workspace {
     ) -> AnyElement {
         let host = window.window_handle().window_id();
         let main = host == self.primary.state.handle.window_id();
+        let available = if main {
+            available
+        } else {
+            available - DETACHED_DRAG_WIDTH
+        };
         let menu = Menu::Tabs(host);
         let owner = self.host(window);
         let tabs = &owner.tabs;
@@ -1041,7 +1047,13 @@ impl Workspace {
                 .map_or(id, |group| group.tabs[0])
         });
         let pinned = tabs.iter().filter(|tab| tab.pinned).count();
-        let (visible, show_menu) = plan_strip(&entries, pinned, active, available);
+        let viewport = window.use_state(cx, |_, _| StripViewport::default());
+        let (visible, show_menu) = viewport.read(cx).plan(&entries, pinned, active, available);
+        if preview.is_none() {
+            viewport.update(cx, |current, _| {
+                current.remember(&entries, pinned, &visible)
+            });
+        }
         let mut strip = div()
             .id("tab-strip")
             .relative()
@@ -1091,24 +1103,22 @@ impl Workspace {
             self.dismiss_menu(window, cx);
         }
         let strip = strip
-            .when(main, |strip| {
-                strip.child(
-                    icon_button(
-                        "new-workspace-tab",
-                        Icon::Plus,
-                        i18n_key::WORKSPACE_NEW_LOCAL_WORKSPACE_TAB_CTRL_SHIFT_T,
-                    )
-                    .relative()
-                    .occlude()
-                    .size(px(NEW_TAB_SIZE))
-                    .debug_selector(|| "new-workspace-tab".into())
-                    .mx(px(NEW_TAB_MARGIN))
-                    .tab_index(0)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.pane_event(&PaneEvent::NewTab, window, cx)
-                    })),
+            .child(
+                icon_button(
+                    "new-workspace-tab",
+                    Icon::Plus,
+                    i18n_key::WORKSPACE_NEW_LOCAL_WORKSPACE_TAB_CTRL_SHIFT_T,
                 )
-            })
+                .relative()
+                .occlude()
+                .size(px(NEW_TAB_SIZE))
+                .debug_selector(|| "new-workspace-tab".into())
+                .mx(px(NEW_TAB_MARGIN))
+                .tab_index(0)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.pane_event(&PaneEvent::NewTab, window, cx)
+                })),
+            )
             .when(show_menu, |strip| {
                 strip.child(
                     icon_button(
@@ -1131,7 +1141,8 @@ impl Workspace {
             strip.child(
                 div()
                     .id("detached-window-drag-area")
-                    .min_w(px(NEW_TAB_SIZE + 2. * NEW_TAB_MARGIN))
+                    .debug_selector(|| "detached-window-drag-area".into())
+                    .min_w(px(DETACHED_DRAG_WIDTH))
                     .flex_1()
                     .h_full()
                     .when(window_controls_width(window) > 0., |area| {
@@ -1170,6 +1181,7 @@ const MIN_TAB_WIDTH: f32 = 140.;
 const MAX_TAB_WIDTH: f32 = 180.;
 const NEW_TAB_SIZE: f32 = 32.;
 const NEW_TAB_MARGIN: f32 = 4.;
+const DETACHED_DRAG_WIDTH: f32 = 40.;
 const TAB_MENU_SIZE: f32 = 28.;
 const MAX_GROUP_WIDTH: f32 = 104.;
 #[derive(Clone, Copy)]
@@ -1180,40 +1192,65 @@ struct StripEntry {
     folded: bool,
 }
 
-fn plan_strip(
-    entries: &[StripEntry],
-    pinned: usize,
-    active: Option<usize>,
-    available: f32,
-) -> (Vec<usize>, bool) {
-    let room = available - NEW_TAB_SIZE - 2. * NEW_TAB_MARGIN;
-    let show_menu = entries.iter().any(|e| e.folded) || strip_width(entries) > room;
-    let width = if show_menu {
-        room - TAB_MENU_SIZE
-    } else {
-        room
-    };
-    (
-        visible_tab_entries(entries, pinned, active, width.max(0.)),
-        show_menu,
-    )
+// The first surviving visible entry anchors each part of the strip, even
+// when closing an entire group removes several leading tabs at once.
+#[derive(Default)]
+struct StripViewport {
+    pins: Vec<usize>,
+    regular: Vec<usize>,
 }
 
-fn visible_tab_entries(
-    entries: &[StripEntry],
-    pinned: usize,
-    active: Option<usize>,
-    width: f32,
-) -> Vec<usize> {
-    let (pins, regular) = entries.split_at(pinned);
-    // Keep pins at the left while reserving room for the active regular tab and
-    // its group label. On narrow windows all hidden tabs remain in the menu.
-    let active_regular = regular.iter().find(|entry| Some(entry.id) == active);
-    let reserved = active_regular.map_or(0., |entry| strip_width(std::slice::from_ref(entry)));
-    let pins = visible_strip(pins, active, (width - reserved).max(0.));
-    let remaining = (width - strip_width(&entries[pins.clone()])).max(0.);
-    let regular = visible_strip(regular, active, remaining);
-    pins.chain(regular.map(|index| index + pinned)).collect()
+impl StripViewport {
+    fn remember(&mut self, entries: &[StripEntry], pinned: usize, visible: &[usize]) {
+        self.pins.clear();
+        self.regular.clear();
+        for &index in visible {
+            let section = if index < pinned {
+                &mut self.pins
+            } else {
+                &mut self.regular
+            };
+            section.push(entries[index].id);
+        }
+    }
+
+    fn plan(
+        &self,
+        entries: &[StripEntry],
+        pinned: usize,
+        active: Option<usize>,
+        available: f32,
+    ) -> (Vec<usize>, bool) {
+        let room = available - NEW_TAB_SIZE - 2. * NEW_TAB_MARGIN;
+        let show_menu = entries.iter().any(|e| e.folded) || strip_width(entries) > room;
+        let width = if show_menu {
+            room - TAB_MENU_SIZE
+        } else {
+            room
+        };
+        (
+            self.visible(entries, pinned, active, width.max(0.)),
+            show_menu,
+        )
+    }
+
+    fn visible(
+        &self,
+        entries: &[StripEntry],
+        pinned: usize,
+        active: Option<usize>,
+        width: f32,
+    ) -> Vec<usize> {
+        let (pins, regular) = entries.split_at(pinned);
+        // Keep pins at the left while reserving room for the active regular tab and
+        // its group label. On narrow windows all hidden tabs remain in the menu.
+        let active_regular = regular.iter().find(|entry| Some(entry.id) == active);
+        let reserved = active_regular.map_or(0., |entry| strip_width(std::slice::from_ref(entry)));
+        let pins = visible_strip(pins, active, (width - reserved).max(0.), &self.pins);
+        let remaining = (width - strip_width(&entries[pins.clone()])).max(0.);
+        let regular = visible_strip(regular, active, remaining, &self.regular);
+        pins.chain(regular.map(|index| index + pinned)).collect()
+    }
 }
 
 fn strip_width(entries: &[StripEntry]) -> f32 {
@@ -1237,25 +1274,36 @@ fn visible_strip(
     entries: &[StripEntry],
     active: Option<usize>,
     width: f32,
+    anchors: &[usize],
 ) -> std::ops::Range<usize> {
     if entries.is_empty() {
         return 0..0;
     }
+    let first = anchors
+        .iter()
+        .find_map(|&id| entries.iter().position(|entry| entry.id == id))
+        .unwrap_or(0);
     let center = entries
         .iter()
         .position(|entry| Some(entry.id) == active)
-        .unwrap_or(0);
+        .unwrap_or(first);
     let mut range = center..center + 1;
     // Very small windows use the tab menu instead of painting a clipped close target.
     if strip_width(&entries[range.clone()]) > width {
         return center..center;
     }
-    while range.start > 0 && strip_width(&entries[range.start - 1..range.end]) <= width {
-        range.start -= 1;
-    }
+    // Keep the previous left edge while the destination fits. Fill any space
+    // left by closing tabs or widening the window from the trailing edge first.
+    let extend_left = |range: &mut std::ops::Range<usize>, limit| {
+        while range.start > limit && strip_width(&entries[range.start - 1..range.end]) <= width {
+            range.start -= 1;
+        }
+    };
+    extend_left(&mut range, first);
     while range.end < entries.len() && strip_width(&entries[range.start..range.end + 1]) <= width {
         range.end += 1;
     }
+    extend_left(&mut range, 0);
     range
 }
 
@@ -1270,6 +1318,86 @@ fn short_group_name(host: &str) -> &str {
 #[cfg(test)]
 mod strip_tests {
     use super::*;
+
+    fn overflowing_workspace(
+        app: &mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        gpui::Entity<Workspace>,
+        gpui::VisualTestContext,
+    ) {
+        use rustterm::config::Profile;
+        let (dir, owner, mut cx) = super::super::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(px(940.), px(560.)));
+        owner.update_in(&mut cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.settings.tab_switch_order = rustterm::config::TabSwitchOrder::TabBar;
+            for i in 0..12 {
+                let profile = Profile::ssh(format!("Build {i}"), Default::default());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("all-workspace-tabs").is_some());
+        (dir, owner, cx)
+    }
+
+    #[gpui::test]
+    fn overflow_closing_the_leading_tab_keeps_the_next_close_target_under_the_pointer(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = overflowing_workspace(app);
+        let [next, following] = owner.update_in(cx, |ws, window, cx| {
+            ws.set_active(5, window, cx);
+            [ws.primary.tabs[6].id, ws.primary.tabs[7].id]
+        });
+        cx.run_until_parked();
+        let close = cx.debug_bounds("active-tab-close").unwrap().center();
+        for expected in [next, following] {
+            cx.simulate_click(close, Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().id),
+                expected
+            );
+            assert!(
+                cx.debug_bounds("active-tab-close")
+                    .unwrap()
+                    .contains(&close),
+                "closing the leading tab pulled older tabs into the same click target"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn overflow_click_keeps_visible_tabs_at_their_positions(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = overflowing_workspace(app);
+        let id = owner.read_with(cx, |ws, _| ws.primary.tabs[ws.primary.active - 1].id);
+        let previous = cx.debug_bounds("active-workspace-tab").unwrap();
+        let mut target = previous.center();
+        target.x -= previous.size.width;
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().id),
+            id
+        );
+        assert!(
+            cx.debug_bounds("active-workspace-tab")
+                .unwrap()
+                .contains(&target)
+        );
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab ctrl-tab escape");
+        cx.simulate_modifiers_change(Default::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("active-workspace-tab")
+                .unwrap()
+                .contains(&target)
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -1343,7 +1471,10 @@ mod strip_tests {
             profile,
             folded: false,
         });
-        assert_eq!(visible_tab_entries(&entries, 0, Some(2), 278.), [1]);
+        assert_eq!(
+            StripViewport::default().visible(&entries, 0, Some(2), 278.),
+            [1]
+        );
     }
 
     #[test]
@@ -1354,15 +1485,43 @@ mod strip_tests {
             profile: None,
             folded: false,
         });
-        assert_eq!(visible_tab_entries(&entries, 0, Some(1), 468.), [0, 1, 2]);
+        assert_eq!(
+            StripViewport::default().visible(&entries, 0, Some(1), 468.),
+            [0, 1, 2]
+        );
         let fits = 3. * MIN_TAB_WIDTH + NEW_TAB_SIZE + 2. * NEW_TAB_MARGIN;
         assert_eq!(
-            plan_strip(&entries, 0, Some(3), fits),
+            StripViewport::default().plan(&entries, 0, Some(3), fits),
             (vec![0, 1, 2], false)
         );
         assert_eq!(
-            plan_strip(&entries, 0, Some(3), fits - 1.),
+            StripViewport::default().plan(&entries, 0, Some(3), fits - 1.),
             (vec![1, 2], true)
+        );
+    }
+
+    #[test]
+    fn overflow_closing_a_group_uses_the_surviving_tab_then_fills_from_the_end() {
+        let group = Uuid::new_v4();
+        let entries = [1, 2, 3, 4, 5, 6, 7, 8].map(|id| StripEntry {
+            group_width: MAX_GROUP_WIDTH,
+            id,
+            profile: matches!(id, 4 | 5).then_some(group),
+            folded: false,
+        });
+        let mut viewport = StripViewport::default();
+        viewport.remember(&entries, 1, &[0, 3, 4, 5]);
+        let remaining = [
+            entries[0], entries[1], entries[2], entries[5], entries[6], entries[7],
+        ];
+        let width = MIN_TAB_WIDTH * 4. + MAX_GROUP_WIDTH;
+        assert_eq!(
+            viewport.visible(&remaining, 1, Some(6), width),
+            [0, 3, 4, 5]
+        );
+        assert_eq!(
+            viewport.visible(&remaining[..5], 1, Some(6), width),
+            [0, 2, 3, 4]
         );
     }
 
@@ -1377,27 +1536,40 @@ mod strip_tests {
             })
             .collect();
         assert_eq!(
-            visible_tab_entries(&entries, 2, Some(6), MIN_TAB_WIDTH * 4.),
+            StripViewport::default().visible(&entries, 2, Some(6), MIN_TAB_WIDTH * 4.),
             [0, 1, 4, 5]
         );
         assert_eq!(
-            visible_tab_entries(&entries, 2, Some(6), MIN_TAB_WIDTH * 2.),
+            StripViewport::default().visible(&entries, 2, Some(6), MIN_TAB_WIDTH * 2.),
             [0, 5]
         );
         assert_eq!(
-            visible_tab_entries(&entries, 2, Some(6), MIN_TAB_WIDTH),
+            StripViewport::default().visible(&entries, 2, Some(6), MIN_TAB_WIDTH),
             [5]
         );
         assert_eq!(
-            visible_tab_entries(&entries, 2, Some(2), MIN_TAB_WIDTH),
+            StripViewport::default().visible(&entries, 2, Some(2), MIN_TAB_WIDTH),
             [1]
         );
-        assert!(visible_tab_entries(&entries, 2, Some(6), MIN_TAB_WIDTH - 1.).is_empty());
-        assert!(visible_tab_entries(&[], 0, None, 1000.).is_empty());
+        assert!(
+            StripViewport::default()
+                .visible(&entries, 2, Some(6), MIN_TAB_WIDTH - 1.)
+                .is_empty()
+        );
+        assert!(
+            StripViewport::default()
+                .visible(&[], 0, None, 1000.)
+                .is_empty()
+        );
         let mut grouped = entries;
         grouped[5].profile = Some(Uuid::new_v4());
         assert_eq!(
-            visible_tab_entries(&grouped, 2, Some(6), MIN_TAB_WIDTH * 2. + MAX_GROUP_WIDTH),
+            StripViewport::default().visible(
+                &grouped,
+                2,
+                Some(6),
+                MIN_TAB_WIDTH * 2. + MAX_GROUP_WIDTH
+            ),
             [0, 5]
         );
     }
@@ -1433,7 +1605,7 @@ mod strip_tests {
         ];
         for active in 1..=4 {
             for width in [284., 464., 748., 1000.] {
-                let visible = visible_strip(&entries, Some(active), width);
+                let visible = visible_strip(&entries, Some(active), width, &[]);
                 assert!(
                     entries[visible.clone()]
                         .iter()
@@ -1442,8 +1614,8 @@ mod strip_tests {
                 assert!(strip_width(&entries[visible]) <= width);
             }
         }
-        assert!(visible_strip(&entries, Some(2), 100.).is_empty());
-        assert!(visible_strip(&[], None, 1000.).is_empty());
+        assert!(visible_strip(&entries, Some(2), 100., &[]).is_empty());
+        assert!(visible_strip(&[], None, 1000., &[]).is_empty());
     }
     #[test]
     fn folded_groups_and_unavailable_active_ids_remain_accessible() {
@@ -1461,8 +1633,11 @@ mod strip_tests {
                 folded: false,
             },
         ];
-        assert_eq!(visible_strip(&entries, Some(99), MAX_GROUP_WIDTH), 0..1);
-        assert_eq!(visible_strip(&entries, Some(2), MIN_TAB_WIDTH), 1..2);
+        assert_eq!(
+            visible_strip(&entries, Some(99), MAX_GROUP_WIDTH, &[]),
+            0..1
+        );
+        assert_eq!(visible_strip(&entries, Some(2), MIN_TAB_WIDTH, &[]), 1..2);
         assert_eq!(short_group_name("app-01.example.test"), "app-01");
         assert_eq!(short_group_name("192.0.2.10"), "192.0.2.10");
         assert_eq!(short_group_name("2001:db8::1"), "2001:db8::1");

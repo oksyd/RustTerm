@@ -807,6 +807,7 @@ impl Workspace {
             || self.primary.state.is_locked()
             || self.ui_for(window).dialog.composing(cx)
             || self.ui_for(window).dialog.auth_credentials_loading()
+            || self.ui_for(window).dialog.focus_rejected_edit(window, cx)
         {
             return;
         }

@@ -1,5 +1,5 @@
 use super::{Control, ListingState, Picker, PickerMode, Purpose, RowAction, model::PlaceKind, ui};
-use crate::app::{file_transfer::format_bytes, ui::escaped_name};
+use crate::app::{file_transfer::format_bytes, text_input::TextInput, ui::escaped_name};
 use gpui::{
     AnyElement, Context, Div, FontWeight, IntoElement, MouseButton, Render, Window, div,
     prelude::*, px, rgb, rgba, uniform_list,
@@ -31,6 +31,34 @@ pub(super) struct PickerHint {
     text: gpui::SharedString,
     visible: bool,
     _delay: gpui::Task<()>,
+}
+
+fn selection_mark(checked: usize, total: usize) -> Div {
+    let c = ui::colors();
+    div()
+        .size(px(15.))
+        .flex_none()
+        .rounded(px(3.))
+        .border_1()
+        .border_color(rgb(if checked > 0 { c.accent } else { c.faint }))
+        .flex()
+        .items_center()
+        .justify_center()
+        .when(checked > 0, |d| {
+            let glyph = if checked == total {
+                ui::icon(ui::Icon::Check)
+                    .size(px(12.))
+                    .text_color(rgb(c.on_accent))
+                    .into_any_element()
+            } else {
+                div()
+                    .w(px(9.))
+                    .h(px(2.))
+                    .bg(rgb(c.on_accent))
+                    .into_any_element()
+            };
+            d.bg(rgb(c.accent)).child(glyph)
+        })
 }
 
 impl Picker {
@@ -67,6 +95,32 @@ impl Picker {
         if self.hint.take().is_some_and(|hint| hint.visible) {
             cx.notify();
         }
+    }
+
+    fn history_buttons(&self, cx: &Context<Self>) -> Div {
+        use gpui::NavigationDirection::{Back, Forward};
+        let buttons = [
+            (Back, "picker-back", ui::Icon::ChevronLeft, key::SFTP_BACK),
+            (
+                Forward,
+                "picker-forward",
+                ui::Icon::ChevronRight,
+                key::SFTP_FORWARD,
+            ),
+        ];
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .children(buttons.map(|(direction, id, icon, label)| {
+                ui::icon_button_enabled(id, icon, label, self.can_travel(direction))
+                    .debug_selector(move || id.into())
+                    .on_hover(Self::hover_hint(tr(label).to_owned(), cx))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.travel(direction, window, cx)),
+                    )
+            }))
     }
 
     fn address(&self, cx: &mut Context<Self>) -> Div {
@@ -174,7 +228,7 @@ impl Picker {
         };
         let can_refresh = self.directory.is_some() && self.listing_state == ListingState::Idle;
         div()
-            .h(px(38.))
+            .min_h(px(38.))
             .w_full()
             .flex()
             .items_center()
@@ -294,25 +348,11 @@ impl Picker {
             modified_time(modified, false)
         );
         let selectable = mode.accepts(entry.is_dir);
-        let check =
-            div()
-                .size(px(15.))
-                .flex_none()
-                .when(selectable && mode != PickerMode::SaveFile, |d| {
-                    d.rounded(px(3.))
-                        .border_1()
-                        .border_color(rgb(if selected { c.accent } else { c.faint }))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .when(selected, |d| {
-                            d.bg(rgb(c.accent)).child(
-                                ui::icon(ui::Icon::Check)
-                                    .size(px(12.))
-                                    .text_color(rgb(c.on_accent)),
-                            )
-                        })
-                });
+        let check = if selectable && mode != PickerMode::SaveFile {
+            selection_mark(usize::from(selected), 1)
+        } else {
+            div().size(px(15.)).flex_none()
+        };
         div()
             .id(("picker-row", i))
             .on_hover(Self::hover_hint(hint, cx))
@@ -394,12 +434,17 @@ impl Picker {
             )
             .on_click(
                 cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
-                    if generation != this.generation {
+                    let first = this.first_click.take();
+                    if generation != this.generation || !this.listing_ready() {
                         return;
                     }
                     let modifiers = event.modifiers();
                     if event.click_count() == 1 {
-                        let action = if modifiers.shift && this.purpose.selects_sources() {
+                        if this.resolve_changed_path(Control::List, window, cx) {
+                            return;
+                        }
+                        this.first_click = Some((generation, i));
+                        let action = if modifiers.shift && this.purpose.mode().selects_sources() {
                             RowAction::Range {
                                 additive: modifiers.control || modifiers.platform,
                             }
@@ -408,6 +453,7 @@ impl Picker {
                         };
                         this.choose(i, action, window, cx);
                     } else if event.click_count() == 2
+                        && first == Some((generation, i))
                         && !modifiers.shift
                         && this
                             .directory
@@ -420,6 +466,39 @@ impl Picker {
                 }),
             )
             .into_any_element()
+    }
+
+    fn batch_checkbox(&self, searching: bool, cx: &Context<Self>) -> gpui::Stateful<Div> {
+        let (checked, total) = self.directory.as_ref().map_or((0, 0), |dir| {
+            (dir.selected_count(), dir.source_indices().len())
+        });
+        let enabled = self.listing_ready() && !self.editing && !searching && total > 0;
+        let select = checked < total;
+        let label = if select {
+            key::COMMON_SELECT_ALL
+        } else {
+            key::PICKER_CLEAR_SELECTION
+        };
+        div()
+            .id(("picker-select-all", self.generation))
+            .debug_selector(|| "picker-select-all".into())
+            .flex_none()
+            .size(px(25.))
+            .rounded_sm()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(selection_mark(checked, total))
+            .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+            .when(!enabled, |d| d.opacity(0.45))
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(ui::colors().hover)))
+                    .on_hover(Self::hover_hint(tr(label), cx))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.set_all(select, window, cx)),
+                    )
+            })
     }
 
     fn listing(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
@@ -441,6 +520,7 @@ impl Picker {
                 cx.listener(move |this, _, window, cx| this.sort_files(column, window, cx)),
             )
         };
+        let multi = self.purpose.mode().selects_sources();
         let columns = div()
             .h(px(30.))
             .flex_none()
@@ -448,10 +528,18 @@ impl Picker {
             .items_center()
             .map(|bar| {
                 if layout == Columns::Stacked {
-                    bar.px_3().gap_1()
+                    bar.pl(px(if multi { 16. } else { 12. })).pr_3().gap_1()
                 } else {
-                    bar.pr(px(20. + ui::SCROLLBAR_WIDTH)).pl(px(92.)).gap_2()
+                    bar.pr(px(20. + ui::SCROLLBAR_WIDTH))
+                        .pl(px(if multi { 16. } else { 92. }))
+                        .gap_2()
                 }
+            })
+            .when(multi, |bar| {
+                bar.child(
+                    self.batch_checkbox(searching, cx)
+                        .when(layout != Columns::Stacked, |d| d.mr(px(43.))),
+                )
             })
             .text_size(px(12.))
             .text_color(rgb(c.muted))
@@ -556,7 +644,7 @@ impl Picker {
         let unavailable = target.as_ref().err().copied();
         let over_capacity = self.capacity_error(cx);
         let enabled = unavailable.is_none() && over_capacity.is_none();
-        let info = if self.purpose.selects_sources() && count != 0 {
+        let info = if self.purpose.mode().selects_sources() && count != 0 {
             self.directory
                 .as_ref()
                 .and_then(|dir| dir.selected_size())
@@ -722,6 +810,7 @@ impl Render for Picker {
         let width = (f32::from(viewport.width) - 24.).clamp(1., 800.);
         let height = (f32::from(viewport.height) - 24.).clamp(1., 500.);
         let c = ui::colors();
+        let compact = width < 420.;
         let header = div()
             .w_full()
             .flex_none()
@@ -749,12 +838,20 @@ impl Render for Picker {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(self.title.clone()),
                     )
+                    .when(compact, |title| title.child(self.history_buttons(cx)))
                     .child(
                         ui::icon_button("picker-close", ui::Icon::Close, key::COMMON_CLOSE)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(gpui::PromptResponse(0)))),
                     ),
             )
-            .child(self.address(cx));
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(!compact, |row| row.child(self.history_buttons(cx)))
+                    .child(div().flex_1().min_w_0().child(self.address(cx))),
+            );
         let rendering = ui::RenderPolicy::for_window(window, cx);
         let panel = ui::dialog_surface(rendering)
             .relative()
@@ -798,8 +895,17 @@ impl Render for Picker {
             .items_center()
             .justify_center()
             .track_focus(&self.focus)
-            .capture_any_mouse_down(cx.listener(|this, _, _, cx| this.clear_hint(cx)))
-            .capture_key_down(cx.listener(|this, event, window, cx| {
+            .capture_any_mouse_down(cx.listener(
+                |this, event: &gpui::MouseDownEvent, window, cx| {
+                    this.clear_hint(cx);
+                    if let MouseButton::Navigate(direction) = event.button {
+                        this.travel(direction, window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .capture_key_down(ui::root_key_listener(cx, |this, event, window, cx| {
                 this.clear_hint(cx);
                 this.key(event, window, cx);
             }))
@@ -843,6 +949,13 @@ impl Render for Picker {
                     )
                 },
             )
+            .children(TextInput::prompt_menu(
+                [&self.path_input, &self.query]
+                    .into_iter()
+                    .chain(self.filename.iter()),
+                window,
+                cx,
+            ))
     }
 }
 
@@ -974,7 +1087,10 @@ mod tests {
                         gate.await.unwrap();
                         Directory::open(&stale, PickerMode::SaveFile)
                     },
-                    Some(view.path_input.read(cx).value().to_owned()),
+                    super::super::Visit::Input(
+                        view.path_input.read(cx).value().to_owned(),
+                        super::super::Control::List,
+                    ),
                     w,
                     cx,
                 );

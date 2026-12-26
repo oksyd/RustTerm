@@ -480,6 +480,11 @@ impl ProfileForm {
         // the stored draft or overwriting a name supplied by the user.
         for (field, input) in &form.fields.0 {
             let label = *field;
+            if label == i18n_key::WORKSPACE_HOST {
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(i18n_key::CONNECTIONS_HOST_EXAMPLE, cx)
+                });
+            }
             form.input_subscriptions
                 .push(cx.subscribe(input, move |this, _, event, cx| {
                     if matches!(event, crate::app::text_input::InputEvent::Changed) {
@@ -591,6 +596,42 @@ impl ProfileForm {
         self.id
     }
 
+    fn host_text<'a>(&'a self, cx: &'a App) -> &'a str {
+        self.fields
+            .field(i18n_key::WORKSPACE_HOST)
+            .read(cx)
+            .value()
+            .trim()
+    }
+
+    // The delimiter determines the layout even while the port is incomplete.
+    // A bare IPv6 address keeps the separate port and its original edit history.
+    fn has_inline_port(&self, cx: &App) -> bool {
+        self.host_text(cx)
+            .rsplit_once(':')
+            .is_some_and(|(host, _)| host.ends_with(']') || !host.contains(':'))
+    }
+
+    fn inline_endpoint(&self, cx: &App) -> Option<(String, u16)> {
+        rustterm::config::parse_host_port(self.host_text(cx))
+    }
+
+    fn host_and_port(&self, cx: &App) -> anyhow::Result<(String, u16)> {
+        if self.has_inline_port(cx) {
+            return self.inline_endpoint(cx).ok_or_else(|| {
+                super::field_error(
+                    i18n_key::WORKSPACE_HOST,
+                    Message::new(i18n_key::CONNECTIONS_INVALID_HOST_ADDRESS),
+                )
+            });
+        }
+        let port: std::num::NonZeroU16 = parse_value(
+            i18n_key::WORKSPACE_PORT,
+            self.fields.field(i18n_key::WORKSPACE_PORT).read(cx).value(),
+        )?;
+        Ok((self.host_text(cx).to_owned(), port.get()))
+    }
+
     pub fn profile(&self, current_profiles: &[Profile], cx: &App) -> anyhow::Result<Profile> {
         if let Some(message) = self.pending_forward_hint() {
             return Err(super::field_error(
@@ -615,11 +656,12 @@ impl ProfileForm {
         let connection = match self.kind {
             ProfileKind::Ssh => Connection::Ssh(self.ssh_config(current_profiles, cx)?),
             ProfileKind::Telnet => {
+                let (host, port) = self.host_and_port(cx)?;
                 let config = TelnetConfig {
                     ssh_profile: self.ssh_profile,
                     vpn: self.vpn_config(current_profiles, cx)?,
-                    host: get(i18n_key::WORKSPACE_HOST),
-                    port: parse_value(i18n_key::WORKSPACE_PORT, &get(i18n_key::WORKSPACE_PORT))?,
+                    host,
+                    port,
                     timeout_secs: parse_value(
                         i18n_key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
                         &get(i18n_key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS),
@@ -688,7 +730,7 @@ impl ProfileForm {
             column().gap(px(16.)).child(match self.kind {
                 ProfileKind::Local => self.local_body(cx),
                 ProfileKind::Ssh => self.ssh_body(cx),
-                ProfileKind::Telnet => column().child(self.host_port())
+                ProfileKind::Telnet => column().child(self.host_port(cx))
                     .child(hint(i18n_key::CONNECTIONS_TELNET_IS_UNENCRYPTED_ENTER_LOGIN_CREDENTIALS_IN_THE_TERMINAL_WHEN))
                     .into_any_element(),
                 ProfileKind::Pve => self.pve_body(cx),

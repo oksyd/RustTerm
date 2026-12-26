@@ -2,6 +2,7 @@
 use super::locking;
 #[cfg(test)]
 use super::persistence::profile_reference;
+use super::sidebar::LibraryItem;
 use super::{CredentialState, LeaveAction, Modal, NoticeSource, Workspace};
 use crate::app::forms::{ProfileForm, ProfileKind, SettingsAction, SettingsForm, SettingsSection};
 use crate::app::text_input::{InputEvent, TextInput};
@@ -19,6 +20,19 @@ mod credential_commit;
 enum DraftOutcome {
     Discarded,
     Saved,
+}
+
+impl Modal {
+    fn library_item(&self, cx: &App) -> Option<LibraryItem> {
+        match self {
+            Self::Group { id, .. } => Some(LibraryItem::Group(Some(*id))),
+            Self::Profile { form, .. } => {
+                let draft = form.read(cx);
+                (!draft.editing_vpn()).then(|| LibraryItem::Profile(draft.id()))
+            }
+            _ => None,
+        }
+    }
 }
 
 impl super::window_ui::DialogState {
@@ -79,6 +93,23 @@ impl super::window_ui::DialogState {
             .iter()
             .any(|input| input.read(cx).is_composing())
     }
+
+    pub(super) fn focus_rejected_edit(&self, window: &mut Window, cx: &mut App) -> bool {
+        let rejected = match &self.modal {
+            Some(Modal::Profile { form, .. }) => {
+                form.update(cx, |form, cx| form.reveal_rejected_edit(cx))
+            }
+            Some(Modal::Settings(form)) => {
+                form.update(cx, |form, cx| form.reveal_rejected_edit(window, cx))
+            }
+            _ => crate::app::forms::rejected_input(self.inputs(cx), cx),
+        };
+        let Some(input) = rejected else {
+            return false;
+        };
+        input.read(cx).focus_handle().focus(window, cx);
+        true
+    }
 }
 impl Workspace {
     pub(super) fn open_settings(
@@ -110,7 +141,7 @@ impl Workspace {
             return;
         }
         self.remember_popup_focus(window, cx);
-        self.primary.ui.menu.open = None;
+        self.primary.ui.menu.close();
         self.ui_for_mut(window).palette.hide();
         let form = cx.new(|cx| {
             SettingsForm::new(
@@ -164,6 +195,8 @@ impl Workspace {
                 .credential_references()
                 .filter(|id| !retained.contains(id)),
         );
+        self.reconcile_palette_targets(&candidate);
+        self.reconcile_library_targets(&candidate);
         self.config = candidate;
         self.pane_profiles.refresh(&self.config.profiles);
         self.regroup_tabs();
@@ -345,7 +378,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if matches!(event, InputEvent::Changed) {
+        if !matches!(event, InputEvent::Submit) {
+            if let InputEvent::Rejected(reason) = event {
+                input.update(cx, |field, cx| field.show_rejection(reason, cx));
+            }
             if matches!(self.modal_in(window), Some(Modal::SessionAlias { .. })) {
                 let invalid =
                     !super::session_names::SessionNames::valid_alias(input.read(cx).value());
@@ -365,8 +401,7 @@ impl Workspace {
             cx.notify();
             return;
         }
-        if !matches!(event, InputEvent::Submit)
-            || self.primary.state.is_locked()
+        if self.primary.state.is_locked()
             || self.ui_for(window).dialog.composing(cx)
             || self.closing
             || self.modal_saving
@@ -675,24 +710,23 @@ impl Workspace {
                 config.settings = form.read(cx).settings(cx)?;
             }
             Some(Modal::Group {
-                editing,
+                id,
+                creating,
                 parent,
                 fields,
             }) => {
                 let name = fields.get(i18n_key::WORKSPACE_GROUP_NAME, cx);
-                if let Some(id) = editing {
-                    let group = config
-                        .groups
-                        .iter_mut()
-                        .find(|group| group.id == *id)
-                        .ok_or_else(|| {
-                            anyhow::anyhow!(tr(i18n_key::WORKSPACE_THIS_GROUP_NO_LONGER_EXISTS))
-                        })?;
+                // A retry after an uncertain commit edits the already installed group.
+                if let Some(group) = config.groups.iter_mut().find(|group| group.id == *id) {
                     group.name = name;
+                } else if *creating {
+                    config.groups.push(Group {
+                        id: *id,
+                        name,
+                        parent: *parent,
+                    });
                 } else {
-                    let mut group = Group::new(name);
-                    group.parent = *parent;
-                    config.groups.push(group);
+                    anyhow::bail!(tr(i18n_key::WORKSPACE_THIS_GROUP_NO_LONGER_EXISTS));
                 }
             }
             _ => anyhow::bail!(tr(i18n_key::WORKSPACE_THERE_IS_NO_EDITABLE_FORM_OPEN)),
@@ -725,6 +759,7 @@ impl Workspace {
                 || self.ui_for(window).dialog.composing(cx)
                 || self.host_state(window).prompts.is_busy()
                 || !self.modal_submit_enabled(window, cx)
+                || self.ui_for(window).dialog.focus_rejected_edit(window, cx)
             {
                 return;
             }
@@ -769,6 +804,7 @@ impl Workspace {
             || self.modal_saving
             || self.primary.ui.dialog.composing(cx)
             || self.host_state(window).prompts.is_busy()
+            || self.primary.ui.dialog.focus_rejected_edit(window, cx)
         {
             return;
         }
@@ -960,6 +996,11 @@ impl Workspace {
         self.credential_cleanup.extend(unused_credentials);
         match result {
             Ok(()) => {
+                if matches!(action, LeaveAction::CloseModal)
+                    && let Some(item) = self.modal_in(window).and_then(|form| form.library_item(cx))
+                {
+                    self.reveal_library_item(item, cx);
+                }
                 self.clear_save_failure();
                 self.cleanup_credentials(cx);
                 self.save_confirmation = Some(cx.spawn(async move |this, cx| {
@@ -1119,8 +1160,7 @@ impl Workspace {
                     }
                     this.config.remove_group(id);
                     this.library_folds.forget(id);
-                    if this.library_selection == Some(super::sidebar::LibraryItem::Group(Some(id)))
-                    {
+                    if this.library_selection == Some(LibraryItem::Group(Some(id))) {
                         this.library_selection = None;
                     }
                     this.save(cx);
@@ -1137,6 +1177,43 @@ mod tests {
     use super::*;
     use rustterm::config::CredentialRef;
     use rustterm::config::{RedisConfig, SqlConfig, SshConfig};
+
+    #[gpui::test]
+    fn retrying_an_uncertain_group_save_keeps_one_group(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, AppConfig::default());
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.edit_group(None, None, window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("Operations");
+        let id = owner.update_in(cx, |ws, window, cx| {
+            let saved =
+                credential_commit::SaveOutcome {
+                    config: ws.edited_config(cx).unwrap(),
+                    result: Err(rustterm::config::ConfigError::CommitUncertain(
+                        std::io::Error::other("directory sync"),
+                    )
+                    .into()),
+                    unused_credentials: Vec::new(),
+                };
+            let id = saved.config.groups[0].id;
+            ws.finish_form_save(saved, false, LeaveAction::CloseModal, None, window, cx);
+            assert!(ws.primary.ui.dialog.error.is_some());
+            ws.save_modal(window, cx);
+            id
+        });
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert!(
+                ws.primary.ui.dialog.modal.is_none(),
+                "retry should close the editor"
+            );
+            assert_eq!(ws.config.groups.len(), 1);
+            assert_eq!(ws.config.groups[0].id, id);
+        });
+    }
 
     #[gpui::test]
     fn retrying_an_uncertain_gateway_save_uses_the_installed_revision(

@@ -629,7 +629,7 @@ impl Render for RdpView {
         if self.config.remote_app.is_some() && self.state == State::Connected {
             body = body.child(self.application_panel(cx));
         } else if !self.has_live_desktop() {
-            body = body.child(self.render_connection_state(cx));
+            body = body.child(self.render_connection_state(window, cx));
         }
         if !self.preedit.is_empty() {
             let mut composition = div()

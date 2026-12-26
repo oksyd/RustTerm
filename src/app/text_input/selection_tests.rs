@@ -1,6 +1,127 @@
 use super::*;
 
 #[gpui::test]
+fn sql_page_keys_navigate_completions_without_moving_the_query_caret(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_sql_dialect(rustterm::config::SqlEngine::Postgres, cx);
+        field.set_sql_completions((0..15).map(|i| format!("customer_{i:02}")).collect(), cx);
+        field.set_value("SELECT * FROM cust\nWHERE active", cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-home end ctrl-space pagedown pagedown pageup enter");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), "SELECT * FROM customer_06\nWHERE active")
+    });
+}
+
+#[gpui::test]
+fn editor_page_keys_keep_the_caret_column_and_extend_the_selection(app: &mut gpui::TestAppContext) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_terminal_paste(cx);
+        field.set_multiline_height(132., cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.run_until_parked();
+    let page = input.read_with(cx, |field, _| {
+        (f32::from(field.bounds.unwrap().size.height) / 20.).floor() as usize - 1
+    });
+    let mut lines = vec!["a中e\u{301}z"; 3 * page + 1];
+    lines[page] = "";
+    input.update(cx, |field, cx| field.set_value(lines.join("\n"), cx));
+    cx.simulate_keystrokes("ctrl-home right right right shift-pagedown");
+    input.read_with(cx, |field, _| {
+        assert_eq!(
+            field.selected_text(),
+            Some(format!("z\n{}", "a中e\u{301}z\n".repeat(page - 1)).as_str())
+        );
+        assert_eq!(field.scroll_y, px(20. * page as f32));
+    });
+    cx.simulate_keystrokes("shift-pagedown");
+    input.read_with(cx, |field, _| {
+        let selected = field.selected_text().unwrap();
+        assert_eq!(selected.matches('\n').count(), 2 * page);
+        assert!(selected.ends_with("a中e\u{301}"));
+    });
+    cx.simulate_keystrokes("shift-pageup shift-pageup");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), None);
+        assert_eq!(field.scroll_y, px(0.));
+    });
+}
+
+#[gpui::test]
+fn preview_pages_from_the_viewport_without_losing_selected_text(app: &mut gpui::TestAppContext) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::read_only_preview(&"record\n".repeat(50), cx);
+        field.set_multiline_height(126., cx);
+        field.select_prefix(6, cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.run_until_parked();
+    let position = input.read_with(cx, |field, _| field.bounds.unwrap().center());
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-320.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let start = input.read_with(cx, |field, _| field.scroll_y);
+    assert!(start > px(0.));
+    cx.simulate_keystrokes("pagedown");
+    input.read_with(cx, |field, _| {
+        assert!(field.scroll_y > start);
+        assert!(field.scroll_y - start < field.bounds.unwrap().size.height);
+        assert_eq!(field.selected_text(), Some("record"));
+    });
+    cx.simulate_keystrokes("pageup");
+    input.read_with(cx, |field, _| assert_eq!(field.scroll_y, start));
+}
+
+#[gpui::test]
+fn preview_reveals_short_lines_after_scrolling_past_a_wide_line(app: &mut gpui::TestAppContext) {
+    let (input, cx) = app.add_window_view(|_, cx| {
+        TextInput::read_only_preview(
+            &format!("{}\n{}", "x".repeat(350), "short\n".repeat(55)),
+            cx,
+        )
+    });
+    cx.simulate_resize(size(px(315.), px(260.)));
+    cx.run_until_parked();
+    let position = input.read_with(cx, |field, _| field.bounds.unwrap().center());
+    for (x, y) in [(-400., 0.), (0., -420.)] {
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(x), px(y))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |field, _| {
+            if x != 0. {
+                assert!(field.scroll_x > px(100.));
+            } else {
+                assert!(field.scroll_y > px(300.));
+                assert_eq!(
+                    field.scroll_x,
+                    px(0.),
+                    "no visible row can be reached horizontally"
+                );
+            }
+        });
+    }
+}
+
+#[gpui::test]
 fn vertical_selection_recovers_its_column_after_empty_and_short_lines(
     app: &mut gpui::TestAppContext,
 ) {
@@ -153,6 +274,95 @@ fn repeated_clicks_and_drags_select_whole_words_or_lines(app: &mut gpui::TestApp
     input.read_with(cx, |field, _| {
         assert_eq!(field.selected_text(), Some(field.value()))
     });
+}
+
+#[gpui::test]
+fn field_drag_follows_the_pointer_past_a_long_path_and_stops_on_release(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_value(format!("/{}report.pdf", "项目/log/".repeat(22)), cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.simulate_resize(size(px(312.), px(220.)));
+    cx.simulate_keystrokes("home");
+    let bounds = input.read_with(cx, |field, _| {
+        let bounds = field.bounds.unwrap();
+        assert!(field.layout[0].shaped.width > 2. * bounds.size.width);
+        assert_eq!(field.scroll_x, px(0.));
+        bounds
+    });
+    let start = point(bounds.left(), bounds.center().y);
+    let right = point(bounds.right() + px(90.), start.y);
+    // Fast drags may only deliver the press and release, with no intervening move.
+    cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    cx.simulate_mouse_up(right, MouseButton::Left, Default::default());
+    advance_drag(cx);
+    input.read_with(cx, |field, _| {
+        let selected = field.selected_text().unwrap();
+        assert!(selected.starts_with("/项目/log/") && !selected.ends_with("report.pdf"));
+        assert_eq!(field.scroll_x, px(0.));
+    });
+    cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(right, MouseButton::Left, Default::default());
+    advance_drag(cx);
+    input.read_with(cx, |field, _| {
+        assert!(field.scroll_x > px(0.));
+        assert_eq!(field.selected_text(), Some(field.value()));
+    });
+    cx.simulate_mouse_up(right, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(start, MouseButton::Left, Default::default());
+    advance_drag(cx);
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some(field.value()))
+    });
+}
+
+#[gpui::test]
+fn field_drag_scrolls_multiline_output_in_both_directions_until_focus_is_lost(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::read_only_preview(&("row\n".repeat(24) + "last"), cx);
+        field.set_multiline_height(135., cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.run_until_parked();
+    let bounds = input.read_with(cx, |field, _| field.bounds.unwrap());
+    let start = bounds.origin + point(px(0.), px(50.));
+    let below = point(bounds.center().x, bounds.bottom() + px(80.));
+    let above = point(start.x, bounds.top() - px(80.));
+    cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+    cx.simulate_mouse_move(below, MouseButton::Left, Default::default());
+    advance_drag(cx);
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some(&field.value()[8..]));
+    });
+    cx.simulate_mouse_move(above, MouseButton::Left, Default::default());
+    advance_drag(cx);
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.scroll_y, px(0.));
+        assert_eq!(field.selected_text(), Some("row\nrow\n"));
+    });
+    cx.simulate_mouse_move(below, MouseButton::Left, Default::default());
+    cx.deactivate_window();
+    let selected = input.read_with(cx, |field, _| field.selection());
+    advance_drag(cx);
+    input.read_with(cx, |field, _| assert_eq!(field.selection(), selected));
+}
+
+fn advance_drag(cx: &mut gpui::VisualTestContext) {
+    for _ in 0..80 {
+        cx.background_executor
+            .advance_clock(std::time::Duration::from_millis(20));
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
 }
 
 #[gpui::test]
