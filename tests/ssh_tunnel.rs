@@ -211,13 +211,12 @@ impl Fixture {
             pending: Vec::new(),
             reject_forward,
         };
-        let config = Arc::new(server::Config {
-            server_id: russh::SshId::Standard("SSH-2.0-RustTermTest_1.2".into()),
-            keys: vec![host_key.clone()],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let mut config = server::Config::default();
+        config.server_id = russh::SshId::Standard("SSH-2.0-RustTermTest_1.2".into());
+        config.keys.push(host_key.clone());
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
+        let config = Arc::new(config);
         let task = tokio::spawn(async move {
             let mut sessions = tokio::task::JoinSet::new();
             loop {

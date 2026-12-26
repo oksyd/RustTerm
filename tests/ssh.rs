@@ -279,7 +279,7 @@ impl server::Handler for Handler {
                 backpressure.release_output.notified().await;
                 // The initial two-byte receive window still has one byte left.
                 // Its refill is emitted when the next input is read, strictly
-                // after this burst. Exceed both bounded client output queues.
+                // after this burst of output.
                 let mut packet = vec![b'.'; 1022];
                 packet.extend_from_slice(b"\r\n");
                 for _ in 0..70 {
@@ -336,12 +336,10 @@ impl Fixture {
             remote_listeners: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
             backpressure,
         };
-        let mut config = server::Config {
-            keys: vec![host_key.clone()],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        };
+        let mut config = server::Config::default();
+        config.keys.push(host_key.clone());
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
         if handler.backpressure.is_some() {
             config.window_size = 2;
         }

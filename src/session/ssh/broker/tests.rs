@@ -18,6 +18,7 @@ type HeldChannel = (Channel<server::Msg>, server::ChannelOpenHandle);
 struct Peer {
     sessions: AtomicUsize,
     tunnel_burst: Mutex<Option<Vec<u8>>>,
+    tunnel_input: Notify,
     held: Mutex<Vec<HeldChannel>>,
     closed: Mutex<HashSet<ChannelId>>,
     changed: Notify,
@@ -96,8 +97,16 @@ impl server::Handler for Server {
                 .extend_from_slice(data);
             return Ok(());
         }
-        let burst = self.0.tunnel_burst.lock().unwrap().take();
-        session.data(channel, burst.unwrap_or_else(|| data.to_vec()))?;
+        if let Some(burst) = self.0.tunnel_burst.lock().unwrap().take() {
+            assert_eq!(data, b"frame");
+            for fragment in burst.chunks(1024) {
+                session.data(channel, fragment.to_vec())?;
+            }
+        } else if data == b"input" {
+            self.0.tunnel_input.notify_one();
+        } else {
+            session.data(channel, data.to_vec())?;
+        }
         Ok(())
     }
 
@@ -214,12 +223,7 @@ impl Fixture {
     ) -> Self {
         let peer = Arc::new(Peer::default());
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let config = Arc::new(server::Config {
-            keys: vec![key],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let config = crate::session::ssh::test_server_config(key);
         let (local, remote) = tokio::io::duplex(64 * 1024);
         let server_peer = peer.clone();
         let server = tokio::spawn(async move {
@@ -561,13 +565,11 @@ async fn rdp_window_burst_keeps_the_same_ssh_session_responsive_before_reading()
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     tokio::time::timeout(Duration::from_secs(10), async {
-        let config = crate::session::ssh::connection::tunnel_receive_config();
-        let mut expected = vec![0; config.window_size as usize];
-        for (index, chunk) in expected
-            .chunks_mut(config.maximum_packet_size as usize)
-            .enumerate()
-        {
-            chunk.fill(index as u8);
+        let config = crate::session::ssh::connection::client_config(0, 3);
+        // Exceed both the receive window and the old per-message queue.
+        let mut expected = vec![0; 2 * config.window_size as usize];
+        for (index, chunk) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *chunk = (index as u32).to_be_bytes();
         }
         let mut fixture =
             Fixture::with_config(true, Default::default(), config, Duration::from_secs(2)).await;
@@ -584,8 +586,11 @@ async fn rdp_window_burst_keeps_the_same_ssh_session_responsive_before_reading()
         let mut desktop = ready.await.unwrap().unwrap();
         *fixture.peer.tunnel_burst.lock().unwrap() = Some(expected.clone());
         desktop.write_all(b"frame").await.unwrap();
-        // The peer queues its echo after the entire window on the same SSH transport.
+        // The echo crosses the same SSH session after the desktop window fills.
+        // Confirm the peer actually received input before draining the desktop.
         fixture.echo().await;
+        desktop.write_all(b"input").await.unwrap();
+        fixture.peer.tunnel_input.notified().await;
         let mut received = vec![0; expected.len()];
         desktop.read_exact(&mut received).await.unwrap();
         assert!(received == expected);

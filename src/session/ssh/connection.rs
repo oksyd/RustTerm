@@ -51,23 +51,12 @@ pub struct HostKeyChallenge {
     pub reply: oneshot::Sender<bool>,
 }
 
-// Keep network credit separate from queued application output. The library's
-// receive-window default supports high-bandwidth links; queued terminal messages
-// remain bounded to one MiB of maximum-size data packets per channel.
-pub(super) fn receive_config() -> client::Config {
-    client::Config {
-        channel_buffer_size: 32,
-        maximum_packet_size: 32 * 1024,
-        ..Default::default()
-    }
-}
-
-// russh awaits channel delivery on the SSH read loop. A dedicated tunnel
-// must be able to absorb a window of full-size packets before the consumer
-// runs, or even replies to SSH control requests can get stuck behind it.
-pub(super) fn tunnel_receive_config() -> client::Config {
-    let mut config = receive_config();
-    config.channel_buffer_size = config.window_size.div_ceil(config.maximum_packet_size) as usize;
+pub(super) fn client_config(keepalive_secs: u64, keepalive_max: usize) -> client::Config {
+    // russh returns receive credit as each channel is read, including direct-tcpip.
+    let mut config = client::Config::default();
+    config.keepalive_interval = (keepalive_secs > 0).then(|| Duration::from_secs(keepalive_secs));
+    config.keepalive_max = keepalive_max.max(1);
+    config.nodelay = true;
     config
 }
 
@@ -579,16 +568,7 @@ async fn connect_one(
             .map_err(|error| (FailureKind::Network, error.to_string()))?;
         Box::new(stream)
     };
-    let config = Arc::new(client::Config {
-        keepalive_interval: (options.keepalive_secs > 0)
-            .then(|| Duration::from_secs(options.keepalive_secs)),
-        keepalive_max: options.keepalive_max.max(1),
-        nodelay: true,
-        ..match &ui {
-            Ui::Tunnel { .. } => tunnel_receive_config(),
-            _ => receive_config(),
-        }
-    });
+    let config = Arc::new(client_config(options.keepalive_secs, options.keepalive_max));
     let verification = Arc::new(Verification {
         ui,
         stop: stop.clone(),

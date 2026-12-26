@@ -76,12 +76,10 @@ fn login_password_rejection_requests_fresh_input_only_for_the_rejected_reference
         .unwrap();
     let listener = runtime.block_on(async { socket.listen(1).unwrap() });
     runtime.spawn(async move {
-        let config = server::Config {
-            keys: vec![key],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        };
+        let mut config = server::Config::default();
+        config.keys.push(key);
+        config.auth_rejection_time = Duration::ZERO;
+        config.auth_rejection_time_initial = Some(Duration::ZERO);
         let (stream, _) = listener.accept().await.unwrap();
         let session = server::run_stream(config.into(), stream, Reject)
             .await

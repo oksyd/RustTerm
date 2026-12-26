@@ -1819,12 +1819,7 @@ mod tests {
             server,
         };
         let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let config = Arc::new(server::Config {
-            keys: vec![host],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let config = crate::session::ssh::test_server_config(host);
         let (client_stream, server_stream) = tokio::io::duplex(64 * 1024);
         let handler = TestSsh {
             channels: Default::default(),
@@ -1914,12 +1909,7 @@ mod tests {
             .await
             .unwrap();
         let port = listener.local_addr().unwrap().port();
-        let config = Arc::new(server::Config {
-            keys: vec![host.clone()],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let config = crate::session::ssh::test_server_config(host.clone());
         let server_remote = remote.clone();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();

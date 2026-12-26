@@ -161,10 +161,9 @@ fn serve<const N: usize>(
         )
         .unwrap();
     hosts.save(path).unwrap();
-    let server = Arc::new(server::Config {
-        keys: vec![key],
-        ..Default::default()
-    });
+    let mut server = server::Config::default();
+    server.keys.push(key);
+    let server = Arc::new(server);
     tokio::spawn(async move {
         for output in bytes {
             let (stream, _) = listener.accept().await.unwrap();

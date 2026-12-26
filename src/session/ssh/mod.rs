@@ -12,6 +12,15 @@ const OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
 #[cfg(test)]
 mod isolation_tests;
 
+#[cfg(test)]
+pub(super) fn test_server_config(key: russh::keys::PrivateKey) -> Arc<russh::server::Config> {
+    let mut config = russh::server::Config::default();
+    config.keys.push(key);
+    config.auth_rejection_time = Duration::ZERO;
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    Arc::new(config)
+}
+
 pub use connection::HostKeyChallenge;
 pub(crate) use connection::{TunnelConnector, connect_tunnel, connect_tunnel_with_latency};
 pub use forwarding::{

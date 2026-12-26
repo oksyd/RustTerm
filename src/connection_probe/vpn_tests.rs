@@ -274,17 +274,13 @@ async fn wireguard_reaches_the_ssh_jump_host_which_resolves_the_redis_destinatio
     tokio::time::timeout(Duration::from_secs(8), async {
         let service = async {
             let tcp = peer.await.accept_service(22).await;
-            let keys = vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap()];
-            let server = server::run_stream(
-                std::sync::Arc::new(server::Config {
-                    keys,
-                    ..Default::default()
-                }),
-                tcp,
-                JumpHost,
-            )
-            .await
-            .unwrap();
+            let mut config = server::Config::default();
+            config
+                .keys
+                .push(PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap());
+            let server = server::run_stream(config.into(), tcp, JumpHost)
+                .await
+                .unwrap();
             let question = prompts.recv().await.unwrap();
             assert_eq!(question.host, "10.42.0.99");
             question.reply.send(true).unwrap();

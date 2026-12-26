@@ -95,7 +95,7 @@ rtc-dtls = { version = "0.21.4", default-features = false, features = ["crypto-r
 rtc-shared = { version = "0.21.4", default-features = false }
 rusb = { version = "0.9.4", features = ["vendored"], optional = true }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks", "limits"] }
-russh = { version = "0.66.1", default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh = { version = "0.67.1", default-features = false, features = ["ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "kex-mlkem", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 russh-sftp = { version = "4.0.0", default-features = false }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-native-certs = { version = "0.8.5", default-features = false }

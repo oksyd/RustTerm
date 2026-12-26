@@ -138,12 +138,7 @@ impl Fixture {
         let peer = Arc::new(Peer::default());
         peer.hold_forward.store(hold_forward, Ordering::Release);
         let host = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
-        let config = Arc::new(server::Config {
-            keys: vec![host.clone()],
-            auth_rejection_time: Duration::ZERO,
-            auth_rejection_time_initial: Some(Duration::ZERO),
-            ..Default::default()
-        });
+        let config = super::test_server_config(host.clone());
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = CancellationToken::new();
@@ -302,16 +297,13 @@ async fn wait_for(mut predicate: impl FnMut() -> bool) {
 async fn ssh_advertises_a_bounded_receive_window_for_high_latency_links() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut fixture = Fixture::new(false, false).await;
-        let config = super::connection::receive_config();
+        let config = super::connection::client_config(0, 3);
         assert_eq!(
             config.window_size,
             russh::client::Config::default().window_size
         );
-        assert!(
-            config.window_size as usize
-                >= config.channel_buffer_size * config.maximum_packet_size as usize
-        );
-        assert!(config.channel_buffer_size * config.maximum_packet_size as usize <= 1024 * 1024);
+        assert!(config.window_size >= config.maximum_packet_size);
+        assert!(config.window_size <= 2 * 1024 * 1024);
         fixture
             .echo("window negotiation keeps interactive input working")
             .await;
