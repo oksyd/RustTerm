@@ -4,14 +4,14 @@ use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub struct Installation {
-    prefix: PathBuf,
+    store: Store,
     installed: Installed,
     pending: Arc<Mutex<Option<Prepared>>>,
 }
 
 impl Installation {
     pub fn executable(&self) -> PathBuf {
-        self.prefix.join(BINARY)
+        self.store.prefix.join(BINARY)
     }
 
     pub fn is_portable(&self) -> bool {
@@ -21,6 +21,7 @@ impl Installation {
     pub(super) fn at_portable_executable(
         executable: &Path,
         packaged_exe: Option<&Path>,
+        state: &Path,
     ) -> Result<Self> {
         ensure!(
             executable.is_absolute()
@@ -29,18 +30,19 @@ impl Installation {
                     .is_some_and(|name| name.eq_ignore_ascii_case(BINARY)),
             "Not a portable RustTerm executable"
         );
-        let prefix = executable
-            .parent()
-            .context("No executable directory")?
-            .canonicalize()?;
+        let store = Store::new(
+            executable.parent().context("No executable directory")?,
+            state,
+        )?;
+        let prefix = &store.prefix;
         let installation = match packaged_exe {
             Some(running) if prefix.join(BINARY).canonicalize()? == running.canonicalize()? => {
-                installed(&prefix, CURRENT_VERSION)?
+                installed(prefix, CURRENT_VERSION)?
             }
-            _ => Installed::Bundled(validate_installation(&prefix, CURRENT_VERSION)?),
+            _ => Installed::Bundled(validate_installation(prefix, CURRENT_VERSION)?),
         };
         Ok(Self {
-            prefix,
+            store,
             installed: installation,
             pending: Arc::default(),
         })
@@ -48,14 +50,14 @@ impl Installation {
 
     pub(in crate::update) fn validate(&self) -> Result<()> {
         ensure!(
-            installed(&self.prefix, CURRENT_VERSION)? == self.installed,
+            installed(&self.store.prefix, CURRENT_VERSION)? == self.installed,
             "The installed version changed. Restart RustTerm before updating again."
         );
         Ok(())
     }
 
     pub(in crate::update) fn prepare_portable(&self, package: &Path, version: &str) -> Result<()> {
-        let prepared = prepare(&self.prefix, package, version, self.installed)?;
+        let prepared = prepare(&self.store, package, version, self.installed)?;
         *self.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(prepared);
         Ok(())
     }
@@ -68,7 +70,8 @@ impl Installation {
         let packaged_exe = matches!(option_env!("RUSTTERM_WINDOWS_PORTABLE_RELEASE"), Some("1"))
             .then(std::env::current_exe)
             .transpose()?;
-        Self::at_portable_executable(executable, packaged_exe.as_deref())
+        let state = crate::config::AppPaths::discover(None)?.state;
+        Self::at_portable_executable(executable, packaged_exe.as_deref(), &state)
     }
 
     pub fn is_debian(&self) -> bool {

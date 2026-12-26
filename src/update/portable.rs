@@ -16,19 +16,19 @@ pub(super) const PREFIX: &str = ".rustterm-update-";
 #[cfg(windows)]
 mod cloud;
 mod installation;
+pub(super) mod recovery;
 pub use installation::Installation;
+mod store;
+pub(super) use store::Store;
 
 #[derive(Debug)]
 pub(super) struct Prepared {
-    // The transaction core is also compiled on Linux for archive/rollback tests.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) store: Store,
     pub(super) directory: tempfile::TempDir,
-    #[cfg(windows)]
     pub(super) plan_sha256: [u8; 32],
     _lock: File,
 }
 impl Prepared {
-    #[cfg(windows)]
     pub(super) fn handoff(self) {
         let _ = self.directory.keep();
     }
@@ -225,49 +225,67 @@ pub(super) fn unpack(archive: &Path, staging: &Path, release: &Release) -> Resul
     Ok(package)
 }
 
-pub(super) fn lock(prefix: &Path) -> Result<File> {
-    let path = prefix.join(".rustterm-update.lock");
-    if path.try_exists()? {
-        regular(&path, false)?;
-    }
-    let mut options = fs::OpenOptions::new();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
-        options.attributes(FILE_ATTRIBUTE_HIDDEN);
-    }
-    let lock = options
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .context("The portable folder must be writable to install updates")?;
-    lock.try_lock()
-        .context("Another update is using this portable folder")?;
-    Ok(lock)
-}
-
-fn copy_synced(source: &Path, destination: &Path) -> Result<()> {
+fn copy_to(source: &Path, output: &mut File) -> Result<()> {
     regular(source, false)?;
-    let mut input = File::open(source)?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    std::io::copy(&mut input, &mut output)?;
+    std::io::copy(&mut File::open(source)?, output)?;
     output.sync_all()?;
     Ok(())
 }
 
+fn copy_synced(source: &Path, destination: &Path) -> Result<()> {
+    let mut output = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    copy_to(source, &mut output)
+}
+
+fn replace_synced(directory: &Path, source: &Path, destination: &Path) -> Result<()> {
+    // Preserve both verified copies for retries after an interrupted replacement.
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    copy_to(source, file.as_file_mut())?;
+    match file.persist(destination) {
+        Ok(_) => Ok(()),
+        Err(error) if error.error.kind() == std::io::ErrorKind::CrossesDevices => {
+            replace_on_destination_volume(error.file.path(), destination)
+        }
+        Err(error) => Err(error.error.into()),
+    }
+}
+
+fn replace_on_destination_volume(source: &Path, destination: &Path) -> Result<()> {
+    // Only a cross-volume install needs a sibling. Persist resets its hidden
+    // attribute before the same-volume rename and drops the file on error.
+    let parent = destination.parent().context("No installation directory")?;
+    let mut file = tempfile::Builder::new()
+        .prefix(".rustterm-")
+        .suffix(".tmp")
+        .make_in(parent, |path| {
+            let mut options = fs::OpenOptions::new();
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::OpenOptionsExt;
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+                options.attributes(FILE_ATTRIBUTE_HIDDEN);
+            }
+            options.create_new(true).write(true).open(path)
+        })?;
+    copy_to(source, file.as_file_mut())?;
+    // Drop the temporary file immediately even if the caller keeps the error.
+    file.persist(destination).map_err(|error| error.error)?;
+    Ok(())
+}
+
 pub(super) fn prepare(
-    prefix: &Path,
+    store: &Store,
     package: &Path,
     version: &str,
     expected: Installed,
 ) -> Result<Prepared> {
-    let lock = lock(prefix)?;
+    let prefix = &store.prefix;
+    #[cfg(windows)]
+    store.check_destination()?;
+    let lock = store.lock()?;
     ensure!(
         installed(prefix, CURRENT_VERSION)? == expected,
         "The installed version changed before updating"
@@ -279,7 +297,9 @@ pub(super) fn prepare(
             .is_gt(),
         "Updates must be newer than the installed version"
     );
-    let directory = tempfile::Builder::new().prefix(PREFIX).tempdir_in(prefix)?;
+    let directory = tempfile::Builder::new()
+        .prefix(PREFIX)
+        .tempdir_in(&store.root)?;
     let new = directory.path().join("new");
     let backup = directory.path().join("backup");
     fs::create_dir(&new)?;
@@ -317,8 +337,8 @@ pub(super) fn prepare(
     output.write_all(&encoded)?;
     output.sync_all()?;
     Ok(Prepared {
+        store: store.clone(),
         directory,
-        #[cfg(windows)]
         plan_sha256: Sha256::digest(encoded).into(),
         _lock: lock,
     })
@@ -423,8 +443,9 @@ pub(super) fn finish_legacy_bundle(directory: &Path, running_version: &str) -> R
 }
 
 #[cfg(any(windows, test))]
-pub(super) fn rollback(directory: &Path, plan: &Plan) -> Result<()> {
-    let prefix = directory.parent().context("No installation directory")?;
+pub(super) fn rollback(store: &Store, directory: &Path, plan: &Plan) -> Result<()> {
+    store.check_stage(directory)?;
+    let prefix = &store.prefix;
     // Validate all backups before replacing any destination.
     regular(&directory.join("backup"), true)?;
     plan.verify_files(&directory.join("backup"), &plan.before)?;
@@ -452,13 +473,11 @@ pub(super) fn rollback(directory: &Path, plan: &Plan) -> Result<()> {
             current == plan.after[*name],
             "An installation file changed during rollback; backups were preserved"
         );
-        let temporary = directory.join("restore");
-        if temporary.try_exists()? {
-            regular(&temporary, false)?;
-            fs::remove_file(&temporary)?;
-        }
-        copy_synced(&directory.join("backup").join(name), &temporary)?;
-        fs::rename(&temporary, destination)?;
+        replace_synced(
+            directory,
+            &directory.join("backup").join(name),
+            &destination,
+        )?;
     }
     if directory.join("applying").try_exists()? {
         fs::remove_file(directory.join("applying"))?;
@@ -467,19 +486,22 @@ pub(super) fn rollback(directory: &Path, plan: &Plan) -> Result<()> {
 }
 
 #[cfg(test)]
-fn apply(directory: &Path) -> Result<()> {
-    apply_with(directory, &plan(directory)?, |_| Ok(()))
+fn apply(prepared: &Prepared) -> Result<()> {
+    let directory = prepared.directory.path();
+    apply_with(&prepared.store, directory, &plan(directory)?, |_| Ok(()))
 }
 
 #[cfg(any(windows, test))]
 pub(super) fn apply_with(
+    store: &Store,
     directory: &Path,
     plan: &Plan,
     mut before_replace: impl FnMut(usize) -> Result<()>,
 ) -> Result<()> {
-    let prefix = directory.parent().context("No installation directory")?;
+    store.check_stage(directory)?;
+    let prefix = &store.prefix;
     if directory.join("applying").try_exists()? {
-        rollback(directory, plan)?;
+        rollback(store, directory, plan)?;
     }
     regular(&directory.join("new"), true)?;
     plan.verify_files(prefix, &plan.before)?;
@@ -492,15 +514,11 @@ pub(super) fn apply_with(
     let replace = (|| -> Result<()> {
         for (index, name) in plan.files().iter().enumerate() {
             before_replace(index)?;
-            // Copy instead of consuming the staged payload so an interrupted
-            // transaction can be rolled back and retried.
-            let temporary = directory.join("replacement");
-            if temporary.try_exists()? {
-                regular(&temporary, false)?;
-                fs::remove_file(&temporary)?;
-            }
-            copy_synced(&directory.join("new").join(name), &temporary)?;
-            fs::rename(&temporary, prefix.join(name))?;
+            replace_synced(
+                directory,
+                &directory.join("new").join(name),
+                &prefix.join(name),
+            )?;
         }
         plan.verify_files(prefix, &plan.after)?;
         File::create(directory.join("complete"))?.sync_all()?;
@@ -508,7 +526,7 @@ pub(super) fn apply_with(
         Ok(())
     })();
     if let Err(error) = replace {
-        rollback(directory, plan).context(format!("Update failed ({error}); rollback could not finish. Backups are preserved in the update directory"))?;
+        rollback(store, directory, plan).context(format!("Update failed ({error}); rollback could not finish. Backups are preserved in the update directory"))?;
         return Err(error).context("Update failed; the previous version was restored");
     }
     Ok(())

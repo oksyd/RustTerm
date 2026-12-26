@@ -1,4 +1,8 @@
-use super::{portable, *};
+use super::{
+    portable,
+    portable::recovery::{authorized_plan, receipt_path, record_handoff},
+    *,
+};
 use std::{
     ffi::OsString,
     fs,
@@ -19,37 +23,6 @@ use windows_sys::Win32::{
 const HELPER: &str = "--apply-portable-update";
 const NO_RESTART: &str = "--no-restart";
 
-// Keep authorization outside the portable folder. On a Desktop, similarly named
-// folders and their plans may belong to someone else.
-fn receipt_path(directory: &Path) -> Result<PathBuf> {
-    let digest = Sha256::digest(directory.canonicalize()?.as_os_str().as_encoded_bytes());
-    Ok(crate::config::cache_dir()?
-        .join("portable-updates")
-        .join(hex::encode(digest)))
-}
-
-pub(super) fn record_handoff(prepared: &portable::Prepared) -> Result<PathBuf> {
-    let receipt = receipt_path(prepared.directory.path())?;
-    let parent = receipt.parent().context("No update cache directory")?;
-    fs::create_dir_all(parent)?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    temporary.write_all(&prepared.plan_sha256)?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(&receipt)?;
-    Ok(receipt)
-}
-
-fn authorized_plan(directory: &Path, receipt: &Path) -> Result<portable::Plan> {
-    let receipt = read_bounded(File::open(receipt)?, 32)?;
-    let plan = portable::plan(directory)?;
-    let digest = Sha256::digest(serde_json::to_vec(&plan)?);
-    ensure!(
-        receipt[..] == digest[..],
-        "Update authorization does not match the staged plan"
-    );
-    Ok(plan)
-}
-
 pub(super) fn launch(
     prepared: &portable::Prepared,
     restart_args: Option<&[OsString]>,
@@ -57,7 +30,7 @@ pub(super) fn launch(
     let receipt = record_handoff(prepared)?;
     let directory = prepared.directory.path();
     let result = authorized_plan(directory, &receipt)
-        .and_then(|plan| launch_directory(directory, &plan, restart_args));
+        .and_then(|plan| launch_directory(&prepared.store, directory, &plan, restart_args));
     if result.is_err() {
         let _ = fs::remove_file(receipt);
     }
@@ -65,6 +38,7 @@ pub(super) fn launch(
 }
 
 fn launch_directory(
+    store: &portable::Store,
     directory: &Path,
     plan: &portable::Plan,
     restart_args: Option<&[OsString]>,
@@ -85,13 +59,18 @@ fn launch_directory(
         .arg(HELPER)
         .arg(&directory)
         .arg(std::process::id().to_string());
+    // A legacy transaction includes the previous version's helper and CLI.
+    if !store.is_legacy(&directory) {
+        store.check_stage(&directory)?;
+        command.arg("--target").arg(&store.prefix);
+    }
     if let Some(args) = restart_args {
         command.arg("--").args(args);
     } else {
         command.arg(NO_RESTART);
     }
     let mut child = command
-        .current_dir(directory.parent().context("No installation directory")?)
+        .current_dir(&store.prefix)
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -151,6 +130,17 @@ pub fn run_update_helper() -> Result<bool> {
         .to_str()
         .context("Invalid parent process")?
         .parse()?;
+    ensure!(
+        args.next().as_deref() == Some(std::ffi::OsStr::new("--target")),
+        "Missing portable installation target"
+    );
+    let target = PathBuf::from(args.next().context("Missing installation directory")?);
+    ensure!(
+        target.is_absolute(),
+        "Expected an absolute installation directory"
+    );
+    let store = portable::Store::discover(&target)?;
+    store.check_stage(&directory)?;
     let restart_args = match args
         .next()
         .and_then(|arg| arg.into_string().ok())
@@ -164,7 +154,7 @@ pub fn run_update_helper() -> Result<bool> {
         std::env::current_exe()?.canonicalize()? == directory.join("helper.exe"),
         "Update helper must run from its staging directory"
     );
-    let plan = authorized_plan(&directory, &receipt_path(&directory)?)?;
+    let plan = authorized_plan(&directory, &receipt_path(&store, &directory)?)?;
     ensure!(
         portable::hash(&directory.join("helper.exe"))? == plan.before[portable::BINARY],
         "Update helper checksum failed"
@@ -177,14 +167,14 @@ pub fn run_update_helper() -> Result<bool> {
         show_error(&error);
         return Err(error);
     }
-    let prefix = directory.parent().context("No installation directory")?;
+    let prefix = &store.prefix;
     let result = (|| -> Result<()> {
-        let _lock = portable::lock(prefix)?;
-        portable::apply_with(&directory, &plan, |_| Ok(()))?;
+        let _lock = store.lock()?;
+        portable::apply_with(&store, &directory, &plan, |_| Ok(()))?;
         if let Some(args) = &restart_args
             && let Err(error) = restart(prefix, args)
         {
-            portable::rollback(&directory, &plan).context(
+            portable::rollback(&store, &directory, &plan).context(
                 "The new version could not start and rollback failed; backups were preserved",
             )?;
             return Err(error);
@@ -234,102 +224,41 @@ fn show_error(error: &anyhow::Error) {
     }
 }
 
-fn update_directories() -> Result<Vec<PathBuf>> {
-    let executable = std::env::current_exe()?.canonicalize()?;
-    if executable
-        .file_name()
-        .is_none_or(|name| !name.eq_ignore_ascii_case(portable::BINARY))
+fn current_store() -> Option<portable::Store> {
+    let executable = std::env::current_exe().ok()?.canonicalize().ok()?;
+    if !executable
+        .file_name()?
+        .eq_ignore_ascii_case(portable::BINARY)
     {
-        return Ok(Vec::new());
+        return None;
     }
-    let prefix = executable.parent().context("No executable directory")?;
-    Ok(fs::read_dir(prefix)?
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            (entry.file_name().to_str()?.starts_with(portable::PREFIX)
-                && portable::regular(&path, true).is_ok())
-            .then_some(path)
-        })
-        .collect())
-}
-
-fn cleanup_plan(directory: &Path, receipt: &Path) -> Result<portable::Plan> {
-    if receipt.try_exists()? {
-        return authorized_plan(directory, receipt);
-    }
-    let prefix = directory.parent().context("No installation directory")?;
-    let plan = portable::plan(directory)?;
-    let marker = plan
-        .after
-        .get(portable::MANIFEST)
-        .context("Unregistered update")?;
-    ensure!(
-        plan.version == CURRENT_VERSION
-            && portable::validate_installation(prefix, CURRENT_VERSION)? == *marker
-            && portable::validate_installation(&directory.join("new"), CURRENT_VERSION)? == *marker,
-        "Unknown legacy update"
-    );
-    // A legacy folder is recognized by its contents. Leave it alone if it
-    // contains anything beyond the old helper's transaction files.
-    for (folder, allowed) in [
-        (
-            directory.to_owned(),
-            &[
-                "backup",
-                "new",
-                "helper.exe",
-                "helper.log",
-                "helper.pid",
-                "plan.json",
-                "applying",
-                "complete",
-                "replacement",
-                "restore",
-            ][..],
-        ),
-        (directory.join("backup"), portable::FILES),
-        (directory.join("new"), portable::FILES),
-    ] {
-        portable::regular(&folder, true)?;
-        for entry in fs::read_dir(&folder)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let name = name.to_str().context("Unknown update path")?;
-            ensure!(
-                allowed.contains(&name),
-                "Unrelated files in update directory"
-            );
-            portable::regular(
-                &entry.path(),
-                folder == directory && matches!(name, "new" | "backup"),
-            )?;
-        }
-    }
-    Ok(plan)
+    portable::Store::discover(executable.parent()?).ok()
 }
 
 /// Resume an interrupted bundle before loading profile data. A standalone EXE
 /// is replaced in one rename, so the running image is already usable.
 pub fn recover_interrupted_update() -> Result<bool> {
-    for directory in update_directories()? {
+    let Some(store) = current_store() else {
+        return Ok(false);
+    };
+    for directory in store.directories() {
         if !directory.join("applying").is_file() || directory.join("complete").exists() {
             continue;
         }
-        let prefix = directory.parent().context("No installation directory")?;
-        let Ok(receipt) = receipt_path(&directory) else {
+        let Ok(receipt) = receipt_path(&store, &directory) else {
             continue;
         };
         if let Ok(plan) = authorized_plan(&directory, &receipt) {
             if plan.before.contains_key(portable::MANIFEST) {
-                let _lock = portable::lock(prefix)?;
+                let _lock = store.lock()?;
                 let args: Vec<_> = std::env::args_os().skip(1).collect();
-                launch_directory(&directory, &plan, Some(&args))?;
+                launch_directory(&store, &directory, &plan, Some(&args))?;
                 return Ok(true);
             }
-        } else if receipt.try_exists().is_ok_and(|exists| !exists)
-            && prefix.join(portable::MANIFEST).is_file()
-            && let Ok(_lock) = portable::lock(prefix)
+        } else if store.is_legacy(&directory)
+            && receipt.try_exists().is_ok_and(|exists| !exists)
+            && store.prefix.join(portable::MANIFEST).is_file()
+            && let Ok(_lock) = store.lock()
         {
             let _ = portable::finish_legacy_bundle(&directory, CURRENT_VERSION);
         }
@@ -337,54 +266,38 @@ pub fn recover_interrupted_update() -> Result<bool> {
     Ok(false)
 }
 
-/// The helper's executable is locked until it exits. Clean completed staging
-/// folders asynchronously, after validating that their transaction was committed.
+pub(super) fn ensure_helper_exited(pid: u32) -> Result<()> {
+    match process_handle(pid) {
+        Ok(helper) => wait_for_exit(&helper, 0),
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .and_then(|e| e.raw_os_error())
+                == Some(87) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// The helper's executable is locked until it exits.
 pub fn cleanup_completed_updates() {
-    let Ok(directories) = update_directories() else {
+    let Some(store) = current_store() else {
         return;
     };
+    let directories = store.directories();
     if directories.is_empty() {
         return;
     }
     std::thread::spawn(move || {
         for directory in directories {
-            let complete = directory.join("complete").is_file();
-            if !complete && !directory.join("applying").is_file() {
-                continue;
-            }
-            let Ok(receipt) = receipt_path(&directory) else {
-                continue;
-            };
-            let Ok(plan) = cleanup_plan(&directory, &receipt) else {
-                continue;
-            };
-            let clean = || -> Result<()> {
-                let prefix = directory.parent().context("No installation directory")?;
-                let _lock = portable::lock(prefix)?;
-                let pid: u32 = fs::read_to_string(directory.join("helper.pid"))?.parse()?;
-                match process_handle(pid) {
-                    Ok(helper) => wait_for_exit(&helper, 0)?,
-                    Err(error)
-                        if error
-                            .downcast_ref::<std::io::Error>()
-                            .and_then(|e| e.raw_os_error())
-                            == Some(87) => {}
-                    Err(error) => return Err(error),
-                }
-                if plan.verify_files(prefix, &plan.after).is_err() {
-                    ensure!(
-                        !complete && !plan.before.contains_key(portable::MANIFEST),
-                        "Update is not committed"
-                    );
-                    plan.verify_files(prefix, &plan.before)?;
-                }
-                fs::remove_dir_all(&directory)?;
-                let _ = fs::remove_file(&receipt);
-                Ok(())
-            };
             for _ in 0..10 {
                 std::thread::sleep(Duration::from_millis(500));
-                if clean().is_ok() {
+                if !directory.exists()
+                    || portable::recovery::cleanup_stage(&store, &directory, ensure_helper_exited)
+                        .is_ok()
+                {
                     break;
                 }
             }
@@ -395,31 +308,6 @@ pub fn cleanup_completed_updates() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn neighboring_standalone_plans_require_the_recorded_handoff_for_recovery_and_cleanup()
-    -> Result<()> {
-        let desktop = tempfile::tempdir()?;
-        let stage = desktop.path().join(format!("{}example", portable::PREFIX));
-        let receipt = desktop.path().join("receipt");
-        fs::create_dir(&stage)?;
-        let mut plan = portable::Plan {
-            version: CURRENT_VERSION.to_owned(),
-            before: [(portable::BINARY.to_owned(), [1; 32])].into(),
-            after: [(portable::BINARY.to_owned(), [2; 32])].into(),
-        };
-        let encoded = serde_json::to_vec(&plan)?;
-        fs::write(stage.join("plan.json"), &encoded)?;
-        assert!(authorized_plan(&stage, &receipt).is_err());
-        assert!(cleanup_plan(&stage, &receipt).is_err());
-        fs::write(&receipt, Sha256::digest(encoded))?;
-        assert!(cleanup_plan(&stage, &receipt).is_ok());
-        plan.after.insert(portable::BINARY.to_owned(), [3; 32]);
-        fs::write(stage.join("plan.json"), serde_json::to_vec(&plan)?)?;
-        assert!(authorized_plan(&stage, &receipt).is_err());
-        assert!(cleanup_plan(&stage, &receipt).is_err());
-        Ok(())
-    }
 
     #[test]
     #[ignore = "child process fixture invoked by parent_wait_observes_exit"]

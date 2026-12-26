@@ -162,8 +162,9 @@ fn desktop_release_updates_only_when_it_is_the_running_packaged_executable() {
     let desktop = tempfile::tempdir().unwrap();
     let executable = desktop.path().join(BINARY);
     fs::write(&executable, &payload(CURRENT_VERSION)[BINARY]).unwrap();
-    let detect =
-        |running: Option<&Path>| Installation::at_portable_executable(&executable, running);
+    let detect = |running: Option<&Path>| {
+        Installation::at_portable_executable(&executable, running, &desktop.path().join("state"))
+    };
     let installation = detect(Some(&executable)).unwrap();
     assert!(installation.is_portable());
     assert_eq!(
@@ -189,16 +190,25 @@ fn desktop_build_info_from_another_application_is_preserved() {
     fs::write(&executable, &payload(CURRENT_VERSION)[BINARY]).unwrap();
     let personal = br#"{"project":"other","version":"1"}"#;
     fs::write(&marker, personal).unwrap();
-    let installation =
-        Installation::at_portable_executable(&executable, Some(&executable)).unwrap();
-    assert!(installation.is_portable());
+    let detect = || {
+        Installation::at_portable_executable(
+            &executable,
+            Some(&executable),
+            &desktop.path().join("state"),
+        )
+    };
+    assert!(detect().unwrap().is_portable());
     assert_eq!(fs::read(&marker).unwrap(), personal);
 
     fs::write(&marker, manifest(CURRENT_VERSION, b"different executable")).unwrap();
-    assert!(Installation::at_portable_executable(&executable, Some(&executable)).is_err());
+    assert!(detect().is_err());
     write_payload(desktop.path(), CURRENT_VERSION);
     fs::write(marker, br#"{}"#).unwrap();
-    assert!(Installation::at_portable_executable(&executable, Some(&executable)).is_err());
+    assert!(detect().is_err());
+}
+
+fn test_store(prefix: &Path) -> Store {
+    Store::new(prefix, &prefix.parent().unwrap().join("state")).unwrap()
 }
 
 fn prepared() -> (tempfile::TempDir, Prepared) {
@@ -208,8 +218,62 @@ fn prepared() -> (tempfile::TempDir, Prepared) {
     write_payload(&installed, CURRENT_VERSION);
     write_payload(&package, "99.0.0");
     let marker = super::installed(&installed, CURRENT_VERSION).unwrap();
-    let prepared = prepare(&installed, &package, "99.0.0", marker).unwrap();
+    let prepared = prepare(&test_store(&installed), &package, "99.0.0", marker).unwrap();
     (root, prepared)
+}
+
+#[test]
+fn standalone_update_leaves_only_the_executable_on_the_desktop() {
+    let root = tempfile::tempdir().unwrap();
+    let desktop = root.path().join("Desktop 中文");
+    fs::create_dir(&desktop).unwrap();
+    fs::write(desktop.join(BINARY), &payload(CURRENT_VERSION)[BINARY]).unwrap();
+    let package = root.path().join("package");
+    write_payload(&package, "99.0.0");
+    let assert_clean = || {
+        let entries: Vec<_> = fs::read_dir(&desktop)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [BINARY]);
+    };
+    let identity = installed(&desktop, CURRENT_VERSION).unwrap();
+    let prepared = prepare(&test_store(&desktop), &package, "99.0.0", identity).unwrap();
+    assert_clean();
+    let stage = prepared.directory.path();
+    apply(&prepared).unwrap();
+    assert_clean();
+    rollback(&prepared.store, stage, &plan(stage).unwrap()).unwrap();
+    assert_clean();
+    drop(prepared);
+    assert_clean();
+}
+
+#[test]
+fn cross_volume_replacement_cleans_the_destination_on_failure_and_success() {
+    let root = tempfile::tempdir().unwrap();
+    let desktop = root.path().join("Desktop");
+    let source = root.path().join("replacement");
+    fs::write(&source, b"new").unwrap();
+    let destination = desktop.join(BINARY);
+    fs::create_dir_all(&destination).unwrap();
+    let _error = replace_on_destination_volume(&source, &destination).unwrap_err();
+    assert_eq!(fs::read_dir(&desktop).unwrap().count(), 1);
+    fs::remove_dir(&destination).unwrap();
+    fs::write(&destination, b"old").unwrap();
+    replace_on_destination_volume(&source, &destination).unwrap();
+    assert_eq!(fs::read(&source).unwrap(), b"new");
+    assert_eq!(fs::read(&destination).unwrap(), b"new");
+    assert_eq!(fs::read_dir(&desktop).unwrap().count(), 1);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+        assert_eq!(
+            fs::metadata(destination).unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN,
+            0
+        );
+    }
 }
 
 #[test]
@@ -226,14 +290,14 @@ fn standalone_update_replaces_only_the_executable_and_can_be_rolled_back() {
     write_payload(&package, "99.0.0");
 
     let identity = installed(&desktop, CURRENT_VERSION).unwrap();
-    let prepared = prepare(&desktop, &package, "99.0.0", identity).unwrap();
+    let prepared = prepare(&test_store(&desktop), &package, "99.0.0", identity).unwrap();
     let stage = prepared.directory.path();
-    apply(stage).unwrap();
+    apply(&prepared).unwrap();
     assert_eq!(
         fs::read(desktop.join(BINARY)).unwrap(),
         payload("99.0.0")[BINARY]
     );
-    rollback(stage, &plan(stage).unwrap()).unwrap();
+    rollback(&prepared.store, stage, &plan(stage).unwrap()).unwrap();
     assert_eq!(fs::read(desktop.join(BINARY)).unwrap(), *before);
     assert_eq!(
         fs::read(desktop.join("README.md")).unwrap(),
@@ -251,13 +315,18 @@ fn transaction_preserves_user_files_and_restores_every_file_after_failure() {
     for failed_at in 0..FILES.len() {
         let (_root, prepared) = prepared();
         let directory = prepared.directory.path();
-        let prefix = directory.parent().unwrap();
+        let prefix = &prepared.store.prefix;
         fs::write(prefix.join("user-data.txt"), b"keep me").unwrap();
         assert!(
-            apply_with(directory, &plan(directory).unwrap(), |index| {
-                ensure!(index != failed_at, "simulated locked file");
-                Ok(())
-            })
+            apply_with(
+                &prepared.store,
+                directory,
+                &plan(directory).unwrap(),
+                |index| {
+                    ensure!(index != failed_at, "simulated locked file");
+                    Ok(())
+                }
+            )
             .is_err()
         );
         for (name, bytes) in payload(CURRENT_VERSION) {
@@ -265,7 +334,7 @@ fn transaction_preserves_user_files_and_restores_every_file_after_failure() {
         }
         assert_eq!(fs::read(prefix.join("user-data.txt")).unwrap(), b"keep me");
         assert!(!directory.join("applying").exists());
-        apply(directory).unwrap();
+        apply(&prepared).unwrap();
         for (name, bytes) in payload("99.0.0") {
             assert_eq!(fs::read(prefix.join(name)).unwrap(), bytes);
         }
@@ -276,25 +345,27 @@ fn transaction_preserves_user_files_and_restores_every_file_after_failure() {
 fn interrupted_replacement_recovers_and_tampered_staging_never_changes_installation() {
     let (_root, prepared) = prepared();
     let directory = prepared.directory.path();
-    let prefix = directory.parent().unwrap();
+    let prefix = &prepared.store.prefix;
     fs::write(directory.join("applying"), b"").unwrap();
     fs::copy(directory.join("new/README.md"), prefix.join("README.md")).unwrap();
-    apply(directory).unwrap();
+    apply(&prepared).unwrap();
     validate_installation(prefix, "99.0.0").unwrap();
 
     let (_root, prepared) = self::prepared();
     let directory = prepared.directory.path();
     fs::write(directory.join("new/README.md"), b"tampered").unwrap();
-    assert!(apply(directory).is_err());
-    validate_installation(directory.parent().unwrap(), CURRENT_VERSION).unwrap();
+    assert!(apply(&prepared).is_err());
+    validate_installation(&prepared.store.prefix, CURRENT_VERSION).unwrap();
     assert!(!directory.join("applying").exists());
 }
 
 #[test]
 fn legacy_update_can_finish_only_the_last_manifest_on_a_matching_bundle() {
     let (_root, prepared) = prepared();
-    let directory = prepared.directory.path();
-    let prefix = directory.parent().unwrap();
+    let prefix = &prepared.store.prefix;
+    let legacy = prefix.join(format!("{PREFIX}legacy"));
+    fs::rename(prepared.directory.path(), &legacy).unwrap();
+    let directory = &legacy;
     let old = fs::read(prefix.join(MANIFEST)).unwrap();
     assert!(finish_legacy_bundle(directory, "99.0.0").is_err());
     for name in FILES.iter().copied().filter(|name| *name != MANIFEST) {
@@ -316,49 +387,127 @@ fn prepared_update_survives_until_the_last_installation_handle_is_dropped() {
     let package = root.path().join("new");
     write_payload(&prefix, CURRENT_VERSION);
     write_payload(&package, "99.0.0");
-    let installation = Installation::at_portable_executable(&prefix.join(BINARY), None).unwrap();
+    let installation = Installation::at_portable_executable(
+        &prefix.join(BINARY),
+        None,
+        &root.path().join("state"),
+    )
+    .unwrap();
     let other_window = installation.clone();
     installation.prepare_portable(&package, "99.0.0").unwrap();
     drop(installation);
-    assert!(lock(&prefix).is_err());
+    assert!(test_store(&prefix).lock().is_err());
     drop(other_window);
-    lock(&prefix).unwrap();
+    test_store(&prefix).lock().unwrap();
 }
 
 #[test]
 fn abandoning_preparation_removes_staging_and_releases_the_lock() {
     let (_root, prepared) = prepared();
     let path = prepared.directory.path().to_path_buf();
-    let prefix = path.parent().unwrap().to_path_buf();
-    assert!(lock(&prefix).is_err());
+    let store = prepared.store.clone();
+    assert!(store.lock().is_err());
     drop(prepared);
     assert!(!path.exists());
-    lock(&prefix).unwrap();
+    store.lock().unwrap();
 }
 
-#[cfg(windows)]
 #[test]
-fn desktop_lock_is_hidden_only_when_created_by_the_updater() {
-    use std::os::windows::fs::MetadataExt;
-    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+fn independent_installations_do_not_share_updates_or_touch_legacy_lock_files() {
+    let (_root, prepared) = prepared();
+    let first = &prepared.store;
+    let legacy = first.prefix.join(".rustterm-update.lock");
+    fs::write(&legacy, b"personal file").unwrap();
+    let other = first.prefix.with_file_name("second");
+    write_payload(&other, CURRENT_VERSION);
+    let second = test_store(&other);
+    let stage = prepared.directory.path();
+    let legacy_dir = first.prefix.join(format!("{PREFIX}legacy"));
+    fs::create_dir(&legacy_dir).unwrap();
+    let directories = first.directories();
+    assert!(directories.contains(&stage.to_owned()));
+    assert!(directories.contains(&legacy_dir));
+    assert!(first.is_legacy(&legacy_dir));
+    assert!(!first.is_legacy(stage));
+    assert!(second.directories().is_empty());
+    assert!(first.check_stage(&legacy_dir).is_err());
+    assert!(test_store(&first.prefix).lock().is_err());
+    let _lock = second.lock().unwrap();
+    assert!(apply_with(&second, stage, &plan(stage).unwrap(), |_| Ok(())).is_err());
+    assert!(rollback(&second, stage, &plan(stage).unwrap()).is_err());
+    validate_installation(&other, CURRENT_VERSION).unwrap();
+    apply(&prepared).unwrap();
+    assert_eq!(fs::read(legacy).unwrap(), b"personal file");
+}
 
-    let desktop = tempfile::tempdir().unwrap();
-    let path = desktop.path().join(".rustterm-update.lock");
-    let first = lock(desktop.path()).unwrap();
-    assert_ne!(
-        first.metadata().unwrap().file_attributes() & FILE_ATTRIBUTE_HIDDEN,
-        0
-    );
-    assert!(lock(desktop.path()).is_err());
-    drop(first);
-    drop(lock(desktop.path()).unwrap());
+#[test]
+fn update_cleanup_observes_handoff_and_never_discards_an_interrupted_bundle() {
+    let (_root, prepared) = prepared();
+    let store = prepared.store.clone();
+    let stage = prepared.directory.path().to_owned();
+    let receipt = recovery::record_handoff(&prepared).unwrap();
+    assert!(recovery::cleanup_stage(&store, &stage, |_| Ok(())).is_err());
+    fs::write(stage.join("helper.pid"), "123").unwrap();
+    prepared.handoff();
+    assert!(recovery::cleanup_stage(&store, &stage, |_| bail!("helper is running")).is_err());
+    fs::write(stage.join("applying"), b"").unwrap();
+    assert!(recovery::cleanup_stage(&store, &stage, |_| Ok(())).is_err());
+    assert!(stage.join("backup").is_dir() && receipt.is_file());
+    let plan = recovery::authorized_plan(&stage, &receipt).unwrap();
+    apply_with(&store, &stage, &plan, |_| Ok(())).unwrap();
+    recovery::cleanup_stage(&store, &stage, |pid| {
+        assert_eq!(pid, 123);
+        Ok(())
+    })
+    .unwrap();
+    assert!(!stage.exists() && !receipt.exists());
+    validate_installation(&store.prefix, "99.0.0").unwrap();
+}
 
-    fs::remove_file(&path).unwrap();
-    fs::write(&path, b"personal file").unwrap();
-    let attributes = fs::metadata(&path).unwrap().file_attributes();
-    drop(lock(desktop.path()).unwrap());
-    assert_eq!(fs::metadata(&path).unwrap().file_attributes(), attributes);
-    assert_eq!(fs::read(&path).unwrap(), b"personal file");
+#[test]
+fn malformed_transaction_markers_preserve_the_backup() {
+    for name in ["applying", "complete"] {
+        let (_root, prepared) = prepared();
+        let store = prepared.store.clone();
+        let stage = prepared.directory.path().to_owned();
+        let receipt = recovery::record_handoff(&prepared).unwrap();
+        fs::write(stage.join("helper.pid"), "123").unwrap();
+        fs::create_dir(stage.join(name)).unwrap();
+        prepared.handoff();
+        let result = recovery::cleanup_stage(&store, &stage, |_| Ok(()));
+        assert!(stage.join("backup").join(BINARY).is_file() && receipt.is_file());
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn abandoned_preparation_is_reclaimed_only_in_the_private_store() {
+    let (_root, prepared) = prepared();
+    let store = prepared.store.clone();
+    let stage = prepared.directory.path().to_owned();
+    let unrelated = store.prefix.join(stage.file_name().unwrap());
+    fs::create_dir(&unrelated).unwrap();
+    fs::write(unrelated.join("notes"), b"keep").unwrap();
+    prepared.handoff();
+    recovery::cleanup_stage(&store, &unrelated, |_| Ok(())).unwrap();
+    recovery::cleanup_stage(&store, &stage, |_| Ok(())).unwrap();
+    assert!(!stage.exists());
+    assert_eq!(fs::read(unrelated.join("notes")).unwrap(), b"keep");
+}
+
+#[test]
+fn unavailable_update_storage_does_not_block_startup_or_legacy_discovery() {
+    let root = tempfile::tempdir().unwrap();
+    let desktop = root.path().join("Desktop");
+    fs::create_dir(&desktop).unwrap();
+    let store = test_store(&desktop);
+    let unrelated = root.path().join("state");
+    fs::write(&unrelated, b"user file").unwrap();
+    let old = store.prefix.join(format!("{PREFIX}older"));
+    fs::create_dir(&old).unwrap();
+    assert_eq!(store.directories(), [old]);
+    assert!(store.lock().is_err());
+    assert_eq!(fs::read(unrelated).unwrap(), b"user file");
 }
 
 #[test]
@@ -391,20 +540,19 @@ fn archive_crc_errors_are_detected() {
 fn locked_executable_rolls_back_then_allows_retry() {
     use std::os::windows::fs::OpenOptionsExt;
     let (_root, prepared) = prepared();
-    let directory = prepared.directory.path();
-    let prefix = directory.parent().unwrap();
+    let prefix = &prepared.store.prefix;
     // An open executable in another process prevents replacement on Windows.
     let locked = fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
         .open(prefix.join(BINARY))
         .unwrap();
-    assert!(apply(directory).is_err());
+    assert!(apply(&prepared).is_err());
     for (name, bytes) in payload(CURRENT_VERSION) {
         assert_eq!(fs::read(prefix.join(name)).unwrap(), bytes);
     }
     drop(locked);
-    apply(directory).unwrap();
+    apply(&prepared).unwrap();
     validate_installation(prefix, "99.0.0").unwrap();
 }
 
@@ -414,18 +562,18 @@ fn failed_post_install_rollback_remains_recoverable() {
     use std::os::windows::fs::OpenOptionsExt;
     let (_root, prepared) = prepared();
     let directory = prepared.directory.path();
-    let prefix = directory.parent().unwrap();
-    apply(directory).unwrap();
+    let prefix = &prepared.store.prefix;
+    apply(&prepared).unwrap();
     let locked = fs::OpenOptions::new()
         .read(true)
         .share_mode(1)
         .open(prefix.join(BINARY))
         .unwrap();
-    assert!(rollback(directory, &plan(directory).unwrap()).is_err());
+    assert!(rollback(&prepared.store, directory, &plan(directory).unwrap()).is_err());
     assert!(directory.join("applying").exists());
     assert!(!directory.join("complete").exists());
     drop(locked);
-    apply(directory).unwrap();
+    apply(&prepared).unwrap();
     validate_installation(prefix, "99.0.0").unwrap();
 }
 
@@ -453,6 +601,10 @@ fn packaged_helper_updates_on_exit_without_relaunching() -> Result<()> {
     }
     ensure!(fs::read(desktop.join("README.md"))? == b"my desktop notes");
     ensure!(!desktop.join(MANIFEST).exists());
+    ensure!(
+        fs::read_dir(&desktop)?.count() == 3,
+        "Unexpected updater files on desktop"
+    );
     validate_installation(&prefix, "99.0.0")?;
     Ok(())
 }
@@ -467,9 +619,15 @@ fn run_packaged_helper(prefix: &Path, next: &Path) -> Result<()> {
 
     let user_file = prefix.join("my connections.txt");
     fs::write(&user_file, b"keep")?;
-    let prepared = prepare(prefix, next, "99.0.0", installed(prefix, CURRENT_VERSION)?)?;
+    let prepared = prepare(
+        &Store::discover(prefix)?,
+        next,
+        "99.0.0",
+        installed(prefix, CURRENT_VERSION)?,
+    )?;
+    let store = prepared.store.clone();
     let stage = prepared.directory.path().to_owned();
-    let receipt = super::super::windows::record_handoff(&prepared)?;
+    let receipt = recovery::record_handoff(&prepared)?;
     prepared.handoff();
 
     // Keep the installed image running and locked with an idle credential worker.
@@ -483,6 +641,8 @@ fn run_packaged_helper(prefix: &Path, next: &Path) -> Result<()> {
         .arg("--apply-portable-update")
         .arg(&stage)
         .arg(parent.id().to_string())
+        .arg("--target")
+        .arg(prefix)
         .arg("--no-restart")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -518,6 +678,9 @@ fn run_packaged_helper(prefix: &Path, next: &Path) -> Result<()> {
     let _ = helper.wait();
     let _ = parent.kill();
     let _ = parent.wait();
-    fs::remove_file(receipt)?;
+    recovery::cleanup_stage(&store, &stage, super::super::windows::ensure_helper_exited)?;
+    ensure!(!stage.exists() && !receipt.exists());
+    fs::remove_file(store.root.join("update.lock"))?;
+    fs::remove_dir(&store.root)?;
     result
 }

@@ -53,7 +53,7 @@ Releases include SHA-256 checksums. Open **Settings → Updates** to check for r
 Linux requires X11 or Wayland, a working graphics driver, and system fonts. Saving passwords requires a Secret Service provider.
 
 - **Ubuntu** — APT handles dependencies and requests authorization for upgrades. Uninstall with `sudo apt remove rustterm`.
-- **Linux per-user installs** — RustTerm installs and updates under `~/.local` without `sudo`.
+- **Linux per-user installs** — RustTerm installs under `~/.local` without `sudo`. After changing `XDG_DATA_HOME`, rerun `./install.sh` or update RustTerm to move the launcher and icon. Locally modified files stay in the previous directory. A custom `--prefix` keeps both files under its own `share/`.
 - **Windows (preview)** — You can also run `rustterm.exe` on its own. New installations download updates automatically. RustTerm installs verified updates when you quit or choose **Restart to update**.
 
 </details>
@@ -111,10 +111,11 @@ Back up both settings and session state. Copy external SSH keys and databases se
 | --- | --- | --- |
 | Settings, connections, SSH trust | `~/.config/rustterm/` | `%LOCALAPPDATA%\RustTerm\` |
 | Session state | `~/.local/state/rustterm/` | `%LOCALAPPDATA%\RustTerm\state\` |
+| Portable update recovery | — | `%LOCALAPPDATA%\RustTerm\state\updates\` |
 | Logs | `~/.local/state/rustterm/logs/` | `%LOCALAPPDATA%\RustTerm\state\logs\` |
 | Cache | `~/.cache/rustterm/` | `%LOCALAPPDATA%\RustTerm\cache\` |
 
-Isolate development builds with `rustterm --config-dir <directory>`. Older releases may reject newer settings.
+Isolate development builds with `rustterm --config-dir <directory>`. Older releases may reject newer settings. Windows keeps update recovery files per installation, outside custom profiles.
 
 **Encrypted Git sync**
 
