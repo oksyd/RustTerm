@@ -1,8 +1,17 @@
+## [0.1.54] - 2026-12-26
+
+### 🐛 Bug Fixes
+
+- *(ssh)* Prevent RDP tunnel stalls
 ## [0.1.53] - 2026-12-24
 
 ### 🐛 Bug Fixes
 
 - Ci
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.53
 ## [0.1.52] - 2026-12-24
 
 ### ⚙️ Miscellaneous Tasks
