@@ -584,7 +584,7 @@ rdp-broker-targets = 信任的 RDS 主机（用逗号分隔）
 
 rdp-gateway-help = 请只填写允许接收桌面凭据的会话主机。
 
-rdp-gateway-invalid = 请输入不含路径的 HTTPS 网关，并关闭 SSH 隧道和 VPN。
+rdp-gateway-invalid = 请输入不含路径的 HTTPS 网关，并关闭 SSH 隧道、VPN 和代理。
 
 rdp-broker-invalid = 最多输入 64 个主机名或 IP 地址，不能包含端口或通配符。
 
@@ -726,7 +726,7 @@ rdp-file-notice = 请核对服务器和启动程序。默认开启 NLA，未导�
 
 rdp-file-export-notice = 包含连接和启动设置，不含密码和本机设备。指定屏幕和虚拟布局按单屏导出。
 
-rdp-file-route = RDP 文件无法保留此连接的 SSH 或 VPN 路由。
+rdp-file-route = RDP 文件无法保留此连接的 SSH、VPN 或代理路由。
 
 rdp-file-read-failed = 无法打开 RDP 文件，请选择不超过 1 MiB 的普通文件。
 

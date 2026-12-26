@@ -1,4 +1,4 @@
-//! Group only explicit VPN setup or SSH transport failures on the same saved route.
+//! Group only explicit VPN, proxy setup or SSH transport failures on the same saved route.
 //! Never infer an outage from localised error messages or target login failures.
 use super::super::connection_kind::ConnectionKind;
 use super::{StoppedRetry, Workspace};
@@ -19,20 +19,34 @@ use std::{
 enum Gateway {
     Ssh { profile: Uuid, failure: SshOutage },
     Vpn(Uuid),
+    Proxy(Uuid),
 }
 
 impl Gateway {
     fn matches_route(self, workspace: &Workspace, id: usize) -> bool {
         match self {
             Self::Ssh { profile, .. } => workspace.ssh_route(id) == Some(profile),
-            Self::Vpn(profile) => workspace.pane_profiles.vpn_route(id) == Some(profile),
+            Self::Vpn(profile) | Self::Proxy(profile) => {
+                workspace.pane_profiles.vpn_route(id) == Some(profile)
+            }
         }
     }
 
     fn reached(self, attempt: &crate::app::connection_progress::Attempt) -> bool {
         match self {
             Self::Ssh { .. } => attempt.gateway_reached(),
-            Self::Vpn(_) => attempt.vpn_established(),
+            Self::Vpn(_) | Self::Proxy(_) => attempt.completed(self.step()),
+        }
+    }
+
+    fn step(self) -> Step {
+        match self {
+            Self::Vpn(_) => Step::Vpn,
+            Self::Proxy(_) => Step::Proxy,
+            Self::Ssh { failure, .. } => match failure {
+                SshOutage::Gateway => Step::Ssh,
+                SshOutage::Jump(index) => Step::Jump(index),
+            },
         }
     }
 }
@@ -73,9 +87,14 @@ impl Workspace {
                 profile: self.ssh_route(id)?,
                 failure,
             }
-        } else if attempt.negotiating_vpn() && pane.connection_failed(cx) {
-            // Step::Vpn ends before opening the individual target socket.
-            Gateway::Vpn(self.pane_profiles.vpn_route(id)?)
+        } else if pane.connection_failed(cx) {
+            // Target refusals after a successful handshake are individual failures.
+            let profile = self.pane_profiles.vpn_route(id)?;
+            match attempt.current()? {
+                Step::Vpn => Gateway::Vpn(profile),
+                Step::Proxy => Gateway::Proxy(profile),
+                _ => return None,
+            }
         } else {
             return None;
         };
@@ -99,13 +118,7 @@ impl Workspace {
         id: usize,
         cx: &App,
     ) -> Option<Step> {
-        Some(match self.failed_gateway(id, cx)? {
-            Gateway::Vpn(_) => Step::Vpn,
-            Gateway::Ssh { failure, .. } => match failure {
-                SshOutage::Gateway => Step::Ssh,
-                SshOutage::Jump(index) => Step::Jump(index),
-            },
-        })
+        self.failed_gateway(id, cx).map(Gateway::step)
     }
 
     pub(in crate::app::workspace) fn grouped_gateway(&self, id: usize, cx: &App) -> bool {
@@ -229,15 +242,20 @@ impl Workspace {
                     key::WORKSPACE_GATEWAY_REVIEW,
                 )
             }
-            Gateway::Vpn(profile) => {
+            Gateway::Vpn(profile) | Gateway::Proxy(profile) => {
                 let route = self.config.vpn_gateways.iter().find(|p| p.id == profile)?;
-                (
-                    rustterm::trf!(
-                        key::WORKSPACE_VPN_OUTAGE,
-                        name = ui::display_name(&route.name)
-                    ),
-                    key::WORKSPACE_VPN_REVIEW,
-                )
+                let name = ui::display_name(&route.name);
+                if matches!(issue.gateway, Gateway::Proxy(_)) {
+                    (
+                        rustterm::trf!(key::WORKSPACE_PROXY_OUTAGE, name = name),
+                        key::WORKSPACE_PROXY_REVIEW,
+                    )
+                } else {
+                    (
+                        rustterm::trf!(key::WORKSPACE_VPN_OUTAGE, name = name),
+                        key::WORKSPACE_VPN_REVIEW,
+                    )
+                }
             }
         };
         let mut impact = self.gateway_impact(&issue);

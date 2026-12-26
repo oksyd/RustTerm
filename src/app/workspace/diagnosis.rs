@@ -148,7 +148,8 @@ impl Workspace {
                 let Some(profile) = ws.review_target(id, step).cloned() else {
                     return;
                 };
-                let vpn = step == Step::Vpn && profile.vpn_profile.is_some();
+                let shared_gateway =
+                    matches!(step, Step::Vpn | Step::Proxy) && profile.vpn_profile.is_some();
                 let kind = ConnectionKind::of(&profile.connection).profile_kind();
                 ws.edit_profile(Some(profile), kind, window, cx);
                 if let Some(Modal::Profile {
@@ -158,7 +159,7 @@ impl Workspace {
                 {
                     *pending = Some(retry);
                     form.update(cx, |form, cx| {
-                        if vpn {
+                        if shared_gateway {
                             form.review_vpn(window, cx);
                         } else {
                             form.review_step(step, window, cx);

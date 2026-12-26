@@ -1,9 +1,11 @@
 //! A VPN lives as long as a route or one of its target streams. Concurrent
-//! connections with the same saved gateway identity share one authenticated session.
+//! connections with the same saved VPN identity share one authenticated session.
+//! TCP proxies negotiate a new tunnel for every destination socket.
 mod device;
 
 use super::{stream::NetworkStream, wireguard};
 use crate::config::{CredentialStore, ProcessCredentialStore, Secret, VpnGateway, WireGuardConfig};
+use crate::connection_progress::Step;
 use crate::i18n::{messages as key, tr};
 use sha2::{Digest, Sha256};
 use std::{
@@ -82,6 +84,7 @@ impl VpnRoute {
                 tr(match self.gateway {
                     VpnGateway::AnyConnect(_) => key::CONNECTIONS_ENTER_CSTP_PASSWORD,
                     VpnGateway::WireGuard(_) => key::CONNECTIONS_WG_IMPORT_REQUIRED,
+                    VpnGateway::Proxy(_) => key::CONNECTIONS_PROXY_ENTER_PASSWORD,
                 }),
             )
         })?;
@@ -93,7 +96,25 @@ impl VpnRoute {
     }
 
     pub(crate) async fn open(&self, host: &str, port: u16) -> Result<NetworkStream, String> {
-        let (session, slot) = crate::connection_progress::Step::Vpn
+        if let VpnGateway::Proxy(proxy) = &self.gateway {
+            let open = async {
+                let password = if proxy.requires_credential() {
+                    Some(self.secret().await.map_err(|error| error.to_string())?)
+                } else if matches!(self.login, Login::Probe(Some(_))) {
+                    return Err(tr(key::PROXY_UNEXPECTED_CREDENTIAL).into());
+                } else {
+                    None
+                };
+                super::proxy::connect(proxy, password.as_deref(), host, port).await
+            };
+            return tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                Step::Proxy.during(Box::pin(open)),
+            )
+            .await
+            .map_err(|_| tr(key::PROXY_TIMEOUT).to_owned())?;
+        }
+        let (session, slot) = Step::Vpn
             .during(Box::pin(self.connect(false)))
             .await
             .map_err(vpn_error)?;
@@ -115,7 +136,7 @@ impl VpnRoute {
     }
 
     pub(crate) async fn verify_gateway(&self) -> Result<(), String> {
-        crate::connection_progress::Step::Vpn
+        Step::Vpn
             .during(Box::pin(self.connect(true)))
             .await
             .map(drop)
@@ -123,9 +144,13 @@ impl VpnRoute {
     }
 
     async fn connect(&self, verify: bool) -> io::Result<(Session, Slot)> {
-        let secret = self.secret().await?;
         match &self.gateway {
+            VpnGateway::Proxy(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                tr(key::CONNECTIONS_PROXY_TEST_TARGET),
+            )),
             VpnGateway::AnyConnect(gateway) => {
+                let secret = self.secret().await?;
                 let url = gateway.endpoint().map_err(io::Error::other)?;
                 let slot = self.slot.get_or_init(|| match self.login {
                     Login::Saved => shared_slot(LoginKey::AnyConnect(
@@ -155,6 +180,7 @@ impl VpnRoute {
                 Ok((session, slot.clone()))
             }
             VpnGateway::WireGuard(gateway) => {
+                let secret = self.secret().await?;
                 let config = WireGuardConfig::parse(secret.expose()).map_err(io::Error::other)?;
                 if config.endpoint != gateway.endpoint {
                     return Err(io::Error::new(

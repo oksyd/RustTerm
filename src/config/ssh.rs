@@ -400,15 +400,37 @@ pub fn parse_forwards(text: &str) -> Result<Vec<PortForward>> {
     validate_forwards(&forwards)?;
     Ok(forwards)
 }
+fn jump_endpoints(text: &str) -> impl Iterator<Item = Result<(Option<&str>, String, u16)>> {
+    text.split(',')
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(|value| {
+            let (user, address) = value
+                .rsplit_once('@')
+                .map_or((None, value), |(user, address)| (Some(user), address));
+            let (host, port) = parse_endpoint(address, None, Some(22)).map_err(|error| {
+                error.at_field(i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED)
+            })?;
+            Ok((user, host, port))
+        })
+}
+
+/// A proxy probe connects to the first SSH hop without logging into it.
+pub fn first_jump_endpoint(text: &str) -> Result<Option<(String, u16)>> {
+    Ok(jump_endpoints(text)
+        .next()
+        .transpose()?
+        .map(|(_, host, port)| (host, port)))
+}
+
 pub fn parse_jump_hosts(text: &str, username: &str) -> Result<Vec<SshJumpHost>> {
     let mut hops = Vec::new();
-    for value in text.split(',').map(str::trim).filter(|v| !v.is_empty()) {
-        let (user, address) = value.rsplit_once('@').unwrap_or((username, value));
-        let (host, port) = parse_endpoint(address, None, Some(22))?;
+    for endpoint in jump_endpoints(text) {
+        let (user, host, port) = endpoint?;
         let hop = SshJumpHost {
             host,
             port,
-            username: user.into(),
+            username: user.unwrap_or(username).into(),
             identity_file: None,
             managed_key: None,
             unbound_identity: false,
@@ -429,10 +451,29 @@ pub fn parse_jump_hosts(text: &str, username: &str) -> Result<Vec<SshJumpHost>> 
 
 #[cfg(test)]
 mod tests {
-    use super::{AuthMethod, ForwardKind, SshConfig, parse_forwards, parse_jump_hosts};
+    use super::{
+        AuthMethod, ForwardKind, SshConfig, first_jump_endpoint, parse_forwards, parse_jump_hosts,
+    };
     use crate::config::CredentialRef;
     use crate::i18n::messages as i18n_key;
     use uuid::Uuid;
+
+    #[test]
+    fn proxy_probe_uses_only_the_first_nonempty_ssh_jump_endpoint() {
+        assert_eq!(first_jump_endpoint(" , ").unwrap(), None);
+        assert_eq!(
+            first_jump_endpoint(" , alice@[::1]:2222, invalid:0").unwrap(),
+            Some(("::1".into(), 2222)),
+        );
+        assert_eq!(
+            first_jump_endpoint("GATEWAY.example, next").unwrap(),
+            Some(("gateway.example".into(), 22)),
+        );
+        assert_eq!(
+            first_jump_endpoint("broken:0").unwrap_err().field(),
+            Some(i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED),
+        );
+    }
 
     #[test]
     fn forwarding_and_jump_endpoints_preserve_ipv6() {

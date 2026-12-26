@@ -7,6 +7,7 @@ use tokio::sync::watch;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     Vpn,
+    Proxy,
     /// One-based position in the configured chain.
     Jump(usize),
     Ssh,
@@ -186,6 +187,7 @@ mod tests {
         attempt.enter(|| {
             for step in [
                 Step::Vpn,
+                Step::Proxy,
                 Step::SshAuthentication,
                 Step::Destination,
                 Step::Service,

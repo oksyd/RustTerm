@@ -7,7 +7,7 @@ use crate::app::ui::prompt::{
 use futures_util::future::Either;
 use gpui::{App, Context, PromptLevel, Window};
 use rustterm::config::CredentialStore;
-use rustterm::config::{Connection, CredentialRef, ProcessCredentialStore, Secret};
+use rustterm::config::{Connection, CredentialRef, ProcessCredentialStore, Secret, VpnGateway};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
 use std::time::Duration;
@@ -177,11 +177,18 @@ impl Workspace {
     ) -> anyhow::Result<gpui::Task<Result<ProbeOutcome, Message>>> {
         if scope == ProbeScope::Gateway {
             let (gateway, password) = form.gateway_for_test(&self.config.profiles, cx)?;
+            let target = matches!(gateway, VpnGateway::Proxy(_))
+                .then(|| form.proxy_test_target(cx))
+                .transpose()?;
             return Ok(cx.background_executor().spawn(
                 rustterm::connection_progress::Progress::inherit(async move {
-                    connection_probe::test_gateway(gateway, password, cancel)
-                        .await
-                        .map_err(Message::from_error)
+                    match target {
+                        Some(target) => {
+                            connection_probe::test_proxy(gateway, password, cancel, target).await
+                        }
+                        None => connection_probe::test_gateway(gateway, password, cancel).await,
+                    }
+                    .map_err(Message::from_error)
                 }),
             ));
         }

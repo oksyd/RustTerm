@@ -2,7 +2,7 @@
 use super::super::{column, hint, input, row};
 use super::{
     ProfileForm, TextInput, Uuid, ui,
-    vpn::{GATEWAY_FIELDS, VpnKind},
+    vpn::{VpnKind, gateway_values},
     wireguard::WireGuardDraft,
 };
 use gpui::{AnyElement, App, Context, Entity, ScrollHandle, Window, div, prelude::*};
@@ -23,6 +23,7 @@ pub(super) struct Library {
 struct Editor {
     id: Uuid,
     name: Entity<TextInput>,
+    original_kind: Option<VpnKind>,
     original: [String; 2],
     password: Option<Secret>,
     password_cleared: bool,
@@ -107,12 +108,13 @@ impl ProfileForm {
             return false;
         };
         let saved = self.library.selected();
-        let original = match saved.map(|entry| &entry.gateway) {
-            Some(VpnGateway::AnyConnect(vpn)) => [vpn.url.as_str(), vpn.username.as_str()],
-            _ => editor.original.each_ref().map(String::as_str),
-        };
-        editor.name.read(cx).value() != saved.map_or("", |entry| entry.name.as_str())
-            || GATEWAY_FIELDS
+        let original = saved
+            .and_then(|entry| gateway_values(&entry.gateway))
+            .unwrap_or_else(|| editor.original.each_ref().map(String::as_str));
+        self.vpn_kind != editor.original_kind
+            || editor.name.read(cx).value() != saved.map_or("", |entry| entry.name.as_str())
+            || self
+                .gateway_fields()
                 .into_iter()
                 .zip(original)
                 .any(|(key, value)| self.fields.field(key).read(cx).value() != value)
@@ -138,13 +140,13 @@ impl ProfileForm {
         self.library.editor.as_ref().map(|e| e.scroll.clone())
     }
 
-    pub(super) fn vpn_editor_inputs(&self) -> Option<Vec<Entity<TextInput>>> {
+    pub(super) fn vpn_editor_inputs(&self, cx: &App) -> Option<Vec<Entity<TextInput>>> {
         let editor = self.library.editor.as_ref()?;
         if editor.deleting {
             return Some(Vec::new());
         }
         let mut inputs = vec![editor.name.clone()];
-        inputs.extend(self.advanced_field_inputs(&[]));
+        inputs.extend(self.advanced_field_inputs(&[], cx));
         Some(inputs)
     }
 
@@ -194,7 +196,7 @@ impl ProfileForm {
         }
     }
 
-    fn open_vpn_editor(
+    pub(super) fn open_vpn_editor(
         &mut self,
         return_to_connection: bool,
         window: &mut Window,
@@ -206,9 +208,10 @@ impl ProfileForm {
             saved.map_or("", |g| g.name.as_str()),
             cx,
         );
-        let original = GATEWAY_FIELDS.map(|key| self.fields.get(key, cx));
-        if let Some(VpnGateway::AnyConnect(vpn)) = saved.map(|g| &g.gateway) {
-            for (field, value) in GATEWAY_FIELDS.into_iter().zip([&vpn.url, &vpn.username]) {
+        let fields = self.gateway_fields();
+        let original = fields.map(|key| self.fields.get(key, cx));
+        if let Some(values) = saved.and_then(|g| gateway_values(&g.gateway)) {
+            for (field, value) in fields.into_iter().zip(values) {
                 self.fields
                     .field(field)
                     .update(cx, |field, cx| field.set_value(value, cx));
@@ -222,6 +225,7 @@ impl ProfileForm {
         self.library.editor = Some(Editor {
             id: self.library.selected.unwrap_or_else(Uuid::new_v4),
             name,
+            original_kind: self.vpn_kind,
             original,
             password: (!password.is_empty()).then(|| Secret::new(password.to_owned())),
             password_cleared: self.vpn_password_cleared,
@@ -243,7 +247,8 @@ impl ProfileForm {
             return;
         };
         self.test = None;
-        for (field, value) in GATEWAY_FIELDS.into_iter().zip(editor.original) {
+        self.vpn_kind = editor.original_kind;
+        for (field, value) in self.gateway_fields().into_iter().zip(editor.original) {
             self.fields
                 .field(field)
                 .update(cx, |field, cx| field.set_value(value, cx));
@@ -288,16 +293,29 @@ impl ProfileForm {
         .debug_selector(|| "manage-vpn".into())
         .on_click(cx.listener(|this, _, window, cx| this.open_vpn_editor(true, window, cx)));
         if saved {
-            return row(
-                key::CONNECTIONS_STEP_VPN,
+            let actions = row(
+                if self.is_proxy() {
+                    key::WORKSPACE_STEP_PROXY
+                } else {
+                    key::CONNECTIONS_STEP_VPN
+                },
                 div()
                     .flex()
                     .flex_wrap()
                     .gap_2()
                     .child(self.test_vpn_button(cx))
                     .child(manage),
-            )
-            .into_any_element();
+            );
+            return column()
+                .child(actions)
+                .when(self.is_proxy(), |body| {
+                    let authenticated = self
+                        .library
+                        .selected()
+                        .is_some_and(|p| p.gateway.requires_credential());
+                    body.child(self.proxy_help(authenticated))
+                })
+                .into_any_element();
         }
         column()
             .child(self.vpn_fields(cx))
@@ -326,6 +344,9 @@ impl ProfileForm {
         } else {
             body = body
                 .child(row(key::CONNECTIONS_VPN_NAME, editor.name.clone()))
+                .when(self.is_proxy(), |body| {
+                    body.child(self.proxy_protocol_picker(cx))
+                })
                 .child(self.vpn_fields(cx));
             if let Some(users) = self.library.users.get(&editor.id) {
                 body = body

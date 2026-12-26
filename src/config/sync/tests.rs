@@ -590,6 +590,126 @@ fn shared_gateway(name: &str, endpoint: &str, vault: &TestVault) -> crate::confi
     }
 }
 
+fn proxy_config(shared: bool, vault: &TestVault) -> (AppConfig, Uuid) {
+    use crate::config::{ProxyGateway, ProxyProtocol, Secret, VpnGateway};
+
+    let proxy = CredentialRef::new();
+    let login = CredentialRef::new();
+    vault
+        .set(proxy, &Secret::new("proxy-secret".into()))
+        .unwrap();
+    vault.set(login, &Secret::new("ssh-secret".into())).unwrap();
+    let gateway = VpnGateway::Proxy(ProxyGateway {
+        protocol: ProxyProtocol::Https,
+        endpoint: "proxy.test:443".into(),
+        username: "alice".into(),
+        credential: Some(proxy),
+    });
+    let mut config = AppConfig::default();
+    let mut profile = ssh();
+    profile.connection.set_credential(Some(login));
+    let id = if shared {
+        let id = Uuid::new_v4();
+        profile.vpn_profile = Some(id);
+        config.vpn_gateways.push(VpnProfile {
+            id,
+            name: "office".into(),
+            gateway,
+        });
+        id
+    } else {
+        *profile.connection.vpn_slot().unwrap() = Some(gateway);
+        profile.id
+    };
+    config.profiles.push(profile);
+    config.resolve_vpn_profiles().unwrap();
+    (config, id)
+}
+
+#[test]
+fn proxy_sync_never_assigns_a_password_to_an_anonymous_route() {
+    use crate::config::{ProxyGateway, VpnGateway};
+
+    fn proxy(config: &mut AppConfig) -> &mut ProxyGateway {
+        let gateway = if let Some(entry) = config.vpn_gateways.first_mut() {
+            &mut entry.gateway
+        } else {
+            config.profiles[1].connection.vpn_gateway_mut().unwrap()
+        };
+        let VpnGateway::Proxy(gateway) = gateway else {
+            panic!()
+        };
+        gateway
+    }
+
+    let (_dir, paths) = machine();
+    let vault = TestVault::default();
+    for shared in [false, true] {
+        let (mut config, id) = proxy_config(shared, &vault);
+        proxy(&mut config).username.clear();
+        assert!(Snapshot::capture(&config, &paths, &vault, true, false).is_err());
+        proxy(&mut config).credential = None;
+        config.resolve_vpn_profiles().unwrap();
+        let saved = Snapshot::capture(&config, &paths, &vault, true, false).unwrap();
+        assert!(saved.data.binding(id, Role::Gateway).is_none());
+        let credentials = saved.data.credentials.unwrap();
+        assert_eq!(credentials.len(), 1);
+        assert_eq!(credentials.values().next().unwrap().value.0, "ssh-secret");
+    }
+}
+
+#[test]
+fn proxy_sync_binds_both_passwords_to_the_protocol_endpoint_and_account() {
+    let (_dir, paths) = machine();
+    let vault = TestVault::default();
+    for shared in [false, true] {
+        let (config, id) = proxy_config(shared, &vault);
+        let saved = Snapshot::capture(&config, &paths, &vault, true, false).unwrap();
+        assert_eq!(saved.data.credentials.as_ref().unwrap().len(), 2);
+        let (_target, dest) = machine();
+        let local = TestVault::default();
+        let restored = saved
+            .restore(&AppConfig::default(), &dest, &local, true, false)
+            .unwrap();
+        assert!(Snapshot::capture(&restored, &dest, &local, true, false).unwrap() == saved);
+        let stored = std::fs::read_to_string(dest.config.join("config.toml")).unwrap();
+        assert!(!stored.contains("-secret"));
+        assert_eq!(stored.matches("proxy.test:443").count(), 1);
+        for (key, value) in [
+            ("protocol", "http"),
+            ("endpoint", "other.test:443"),
+            ("username", "bob"),
+            ("username", ""),
+        ] {
+            let mut changed = capture(&config, &paths);
+            let proxy = if shared {
+                &mut changed.data.vpn_gateways.get_mut(&id).unwrap().value["gateway"]
+            } else {
+                &mut changed.data.profiles.get_mut(&id).unwrap().value["connection"]["options"]["vpn"]
+            };
+            proxy[key] = value.into();
+            let merged = Snapshot::merge(Some(&saved), &saved, &changed, None).unwrap();
+            merged.validate_for(&config).unwrap();
+            assert!(merged.data.credentials.unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn proxy_protocol_changes_conflict_with_concurrent_endpoint_edits() {
+    let (_dir, paths) = machine();
+    let (config, id) = proxy_config(true, &TestVault::default());
+    let base = capture(&config, &paths);
+    let mut local = base.clone();
+    local.data.vpn_gateways.get_mut(&id).unwrap().value["gateway"]["protocol"] = "http".into();
+    let mut remote = base.clone();
+    remote.data.vpn_gateways.get_mut(&id).unwrap().value["gateway"]["endpoint"] =
+        "other.test:443".into();
+    assert!(Snapshot::merge(Some(&base), &local, &remote, None).is_err());
+    let chosen = Snapshot::merge(Some(&base), &local, &remote, Some(Side::Remote)).unwrap();
+    assert!(chosen == remote);
+}
+
 #[test]
 fn shared_vpn_sync_preserves_unused_gateways_and_stores_each_secret_once() {
     let (_a, pa) = machine();

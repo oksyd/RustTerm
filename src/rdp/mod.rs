@@ -1506,7 +1506,7 @@ async fn open_ssh_tunnel(
     latency: Option<watch::Sender<crate::session::SshLatency>>,
 ) -> Result<crate::session::TunnelConnector> {
     let (trust, mut requests) = mpsc::channel(1);
-    let connection = crate::session::connect_tunnel_with_latency(options, trust, stop, latency);
+    let connection = crate::session::connect_desktop_tunnel(options, trust, stop, latency);
     tokio::pin!(connection);
     loop {
         tokio::select! {

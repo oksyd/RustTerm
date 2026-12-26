@@ -177,7 +177,7 @@ impl ProfileForm {
                 inputs
             }
             RdpPage::Advanced => {
-                let mut inputs = self.advanced_field_inputs(NETWORK);
+                let mut inputs = self.advanced_field_inputs(NETWORK, cx);
                 #[cfg(feature = "rdp-enterprise")]
                 {
                     inputs.push(self.fields.field(i18n_key::RDP_GATEWAY).clone());

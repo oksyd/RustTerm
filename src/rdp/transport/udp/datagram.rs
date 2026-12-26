@@ -23,7 +23,10 @@ impl Route {
     pub(in crate::rdp) fn from_stream(stream: &NetworkStream) -> io::Result<Option<Self>> {
         Ok(match stream {
             NetworkStream::Tcp(socket) => Some(Self::Direct(socket.peer_addr()?)),
-            NetworkStream::Ssh(_) | NetworkStream::Cstp { .. } => None,
+            NetworkStream::Ssh(_)
+            | NetworkStream::Cstp { .. }
+            | NetworkStream::Socks5(_)
+            | NetworkStream::HttpConnect(_) => None,
             NetworkStream::WireGuard { session, peer, .. } => {
                 wireguard_fits_udp(*peer, session.mtu())
                     .then(|| Self::WireGuard(session.clone(), *peer))
@@ -121,6 +124,45 @@ impl Datagram {
 mod tests {
     use super::*;
     use rustrdp::udp::Mode;
+
+    #[tokio::test]
+    async fn tcp_proxy_never_selects_the_proxy_socket_for_direct_udp() {
+        use crate::config::{ProxyGateway, ProxyProtocol, VpnGateway};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for protocol in [ProxyProtocol::Socks5, ProxyProtocol::Http] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let route = crate::session::VpnRoute::from(VpnGateway::Proxy(ProxyGateway {
+                protocol,
+                endpoint: listener.local_addr().unwrap().to_string(),
+                username: String::new(),
+                credential: None,
+            }));
+            let peer = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                if protocol == ProxyProtocol::Socks5 {
+                    stream.read_exact(&mut [0; 3]).await.unwrap();
+                    stream.write_all(&[5, 0]).await.unwrap();
+                    stream.read_exact(&mut [0; 10]).await.unwrap();
+                    stream
+                        .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                        .await
+                        .unwrap();
+                } else {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+                }
+            };
+            let ((), socket) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(peer, route.open("192.0.2.1", 3389))
+            })
+            .await
+            .unwrap();
+            assert!(Route::from_stream(&socket.unwrap()).unwrap().is_none());
+        }
+    }
 
     #[tokio::test]
     async fn both_rdp_udp_modes_use_the_tunnels_exact_tcp_destination() {

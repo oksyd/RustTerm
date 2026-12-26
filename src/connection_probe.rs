@@ -42,6 +42,7 @@ pub enum ProbeKind {
     TelnetReachable,
     RdpAuthenticated,
     VpnGateway,
+    ProxyTunnel,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -199,6 +200,9 @@ pub async fn test_gateway(
     password: Option<Secret>,
     cancel: CancellationToken,
 ) -> Result<ProbeOutcome, ProbeError> {
+    if matches!(gateway, VpnGateway::Proxy(_)) {
+        return Err(ProbeError::InvalidConfig);
+    }
     on_probe_runtime(cancel.child_token(), async move {
         let route = crate::session::VpnRoute::for_probe(gateway, password);
         tokio::time::timeout(Duration::from_secs(30), route.verify_gateway())
@@ -206,6 +210,27 @@ pub async fn test_gateway(
             .map_err(|_| ProbeError::Timeout)?
             .map_err(ProbeError::Vpn)?;
         Ok(ProbeOutcome::new(ProbeKind::VpnGateway))
+    })
+    .await
+}
+
+/// Establish the proxy tunnel to the first hop without starting the target protocol.
+pub async fn test_proxy(
+    gateway: VpnGateway,
+    password: Option<Secret>,
+    cancel: CancellationToken,
+    target: (String, u16),
+) -> Result<ProbeOutcome, ProbeError> {
+    if !matches!(gateway, VpnGateway::Proxy(_)) {
+        return Err(ProbeError::InvalidConfig);
+    }
+    on_probe_runtime(cancel.child_token(), async move {
+        let route = crate::session::VpnRoute::for_probe(gateway, password);
+        route
+            .open(&target.0, target.1)
+            .await
+            .map_err(ProbeError::Vpn)?;
+        Ok(ProbeOutcome::new(ProbeKind::ProxyTunnel))
     })
     .await
 }
@@ -324,7 +349,7 @@ async fn run(
                 .map_err(|_| ProbeError::InvalidConfig)?;
             let connection = connection
                 .try_map_ssh(async |ssh| {
-                    crate::session::connect_tunnel(ssh, host_keys, stop)
+                    crate::session::connect_desktop_tunnel(ssh, host_keys, stop, None)
                         .await
                         .map_err(|(kind, message)| ProbeError::Ssh { kind, message })
                 })
@@ -432,6 +457,8 @@ fn runtime() -> Result<&'static Runtime, ProbeError> {
         .map_err(|_| ProbeError::Runtime)
 }
 
+#[cfg(test)]
+mod proxy_tests;
 #[cfg(test)]
 mod vpn_tests;
 
@@ -634,7 +661,17 @@ mod tests {
 
     #[tokio::test]
     async fn all_network_probes_use_the_vpn_gateway_without_direct_fallback() {
-        use crate::config::{CstpGateway, SshConfig, SshJumpHost};
+        check_network_routes(crate::connection_progress::Step::Vpn).await;
+    }
+
+    #[tokio::test]
+    async fn all_network_probes_use_the_proxy_without_direct_fallback() {
+        check_network_routes(crate::connection_progress::Step::Proxy).await;
+    }
+
+    async fn check_network_routes(step: crate::connection_progress::Step) {
+        use crate::config::{CstpGateway, ProxyGateway, ProxyProtocol, SshConfig, SshJumpHost};
+        use tokio::io::AsyncWriteExt;
         for protocol in [
             "telnet",
             "redis",
@@ -650,11 +687,21 @@ mod tests {
             let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = target.local_addr().unwrap().port();
             let gateway = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let vpn = Some(VpnGateway::AnyConnect(CstpGateway {
-                url: format!("https://{}/", gateway.local_addr().unwrap()),
-                username: "vpn-user".into(),
-                credential: None,
-            }));
+            let proxy = step == crate::connection_progress::Step::Proxy;
+            let vpn = Some(if proxy {
+                VpnGateway::Proxy(ProxyGateway {
+                    protocol: ProxyProtocol::Http,
+                    endpoint: gateway.local_addr().unwrap().to_string(),
+                    username: "proxy-user".into(),
+                    credential: None,
+                })
+            } else {
+                VpnGateway::AnyConnect(CstpGateway {
+                    url: format!("https://{}/", gateway.local_addr().unwrap()),
+                    username: "vpn-user".into(),
+                    credential: None,
+                })
+            });
             let secret = Secret::new("target-secret".into());
             let (profile, options) = if let Some(profile) =
                 super::vpn_tests::service_profile(protocol, "127.0.0.1", port, vpn.clone())
@@ -723,6 +770,17 @@ mod tests {
                 let (_, outcome) = tokio::join!(
                     async {
                         let (mut socket, _) = gateway.accept().await.unwrap();
+                        if proxy {
+                            let mut headers = Vec::new();
+                            while !headers.ends_with(b"\r\n\r\n") && headers.len() < 4096 {
+                                headers.push(socket.read_u8().await.unwrap());
+                            }
+                            let headers = String::from_utf8(headers).unwrap();
+                            assert!(headers.starts_with(&format!("CONNECT 127.0.0.1:{port} HTTP/1.1\r\n")), "{protocol}");
+                            assert!(headers.to_ascii_lowercase().contains("proxy-authorization: basic "));
+                            socket.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                            return;
+                        }
                         assert_eq!(
                             socket.read_u8().await.unwrap(),
                             0x16,
@@ -738,13 +796,13 @@ mod tests {
                 );
                 assert_eq!(
                     path.borrow().current,
-                    Some(crate::connection_progress::Step::Vpn),
+                    Some(step),
                     "{protocol}"
                 );
                 outcome.unwrap_err()
             })
             .await
-            .expect("the probe must contact the VPN gateway");
+            .expect("the probe must contact the selected gateway");
             assert!(
                 matches!(
                     failure,
@@ -764,7 +822,7 @@ mod tests {
                 tokio::time::timeout(Duration::from_millis(30), target.accept())
                     .await
                     .is_err(),
-                "{protocol} bypassed the VPN"
+                "{protocol} bypassed the gateway"
             );
         }
     }

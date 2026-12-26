@@ -12,7 +12,7 @@ use ureq::unversioned::transport::{Connector, RustlsConnector};
 
 #[derive(Clone)]
 pub(super) struct Connection {
-    config: SqlConfig,
+    config: Arc<SqlConfig>,
     authorization: Arc<Secret>,
     route: NetworkRoute,
     stop: CancellationToken,
@@ -37,7 +37,7 @@ impl Connection {
             base64::engine::general_purpose::STANDARD.encode(pair.expose())
         ));
         let mut connection = Self {
-            config,
+            config: Arc::new(config),
             authorization: Arc::new(authorization),
             route,
             stop,

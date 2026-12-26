@@ -17,6 +17,7 @@ mod local;
 #[cfg(windows)]
 #[path = "local/windows.rs"]
 mod local;
+mod proxy;
 mod resources;
 mod sftp;
 mod ssh;
@@ -43,7 +44,7 @@ pub use ssh::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
     ForwardState, ForwardStatus, HostKeyChallenge, SshAuth, SshLatency, SshOptions,
 };
-pub(crate) use ssh::{TunnelConnector, connect_tunnel, connect_tunnel_with_latency};
+pub(crate) use ssh::{TunnelConnector, connect_desktop_tunnel, connect_tunnel};
 pub use telnet::TelnetOptions;
 pub use zmodem::{
     Direction as ZmodemDirection, Progress as ZmodemProgress, Selection as ZmodemSelection,

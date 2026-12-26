@@ -1126,7 +1126,7 @@ fn profile_revision(profile: &Profile, profiles: &[Profile]) -> Option<Uuid> {
     };
     let vpn = profile.vpn_profile.or_else(|| route?.vpn_profile);
     let tunnel = route.map(|hop| &hop.connection);
-    // A different saved VPN is a new route, even if its endpoint is identical.
+    // A different saved gateway is a new route, even if its endpoint is identical.
     // Keep the revision of unrelated workspaces unchanged.
     let bytes = match vpn {
         Some(id) => serde_json::to_vec(&(&profile.connection, tunnel, id)),

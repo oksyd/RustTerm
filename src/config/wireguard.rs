@@ -1,13 +1,11 @@
 //! One userspace WireGuard interface and peer. Only the endpoint and a vault
 //! reference are persisted. Configuration contents and key bytes stay private.
-use super::{
-    ConfigError, CredentialRef, Result, credentials::validate_reference, invalid, known_hosts,
-};
+use super::{ConfigError, CredentialRef, Result, credentials::validate_reference, invalid};
 use crate::i18n::messages as key;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use smoltcp::wire::Ipv4Cidr;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use zeroize::Zeroizing;
 
 /// The Windows credential store accepts up to 2560 bytes of UTF-16 per password.
@@ -248,15 +246,8 @@ fn endpoint(value: &str) -> Result<String> {
     let fail = || error(key::CONNECTIONS_WG_INVALID_ENDPOINT);
     let (host, port) = value.rsplit_once(':').ok_or_else(fail)?;
     let port = port.parse::<std::num::NonZeroU16>().map_err(|_| fail())?;
-    if let Some(literal) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-        let ip = literal.parse::<Ipv6Addr>().map_err(|_| fail())?;
-        return Ok(format!("[{ip}]:{port}"));
-    }
-    if host.contains(':') {
-        return Err(fail());
-    }
-    let host = known_hosts::normalize_host(host).map_err(|_| fail())?;
-    Ok(format!("{host}:{port}"))
+    let host = super::vpn::gateway_host(host).ok_or_else(fail)?;
+    Ok(super::ssh::endpoint(&host, port.get()))
 }
 
 #[cfg(test)]
@@ -270,6 +261,16 @@ mod tests {
             STANDARD.encode([1; 32]),
             STANDARD.encode([2; 32]),
         )
+    }
+
+    #[test]
+    fn previously_imported_profiles_still_normalize_noncanonical_endpoint_ports() {
+        for port in ["+51820", "051820"] {
+            let text = profile().replace("51820", port);
+            let gateway = WireGuardGateway::from_config(&text).unwrap();
+            assert_eq!(gateway.endpoint, "vpn.example:51820");
+            gateway.validate().unwrap();
+        }
     }
 
     #[test]

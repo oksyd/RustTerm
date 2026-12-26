@@ -596,7 +596,7 @@ rdp-broker-targets = Trusted RDS hosts (comma-separated)
 
 rdp-gateway-help = Only list session hosts you trust to receive your desktop credentials.
 
-rdp-gateway-invalid = Enter a valid HTTPS gateway without a path and disable SSH and VPN tunnels.
+rdp-gateway-invalid = Enter a valid HTTPS gateway without a path and disable SSH tunnels, VPNs and proxies.
 
 rdp-broker-invalid = Enter up to 64 host names or IP addresses without ports or wildcards.
 
@@ -738,7 +738,7 @@ rdp-file-notice = Check the server and startup program. NLA is on. Passwords, ce
 
 rdp-file-export-notice = Includes connection and startup settings. Excludes passwords and local devices. Selected and virtual screens export as a single display.
 
-rdp-file-route = RDP files cannot represent the SSH or VPN route for this connection.
+rdp-file-route = RDP files cannot represent the SSH, VPN or proxy route for this connection.
 
 rdp-file-read-failed = Could not open the RDP file. Select a regular file up to 1 MiB.
 

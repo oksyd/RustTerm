@@ -28,15 +28,16 @@ impl ProfileForm {
         }
         self.picker.close();
         if (self.ssh_profile.is_some() && crate::app::connection_progress::gateway_step(step))
-            || (step == Step::Vpn
+            || (matches!(step, Step::Vpn | Step::Proxy)
                 && (self.vpn_kind == Some(super::vpn::VpnKind::WireGuard)
-                    || self.library.selected.is_some()))
+                    || self.library.selected.is_some() && !self.editing_vpn()))
         {
             self.focus_route(window, cx);
             return;
         }
         let field = match step {
             Step::Vpn => i18n_key::CONNECTIONS_CSTP_GATEWAY_URL,
+            Step::Proxy => i18n_key::CONNECTIONS_PROXY_ENDPOINT,
             Step::DatabaseFile => i18n_key::DATABASE_DATABASE_FILE,
             Step::Jump(_) => i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED,
             Step::SshAuthentication | Step::Rdp(ConnectionStage::Authentication) => {
@@ -100,6 +101,12 @@ impl ProfileForm {
         let Some((field, message)) = validation_details(error) else {
             return false;
         };
+        if field == i18n_key::CONNECTIONS_PROXY_PASSWORD
+            && self.library.selected.is_some()
+            && !self.editing_vpn()
+        {
+            self.open_vpn_editor(true, window, cx);
+        }
         if field == i18n_key::CONNECTIONS_PORT_FORWARDS_SEMICOLON_SEPARATED {
             return self.reveal_pending_forward(window, cx);
         }
@@ -128,7 +135,9 @@ impl ProfileForm {
             }
             #[cfg(feature = "rdp-enterprise")]
             i18n_key::RDP_GATEWAY_PASSWORD => self.rdp_view.gateway_password.clone(),
-            i18n_key::CONNECTIONS_CSTP_PASSWORD => self.vpn_password.clone(),
+            i18n_key::CONNECTIONS_CSTP_PASSWORD | i18n_key::CONNECTIONS_PROXY_PASSWORD => {
+                self.vpn_password.clone()
+            }
             _ => {
                 let Some((_, input)) = self.fields.0.iter().find(|(label, _)| *label == field)
                 else {

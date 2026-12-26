@@ -216,6 +216,50 @@ mod profile_picker {
     }
 
     #[gpui::test]
+    fn proxy_password_is_only_used_for_its_current_account(app: &mut gpui::TestAppContext) {
+        let (view, cx, _) = picker(app, true);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("SOCKS5");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("test-vpn-gateway").is_some());
+        view.update_in(cx, |form, window, cx| {
+            let inputs = form.inputs(cx);
+            assert!(!inputs.contains(&form.vpn_password));
+            inputs[0].update(cx, |input, cx| input.set_value("proxy.example:1080", cx));
+            inputs[1].read(cx).focus(window);
+        });
+        cx.simulate_input("user");
+        view.update(cx, |form, cx| {
+            assert!(form.inputs(cx).contains(&form.vpn_password));
+            assert!(form.gateway_for_test(&[], cx).is_err());
+            form.vpn_password
+                .update(cx, |input, cx| input.set_value("x".repeat(256), cx));
+            assert!(form.gateway_for_test(&[], cx).is_err());
+            assert!(form.route_password_override(&[], cx).is_err());
+            form.vpn_password
+                .update(cx, |input, cx| input.set_value("private", cx));
+            let (_, secret) = form.gateway_for_test(&[], cx).unwrap();
+            assert_eq!(secret.unwrap().expose(), "private");
+            assert_eq!(
+                form.route_password_override(&[], cx)
+                    .unwrap()
+                    .unwrap()
+                    .expose(),
+                "private"
+            );
+        });
+        cx.simulate_keystrokes("ctrl-a backspace");
+        cx.run_until_parked();
+        view.read_with(cx, |form, cx| {
+            assert!(!form.inputs(cx).contains(&form.vpn_password));
+            assert!(form.vpn_password.read(cx).value().is_empty());
+            assert!(form.gateway_for_test(&[], cx).unwrap().1.is_none());
+            assert!(form.route_password_override(&[], cx).unwrap().is_none());
+        });
+    }
+
+    #[gpui::test]
     fn selecting_wireguard_offers_import_and_a_separate_test_without_password_fields(
         app: &mut gpui::TestAppContext,
     ) {
@@ -303,6 +347,152 @@ fn database_form(
     app.add_window_view(|_, cx| {
         ProfileForm::new(profile, kind, vec![], vec![], None, Default::default(), cx)
     })
+}
+
+#[gpui::test]
+fn shared_proxy_edit_drops_the_old_credential_when_disabling_authentication(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{
+        AppConfig, CredentialRef, ProxyGateway, ProxyProtocol, VpnGateway, VpnProfile,
+    };
+    let id = Uuid::new_v4();
+    let mut config = AppConfig {
+        vpn_gateways: vec![VpnProfile {
+            id,
+            name: "Office".into(),
+            gateway: VpnGateway::Proxy(ProxyGateway {
+                protocol: ProxyProtocol::Https,
+                endpoint: "office.example:443".into(),
+                username: "alice".into(),
+                credential: Some(CredentialRef::new()),
+            }),
+        }],
+        ..Default::default()
+    };
+    let (view, cx) = database_form(app, ProfileKind::Telnet, None);
+    cx.simulate_resize(size(px(520.), px(560.)));
+    view.update_in(cx, |form, window, cx| {
+        window.activate_window();
+        form.fields
+            .field(i18n_key::WORKSPACE_HOST)
+            .update(cx, |input, cx| input.set_value("target.example", cx));
+        form.set_vpn_library(&config);
+        let choices = form.route_choices();
+        let index = choices.iter().position(|c| c.title == "Office").unwrap();
+        assert_eq!(choices[index].detail.as_deref(), Some("HTTPS CONNECT"));
+        form.select_route(index, cx);
+        let mut missing_password = config.clone();
+        missing_password.vpn_gateways[0]
+            .gateway
+            .set_credential(None);
+        form.set_vpn_library(&missing_password);
+        let Err(error) = form.gateway_for_test(&[], cx) else {
+            panic!("a synchronized proxy without a local password needs authentication");
+        };
+        assert!(form.reveal_validation_error(&error, window, cx));
+        assert!(form.editing_vpn());
+        assert!(form.vpn_password.read(cx).focus_handle().is_focused(window));
+        form.close_vpn_editor(None, window, cx);
+        form.set_vpn_library(&config);
+        form.review_vpn(window, cx);
+        assert!(!form.vpn_edit_dirty(cx));
+        form.review_step(rustterm::connection_progress::Step::Proxy, window, cx);
+        assert!(
+            form.inputs(cx)[1]
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+        );
+        let (gateway, secret) = form.gateway_for_test(&[], cx).unwrap();
+        assert_eq!(gateway, config.vpn_gateways[0].gateway);
+        assert!(secret.is_none());
+        form.vpn_password
+            .update(cx, |input, cx| input.set_value("replacement", cx));
+        assert!(form.vpn_edit_dirty(cx));
+    });
+    cx.run_until_parked();
+    let button = cx.debug_bounds("proxy-HTTP CONNECT").unwrap();
+    assert!(button.right() <= px(520.));
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+    view.update_in(cx, |form, window, cx| {
+        assert!(form.vpn_password.read(cx).value().is_empty());
+        assert!(form.vpn_edit_dirty(cx));
+        assert!(form.gateway_for_test(&[], cx).is_err());
+        form.close_vpn_editor(None, window, cx);
+        form.review_vpn(window, cx);
+        assert_eq!(
+            form.gateway_for_test(&[], cx).unwrap().0,
+            config.vpn_gateways[0].gateway
+        );
+        form.vpn_password
+            .update(cx, |input, cx| input.set_value("replacement", cx));
+        form.clear_sensitive(cx);
+        assert!(form.gateway_for_test(&[], cx).is_err());
+        form.inputs(cx)[2].update(cx, |input, cx| input.clear(cx));
+        assert!(form.vpn_edit_dirty(cx));
+        assert!(form.vpn_password_override(&[], cx).unwrap().is_none());
+        form.apply_vpn_edit(&mut config, cx).unwrap();
+        form.close_vpn_editor(Some(&config), window, cx);
+        let (gateway, secret) = form.gateway_for_test(&[], cx).unwrap();
+        assert!(!gateway.requires_credential());
+        assert!(gateway.credential().is_none());
+        assert!(secret.is_none());
+        assert_eq!(form.profile(&[], cx).unwrap().vpn_profile, Some(id));
+    });
+}
+
+#[gpui::test]
+fn proxy_probe_uses_the_first_network_hop_without_target_credentials(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = database_form(app, ProfileKind::Ssh, None);
+    view.update(cx, |form, cx| {
+        form.fields
+            .field(i18n_key::WORKSPACE_HOST)
+            .update(cx, |input, cx| input.set_value("target.example", cx));
+        assert_eq!(
+            form.proxy_test_target(cx).unwrap(),
+            ("target.example".into(), 22)
+        );
+        form.fields
+            .field(i18n_key::WORKSPACE_PORT)
+            .update(cx, |input, cx| input.set_value("0", cx));
+        assert!(form.proxy_test_target(cx).is_err());
+        form.fields
+            .field(i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED)
+            .update(cx, |input, cx| input.set_value("[::1]:2222,admin@jump", cx));
+        assert_eq!(form.proxy_test_target(cx).unwrap(), ("::1".into(), 2222));
+    });
+    for (kind, field, url, host, port) in [
+        (
+            ProfileKind::Pve,
+            i18n_key::PVE_ENDPOINT,
+            "https://[::1]:8006",
+            "::1",
+            8006,
+        ),
+        (
+            ProfileKind::Elasticsearch,
+            i18n_key::ES_ENDPOINT,
+            "https://es.example/path",
+            "es.example",
+            443,
+        ),
+    ] {
+        let (view, cx) = database_form(app, kind, None);
+        view.update(cx, |form, cx| {
+            form.fields
+                .field(field)
+                .update(cx, |input, cx| input.set_value(url, cx));
+            assert_eq!(form.proxy_test_target(cx).unwrap(), (host.into(), port));
+            form.fields
+                .field(field)
+                .update(cx, |input, cx| input.set_value("https://user@host", cx));
+            assert!(form.proxy_test_target(cx).is_err());
+        });
+    }
 }
 
 #[gpui::test]

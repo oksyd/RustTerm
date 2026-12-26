@@ -7350,6 +7350,7 @@ dependencies = [
  "socket2",
  "sspi",
  "syn 3.0.10",
+ "sync_wrapper",
  "tar",
  "tempfile",
  "thiserror 2.0.21",

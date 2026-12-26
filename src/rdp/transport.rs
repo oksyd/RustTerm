@@ -24,6 +24,9 @@ const MAX_CREDSSP: usize = 65536;
 const READ_CHUNK: usize = 16 * 1024;
 const MAX_QUEUED_BYTES: usize = 32 * 1024 * 1024;
 const MAX_QUEUED_PACKETS: usize = 32768;
+// Keep space within the existing bounds for one input PDU even if clipboard
+// fragments fill the queue. A batch of 255 slow-path events fits in 4 KiB.
+const INPUT_RESERVE: usize = 4096;
 
 /// Cancellation-safe framing: a cancelled read retains its partial message.
 pub(super) struct Framed<S> {
@@ -225,13 +228,14 @@ struct Queue {
     // Only the negotiated outbound channels occur here. The front keeps its
     // turn until the writer finishes the in-flight packet.
     channels: VecDeque<ChannelQueue>,
-    // Only the very last enqueued packet may still be a replaceable hover.
+    // Last unsent hover in the input sequence. Independent virtual channels
+    // rotate around the input queue and do not split a run of pointer moves.
     last_hover_channel: Option<u16>,
     // Include the currently written packet, not just packets waiting in memory.
     bytes: usize,
     packets: usize,
-    byte_limit: usize,
-    packet_limit: usize,
+    bulk_bytes: usize,
+    bulk_packets: usize,
     failure: Option<RdpError>,
     latency: RdpLatency,
 }
@@ -254,14 +258,19 @@ impl Writer {
         write: Framed<W>,
         duration: Duration,
     ) -> Self {
-        Self::with_limits(write, duration, MAX_QUEUED_BYTES, MAX_QUEUED_PACKETS)
+        Self::with_limits(
+            write,
+            duration,
+            MAX_QUEUED_BYTES - INPUT_RESERVE,
+            MAX_QUEUED_PACKETS - 1,
+        )
     }
 
     fn with_limits<W: AsyncWrite + Unpin + Send + 'static>(
         mut write: Framed<W>,
         duration: Duration,
-        byte_limit: usize,
-        packet_limit: usize,
+        bulk_bytes: usize,
+        bulk_packets: usize,
     ) -> Self {
         let stage = write.stage();
         let shared = Arc::new(Shared {
@@ -270,8 +279,8 @@ impl Writer {
                 last_hover_channel: None,
                 bytes: 0,
                 packets: 0,
-                byte_limit,
-                packet_limit,
+                bulk_bytes,
+                bulk_packets,
                 failure: None,
                 latency: RdpLatency::default(),
             }),
@@ -449,7 +458,8 @@ impl WriterSender {
                     if let Some(error) = &queue.failure {
                         return Err(error.clone());
                     }
-                    if packet.len() > queue.byte_limit || queue.packet_limit == 0 {
+                    let (byte_limit, packet_limit) = queue.limits(input_generation.is_some());
+                    if packet.len() > byte_limit || packet_limit == 0 {
                         return Err(RdpError::Limit("transport writer capacity"));
                     }
                     if is_hover && queue.replace_hover(channel, &packet, input_generation.as_ref())
@@ -459,9 +469,12 @@ impl WriterSender {
                     if let Some(bytes) = queue
                         .bytes
                         .checked_add(packet.len())
-                        .filter(|bytes| *bytes <= queue.byte_limit)
-                        && queue.packets < queue.packet_limit
+                        .filter(|bytes| *bytes <= byte_limit)
+                        && queue.packets < packet_limit
                     {
+                        if input_generation.is_some() || queue.last_hover_channel == Some(channel) {
+                            queue.last_hover_channel = is_hover.then_some(channel);
+                        }
                         let queued = Queued {
                             packet,
                             cancel,
@@ -479,7 +492,6 @@ impl WriterSender {
                         }
                         queue.bytes = bytes;
                         queue.packets += 1;
-                        queue.last_hover_channel = is_hover.then_some(channel);
                         drop(queue);
                         self.shared.ready.notify_one();
                         return Ok(());
@@ -511,6 +523,14 @@ impl Drop for Writer {
 }
 
 impl Queue {
+    fn limits(&self, input: bool) -> (usize, usize) {
+        if input {
+            (self.bulk_bytes + INPUT_RESERVE, self.bulk_packets + 1)
+        } else {
+            (self.bulk_bytes, self.bulk_packets)
+        }
+    }
+
     fn channel_mut(&mut self, id: u16) -> Option<&mut ChannelQueue> {
         self.channels.iter_mut().find(|channel| channel.id == id)
     }
@@ -737,6 +757,123 @@ mod tests {
                 .enqueue_input(batch, false, None)
                 .await
                 .unwrap();
+        }
+        let mut received = vec![0; expected.len()];
+        timeout(Duration::from_secs(2), peer.read_exact(&mut received))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, expected);
+    }
+
+    #[tokio::test]
+    async fn saturated_bulk_channel_still_admits_input_before_its_next_fragment() {
+        use futures_util::FutureExt;
+
+        let session = super::super::input_worker::test_session();
+        session.resume_input();
+        let input = session.input_controller();
+        for (bytes, packets) in [(30, 8), (8192, 2)] {
+            let (client, mut peer) = tokio::io::duplex(1);
+            let writer =
+                Writer::with_limits(Framed::new(client), Duration::from_secs(2), bytes, packets);
+            let first = channel_packet(1004, 1);
+            let second = channel_packet(1004, 2);
+            writer.enqueue(first.clone(), None, None).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), first[0]);
+            writer.enqueue(second.clone(), None, None).await.unwrap();
+            assert!(
+                writer
+                    .enqueue(channel_packet(1004, 3), None, None)
+                    .now_or_never()
+                    .is_none()
+            );
+
+            let sender = writer.sender();
+            let mut latest = Vec::new();
+            for x in [8, 12] {
+                let (batch, hover) = input
+                    .encode_with_hover(rustrdp::Input::Pointer { x, y: 10 })
+                    .unwrap()
+                    .unwrap();
+                latest.clone_from(&batch.packets[0]);
+                sender
+                    .enqueue_input(batch, hover, None)
+                    .now_or_never()
+                    .expect("bulk fragments blocked input admission")
+                    .unwrap();
+            }
+            if packets == 2 {
+                sender.end_hover();
+                let batch = input
+                    .encode(rustrdp::Input::Pointer { x: 16, y: 10 })
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    sender
+                        .enqueue_input(batch, true, None)
+                        .now_or_never()
+                        .is_none()
+                );
+            }
+            let expected = [&first[1..], &latest, &second].concat();
+            let mut actual = vec![0; expected.len()];
+            timeout(Duration::from_secs(2), peer.read_exact(&mut actual))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn blocked_writer_coalesces_hover_across_other_channels_but_preserves_clicks() {
+        let (client, mut peer) = tokio::io::duplex(1);
+        let writer = Writer::new(Framed::new(client), Duration::from_secs(2));
+        let sender = writer.sender();
+        let session = super::super::input_worker::test_session();
+        session.resume_input();
+        let input = session.input_controller();
+        let first = channel_packet(1004, 1);
+        writer.enqueue(first.clone(), None, None).await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), first[0]);
+        let mut expected = first[1..].to_vec();
+        for x in [10, 20] {
+            let (batch, hover) = input
+                .encode_with_hover(rustrdp::Input::Pointer { x, y: 5 })
+                .unwrap()
+                .unwrap();
+            if x == 20 {
+                expected.extend_from_slice(&batch.packets[0]);
+                expected.extend_from_slice(&channel_packet(1004, 2));
+            }
+            sender.enqueue_input(batch, hover, None).await.unwrap();
+            if x == 10 {
+                writer
+                    .enqueue(channel_packet(1004, 2), None, None)
+                    .await
+                    .unwrap();
+            }
+        }
+        for event in [
+            rustrdp::Input::MouseButton {
+                button: rustrdp::MouseButton::Left,
+                pressed: true,
+                x: 20,
+                y: 5,
+            },
+            rustrdp::Input::Pointer { x: 25, y: 5 },
+            rustrdp::Input::MouseButton {
+                button: rustrdp::MouseButton::Left,
+                pressed: false,
+                x: 25,
+                y: 5,
+            },
+            rustrdp::Input::Pointer { x: 30, y: 5 },
+        ] {
+            let (batch, hover) = input.encode_with_hover(event).unwrap().unwrap();
+            expected.extend_from_slice(&batch.packets[0]);
+            sender.enqueue_input(batch, hover, None).await.unwrap();
         }
         let mut received = vec![0; expected.len()];
         timeout(Duration::from_secs(2), peer.read_exact(&mut received))

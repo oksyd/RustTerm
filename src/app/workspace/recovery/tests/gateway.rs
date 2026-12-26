@@ -1,4 +1,5 @@
 use super::*;
+use rustterm::{config::VpnGateway, connection_progress::Step};
 
 fn failed_pair(
     owner: &Entity<Workspace>,
@@ -162,7 +163,7 @@ fn independent_retries_prioritize_the_active_pane_within_a_bounded_batch(
 }
 
 fn vpn_with_ssh_hop() -> [Profile; 2] {
-    use rustterm::config::{TelnetConfig, VpnGateway, WireGuardGateway};
+    use rustterm::config::{TelnetConfig, WireGuardGateway};
     let mut hop = Profile::ssh(
         "Jump",
         SshConfig {
@@ -231,10 +232,39 @@ fn saved_positions_do_not_follow_an_ssh_or_direct_vpn_rebind() {
 fn shared_vpn_groups_direct_and_ssh_routes_but_keeps_other_profiles_separate(
     app: &mut gpui::TestAppContext,
 ) {
-    use rustterm::config::{TelnetConfig, VpnGateway, VpnProfile, WireGuardGateway};
-    use rustterm::connection_progress::Step;
-    let (_dir, owner, cx) = workspace(app);
     // No imported configuration. All attempts stop at the VPN before opening a socket.
+    check_shared_gateway(
+        app,
+        VpnGateway::WireGuard(rustterm::config::WireGuardGateway {
+            endpoint: "127.0.0.1:51820".into(),
+            credential: None,
+        }),
+        Step::Vpn,
+    );
+}
+
+#[gpui::test]
+fn shared_proxy_failure_reviews_the_proxy_for_direct_and_ssh_routes(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{ProxyGateway, ProxyProtocol};
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind(([127, 0, 0, 1], 0).into()).unwrap();
+    check_shared_gateway(
+        app,
+        VpnGateway::Proxy(ProxyGateway {
+            protocol: ProxyProtocol::Socks5,
+            endpoint: reserved.local_addr().unwrap().to_string(),
+            username: String::new(),
+            credential: None,
+        }),
+        Step::Proxy,
+    );
+}
+
+fn check_shared_gateway(app: &mut gpui::TestAppContext, route: VpnGateway, expected: Step) {
+    use rustterm::config::{TelnetConfig, VpnProfile};
+    let (_dir, owner, cx) = workspace(app);
     let [direct, other, via_ssh] = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.config.settings.auto_reconnect = false;
@@ -243,10 +273,7 @@ fn shared_vpn_groups_direct_and_ssh_routes_but_keeps_other_profiles_separate(
             ws.config.vpn_gateways.push(VpnProfile {
                 id,
                 name: name.into(),
-                gateway: VpnGateway::WireGuard(WireGuardGateway {
-                    endpoint: "127.0.0.1:51820".into(),
-                    credential: None,
-                }),
+                gateway: route.clone(),
             });
             id
         });
@@ -289,7 +316,8 @@ fn shared_vpn_groups_direct_and_ssh_routes_but_keeps_other_profiles_separate(
     wait_for_failures(&owner, cx, &[direct, other, via_ssh]);
     owner.read_with(cx, |ws, cx| {
         for id in [direct, other, via_ssh] {
-            assert_eq!(ws.connection_note(id, cx).unwrap().current, Step::Vpn);
+            assert_eq!(ws.connection_note(id, cx).unwrap().current, expected);
+            assert_eq!(ws.gateway_issue_step(id, cx), Some(expected));
         }
         assert!(ws.grouped_gateway(direct, cx));
         assert!(ws.grouped_gateway(via_ssh, cx));
@@ -437,8 +465,6 @@ fn cancelling_the_gateway_login_ends_the_batch_immediately(app: &mut gpui::TestA
 fn a_recovered_gateway_continues_the_batch_even_if_the_target_refuses_the_channel(
     app: &mut gpui::TestAppContext,
 ) {
-    use rustterm::connection_progress::Step;
-
     let (_dir, owner, cx) = workspace(app);
     let (socket, [first, second]) = failed_pair(&owner, cx, AuthMethod::default());
     let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));

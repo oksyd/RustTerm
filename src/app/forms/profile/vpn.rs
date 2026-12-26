@@ -5,7 +5,7 @@ use gpui::{AnyElement, App, Context, Entity, EventEmitter, div, prelude::*};
 
 impl EventEmitter<ProbeScope> for ProfileForm {}
 use rustterm::{
-    config::{CstpGateway, Profile, Secret, VpnGateway},
+    config::{CstpGateway, Profile, ProxyGateway, ProxyProtocol, Secret, VpnGateway},
     i18n::messages as key,
 };
 
@@ -13,6 +13,7 @@ use rustterm::{
 pub(super) enum VpnKind {
     AnyConnect,
     WireGuard,
+    Proxy(ProxyProtocol),
 }
 
 impl From<&VpnGateway> for VpnKind {
@@ -20,31 +21,106 @@ impl From<&VpnGateway> for VpnKind {
         match gateway {
             VpnGateway::AnyConnect(_) => Self::AnyConnect,
             VpnGateway::WireGuard(_) => Self::WireGuard,
+            VpnGateway::Proxy(proxy) => Self::Proxy(proxy.protocol),
         }
     }
 }
 
-pub(super) const GATEWAY_FIELDS: [&str; 2] = [
+const GATEWAY_FIELDS: [&str; 2] = [
     key::CONNECTIONS_CSTP_GATEWAY_URL,
     key::CONNECTIONS_CSTP_USERNAME,
 ];
+pub(super) const PROXY_FIELDS: [&str; 2] = [
+    key::CONNECTIONS_PROXY_ENDPOINT,
+    key::CONNECTIONS_PROXY_USERNAME,
+];
+
+pub(super) fn gateway_values(gateway: &VpnGateway) -> Option<[&str; 2]> {
+    match gateway {
+        VpnGateway::AnyConnect(vpn) => Some([&vpn.url, &vpn.username]),
+        VpnGateway::Proxy(proxy) => Some([&proxy.endpoint, &proxy.username]),
+        VpnGateway::WireGuard(_) => None,
+    }
+}
+
+pub(super) fn initial_fields(
+    gateway: Option<&VpnGateway>,
+    fields: &mut Vec<(&'static str, String)>,
+) {
+    let values = gateway.and_then(gateway_values).unwrap_or_default();
+    let (vpn, proxy) = if matches!(gateway, Some(VpnGateway::Proxy(_))) {
+        ([""; 2], values)
+    } else {
+        (values, [""; 2])
+    };
+    fields.extend(GATEWAY_FIELDS.into_iter().zip(vpn.map(str::to_owned)));
+    fields.extend(PROXY_FIELDS.into_iter().zip(proxy.map(str::to_owned)));
+}
 
 impl ProfileForm {
+    pub(super) fn is_proxy(&self) -> bool {
+        matches!(self.vpn_kind, Some(VpnKind::Proxy(_)))
+    }
+
+    pub(super) fn gateway_fields(&self) -> [&'static str; 2] {
+        if self.is_proxy() {
+            PROXY_FIELDS
+        } else {
+            GATEWAY_FIELDS
+        }
+    }
+
+    fn password_field(&self) -> &'static str {
+        if self.is_proxy() {
+            key::CONNECTIONS_PROXY_PASSWORD
+        } else {
+            key::CONNECTIONS_CSTP_PASSWORD
+        }
+    }
+
+    pub(super) fn clear_vpn_password(&mut self, cx: &mut Context<Self>) {
+        self.vpn_password.update(cx, |input, cx| input.clear(cx));
+        self.vpn_password_cleared = false;
+    }
+
+    pub(super) fn gateway_password_visible(&self, cx: &App) -> bool {
+        match self.vpn_kind {
+            Some(VpnKind::AnyConnect) => true,
+            Some(VpnKind::Proxy(_)) => !self
+                .fields
+                .field(key::CONNECTIONS_PROXY_USERNAME)
+                .read(cx)
+                .value()
+                .trim()
+                .is_empty(),
+            _ => false,
+        }
+    }
+
     pub(super) fn is_vpn_field(field: &str) -> bool {
         GATEWAY_FIELDS.contains(&field)
+            || PROXY_FIELDS.contains(&field)
             || matches!(
                 field,
-                key::CONNECTIONS_CSTP_PASSWORD | key::CONNECTIONS_WG_PROFILE
+                key::CONNECTIONS_CSTP_PASSWORD
+                    | key::CONNECTIONS_PROXY_PASSWORD
+                    | key::CONNECTIONS_WG_PROFILE
             )
     }
 
-    pub(super) fn advanced_field_inputs(&self, fields: &[&str]) -> Vec<Entity<TextInput>> {
+    pub(super) fn advanced_field_inputs(
+        &self,
+        fields: &[&str],
+        cx: &App,
+    ) -> Vec<Entity<TextInput>> {
         let mut inputs = Vec::new();
-        if self.vpn_kind == Some(VpnKind::AnyConnect)
+        if matches!(self.vpn_kind, Some(VpnKind::AnyConnect | VpnKind::Proxy(_)))
             && (self.library.selected.is_none() || self.editing_vpn())
         {
-            inputs.extend(self.fields.selected_inputs(&GATEWAY_FIELDS));
-            inputs.push(self.vpn_password.clone());
+            inputs.extend(self.fields.selected_inputs(&self.gateway_fields()));
+            if self.gateway_password_visible(cx) {
+                inputs.push(self.vpn_password.clone());
+            }
         }
         inputs.extend(self.fields.selected_inputs(fields));
         inputs
@@ -61,44 +137,53 @@ impl ProfileForm {
                 anyhow::anyhow!(rustterm::i18n::tr(key::CONNECTIONS_INVALID_VPN_REFERENCE))
             });
         }
-        match self.vpn_kind {
-            None => Ok(None),
-            Some(VpnKind::AnyConnect) => {
-                let mut gateway = VpnGateway::AnyConnect(CstpGateway {
-                    url: self.fields.get(GATEWAY_FIELDS[0], cx).trim().to_owned(),
-                    username: self.fields.get(GATEWAY_FIELDS[1], cx).trim().to_owned(),
-                    credential: None,
-                });
-                let saved = saved.filter(|g| g.same_identity(&gateway));
-                gateway.set_credential(saved.and_then(VpnGateway::credential));
-                Ok(Some(gateway))
-            }
+        let get = |field| self.fields.get(field, cx).trim().to_owned();
+        let mut gateway = match self.vpn_kind {
+            None => return Ok(None),
+            Some(VpnKind::AnyConnect) => VpnGateway::AnyConnect(CstpGateway {
+                url: get(key::CONNECTIONS_CSTP_GATEWAY_URL),
+                username: get(key::CONNECTIONS_CSTP_USERNAME),
+                credential: None,
+            }),
+            Some(VpnKind::Proxy(protocol)) => VpnGateway::Proxy(ProxyGateway {
+                protocol,
+                endpoint: get(key::CONNECTIONS_PROXY_ENDPOINT),
+                username: get(key::CONNECTIONS_PROXY_USERNAME),
+                credential: None,
+            }),
             Some(VpnKind::WireGuard) => {
                 let gateway = self
                     .wireguard
                     .gateway(saved)
                     .map_err(|message| field_error(key::CONNECTIONS_WG_PROFILE, message))?;
-                Ok(Some(VpnGateway::WireGuard(gateway)))
+                return Ok(Some(VpnGateway::WireGuard(gateway)));
             }
+        };
+        if gateway.requires_credential()
+            && let Some(saved) = saved.filter(|g| g.same_identity(&gateway))
+        {
+            gateway.set_credential(saved.credential());
         }
+        Ok(Some(gateway))
     }
 
-    /// A gateway result remains valid while editing only the destination.
+    /// A proxy probe also opens the first target socket.
     pub fn test_affected_by_edit(&self, input: Option<&Entity<TextInput>>) -> bool {
-        self.test.as_ref().is_some_and(|test| match test.scope {
-            ProbeScope::Destination => {
-                input.is_none_or(|field| field != self.fields.field(key::COMMON_NAME))
-            }
-            ProbeScope::Gateway => {
-                self.vpn_kind.is_none()
-                    || input.is_some_and(|input| {
-                        input == &self.vpn_password
-                            || GATEWAY_FIELDS
-                                .iter()
-                                .any(|key| input == self.fields.field(key))
-                    })
-            }
-        })
+        let Some(test) = &self.test else {
+            return false;
+        };
+        if test.scope == ProbeScope::Destination {
+            return input.is_none_or(|field| field != self.fields.field(key::COMMON_NAME));
+        }
+        let Some(input) = input else {
+            return self.vpn_kind.is_none() || self.is_proxy();
+        };
+        input == &self.vpn_password
+            || self.fields.0.iter().any(|(key, field)| {
+                field == input
+                    && (self.gateway_fields().contains(key)
+                        || self.is_proxy() && super::proxy::TARGET_FIELDS.contains(key))
+            })
     }
 
     pub fn gateway_for_test(
@@ -135,15 +220,23 @@ impl ProfileForm {
         if matches!(gateway, VpnGateway::WireGuard(_)) {
             return Ok(self.wireguard.secret());
         }
+        if !gateway.requires_credential() {
+            return Ok(None);
+        }
         let value = self.vpn_password.read(cx).value();
         if !value.is_empty() {
+            if let VpnGateway::Proxy(proxy) = gateway {
+                proxy.validate_password(value)?;
+            }
             return Ok(Some(Secret::new(value.to_owned())));
         }
         if self.vpn_password_cleared || gateway.credential().is_none() {
             return Err(field_error(
-                key::CONNECTIONS_CSTP_PASSWORD,
+                self.password_field(),
                 if self.vpn_password_cleared {
                     key::CONNECTIONS_THE_PASSWORD_WAS_CLEARED_WHEN_RUSTTERM_LOCKED_RE_ENTER_IT
+                } else if self.is_proxy() {
+                    key::CONNECTIONS_PROXY_ENTER_PASSWORD
                 } else {
                     key::CONNECTIONS_ENTER_CSTP_PASSWORD
                 },
@@ -160,6 +253,8 @@ impl ProfileForm {
             .map(|t| t.scope);
         let label = if running == Some(ProbeScope::Gateway) {
             key::CONNECTIONS_CANCEL_TEST
+        } else if self.is_proxy() {
+            key::CONNECTIONS_PROXY_TEST
         } else {
             key::CONNECTIONS_TEST_VPN_GATEWAY
         };
@@ -184,13 +279,15 @@ impl ProfileForm {
         let placeholder = if saved {
             key::CONNECTIONS_CSTP_PASSWORD_SAVED
         } else {
-            key::CONNECTIONS_CSTP_PASSWORD
+            self.password_field()
         };
         self.vpn_password
             .update(cx, |input, cx| input.set_placeholder(placeholder, cx));
+        let [endpoint, username] = self.gateway_fields();
+        let show_password = self.gateway_password_visible(cx);
         column()
             .child(row(
-                GATEWAY_FIELDS[0],
+                endpoint,
                 div()
                     .flex()
                     .items_start()
@@ -199,18 +296,17 @@ impl ProfileForm {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(self.fields.field(GATEWAY_FIELDS[0]).clone()),
+                            .child(self.fields.field(endpoint).clone()),
                     )
                     .child(action),
             ))
-            .child(row(
-                GATEWAY_FIELDS[1],
-                self.fields.field(GATEWAY_FIELDS[1]).clone(),
-            ))
-            .child(row(
-                key::CONNECTIONS_CSTP_PASSWORD,
-                self.vpn_password.clone(),
-            ))
+            .child(row(username, self.fields.field(username).clone()))
+            .when(show_password, |body| {
+                body.child(row(self.password_field(), self.vpn_password.clone()))
+            })
+            .when(self.is_proxy(), |body| {
+                body.child(self.proxy_help(show_password))
+            })
             .into_any_element()
     }
 }

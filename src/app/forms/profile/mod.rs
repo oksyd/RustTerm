@@ -6,6 +6,7 @@ mod layout;
 mod local;
 mod managed_keys;
 mod picker;
+mod proxy;
 mod pve;
 mod pve_certificate;
 mod rdp;
@@ -210,20 +211,7 @@ impl ProfileForm {
         let vpn_kind = vpn.map(vpn::VpnKind::from);
         let vpn_profile = profile.as_ref().and_then(|p| p.vpn_profile);
         if kind.uses_network() {
-            let anyconnect = match vpn.filter(|_| vpn_profile.is_none()) {
-                Some(rustterm::config::VpnGateway::AnyConnect(gateway)) => Some(gateway),
-                _ => None,
-            };
-            values.extend([
-                (
-                    i18n_key::CONNECTIONS_CSTP_GATEWAY_URL,
-                    anyconnect.map_or_else(String::new, |g| g.url.clone()),
-                ),
-                (
-                    i18n_key::CONNECTIONS_CSTP_USERNAME,
-                    anyconnect.map_or_else(String::new, |g| g.username.clone()),
-                ),
-            ]);
+            vpn::initial_fields(vpn.filter(|_| vpn_profile.is_none()), &mut values);
         }
         let mut rdp = rdp::RdpFormState::default();
         match kind {
@@ -466,6 +454,18 @@ impl ProfileForm {
             input_subscriptions: Vec::new(),
             name_suggestion: String::new(),
         };
+        if kind.uses_network() {
+            form.fields
+                .field(i18n_key::CONNECTIONS_PROXY_ENDPOINT)
+                .update(cx, |input, cx| {
+                    input.set_placeholder(i18n_key::CONNECTIONS_PROXY_ADDRESS_EXAMPLE, cx)
+                });
+            form.fields
+                .field(i18n_key::CONNECTIONS_PROXY_USERNAME)
+                .update(cx, |input, cx| {
+                    input.set_placeholder(i18n_key::CONNECTIONS_PROXY_ANONYMOUS, cx)
+                });
+        }
         if kind == ProfileKind::Pve {
             form.fields
                 .field(i18n_key::PVE_USERNAME)
@@ -486,6 +486,9 @@ impl ProfileForm {
                         if label == i18n_key::DATABASE_DATABASE_FILE {
                             this.sqlite_error = None;
                             this.sqlite_notice = None;
+                        }
+                        if vpn::PROXY_FIELDS.contains(&label) {
+                            this.clear_vpn_password(cx);
                         }
                         #[cfg(feature = "rdp-enterprise")]
                         if matches!(label, i18n_key::RDP_GATEWAY | i18n_key::RDP_GATEWAY_USER)
@@ -580,7 +583,7 @@ impl ProfileForm {
         }
         self.credential_dirty(cx)
             || !matches!(self.wireguard, wireguard::WireGuardDraft::Unchanged)
-            || (self.vpn_kind == Some(vpn::VpnKind::AnyConnect)
+            || (self.gateway_password_visible(cx)
                 && (self.vpn_password_cleared || !self.vpn_password.read(cx).value().is_empty()))
     }
 

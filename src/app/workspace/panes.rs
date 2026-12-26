@@ -211,6 +211,7 @@ impl Workspace {
             labels.push(display_name(display_authority(match vpn {
                 VpnGateway::AnyConnect(gateway) => &gateway.url,
                 VpnGateway::WireGuard(gateway) => &gateway.endpoint,
+                VpnGateway::Proxy(gateway) => &gateway.endpoint,
             })));
         }
         if let Some(gateway) = &rdp.gateway {

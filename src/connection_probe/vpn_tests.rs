@@ -232,6 +232,21 @@ impl russh::server::Handler for JumpHost {
 
 #[tokio::test]
 async fn wireguard_reaches_the_ssh_jump_host_which_resolves_the_redis_destination() {
+    let (gateway, secret, peer) = crate::session::wireguard::tests::service(106).await;
+    redis_over_ssh(gateway, Some(secret), "10.42.0.99", async {
+        peer.await.accept_service(22).await
+    })
+    .await;
+}
+
+pub(super) async fn redis_over_ssh<S>(
+    gateway: VpnGateway,
+    password: Option<Secret>,
+    host: &str,
+    accept: impl Future<Output = S>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
     use russh::{
         keys::{Algorithm, PrivateKey},
         server,
@@ -242,9 +257,8 @@ async fn wireguard_reaches_the_ssh_jump_host_which_resolves_the_redis_destinatio
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let (gateway, secret, peer) = crate::session::wireguard::tests::service(106).await;
     let config = crate::config::SshConfig {
-        host: "10.42.0.99".into(),
+        host: host.into(),
         username: "jump".into(),
         vpn: Some(gateway.clone()),
         ..Default::default()
@@ -254,7 +268,7 @@ async fn wireguard_reaches_the_ssh_jump_host_which_resolves_the_redis_destinatio
         &Secret::new("fixture".into()),
         directory.path().join("hosts.toml"),
     );
-    ssh.vpn = Some(crate::session::VpnRoute::for_probe(gateway, Some(secret)));
+    ssh.vpn = Some(crate::session::VpnRoute::for_probe(gateway, password));
     let (trust, mut prompts) = mpsc::channel::<HostKeyChallenge>(1);
     let request = ProbeRequest {
         profile: Profile::redis(
@@ -273,7 +287,7 @@ async fn wireguard_reaches_the_ssh_jump_host_which_resolves_the_redis_destinatio
     };
     tokio::time::timeout(Duration::from_secs(8), async {
         let service = async {
-            let tcp = peer.await.accept_service(22).await;
+            let tcp = accept.await;
             let mut config = server::Config::default();
             config
                 .keys
@@ -282,7 +296,7 @@ async fn wireguard_reaches_the_ssh_jump_host_which_resolves_the_redis_destinatio
                 .await
                 .unwrap();
             let question = prompts.recv().await.unwrap();
-            assert_eq!(question.host, "10.42.0.99");
+            assert_eq!(question.host, host);
             question.reply.send(true).unwrap();
             let _ = server.await;
         };

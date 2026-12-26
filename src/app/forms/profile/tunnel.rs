@@ -1,4 +1,4 @@
-//! Route selection for direct connections, saved SSH tunnels and VPNs.
+//! Route selection for direct connections, saved SSH tunnels, VPNs and proxies.
 use super::super::{column, hint, row};
 use super::picker::{Choice, Field};
 use super::vpn::VpnKind;
@@ -29,6 +29,7 @@ impl Route<'_> {
             Self::Direct => Choice::label(tr(i18n_key::REDIS_DIRECT_CONNECTION)),
             Self::Vpn(VpnKind::AnyConnect) => Choice::label(tr(i18n_key::CONNECTIONS_CSTP_VPN)),
             Self::Vpn(VpnKind::WireGuard) => Choice::label(tr(i18n_key::CONNECTIONS_WIREGUARD)),
+            Self::Vpn(VpnKind::Proxy(protocol)) => Choice::label(protocol.name()),
             Self::Saved(vpn) => Choice {
                 title: vpn.name.clone(),
                 detail: Some(vpn.gateway.protocol_name().to_owned()),
@@ -68,6 +69,7 @@ impl ProfileForm {
                 Route::Vpn(VpnKind::AnyConnect),
                 Route::Vpn(VpnKind::WireGuard),
             ])
+            .chain(super::proxy::PROTOCOLS.map(|protocol| Route::Vpn(VpnKind::Proxy(protocol))))
             .chain(ssh_profiles.iter().map(Route::Ssh))
             .filter(|_| self.kind.uses_network())
     }
@@ -93,8 +95,7 @@ impl ProfileForm {
             self.test = None;
             self.pve_certificate = None;
             self.wireguard = Default::default();
-            self.vpn_password.update(cx, |input, cx| input.clear(cx));
-            self.vpn_password_cleared = false;
+            self.clear_vpn_password(cx);
         }
         self.library.selected = named;
         self.vpn_kind = vpn;
@@ -147,6 +148,61 @@ impl ProfileForm {
 }
 
 #[cfg(test)]
+const NETWORK_KINDS: [ProfileKind; 9] = [
+    ProfileKind::Ssh,
+    ProfileKind::Rdp,
+    ProfileKind::Pve,
+    ProfileKind::Telnet,
+    ProfileKind::Redis,
+    ProfileKind::Elasticsearch,
+    ProfileKind::Mysql,
+    ProfileKind::Postgres,
+    ProfileKind::ClickHouse,
+];
+
+#[cfg(test)]
+#[gpui::test]
+fn proxy_routes_are_available_for_each_network_profile(app: &mut gpui::TestAppContext) {
+    for kind in NETWORK_KINDS {
+        let form = app
+            .new(|cx| ProfileForm::new(None, kind, vec![], vec![], None, Default::default(), cx));
+        form.update(app, |form, cx| {
+            for (key, field) in &form.fields.0 {
+                match *key {
+                    i18n_key::WORKSPACE_HOST => {
+                        field.update(cx, |input, cx| input.set_value("target.example", cx))
+                    }
+                    i18n_key::PVE_ENDPOINT => field.update(cx, |input, cx| {
+                        input.set_value("https://pve.example:8006", cx)
+                    }),
+                    i18n_key::WORKSPACE_USERNAME | i18n_key::PVE_USERNAME => {
+                        field.update(cx, |input, cx| input.set_value("operator", cx))
+                    }
+                    _ => {}
+                }
+            }
+            for protocol in ["SOCKS5", "HTTP CONNECT", "HTTPS CONNECT"] {
+                let choices = form.route_choices();
+                let index = choices
+                    .iter()
+                    .position(|choice| choice.title == protocol)
+                    .unwrap_or_else(|| panic!("Missing {protocol} for {kind:?}"));
+                form.select_route(index, cx);
+                let inputs = form.advanced_field_inputs(&[], cx);
+                inputs[0].update(cx, |input, cx| input.set_value("[::1]:8080", cx));
+                let (gateway, password) = form.gateway_for_test(&[], cx).unwrap();
+                assert_eq!(gateway.protocol_name(), protocol);
+                let saved = form.profile(&[], cx).unwrap();
+                assert_eq!(saved.connection.vpn_gateway(), Some(&gateway));
+                assert!(gateway.credential().is_none());
+                assert!(password.is_none());
+                assert!(form.route_password_override(&[], cx).unwrap().is_none());
+            }
+        });
+    }
+}
+
+#[cfg(test)]
 #[gpui::test]
 fn same_named_tunnels_show_their_distinct_saved_gateways(app: &mut gpui::TestAppContext) {
     let config = crate::app::workspace::test_support::routed_desktops();
@@ -177,17 +233,7 @@ fn same_named_tunnels_show_their_distinct_saved_gateways(app: &mut gpui::TestApp
 fn wireguard_is_available_for_each_vpn_capable_profile_and_never_reuses_a_vpn_password(
     app: &mut gpui::TestAppContext,
 ) {
-    for kind in [
-        ProfileKind::Ssh,
-        ProfileKind::Rdp,
-        ProfileKind::Pve,
-        ProfileKind::Telnet,
-        ProfileKind::Redis,
-        ProfileKind::Elasticsearch,
-        ProfileKind::Mysql,
-        ProfileKind::Postgres,
-        ProfileKind::ClickHouse,
-    ] {
+    for kind in NETWORK_KINDS {
         let form = app
             .new(|cx| ProfileForm::new(None, kind, vec![], vec![], None, Default::default(), cx));
         form.update(app, |form, cx| {

@@ -13,6 +13,7 @@ mod local;
 pub(crate) mod managed_keys;
 mod paths;
 mod profiles;
+mod proxy;
 mod pve;
 pub(crate) mod rdp;
 mod recents;
@@ -38,6 +39,7 @@ pub use local::{LocalConfig, LocalProfile};
 pub use managed_keys::{KeyExport, ManagedKeys};
 pub use paths::{AppPaths, WorkspaceState, WorkspaceStatus, cache_dir, config_dir};
 pub use profiles::{Connection, Group, Profile};
+pub use proxy::{ProxyGateway, ProxyProtocol};
 pub use pve::{PveAuth, PveConfig, PveVmConnection};
 pub use rdp::{
     RdpAuthentication, RdpConfig, RdpGatewayAccount, RdpGatewayIdentity, RdpGatewayMode,

@@ -110,12 +110,12 @@ fn route_description(connection: &Connection, tunnel: Option<&SshConfig>) -> Str
         .and_then(|s| s.vpn.as_ref())
         .or_else(|| connection.vpn_gateway())
     {
-        path.push(match vpn {
-            VpnGateway::AnyConnect(gateway) => {
-                gateway_label("AnyConnect", &gateway.url, Some(&gateway.username))
-            }
-            VpnGateway::WireGuard(gateway) => gateway_label("WireGuard", &gateway.endpoint, None),
-        });
+        let (address, account) = match vpn {
+            VpnGateway::AnyConnect(gateway) => (&gateway.url, Some(gateway.username.as_str())),
+            VpnGateway::WireGuard(gateway) => (&gateway.endpoint, None),
+            VpnGateway::Proxy(gateway) => (&gateway.endpoint, Some(gateway.username.as_str())),
+        };
+        path.push(gateway_label(vpn.protocol_name(), address, account));
     }
     if let Some(ssh) = ssh {
         path.extend(
@@ -291,11 +291,13 @@ impl PaneProfiles {
 
     pub(super) fn route_matches(&self, id: usize, profiles: &[Profile]) -> bool {
         self.0.get(&id).is_some_and(|entry| {
-            if entry.opened.connection.vpn_gateway().is_some() {
+            if let Some(opened) = entry.opened.connection.vpn_gateway() {
                 return profiles
                     .iter()
                     .find(|item| item.id == entry.opened.id)
-                    .is_some_and(|saved| saved.vpn_profile == entry.opened.vpn_profile);
+                    .filter(|saved| saved.vpn_profile == entry.opened.vpn_profile)
+                    .and_then(|saved| saved.connection.vpn_gateway())
+                    .is_some_and(|saved| opened.same_identity(saved));
             }
             entry.ssh_route_matches(profiles)
         })
@@ -320,7 +322,63 @@ impl PaneProfiles {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustterm::config::{CstpGateway, RdpConfig};
+    use rustterm::config::{CstpGateway, ProxyGateway, ProxyProtocol, RdpConfig};
+
+    #[test]
+    fn review_identifies_the_proxy_without_exposing_vault_references() {
+        let reference = rustterm::config::CredentialRef::new();
+        for (protocol, username, expected) in [
+            (ProxyProtocol::Socks5, "", "SOCKS5 · proxy.example:1080"),
+            (
+                ProxyProtocol::Http,
+                "ops",
+                "HTTP CONNECT · ops@proxy.example:1080",
+            ),
+            (
+                ProxyProtocol::Https,
+                "ops",
+                "HTTPS CONNECT · ops@proxy.example:1080",
+            ),
+        ] {
+            let route = Connection::Ssh(SshConfig {
+                host: "build.example.org".into(),
+                vpn: Some(VpnGateway::Proxy(ProxyGateway {
+                    protocol,
+                    endpoint: "proxy.example:1080".into(),
+                    username: username.into(),
+                    credential: (!username.is_empty()).then_some(reference),
+                })),
+                ..Default::default()
+            });
+            let detail = route_description(&route, None);
+            assert_eq!(detail, format!("{expected} → SSH · build.example.org:22"));
+        }
+    }
+
+    #[test]
+    fn editing_a_shared_proxy_account_detaches_the_previous_route() {
+        let mut profile = Profile::ssh(
+            "Build",
+            SshConfig {
+                vpn: Some(VpnGateway::Proxy(ProxyGateway {
+                    protocol: ProxyProtocol::Socks5,
+                    endpoint: "proxy.example:1080".into(),
+                    username: "alice".into(),
+                    credential: None,
+                })),
+                ..Default::default()
+            },
+        );
+        profile.vpn_profile = Some(Uuid::new_v4());
+        let mut panes = PaneProfiles::default();
+        panes.bind(1, profile.clone(), std::slice::from_ref(&profile));
+        assert!(panes.route_matches(1, std::slice::from_ref(&profile)));
+        let Some(VpnGateway::Proxy(proxy)) = profile.connection.vpn_gateway_mut() else {
+            panic!("expected proxy");
+        };
+        proxy.username = "bob".into();
+        assert!(!panes.route_matches(1, &[profile]));
+    }
 
     #[test]
     fn review_shows_both_gateway_and_desktop_without_private_route_data() {

@@ -341,14 +341,17 @@ impl Document {
     }
 
     fn credential_identity(&self, id: Uuid, role: Role) -> Option<Value> {
-        if role == Role::Gateway && self.vpn_gateways.contains_key(&id) {
+        if role == Role::Gateway
+            && let Some(vpn) = self.vpn_gateways.get(&id)
+        {
+            Self::gateway_account(vpn.value.get("gateway")?)?;
             return self.shared_gateway_identity(id);
         }
         let profile = &self.profiles.get(&id)?.value;
         let connection = profile.get("connection")?;
         let options = connection.get("options")?;
         match role {
-            Role::Gateway => Some(Value::Object(options.get("vpn")?.as_object()?.clone())),
+            Role::Gateway => Self::gateway_account(options.get("vpn")?).cloned(),
             Role::RdpGateway => {
                 if connection.get("type")?.as_str()? != "rdp"
                     || options.get("gateway_account").is_none()
@@ -378,6 +381,14 @@ impl Document {
                 self.target_identity(id)
             }
         }
+    }
+
+    /// Anonymous routes still identify the login destination, but never own a password.
+    fn gateway_account(value: &Value) -> Option<&Value> {
+        super::VpnGateway::deserialize(value)
+            .ok()?
+            .requires_credential()
+            .then_some(value)
     }
 
     fn binding(&self, id: Uuid, role: Role) -> Option<String> {

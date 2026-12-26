@@ -642,6 +642,85 @@ fn same_ssh_gateway_failure_is_actionable_once_across_a_desktop_and_database(
 }
 
 #[gpui::test]
+fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::TestAppContext) {
+    use crate::app::forms::{ProbeScope, ProfileKind};
+    use rustterm::config::{ProxyGateway, ProxyProtocol, VpnGateway};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let listener = runtime
+        .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+        .unwrap();
+    let profile = Profile::ssh(
+        "Server",
+        SshConfig {
+            host: "saved.invalid".into(),
+            port: 2323,
+            vpn: Some(VpnGateway::Proxy(ProxyGateway {
+                protocol: ProxyProtocol::Http,
+                endpoint: listener.local_addr().unwrap().to_string(),
+                username: String::new(),
+                credential: None,
+            })),
+            ..Default::default()
+        },
+    );
+    let server = runtime.spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut stream = BufReader::new(stream);
+        let mut request = String::new();
+        while !request.ends_with("\r\n\r\n") {
+            assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
+        }
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
+        request
+    });
+    let (_dir, owner, cx) = workspace(app, Default::default());
+    let editor = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config.profiles.push(profile.clone());
+        ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+        let Some(Modal::Profile { form, .. }) = &ws.primary.ui.dialog.modal else {
+            panic!("expected editor");
+        };
+        form.clone()
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("draft.invalid");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.test_profile(ProbeScope::Gateway, window, cx)
+    });
+    await_result(cx, |cx| {
+        editor.read_with(cx, |form, _| {
+            form.test.as_ref().is_some_and(|test| !test.is_running())
+        })
+    });
+    editor.read_with(cx, |form, _| {
+        let result = form.test.as_ref().unwrap();
+        assert!(!result.failed(), "{}", result.message());
+        assert!(
+            result
+                .message()
+                .contains(tr(i18n_key::CONNECTIONS_PROXY_TEST_SUCCEEDED))
+        );
+    });
+    let request = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+    });
+    assert!(request.starts_with("CONNECT draft.invalid:2323 HTTP/1.1\r\n"));
+    assert!(!request.to_ascii_lowercase().contains("proxy-authorization"));
+}
+
+#[gpui::test]
 fn failed_profile_test_returns_to_the_same_draft_and_endpoint(app: &mut gpui::TestAppContext) {
     use crate::app::forms::{ProbeScope, ProfileKind};
     let (_socket, port) = unavailable_port();

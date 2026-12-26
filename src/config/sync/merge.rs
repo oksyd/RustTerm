@@ -125,7 +125,7 @@ impl Merge {
             local.and_then(Value::as_object),
             remote.and_then(Value::as_object),
         ) {
-            if ["type", "method"]
+            if ["type", "method", "protocol"]
                 .into_iter()
                 .any(|tag| l.get(tag) != r.get(tag) && (l.contains_key(tag) || r.contains_key(tag)))
             {

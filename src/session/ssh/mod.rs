@@ -6,6 +6,7 @@ mod broker;
 pub(super) mod connection;
 mod dial;
 mod forwarding;
+mod wire;
 
 const OUTPUT_CHUNK_BYTES: usize = 8 * 1024;
 
@@ -22,7 +23,7 @@ pub(super) fn test_server_config(key: russh::keys::PrivateKey) -> Arc<russh::ser
 }
 
 pub use connection::HostKeyChallenge;
-pub(crate) use connection::{TunnelConnector, connect_tunnel, connect_tunnel_with_latency};
+pub(crate) use connection::{TunnelConnector, connect_desktop_tunnel, connect_tunnel};
 pub use forwarding::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
     ForwardState, ForwardStatus,
@@ -279,7 +280,7 @@ async fn connect(
         let mut exit_tx = Some(exit_tx);
         let mut eof_sent = false;
         loop {
-            // CancelStream closes the underlying transport. Drain messages
+            // WireStream closes the underlying transport. Drain messages
             // already accepted by russh before observing channel closure.
             let message = reader.wait().await;
             match message {
@@ -414,7 +415,7 @@ async fn connect(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take();
-        // CancelStream wakes russh's internal I/O task even if the peer never
+        // WireStream wakes russh's internal I/O task even if the peer never
         // reads again. Waiting for the handle observes its actual shutdown.
         let _ = tokio::time::timeout(IO_TIMEOUT, &mut handle).await;
     });

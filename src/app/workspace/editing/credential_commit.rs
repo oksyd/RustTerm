@@ -67,6 +67,7 @@ impl ProfileCredentials {
                 profile
                     .connection
                     .vpn_gateway_mut()
+                    .filter(|gateway| gateway.requires_credential())
                     .ok_or(SaveError::InvalidTarget)?
                     .set_credential(Some(save_secret(password)?));
             }
@@ -120,7 +121,7 @@ fn commit(
                 let mut vpn = config
                     .vpn_gateways
                     .iter()
-                    .find(|vpn| vpn.id == id)
+                    .find(|vpn| vpn.id == id && vpn.gateway.requires_credential())
                     .cloned()
                     .ok_or(SaveError::InvalidTarget)?;
                 vpn.gateway.set_credential(Some(save_secret(secret)?));
@@ -145,7 +146,9 @@ fn commit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustterm::config::{AuthMethod, Profile, Secret, SshConfig};
+    use rustterm::config::{
+        AuthMethod, Profile, ProxyGateway, ProxyProtocol, Secret, SshConfig, VpnGateway,
+    };
     use std::{cell::RefCell, collections::HashMap};
 
     #[derive(Default)]
@@ -211,7 +214,7 @@ mod tests {
 
     #[test]
     fn named_gateway_rotation_commits_one_reference_to_all_users_or_rolls_back() {
-        use rustterm::config::{CstpGateway, VpnGateway, VpnProfile};
+        use rustterm::config::{CstpGateway, VpnProfile};
         let (mut config, _, destination, vault) = fixture();
         let id = Uuid::new_v4();
         let previous = CredentialRef::new();
@@ -327,9 +330,51 @@ mod tests {
         let stored = toml::to_string(&profile).unwrap();
         assert!(!stored.contains("gate-value") && !stored.contains("desk-value"));
     }
+
+    #[test]
+    fn anonymous_proxies_reject_stale_passwords_before_writing_to_the_vault() {
+        for shared in [false, true] {
+            let (mut config, id, _, vault) = fixture();
+            let route = VpnGateway::Proxy(ProxyGateway {
+                protocol: ProxyProtocol::Socks5,
+                endpoint: "proxy.example:1080".into(),
+                username: String::new(),
+                credential: None,
+            });
+            let secret = Secret::new("stale".into());
+            let edit = if shared {
+                let id = Uuid::new_v4();
+                config.profiles[0].vpn_profile = Some(id);
+                config
+                    .upsert_vpn_profile(rustterm::config::VpnProfile {
+                        id,
+                        name: "Proxy".into(),
+                        gateway: route,
+                    })
+                    .unwrap();
+                CredentialEdit::Gateway { id, secret }
+            } else {
+                let rustterm::config::Connection::Ssh(ssh) = &mut config.profiles[0].connection
+                else {
+                    panic!("fixture is SSH");
+                };
+                ssh.vpn = Some(route);
+                CredentialEdit::Profile(ProfileCredentials {
+                    id,
+                    destination: CredentialChange::Keep,
+                    route_password: Some(secret),
+                })
+            };
+            let result = commit(config, Some(edit), &vault, |_| panic!("unexpected save"));
+            assert!(matches!(result.result, Err(SaveError::InvalidTarget)));
+            assert_eq!(vault.entries.borrow().len(), 1);
+            assert!(result.unused_credentials.is_empty());
+        }
+    }
+
     #[test]
     fn destination_and_gateway_passwords_commit_together_under_distinct_references() {
-        use rustterm::config::{CstpGateway, VpnGateway, WireGuardGateway};
+        use rustterm::config::{CstpGateway, WireGuardGateway};
         for route in [
             VpnGateway::AnyConnect(CstpGateway {
                 url: "https://vpn.example".into(),
@@ -338,6 +383,12 @@ mod tests {
             }),
             VpnGateway::WireGuard(WireGuardGateway {
                 endpoint: "vpn.example:51820".into(),
+                credential: None,
+            }),
+            VpnGateway::Proxy(ProxyGateway {
+                protocol: ProxyProtocol::Https,
+                endpoint: "proxy.example:443".into(),
+                username: "proxy-user".into(),
                 credential: None,
             }),
         ] {

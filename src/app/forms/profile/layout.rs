@@ -10,7 +10,7 @@ use rustterm::{
 
 impl ProfileForm {
     pub fn inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
-        if let Some(inputs) = self.vpn_editor_inputs() {
+        if let Some(inputs) = self.vpn_editor_inputs(cx) {
             return inputs;
         }
         if self.kind == ProfileKind::Rdp {
@@ -28,7 +28,7 @@ impl ProfileForm {
                 }
                 inputs
             } else {
-                self.advanced_field_inputs(&self.advanced_fields(cx))
+                self.advanced_field_inputs(&self.advanced_fields(cx), cx)
             };
             if let Some(editor) = &self.forward_editor {
                 inputs.extend(editor.read(cx).inputs());

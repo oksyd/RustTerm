@@ -1,19 +1,34 @@
 //! Public route identity. Credentials (including WireGuard configurations) stay in the vault.
 use super::{
-    AppConfig, Connection, CredentialRef, CstpGateway, Profile, Result, Uuid, WireGuardGateway,
-    invalid,
+    AppConfig, Connection, CredentialRef, CstpGateway, Profile, ProxyGateway, Result, Uuid,
+    WireGuardGateway, invalid, known_hosts,
 };
 use crate::i18n::messages as key;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-// The two strict schemas are disjoint: existing AnyConnect profiles have url and
-// username, while a WireGuard profile has only endpoint and a credential reference.
+// Strict schemas keep existing routes unambiguous. Only a proxy has a protocol field.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum VpnGateway {
     AnyConnect(CstpGateway),
     WireGuard(WireGuardGateway),
+    Proxy(ProxyGateway),
+}
+
+/// Gateways require brackets around IPv6 and exclude URL components and userinfo.
+pub(super) fn gateway_host(host: &str) -> Option<String> {
+    if let Some(literal) = host.strip_prefix('[') {
+        let ip = literal
+            .strip_suffix(']')?
+            .parse::<std::net::Ipv6Addr>()
+            .ok()?;
+        return Some(ip.to_string());
+    }
+    if host.contains(':') {
+        return None;
+    }
+    known_hosts::normalize_host(host).ok()
 }
 
 pub(super) fn validate_route(ssh_profile: Option<Uuid>, vpn: Option<&VpnGateway>) -> Result<()> {
@@ -30,6 +45,14 @@ impl VpnGateway {
         match self {
             Self::AnyConnect(_) => "AnyConnect",
             Self::WireGuard(_) => "WireGuard",
+            Self::Proxy(g) => g.protocol.name(),
+        }
+    }
+
+    pub fn requires_credential(&self) -> bool {
+        match self {
+            Self::AnyConnect(_) | Self::WireGuard(_) => true,
+            Self::Proxy(g) => g.requires_credential(),
         }
     }
 
@@ -37,6 +60,7 @@ impl VpnGateway {
         match self {
             Self::AnyConnect(g) => g.credential,
             Self::WireGuard(g) => g.credential,
+            Self::Proxy(g) => g.credential,
         }
     }
 
@@ -44,6 +68,7 @@ impl VpnGateway {
         match self {
             Self::AnyConnect(g) => g.credential = value,
             Self::WireGuard(g) => g.credential = value,
+            Self::Proxy(g) => g.credential = value.filter(|_| g.requires_credential()),
         }
     }
 
@@ -51,6 +76,7 @@ impl VpnGateway {
         match self {
             Self::AnyConnect(g) => g.validate(),
             Self::WireGuard(g) => g.validate(),
+            Self::Proxy(g) => g.validate(),
         }
     }
 
@@ -58,6 +84,7 @@ impl VpnGateway {
         match (self, other) {
             (Self::AnyConnect(a), Self::AnyConnect(b)) => a.same_identity(b),
             (Self::WireGuard(a), Self::WireGuard(b)) => a == b,
+            (Self::Proxy(a), Self::Proxy(b)) => a.same_identity(b),
             _ => false,
         }
     }
@@ -192,6 +219,8 @@ impl AppConfig {
                 if profile.connection.vpn_gateway() != Some(*gateway) {
                     return Err(invalid_link());
                 }
+            } else if let Some(inline) = profile.connection.vpn_gateway() {
+                inline.validate()?;
             }
         }
         Ok(())
@@ -244,7 +273,35 @@ fn resolve(entries: &[VpnProfile], profiles: &mut [Profile]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AuthMethod, PveAuth, PveConfig, RdpConfig, SshConfig};
+    use crate::config::{AuthMethod, ProxyProtocol, PveAuth, PveConfig, RdpConfig, SshConfig};
+
+    #[test]
+    fn proxy_gateway_round_trips_without_changing_legacy_route_formats() {
+        for (protocol, name) in [
+            ("socks5", "SOCKS5"),
+            ("http", "HTTP CONNECT"),
+            ("https", "HTTPS CONNECT"),
+        ] {
+            let data = format!("protocol = '{protocol}'\nendpoint = 'proxy.example:1080'");
+            let mut gateway: VpnGateway = toml::from_str(&data).unwrap();
+            gateway.validate().unwrap();
+            assert_eq!(gateway.protocol_name(), name);
+            assert!(!gateway.requires_credential());
+            gateway.set_credential(Some(CredentialRef::new()));
+            assert_eq!(gateway.credential(), None);
+            let stored = toml::to_string(&gateway).unwrap();
+            assert_eq!(toml::from_str::<VpnGateway>(&stored).unwrap(), gateway);
+            assert!(toml::from_str::<VpnGateway>(&format!("{data}\npassword = 'secret'")).is_err());
+        }
+        assert!(matches!(
+            toml::from_str::<VpnGateway>("endpoint = 'vpn.example:51820'"),
+            Ok(VpnGateway::WireGuard(_))
+        ));
+        assert!(matches!(
+            toml::from_str::<VpnGateway>("url = 'https://vpn.example'\nusername = 'user'"),
+            Ok(VpnGateway::AnyConnect(_))
+        ));
+    }
 
     fn route(gateway: VpnGateway) -> (AppConfig, VpnProfile) {
         let vpn = VpnProfile {
@@ -309,11 +366,18 @@ mod tests {
                 endpoint: "vpn.example:51820".into(),
                 credential: Some(CredentialRef::new()),
             }),
+            VpnGateway::Proxy(ProxyGateway {
+                protocol: ProxyProtocol::Https,
+                endpoint: "proxy.example:443".into(),
+                username: "alice".into(),
+                credential: Some(CredentialRef::new()),
+            }),
         ] {
+            assert!(gateway.requires_credential());
             let (mut config, mut vpn) = route(gateway);
             vpn.name = "Renamed".into();
-            if let VpnGateway::AnyConnect(g) = &mut vpn.gateway {
-                g.credential = Some(CredentialRef::new());
+            if !matches!(vpn.gateway, VpnGateway::WireGuard(_)) {
+                vpn.gateway.set_credential(Some(CredentialRef::new()));
             }
             config.upsert_vpn_profile(vpn.clone()).unwrap();
             assert!(
@@ -326,6 +390,7 @@ mod tests {
             match &mut vpn.gateway {
                 VpnGateway::AnyConnect(g) => g.username = "other".into(),
                 VpnGateway::WireGuard(g) => g.credential = None,
+                VpnGateway::Proxy(g) => g.protocol = ProxyProtocol::Http,
             }
             config.upsert_vpn_profile(vpn.clone()).unwrap();
             config.validate().unwrap();

@@ -59,12 +59,12 @@ impl Attempt {
         self.path.borrow().ssh_outage
     }
 
-    pub fn negotiating_vpn(&self) -> bool {
-        self.path.borrow().current == Some(Step::Vpn)
+    pub fn current(&self) -> Option<Step> {
+        self.path.borrow().current
     }
 
-    pub fn vpn_established(&self) -> bool {
-        self.path.borrow().completed.contains(&Step::Vpn)
+    pub fn completed(&self, step: Step) -> bool {
+        self.path.borrow().completed.contains(&step)
     }
 
     pub fn ssh_password_rejected(&self) -> bool {
@@ -99,7 +99,7 @@ impl Attempt {
 pub(super) fn gateway_step(step: Step) -> bool {
     matches!(
         step,
-        Step::Vpn | Step::Jump(_) | Step::Ssh | Step::SshAuthentication
+        Step::Vpn | Step::Proxy | Step::Jump(_) | Step::Ssh | Step::SshAuthentication
     )
 }
 
@@ -127,6 +127,7 @@ impl Note {
 fn stage_label(step: Step) -> String {
     tr(match step {
         Step::Vpn => key::CONNECTIONS_STEP_VPN,
+        Step::Proxy => key::WORKSPACE_STEP_PROXY,
         Step::Jump(hop) => return rustterm::trf!(key::CONNECTIONS_STEP_JUMP, hop = hop),
         Step::Ssh => key::CONNECTIONS_STEP_SSH,
         Step::SshAuthentication => key::CONNECTIONS_SSH_AUTHENTICATION,

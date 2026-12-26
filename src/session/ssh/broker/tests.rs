@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::{ForwardKind, PortForward};
+use crate::session::ssh::wire::Traffic;
 use crate::session::{ResourceClient, ResourceError};
 use russh::{
     Channel, ChannelId, ChannelMsg,
@@ -7,9 +8,15 @@ use russh::{
     server,
 };
 use std::sync::{
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::{sync::Notify, task::JoinHandle};
 
 type HeldChannel = (Channel<server::Msg>, server::ChannelOpenHandle);
@@ -17,6 +24,11 @@ type HeldChannel = (Channel<server::Msg>, server::ChannelOpenHandle);
 #[derive(Default)]
 struct Peer {
     sessions: AtomicUsize,
+    downlink: AtomicUsize,
+    reads: AtomicUsize,
+    fault: OnceLock<WireFault>,
+    upload_blocked: Notify,
+    ready_for_upload: Notify,
     tunnel_burst: Mutex<Option<Vec<u8>>>,
     tunnel_input: Notify,
     held: Mutex<Vec<HeldChannel>>,
@@ -97,7 +109,11 @@ impl server::Handler for Server {
                 .extend_from_slice(data);
             return Ok(());
         }
-        if let Some(burst) = self.0.tunnel_burst.lock().unwrap().take() {
+        if data == b"duplex" {
+            self.0.ready_for_upload.notify_one();
+            self.0.upload_blocked.notified().await;
+            session.data(channel, vec![0x55; 256 * 1024])?;
+        } else if let Some(burst) = self.0.tunnel_burst.lock().unwrap().take() {
             assert_eq!(data, b"frame");
             for fragment in burst.chunks(1024) {
                 session.data(channel, fragment.to_vec())?;
@@ -175,12 +191,75 @@ impl server::Handler for Server {
     }
 }
 
-struct Client;
+#[derive(Clone, Copy, Debug)]
+enum WireFault {
+    Stalled,
+    Reset,
+}
+
+// Measure the encrypted stream. A blocked upstream write can be released only
+// once the client has made enough room for the server's downstream burst.
+struct Wire(DuplexStream, Arc<Peer>);
+impl AsyncRead for Wire {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let result = Pin::new(&mut self.0).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            self.1.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        self.1
+            .downlink
+            .fetch_add(buf.filled().len() - before, Ordering::SeqCst);
+        result
+    }
+}
+impl AsyncWrite for Wire {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = match self.1.fault.get() {
+            Some(WireFault::Stalled) => Poll::Pending,
+            Some(WireFault::Reset) => Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
+            None => Pin::new(&mut self.0).poll_write(cx, buf),
+        };
+        if result.is_pending() {
+            self.1.upload_blocked.notify_one();
+        }
+        result
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if matches!(self.1.fault.get(), Some(WireFault::Reset)) {
+            return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
+        }
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+struct Client(CancellationToken);
 impl client::Handler for Client {
     type Error = russh::Error;
 
     async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
         Ok(true)
+    }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        self.0.cancel();
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(error) => Err(error),
+        }
     }
 }
 
@@ -193,7 +272,7 @@ struct Fixture {
     latency: tokio::sync::watch::Receiver<super::super::SshLatency>,
     resources: ResourceClient,
     stop: CancellationToken,
-    broker: JoinHandle<()>,
+    broker: JoinHandle<Result<(), russh::Error>>,
     server: JoinHandle<()>,
 }
 
@@ -209,8 +288,18 @@ impl Fixture {
         Self::with_config(
             tunnel_mode,
             protection,
-            client::Config::default(),
+            Traffic::Standard,
             Duration::from_millis(40),
+        )
+        .await
+    }
+
+    async fn desktop_tunnel() -> Self {
+        Self::with_config(
+            true,
+            Default::default(),
+            Traffic::Desktop,
+            Duration::from_secs(2),
         )
         .await
     }
@@ -218,13 +307,17 @@ impl Fixture {
     async fn with_config(
         tunnel_mode: bool,
         protection: crate::session::SessionProtection,
-        client_config: client::Config,
+        traffic: Traffic,
         open_timeout: Duration,
     ) -> Self {
         let peer = Arc::new(Peer::default());
         let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
         let config = crate::session::ssh::test_server_config(key);
         let (local, remote) = tokio::io::duplex(64 * 1024);
+        let local = Wire(local, peer.clone());
+        let stop = CancellationToken::new();
+        let local = traffic.stream(local, stop.clone());
+        let client_config = traffic.client_config(0, 3);
         let server_peer = peer.clone();
         let server = tokio::spawn(async move {
             let connection = server::run_stream(config, remote, Server(server_peer))
@@ -232,9 +325,10 @@ impl Fixture {
                 .unwrap();
             let _ = connection.await;
         });
-        let mut handle = client::connect_stream(Arc::new(client_config), local, Client)
-            .await
-            .unwrap();
+        let mut handle =
+            client::connect_stream(Arc::new(client_config), local, Client(stop.clone()))
+                .await
+                .unwrap();
         assert!(
             handle
                 .authenticate_password("test", "test")
@@ -247,7 +341,6 @@ impl Fixture {
         let (forwards, forwards_rx) = mpsc::channel(32);
         let (tunnel, tunnel_rx) = mpsc::channel(32);
         let (latency_tx, latency) = tokio::sync::watch::channel(Default::default());
-        let stop = CancellationToken::new();
         let (resources, resources_rx) = ResourceClient::new(stop.clone());
         let cancelled = stop.clone();
         let broker = tokio::spawn(async move {
@@ -271,7 +364,7 @@ impl Fixture {
             let _ = handle
                 .disconnect(russh::Disconnect::ByApplication, "", "")
                 .await;
-            let _ = handle.await;
+            handle.await
         });
         Self {
             peer,
@@ -285,6 +378,19 @@ impl Fixture {
             broker,
             server,
         }
+    }
+
+    async fn desktop(&self) -> russh::ChannelStream<client::Msg> {
+        let (reply, ready) = oneshot::channel();
+        self.tunnel
+            .send(TcpRequest {
+                host: "desktop.example".into(),
+                port: 3389,
+                reply,
+            })
+            .await
+            .unwrap();
+        ready.await.unwrap().unwrap()
     }
 
     async fn open_forward(&self, host: &str) -> Result<russh::ChannelStream<client::Msg>, String> {
@@ -357,7 +463,7 @@ impl Fixture {
 
     async fn finish(self) {
         self.stop.cancel();
-        self.broker.await.unwrap();
+        let _ = self.broker.await.unwrap();
         self.server.await.unwrap();
     }
 }
@@ -562,43 +668,131 @@ async fn tunnel_latency_uses_the_authenticated_session_and_stops_with_it() {
 
 #[tokio::test]
 async fn rdp_window_burst_keeps_the_same_ssh_session_responsive_before_reading() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-
     tokio::time::timeout(Duration::from_secs(10), async {
-        let config = crate::session::ssh::connection::client_config(0, 3);
         // Exceed both the receive window and the old per-message queue.
-        let mut expected = vec![0; 2 * config.window_size as usize];
+        let mut expected = vec![0; 4 * 1024 * 1024];
         for (index, chunk) in expected.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *chunk = (index as u32).to_be_bytes();
         }
-        let mut fixture =
-            Fixture::with_config(true, Default::default(), config, Duration::from_secs(2)).await;
-        let (reply, ready) = oneshot::channel();
-        fixture
-            .tunnel
-            .send(TcpRequest {
-                host: "desktop.example".into(),
-                port: 3389,
-                reply,
-            })
-            .await
-            .unwrap();
-        let mut desktop = ready.await.unwrap().unwrap();
+        let mut fixture = Fixture::desktop_tunnel().await;
+        let mut desktop = fixture.desktop().await;
+        let start = fixture.peer.downlink.load(Ordering::SeqCst);
+        let initial_reads = fixture.peer.reads.load(Ordering::Relaxed);
         *fixture.peer.tunnel_burst.lock().unwrap() = Some(expected.clone());
         desktop.write_all(b"frame").await.unwrap();
         // The echo crosses the same SSH session after the desktop window fills.
         // Confirm the peer actually received input before draining the desktop.
         fixture.echo().await;
+        let ahead = fixture.peer.downlink.load(Ordering::SeqCst) - start;
+        let reads = fixture.peer.reads.load(Ordering::Relaxed) - initial_reads;
+        assert!(
+            reads <= 64,
+            "{reads} transport reads for {ahead} bytes of fragmented screen updates"
+        );
+        // Count the payload plus SSH framing. The lower bound prevents
+        // shrinking the receive window to one small packet to pass this test.
+        assert!(
+            (256 * 1024..=320 * 1024).contains(&ahead),
+            "{ahead} bytes ahead of interactive reply"
+        );
         desktop.write_all(b"input").await.unwrap();
         fixture.peer.tunnel_input.notified().await;
+        // Require a fresh keepalive reply on this very connection even while
+        // the desktop is still paused. Do not count the initial probe.
+        let after_input = Instant::now();
+        fixture
+            .latency
+            .wait_for(|s| {
+                s.last_reply.is_some_and(|(at, elapsed)| {
+                    at.saturating_duration_since(after_input) > elapsed
+                })
+            })
+            .await
+            .unwrap();
+        // Continue sending input as fresh window credit pulls in more frames.
+        // Advance only the test clock to exercise multiple probe intervals.
+        tokio::time::pause();
         let mut received = vec![0; expected.len()];
-        desktop.read_exact(&mut received).await.unwrap();
+        for frame in received.chunks_mut(1024 * 1024) {
+            for chunk in frame.chunks_mut(128 * 1024) {
+                desktop.read_exact(chunk).await.unwrap();
+                desktop.write_all(b"input").await.unwrap();
+                fixture.peer.tunnel_input.notified().await;
+            }
+            fixture.latency.mark_unchanged();
+            tokio::time::advance(Duration::from_millis(1010)).await;
+            fixture.latency.changed().await.unwrap();
+            fixture
+                .latency
+                .wait_for(|s| s.pending_since.is_none() && s.last_reply.is_some())
+                .await
+                .unwrap();
+        }
+        tokio::time::resume();
         assert!(received == expected);
         drop(desktop);
         fixture.finish().await;
     })
     .await
     .expect("an unread desktop frame blocked other traffic on the SSH session");
+}
+
+#[tokio::test]
+async fn rdp_simultaneous_frame_and_upload_finish_when_both_socket_buffers_fill() {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut fixture = Fixture::desktop_tunnel().await;
+        let mut stream = fixture.desktop().await;
+        stream.write_all(b"duplex").await.unwrap();
+        fixture.peer.ready_for_upload.notified().await;
+        let upload = vec![0xaa; 256 * 1024];
+        let (mut rx, mut tx) = tokio::io::split(stream);
+        let mut received = vec![0; 512 * 1024];
+        tokio::try_join!(tx.write_all(&upload), rx.read_exact(&mut received)).unwrap();
+        assert!(received[..upload.len()].iter().all(|&x| x == 0x55));
+        assert!(received[upload.len()..] == upload);
+        fixture.echo().await;
+        fixture.finish().await;
+    })
+    .await
+    .expect("SSH stopped reading while its socket was write-blocked");
+}
+
+#[tokio::test(start_paused = true)]
+async fn rdp_stalled_socket_closes_the_active_channel_and_reports_the_timeout() {
+    desktop_write_failure(WireFault::Stalled, io::ErrorKind::TimedOut).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rdp_socket_reset_reaches_the_tunnel_even_if_shutdown_also_fails() {
+    desktop_write_failure(WireFault::Reset, io::ErrorKind::ConnectionReset).await;
+}
+
+async fn desktop_write_failure(fault: WireFault, expected: io::ErrorKind) {
+    let mut fixture = Fixture::desktop_tunnel().await;
+    let mut desktop = fixture.desktop().await;
+    fixture.echo().await;
+    fixture.peer.fault.set(fault).unwrap();
+    // russh accepts and flushes the input into its own queue even though the
+    // underlying socket never becomes writable again.
+    desktop.write_all(b"input").await.unwrap();
+    desktop.flush().await.unwrap();
+    tokio::time::timeout(
+        super::super::WRITE_STALL_TIMEOUT + Duration::from_secs(1),
+        async {
+            let error = fixture.broker.await.unwrap().unwrap_err();
+            assert!(
+                matches!(error, russh::Error::IO(ref e) if e.kind() == expected),
+                "{error}"
+            );
+            assert_eq!(
+                desktop.read_u8().await.unwrap_err().kind(),
+                io::ErrorKind::UnexpectedEof
+            );
+            fixture.server.await.unwrap();
+        },
+    )
+    .await
+    .expect("SSH write failure never reached the tunnel owner");
 }
 
 #[tokio::test]

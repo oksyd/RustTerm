@@ -297,7 +297,7 @@ async fn wait_for(mut predicate: impl FnMut() -> bool) {
 async fn ssh_advertises_a_bounded_receive_window_for_high_latency_links() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let mut fixture = Fixture::new(false, false).await;
-        let config = super::connection::client_config(0, 3);
+        let config = super::wire::Traffic::Standard.client_config(0, 3);
         assert_eq!(
             config.window_size,
             russh::client::Config::default().window_size

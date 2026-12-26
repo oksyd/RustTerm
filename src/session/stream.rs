@@ -12,6 +12,9 @@ use tokio::{
 };
 pub(crate) enum NetworkStream {
     Tcp(TcpStream),
+    Socks5(TcpStream),
+    // ureq requires Sync. The upgraded connection only needs exclusive access for I/O.
+    HttpConnect(sync_wrapper::SyncWrapper<hyper_util::rt::TokioIo<hyper::upgrade::Upgraded>>),
     #[cfg(feature = "rdp-enterprise")]
     Gateway {
         stream: tokio::io::DuplexStream,
@@ -38,7 +41,8 @@ impl AsyncRead for NetworkStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_read(cx, buf),
+            Self::Tcp(s) | Self::Socks5(s) => Pin::new(s).poll_read(cx, buf),
+            Self::HttpConnect(s) => Pin::new(s.get_mut()).poll_read(cx, buf),
             #[cfg(feature = "rdp-enterprise")]
             Self::Gateway { stream, .. } => Pin::new(stream).poll_read(cx, buf),
             Self::Ssh(s) => Pin::new(s).poll_read(cx, buf),
@@ -54,7 +58,8 @@ impl AsyncWrite for NetworkStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_write(cx, buf),
+            Self::Tcp(s) | Self::Socks5(s) => Pin::new(s).poll_write(cx, buf),
+            Self::HttpConnect(s) => Pin::new(s.get_mut()).poll_write(cx, buf),
             #[cfg(feature = "rdp-enterprise")]
             Self::Gateway { stream, .. } => Pin::new(stream).poll_write(cx, buf),
             Self::Ssh(s) => Pin::new(s).poll_write(cx, buf),
@@ -64,7 +69,8 @@ impl AsyncWrite for NetworkStream {
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_flush(cx),
+            Self::Tcp(s) | Self::Socks5(s) => Pin::new(s).poll_flush(cx),
+            Self::HttpConnect(s) => Pin::new(s.get_mut()).poll_flush(cx),
             #[cfg(feature = "rdp-enterprise")]
             Self::Gateway { stream, .. } => Pin::new(stream).poll_flush(cx),
             Self::Ssh(s) => Pin::new(s).poll_flush(cx),
@@ -74,7 +80,8 @@ impl AsyncWrite for NetworkStream {
     }
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         match self.get_mut() {
-            Self::Tcp(s) => Pin::new(s).poll_shutdown(cx),
+            Self::Tcp(s) | Self::Socks5(s) => Pin::new(s).poll_shutdown(cx),
+            Self::HttpConnect(s) => Pin::new(s.get_mut()).poll_shutdown(cx),
             #[cfg(feature = "rdp-enterprise")]
             Self::Gateway { stream, .. } => Pin::new(stream).poll_shutdown(cx),
             Self::Ssh(s) => Pin::new(s).poll_shutdown(cx),

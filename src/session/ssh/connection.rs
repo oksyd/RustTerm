@@ -9,6 +9,7 @@ use super::{
     SshAuth, SshOptions,
     broker::{self, TcpRequest},
     forwarding::ForwardController,
+    wire::Traffic,
 };
 use crate::config::{HostKey, HostKeyStatus, KnownHosts};
 #[cfg(test)]
@@ -51,15 +52,6 @@ pub struct HostKeyChallenge {
     pub reply: oneshot::Sender<bool>,
 }
 
-pub(super) fn client_config(keepalive_secs: u64, keepalive_max: usize) -> client::Config {
-    // russh returns receive credit as each channel is read, including direct-tcpip.
-    let mut config = client::Config::default();
-    config.keepalive_interval = (keepalive_secs > 0).then(|| Duration::from_secs(keepalive_secs));
-    config.keepalive_max = keepalive_max.max(1);
-    config.nodelay = true;
-    config
-}
-
 pub(super) type SshResult<T> = std::result::Result<T, (FailureKind, String)>;
 
 #[derive(Default)]
@@ -72,6 +64,7 @@ pub(in crate::session) struct TunnelInfo {
 pub(in crate::session) enum Ui {
     Terminal(Arc<Shared>),
     Tunnel {
+        traffic: Traffic,
         trust: mpsc::Sender<HostKeyChallenge>,
         closed: CancellationToken,
         info: Arc<TunnelInfo>,
@@ -80,6 +73,20 @@ pub(in crate::session) enum Ui {
         controller: ForwardController,
         closed: CancellationToken,
     },
+}
+impl Ui {
+    fn tunnel(
+        trust: mpsc::Sender<HostKeyChallenge>,
+        stop: &CancellationToken,
+        traffic: Traffic,
+    ) -> Self {
+        Self::Tunnel {
+            trust,
+            closed: stop.child_token(),
+            info: Arc::default(),
+            traffic,
+        }
+    }
 }
 struct Verification {
     ui: Ui,
@@ -568,7 +575,11 @@ async fn connect_one(
             .map_err(|error| (FailureKind::Network, error.to_string()))?;
         Box::new(stream)
     };
-    let config = Arc::new(client_config(options.keepalive_secs, options.keepalive_max));
+    let traffic = match &ui {
+        Ui::Tunnel { traffic, .. } => *traffic,
+        Ui::Terminal(_) | Ui::Forwarding { .. } => Traffic::Standard,
+    };
+    let config = Arc::new(traffic.client_config(options.keepalive_secs, options.keepalive_max));
     let verification = Arc::new(Verification {
         ui,
         stop: stop.clone(),
@@ -585,8 +596,7 @@ async fn connect_one(
         _parents: parents,
         forwarding,
     };
-    let connection =
-        client::connect_stream(config, CancelStream::new(stream, stop.clone()), verifier);
+    let connection = client::connect_stream(config, traffic.stream(stream, stop.clone()), verifier);
     let mut handle = tokio::select! {
         biased;
         _ = stop.cancelled() => return Err((FailureKind::Network, crate::i18n::tr(i18n_key::CONNECTIONS_CONNECTION_CANCELLED).into())),
@@ -780,20 +790,17 @@ pub(crate) async fn connect_tunnel(
     trust: mpsc::Sender<HostKeyChallenge>,
     stop: CancellationToken,
 ) -> SshResult<TunnelConnector> {
-    connect_tunnel_with_latency(options, trust, stop, None).await
+    let ui = Ui::tunnel(trust, &stop, Traffic::Standard);
+    connect_tunnel_ui(options, ui, stop, None).await
 }
 
-pub(crate) async fn connect_tunnel_with_latency(
+pub(crate) async fn connect_desktop_tunnel(
     options: SshOptions,
     trust: mpsc::Sender<HostKeyChallenge>,
     stop: CancellationToken,
     latency: Option<tokio::sync::watch::Sender<super::SshLatency>>,
 ) -> SshResult<TunnelConnector> {
-    let ui = Ui::Tunnel {
-        trust,
-        closed: stop.child_token(),
-        info: Arc::default(),
-    };
+    let ui = Ui::tunnel(trust, &stop, Traffic::Desktop);
     connect_tunnel_ui(options, ui, stop, latency).await
 }
 
@@ -1150,63 +1157,6 @@ async fn authenticate_key(
     .await
 }
 
-/// Cancellation is part of the underlying socket's readiness, so dropping a
-/// stalled handshake/auth operation cannot leave russh's task holding the TCP
-/// connection indefinitely.
-struct CancelStream<S> {
-    stream: S,
-    cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
-    token: CancellationToken,
-}
-impl<S> CancelStream<S> {
-    fn new(stream: S, token: CancellationToken) -> Self {
-        Self {
-            stream,
-            cancelled: Box::pin(token.clone().cancelled_owned()),
-            token,
-        }
-    }
-    fn cancelled(&mut self, cx: &mut TaskContext<'_>) -> bool {
-        self.token.is_cancelled() || self.cancelled.as_mut().poll(cx).is_ready()
-    }
-}
-impl<S: AsyncRead + Unpin> AsyncRead for CancelStream<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        if self.cancelled(cx) {
-            return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
-        }
-        Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-impl<S: AsyncWrite + Unpin> AsyncWrite for CancelStream<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        if self.cancelled(cx) {
-            return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
-        }
-        Pin::new(&mut self.stream).poll_write(cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        if self.cancelled(cx) {
-            return Poll::Ready(Err(std::io::ErrorKind::ConnectionAborted.into()));
-        }
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-    fn poll_shutdown(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1279,11 +1229,7 @@ mod tests {
         let stop = CancellationToken::new();
         let result = connect_authenticated(
             options,
-            Ui::Tunnel {
-                trust,
-                closed: stop.child_token(),
-                info: Arc::default(),
-            },
+            Ui::tunnel(trust, &stop, Traffic::Standard),
             stop.clone(),
         )
         .now_or_never()
