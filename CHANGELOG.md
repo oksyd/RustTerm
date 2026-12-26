@@ -1,8 +1,17 @@
+## [0.1.55] - 2026-12-26
+
+### 🚀 Features
+
+- Add SOCKS5 and HTTP(S) proxies and reduce RDP stalls over SSH
 ## [0.1.54] - 2026-12-26
 
 ### 🐛 Bug Fixes
 
 - *(ssh)* Prevent RDP tunnel stalls
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.54
 ## [0.1.53] - 2026-12-24
 
 ### 🐛 Bug Fixes
