@@ -10,6 +10,7 @@ use gpui::{
     size,
 };
 use rustrdp::remote_app::{RemoteAppCommand, RemoteAppEvent, RemoteWindow, SystemCommand};
+use rustterm::rdp::RdpError;
 use std::collections::BTreeMap;
 use window::ApplicationWindow;
 
@@ -66,16 +67,7 @@ impl RdpView {
             RemoteAppEvent::ExecuteResult { result, status } => {
                 self.applications.launched = result == 0;
                 if result != 0 {
-                    let error = Message::with_args(
-                        i18n_key::RDP_REMOTE_APP_LAUNCH_FAILED,
-                        vec![
-                            ("result", result.into()),
-                            ("status", format!("0x{status:08x}").into()),
-                        ],
-                    );
-                    self.disconnect();
-                    self.state = State::Failed;
-                    self.error = Some(error);
+                    self.presentation_failed(RdpError::RemoteAppLaunch { result, status });
                     self.close_application_windows(cx);
                 }
             }
@@ -178,11 +170,7 @@ impl RdpView {
                 .count()
                 > MAX_NATIVE_WINDOWS
         {
-            self.disconnect();
-            self.error = Some(Message::from_error(rustterm::rdp::RdpError::Limit(
-                "RemoteApp windows",
-            )));
-            self.state = State::Failed;
+            self.presentation_failed(RdpError::Limit("RemoteApp windows"));
             self.close_application_windows(cx);
             return;
         }
@@ -341,14 +329,7 @@ impl RdpView {
                 let result =
                     handle.update(cx, |view, window, cx| view.update_frame(&frame, window, cx));
                 if let Ok(Err(error)) = result {
-                    self.window_state.record_with_context(
-                        error.diagnostic_code(),
-                        error.diagnostic_context(),
-                        self.index,
-                    );
-                    self.disconnect();
-                    self.state = State::Failed;
-                    self.error = Some(Message::from_error(error));
+                    self.presentation_failed(error);
                     self.close_application_windows(cx);
                     cx.notify();
                     return;

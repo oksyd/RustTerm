@@ -3,10 +3,7 @@ use crate::app::forms::{SettingsForm, SettingsSection, SyncAction};
 use crate::app::workspace::NoticeSource;
 use gpui::{Context, Entity, Task, Window};
 use rustterm::{
-    config::{
-        AppConfig, Secret,
-        sync::{rebase_local_edits, same_portable_config},
-    },
+    config::{AppConfig, Secret, sync::same_portable_config},
     config_sync::{PasswordError, Preferences, Preparation, Session, Side},
     i18n::{Message, messages as key},
 };
@@ -132,8 +129,8 @@ impl Workspace {
 
     fn can_start_git_sync(&self) -> bool {
         !self.git_sync.busy
-            && !self.saving
-            && !self.save_failed
+            && !self.config_writer.saving()
+            && !self.config_writer.failed()
             && !self.modal_saving
             && !self.lock_screen.locked
             && !self.closing
@@ -408,14 +405,15 @@ impl Workspace {
         let Some(session) = self.git_sync.session.clone() else {
             return;
         };
+        let Some(original) = self.config_writer.begin(&self.config) else {
+            self.git_sync.pending = true;
+            return;
+        };
         self.git_sync.busy = true;
-        self.saving = true;
         self.modal_saving = true;
         let paths = self.paths.clone();
-        let original = self.config.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = session.apply(&paths, plan, &original);
-            let (applied, warning) = match result {
+            let (applied, warning) = match session.apply(&paths, plan, &original) {
                 Ok(config) => (Some(config), None),
                 Err(error) => {
                     // A directory fsync or baseline write can fail after the
@@ -429,7 +427,7 @@ impl Workspace {
             let (original, applied, warning) = task.await;
             let _ = Self::update_primary(&this, cx, |this, window, cx| {
                 this.git_sync.busy = false;
-                this.saving = false;
+                let mut queued = this.config_writer.finish();
                 this.modal_saving = false;
                 if let Some(applied) = applied {
                     let changed = !same_portable_config(&original, &applied);
@@ -437,23 +435,14 @@ impl Workspace {
                         this.git_sync.last_attempt = Some(Box::new(applied.clone()));
                     }
                     let edited = !same_portable_config(&original, &this.config);
-                    let needs_rebase = edited || this.save_again;
-                    if needs_rebase || warning.is_some() {
-                        this.persisted_credentials
-                            .extend(applied.credential_references());
-                    }
-                    let merged = if needs_rebase {
-                        rebase_local_edits(&original, &this.config, applied)
-                    } else {
-                        Ok(applied)
-                    };
-                    match merged {
-                        Ok(config) => {
-                            this.adopt_committed_config(
-                                config,
-                                !needs_rebase && warning.is_none(),
-                                cx,
-                            );
+                    queued |= edited;
+                    match this.adopt_config_write(
+                        queued.then_some(&original),
+                        applied,
+                        warning.is_none(),
+                        cx,
+                    ) {
+                        Ok(()) => {
                             this.cleanup_credentials(cx);
                             this.git_sync.feedback = Some(key::SYNC_SUCCESS.into());
                             this.clear_sync_conflicts();
@@ -480,17 +469,17 @@ impl Workspace {
                                     form.select_section(SettingsSection::Sync, window, cx);
                                 });
                             }
-                            this.save_again |= edited;
                         }
                         Err(err) => this.git_sync.feedback = Some(Message::from_error(err)),
                     }
                 }
                 if let Some(warning) = warning {
+                    if queued {
+                        // The merged local edits still need a confirmed disk write.
+                        this.record_save_failure(warning.clone());
+                    }
                     this.git_sync.feedback = Some(warning);
                     this.git_sync.pending = false;
-                }
-                if std::mem::take(&mut this.save_again) {
-                    this.save(cx);
                 }
                 this.update_sync_form(cx);
             });

@@ -1,4 +1,4 @@
-use crate::app::forms::profile::{ProfileForm, ProfileKind, SshAuthentication};
+use crate::app::forms::profile::{ConnectionKind, ProfileForm, SshAuthentication};
 use gpui::Entity;
 use rustterm::config::{Profile, SshConfig};
 use rustterm::i18n::{messages as key, tr};
@@ -22,8 +22,7 @@ fn form(
     });
     let (view, cx) = app.add_window_view(|_, cx| {
         ProfileForm::new(
-            profile,
-            ProfileKind::Ssh,
+            profile.map_or_else(|| ConnectionKind::Ssh.into(), Into::into),
             vec![],
             vec![],
             None,

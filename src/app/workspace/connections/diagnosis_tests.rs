@@ -212,7 +212,7 @@ fn login_password_desktop_cancel_ignores_a_late_ready_event(app: &mut gpui::Test
             cx,
         );
         let (progress, attempt) = Attempt::start(cx);
-        ws.pane_ui.get_mut(&slot.id).unwrap().attempt = Some(attempt);
+        ws.panes.mounted_mut(slot.id).unwrap().ui.attempt = Some(attempt);
         ws.remember_after_login(slot.id, target, Secret::new("test".into()), cx);
         let Pane::Rdp(desktop) = &ws.panes[&slot.id] else {
             panic!()
@@ -258,7 +258,7 @@ fn login_password_server_confirmation_respects_cancel_and_concurrent_profile_upd
                 .unwrap() = target.clone();
             ws.pane_profiles
                 .bind(pane, target.clone(), &ws.config.profiles);
-            ws.pane_ui.entry(pane).or_default().attempt = Some(attempt);
+            ws.panes.mounted_mut(pane).unwrap().ui.attempt = Some(attempt);
             ws.remember_after_login(pane, target.clone(), Secret::new("test".into()), cx);
             ws.modal_saving = true;
             progress.enter(|| Progress::connecting(async { Ok::<_, ()>(()) }))
@@ -281,7 +281,7 @@ fn login_password_server_confirmation_respects_cancel_and_concurrent_profile_upd
             };
             match action {
                 "cancel" => {
-                    ws.pane_ui.remove(&ws.primary.focused());
+                    ws.panes.mounted_mut(ws.primary.focused()).unwrap().ui = Default::default();
                 }
                 "replace" => config.credential = Some(CredentialRef::new()),
                 "remove" => config.credential = None,
@@ -647,7 +647,7 @@ fn same_ssh_gateway_failure_is_actionable_once_across_a_desktop_and_database(
 
 #[gpui::test]
 fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::TestAppContext) {
-    use crate::app::forms::{ProbeScope, ProfileKind};
+    use crate::app::forms::ProbeScope;
     use rustterm::config::{ProxyGateway, ProxyProtocol, VpnGateway};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -687,7 +687,7 @@ fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::Tes
     let editor = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.config.profiles.push(profile.clone());
-        ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+        ws.edit_profile(profile.into(), window, cx);
         let Some(Modal::Profile { form, .. }) = &ws.primary.ui.dialog.modal else {
             panic!("expected editor");
         };
@@ -726,7 +726,7 @@ fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::Tes
 
 #[gpui::test]
 fn failed_profile_test_returns_to_the_same_draft_and_endpoint(app: &mut gpui::TestAppContext) {
-    use crate::app::forms::{ProbeScope, ProfileKind};
+    use crate::app::forms::ProbeScope;
     let (_socket, port) = unavailable_port();
     let profile = Profile::telnet(
         "Test",
@@ -740,7 +740,7 @@ fn failed_profile_test_returns_to_the_same_draft_and_endpoint(app: &mut gpui::Te
     cx.simulate_resize(gpui::size(gpui::px(1080.), gpui::px(720.)));
     let editor = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
-        ws.edit_profile(Some(profile), ProfileKind::Telnet, window, cx);
+        ws.edit_profile(profile.into(), window, cx);
         let Some(Modal::Profile { form, .. }) = &ws.primary.ui.dialog.modal else {
             panic!()
         };
@@ -934,7 +934,6 @@ fn a_busy_detached_window_keeps_its_draft_and_only_offers_save_during_diagnosis(
 
 #[gpui::test]
 fn leaving_diagnosis_or_locking_the_workspace_revokes_the_retry(app: &mut gpui::TestAppContext) {
-    use crate::app::forms::ProfileKind;
     let (_dir, owner, ref mut cx, id, _socket) = failed_telnet(app);
     owner.update_in(cx, |ws, window, cx| {
         ws.review_connection(id, window, cx);
@@ -944,7 +943,7 @@ fn leaving_diagnosis_or_locking_the_workspace_revokes_the_retry(app: &mut gpui::
         assert!(ws.retry_on_save(cx).is_none());
         ws.dismiss_modal(cx);
         let profile = ws.profile_for_pane(id, cx).unwrap();
-        ws.edit_profile(Some(profile), ProfileKind::Telnet, window, cx);
+        ws.edit_profile(profile.into(), window, cx);
         assert!(ws.retry_on_save(cx).is_none());
         ws.save_modal(window, cx);
     });

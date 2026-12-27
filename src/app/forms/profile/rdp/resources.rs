@@ -430,7 +430,6 @@ impl ProfileForm {
 #[cfg(all(test, target_os = "linux"))]
 #[gpui::test]
 fn camera_choice_stays_bound_to_the_selected_device_after_refresh(app: &mut gpui::TestAppContext) {
-    use crate::app::forms::ProfileKind;
     let profile = Profile::rdp(
         "Desktop",
         RdpConfig {
@@ -443,8 +442,7 @@ fn camera_choice_stays_bound_to_the_selected_device_after_refresh(app: &mut gpui
     );
     let (form, cx) = app.add_window_view(|_, cx| {
         ProfileForm::new(
-            Some(profile.clone()),
-            ProfileKind::Rdp,
+            profile.clone().into(),
             vec![],
             vec![],
             None,

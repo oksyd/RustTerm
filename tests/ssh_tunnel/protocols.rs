@@ -43,6 +43,51 @@ fn fixture_tls() -> tokio_rustls::TlsAcceptor {
 }
 
 #[tokio::test]
+async fn telnet_over_ssh_honors_the_destination_timeout() {
+    let fixture = Fixture::new(None, false).await;
+    let directory = private_directory();
+    let mut gateway = ssh(&fixture, directory.path());
+    gateway.timeout_secs = 10;
+    *fixture.events.forwarding_delay.lock().unwrap() = Duration::from_secs(2);
+    let host = "slow.internal.invalid";
+    let _listener = target(&fixture, host, 23).await;
+    let config = rustterm::config::TelnetConfig {
+        host: host.into(),
+        ssh_profile: Some(Uuid::new_v4()),
+        timeout_secs: 1,
+        ..Default::default()
+    };
+    let session = Session::spawn_telnet_profile(config, Some(gateway), 80, 24, 100).unwrap();
+    let mut changes = session.subscribe_changes();
+    let state = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = session.state();
+            if matches!(state, SessionState::Connected | SessionState::Failed { .. }) {
+                return state;
+            }
+            changes.changed().await.unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    session.close();
+    assert_eq!(
+        *fixture.events.destinations.lock().unwrap(),
+        [(host.into(), 23)]
+    );
+    assert!(
+        matches!(
+            state,
+            SessionState::Failed {
+                kind: rustterm::session::FailureKind::Timeout,
+                ..
+            }
+        ),
+        "unexpected Telnet state {state:?}"
+    );
+}
+
+#[tokio::test]
 async fn telnet_routes_session_and_probe_without_local_dns_or_a_remote_shell() {
     tokio::time::timeout(Duration::from_secs(8), async {
         let fixture = Fixture::new(None, false).await;

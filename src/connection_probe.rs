@@ -2,12 +2,12 @@ use crate::i18n::messages as i18n_key;
 
 use crate::{
     config::{Connection, Profile, Secret, SqlEngine, VpnGateway},
-    connection_route::{OpenError, Prepared},
     database::{DatabaseClient, DatabaseError, QueryOutput},
+    network::{FailureKind, OpenError, Prepared},
     pve::CertificateChallenge,
     rdp::{RdpError, RdpEvent},
     redis::{RedisClient, RedisError, RedisValue},
-    session::{AuthenticationChallenge, FailureKind, HostKeyChallenge, SshOptions},
+    session::{AuthenticationChallenge, HostKeyChallenge, SshOptions},
 };
 use std::{sync::OnceLock, time::Duration};
 use tokio::{
@@ -204,7 +204,7 @@ pub async fn test_gateway(
         return Err(ProbeError::InvalidConfig);
     }
     on_probe_runtime(cancel.child_token(), async move {
-        let route = crate::session::VpnRoute::for_probe(gateway, password);
+        let route = crate::network::VpnRoute::for_probe(gateway, password);
         tokio::time::timeout(Duration::from_secs(30), route.verify_gateway())
             .await
             .map_err(|_| ProbeError::Timeout)?
@@ -225,7 +225,7 @@ pub async fn test_proxy(
         return Err(ProbeError::InvalidConfig);
     }
     on_probe_runtime(cancel.child_token(), async move {
-        let route = crate::session::VpnRoute::for_probe(gateway, password);
+        let route = crate::network::VpnRoute::for_probe(gateway, password);
         route
             .open(&target.0, target.1)
             .await
@@ -284,7 +284,7 @@ async fn run(
             let mut options = ssh.ok_or(ProbeError::InvalidConfig)?;
             options.vpn = config
                 .vpn
-                .map(|gateway| crate::session::VpnRoute::for_probe(gateway, vpn_secret));
+                .map(|gateway| crate::network::VpnRoute::for_probe(gateway, vpn_secret));
             let connection = crate::session::connect_tunnel(options, host_keys, stop.child_token())
                 .await
                 .map_err(|(kind, message)| ProbeError::Ssh { kind, message })?;
@@ -307,19 +307,19 @@ async fn run(
                     .connect_ssh(stop)
                     .await
                     .map_err(|(kind, message)| ProbeError::Ssh { kind, message })?;
-            crate::connection_progress::Step::Destination.begin();
-            let socket = tokio::time::timeout(
-                Duration::from_secs(config.timeout_secs),
-                route.open(&host, config.port),
-            )
-            .await
-            .map_err(|_| ProbeError::Timeout)?
-            .map_err(|error| match error {
-                OpenError::Direct(_) => ProbeError::Network,
-                OpenError::Ssh(kind, message) => ProbeError::Ssh { kind, message },
-                OpenError::Vpn(message) => ProbeError::Vpn(message),
-            })?;
-            drop(socket);
+            use crate::session::telnet::{DestinationError, open_destination};
+            open_destination(&route, &host, config.port, config.timeout_secs)
+                .await
+                .map_err(|error| match error {
+                    DestinationError::Timeout => ProbeError::Timeout,
+                    DestinationError::Dns(_) | DestinationError::Open(OpenError::Direct(_)) => {
+                        ProbeError::Network
+                    }
+                    DestinationError::Open(OpenError::Ssh(kind, message)) => {
+                        ProbeError::Ssh { kind, message }
+                    }
+                    DestinationError::Open(OpenError::Vpn(message)) => ProbeError::Vpn(message),
+                })?;
             Ok(ProbeOutcome::new(ProbeKind::TelnetReachable))
         }
         Connection::Pve(config) => {

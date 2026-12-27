@@ -408,7 +408,6 @@ fn take_secret(field: &Entity<TextInput>, cx: &mut App) -> Secret {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::forms::profile::ProfileKind;
     use rustterm::config::{Connection, CredentialRef, Profile, SshConfig};
     #[gpui::test]
     fn editing_a_managed_identity_keeps_the_reference_and_export_requires_unlock(
@@ -433,8 +432,7 @@ mod tests {
         };
         let (form, cx) = app.add_window_view(|_, cx| {
             ProfileForm::new(
-                Some(profile.clone()),
-                ProfileKind::Ssh,
+                profile.clone().into(),
                 vec![],
                 vec![profile.clone()],
                 None,

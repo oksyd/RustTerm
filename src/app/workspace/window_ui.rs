@@ -192,15 +192,17 @@ impl Workspace {
             return;
         };
         let dock = self.window_dock(window);
-        if dock.tool_for(id).is_some() && dock.focus.contains(&input, window) {
-            self.pane_ui.entry(id).or_default().tool_input = Some(input.downgrade());
-        } else if let Some(pane) = self.panes.get(&id)
-            && !matches!(pane, Pane::Rdp(_) | Pane::PveConsole(_))
-            && pane.focus_handle(cx).contains(&input, window)
+        let from_tool = dock.tool_for(id).is_some() && dock.focus.contains(&input, window);
+        let Some(entry) = self.panes.mounted_mut(id) else {
+            return;
+        };
+        if from_tool {
+            entry.ui.tool_input = Some(input.downgrade());
+        } else if !matches!(entry.pane, Pane::Rdp(_) | Pane::PveConsole(_))
+            && entry.pane.focus_handle(cx).contains(&input, window)
         {
-            let saved = self.pane_ui.entry(id).or_default();
-            saved.tool_input = None;
-            saved.input = (pane.focus_handle(cx) != &input).then(|| input.downgrade());
+            entry.ui.tool_input = None;
+            entry.ui.input = (entry.pane.focus_handle(cx) != &input).then(|| input.downgrade());
         }
     }
 
@@ -209,10 +211,10 @@ impl Workspace {
         if self.last_visited_pane != Some(pane)
             && window.is_window_active()
             && !self.lock_screen.locked
-            && self.panes.contains_key(&pane)
+            && let Some(entry) = self.panes.mounted_mut(pane)
         {
             self.last_visited_pane = Some(pane);
-            self.pane_ui.entry(pane).or_default().last_visit = Some(std::time::Instant::now());
+            entry.ui.last_visit = Some(std::time::Instant::now());
         }
     }
 
@@ -225,15 +227,18 @@ impl Workspace {
         let id = self.window_focus(window);
         self.record_pane_visit(id, window);
         let tool = self
-            .pane_ui
-            .get_mut(&id)
-            .and_then(|ui| ui.tool_input.take());
+            .panes
+            .mounted_mut(id)
+            .and_then(|entry| entry.ui.tool_input.take());
         let (root, input) = if self.window_dock(window).tool_for(id).is_some()
             && let Some(tool) = tool
         {
             (self.window_dock(window).focus.clone(), Some(tool))
         } else {
-            let input = self.pane_ui.get_mut(&id).and_then(|ui| ui.input.take());
+            let input = self
+                .panes
+                .mounted_mut(id)
+                .and_then(|entry| entry.ui.input.take());
             (self.session_focus(window, cx), input)
         };
         if let Some(input) = input.and_then(|input| input.upgrade()) {

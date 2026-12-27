@@ -3,7 +3,7 @@ mod probe;
 pub(crate) use probe::{ProbeScope, ProfileTest};
 mod profile;
 mod settings;
-pub use profile::{CredentialChange, ProfileForm, ProfileKind};
+pub(crate) use profile::{CredentialChange, ProfileForm, ProfileSource};
 pub use settings::{LockChange, SettingsAction, SettingsForm, SettingsSection, SyncAction};
 
 use crate::app::{text_input::TextInput, ui};

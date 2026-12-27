@@ -1,5 +1,6 @@
 use super::{
-    ConnectionDraft, ProfileForm, ProfileKind, SshAuthentication, preserve_text, preserved_path,
+    ConnectionDraft, ConnectionKind, ProfileForm, ProfileSource, SshAuthentication, preserve_text,
+    preserved_path,
 };
 use crate::app::forms::{field_error, parse_value};
 use gpui::{Entity, px, size};
@@ -45,8 +46,7 @@ mod profile_picker {
         let expected = if routes { profiles[1].id } else { groups[3].id };
         let (view, cx) = app.add_window_view(|_, cx| {
             ProfileForm::new(
-                None,
-                ProfileKind::Rdp,
+                ConnectionKind::Rdp.into(),
                 groups,
                 profiles,
                 None,
@@ -593,13 +593,12 @@ mod profile_picker {
     }
 }
 
-fn database_form(
+fn profile_form(
     app: &mut gpui::TestAppContext,
-    kind: ProfileKind,
-    profile: Option<Profile>,
+    source: ProfileSource,
 ) -> (Entity<ProfileForm>, &mut gpui::VisualTestContext) {
     app.add_window_view(|_, cx| {
-        ProfileForm::new(profile, kind, vec![], vec![], None, Default::default(), cx)
+        ProfileForm::new(source, vec![], vec![], None, Default::default(), cx)
     })
 }
 
@@ -621,8 +620,8 @@ fn testing_a_saved_anyconnect_without_a_password_opens_the_visible_gateway_input
         }],
         ..Default::default()
     };
-    for kind in [ProfileKind::Ssh, ProfileKind::Rdp] {
-        let (view, cx) = database_form(app, kind, None);
+    for kind in [ConnectionKind::Ssh, ConnectionKind::Rdp] {
+        let (view, cx) = profile_form(app, kind.into());
         view.update_in(cx, |form, window, cx| {
             window.activate_window();
             form.set_vpn_library(&config);
@@ -683,7 +682,7 @@ fn shared_proxy_edit_drops_the_old_credential_when_disabling_authentication(
         }],
         ..Default::default()
     };
-    let (view, cx) = database_form(app, ProfileKind::Telnet, None);
+    let (view, cx) = profile_form(app, ConnectionKind::Telnet.into());
     cx.simulate_resize(size(px(520.), px(560.)));
     view.update_in(cx, |form, window, cx| {
         window.activate_window();
@@ -759,7 +758,7 @@ fn shared_proxy_edit_drops_the_old_credential_when_disabling_authentication(
 #[gpui::test]
 fn pasted_endpoint_is_one_undoable_edit_for_saving_and_testing(app: &mut gpui::TestAppContext) {
     use rustterm::config::Connection;
-    let (view, cx) = database_form(app, ProfileKind::Telnet, None);
+    let (view, cx) = profile_form(app, ConnectionKind::Telnet.into());
     cx.simulate_resize(size(px(540.), px(580.)));
     view.update_in(cx, |form, window, cx| {
         window.activate_window();
@@ -802,9 +801,9 @@ fn pasted_endpoint_is_one_undoable_edit_for_saving_and_testing(app: &mut gpui::T
 fn automatic_names_use_the_same_destination_for_inline_and_separate_ports(
     app: &mut gpui::TestAppContext,
 ) {
-    use ProfileKind::*;
+    use ConnectionKind::*;
     for kind in [Rdp, Ssh, Telnet, Redis, Mysql, Postgres, ClickHouse] {
-        let (view, cx) = database_form(app, kind, None);
+        let (view, cx) = profile_form(app, kind.into());
         view.update(cx, |form, cx| {
             let host = form.fields.field(i18n_key::WORKSPACE_HOST);
             let port = form.fields.field(i18n_key::WORKSPACE_PORT);
@@ -839,10 +838,10 @@ fn automatic_names_use_the_same_destination_for_inline_and_separate_ports(
 fn inline_addresses_reach_every_host_form_without_guessing_ipv6_ports(
     app: &mut gpui::TestAppContext,
 ) {
-    use ProfileKind::*;
+    use ConnectionKind::*;
     use rustterm::config::Connection;
     for kind in [Ssh, Rdp, Redis, Mysql, Postgres, ClickHouse] {
-        let (view, cx) = database_form(app, kind, None);
+        let (view, cx) = profile_form(app, kind.into());
         view.update(cx, |form, cx| {
             if matches!(kind, Ssh | Rdp) {
                 form.fields
@@ -895,8 +894,8 @@ fn inline_addresses_reach_every_host_form_without_guessing_ipv6_ports(
 fn inline_port_excludes_a_rejected_separate_port_until_the_user_needs_it_again(
     app: &mut gpui::TestAppContext,
 ) {
-    for kind in [ProfileKind::Ssh, ProfileKind::Rdp] {
-        let (view, cx) = database_form(app, kind, None);
+    for kind in [ConnectionKind::Ssh, ConnectionKind::Rdp] {
+        let (view, cx) = profile_form(app, kind.into());
         view.update_in(cx, |form, _, cx| {
             let port = form.fields.field(i18n_key::WORKSPACE_PORT).clone();
             port.update(cx, |field, cx| {
@@ -915,7 +914,7 @@ fn inline_port_excludes_a_rejected_separate_port_until_the_user_needs_it_again(
 
 #[gpui::test]
 fn malformed_inline_port_points_to_the_edited_address(app: &mut gpui::TestAppContext) {
-    let (view, cx) = database_form(app, ProfileKind::Rdp, None);
+    let (view, cx) = profile_form(app, ConnectionKind::Rdp.into());
     view.update_in(cx, |form, window, cx| {
         let host = form.fields.field(i18n_key::WORKSPACE_HOST).clone();
         let port = form.fields.field(i18n_key::WORKSPACE_PORT).clone();
@@ -938,7 +937,7 @@ fn malformed_inline_port_points_to_the_edited_address(app: &mut gpui::TestAppCon
 fn proxy_probe_uses_the_first_network_hop_without_target_credentials(
     app: &mut gpui::TestAppContext,
 ) {
-    let (view, cx) = database_form(app, ProfileKind::Ssh, None);
+    let (view, cx) = profile_form(app, ConnectionKind::Ssh.into());
     view.update(cx, |form, cx| {
         form.fields
             .field(i18n_key::WORKSPACE_HOST)
@@ -958,21 +957,21 @@ fn proxy_probe_uses_the_first_network_hop_without_target_credentials(
     });
     for (kind, field, url, host, port) in [
         (
-            ProfileKind::Pve,
+            ConnectionKind::Pve,
             i18n_key::PVE_ENDPOINT,
             "https://[::1]:8006",
             "::1",
             8006,
         ),
         (
-            ProfileKind::Elasticsearch,
+            ConnectionKind::Elasticsearch,
             i18n_key::ES_ENDPOINT,
             "https://es.example/path",
             "es.example",
             443,
         ),
     ] {
-        let (view, cx) = database_form(app, kind, None);
+        let (view, cx) = profile_form(app, kind.into());
         view.update(cx, |form, cx| {
             form.fields
                 .field(field)
@@ -988,8 +987,12 @@ fn proxy_probe_uses_the_first_network_hop_without_target_credentials(
 
 #[gpui::test]
 fn advanced_routes_are_available_only_for_network_destinations(app: &mut gpui::TestAppContext) {
-    for kind in [ProfileKind::Local, ProfileKind::Sqlite, ProfileKind::Redis] {
-        let (view, cx) = database_form(app, kind, None);
+    for kind in [
+        ConnectionKind::Local,
+        ConnectionKind::Sqlite,
+        ConnectionKind::Redis,
+    ] {
+        let (view, cx) = profile_form(app, kind.into());
         cx.simulate_resize(size(px(880.), px(530.)));
         view.update_in(cx, |form, window, cx| {
             window.activate_window();
@@ -997,7 +1000,7 @@ fn advanced_routes_are_available_only_for_network_destinations(app: &mut gpui::T
         });
         cx.run_until_parked();
         let route = cx.debug_bounds("ssh-tunnel");
-        if kind != ProfileKind::Redis {
+        if kind != ConnectionKind::Redis {
             assert!(route.is_none());
             continue;
         }
@@ -1020,9 +1023,9 @@ fn advanced_routes_are_available_only_for_network_destinations(app: &mut gpui::T
 
 #[gpui::test]
 fn database_forms_reveal_rejected_edits_in_display_order(app: &mut gpui::TestAppContext) {
-    use ProfileKind::*;
+    use ConnectionKind::*;
     for kind in [Mysql, Postgres, ClickHouse, Redis] {
-        let (view, cx) = database_form(app, kind, None);
+        let (view, cx) = profile_form(app, kind.into());
         view.update(cx, |form, cx| {
             let password = form.credentials.input.clone();
             let database = form
@@ -1061,7 +1064,7 @@ fn redis_cluster_uses_zero_without_erasing_the_single_node_database(
             ..Default::default()
         },
     );
-    let (form, cx) = database_form(app, ProfileKind::Redis, Some(profile));
+    let (form, cx) = profile_form(app, profile.into());
     cx.simulate_resize(size(px(960.), px(700.)));
     form.update_in(cx, |form, _, cx| {
         assert!(!form.inputs(cx).contains(&form.credentials.input));
@@ -1101,7 +1104,7 @@ fn elasticsearch_http_omits_the_ca_and_https_restores_the_draft(app: &mut gpui::
             ..Default::default()
         },
     );
-    let (form, cx) = database_form(app, ProfileKind::Elasticsearch, Some(original));
+    let (form, cx) = profile_form(app, original.into());
     for (url, tls) in [
         ("http://example.invalid:9200", false),
         ("HTTPS://example.invalid:9200", true),
@@ -1145,8 +1148,7 @@ fn choosing_a_sqlite_file_preserves_the_previous_path_and_undo_history(
 ) {
     check_path_history(
         app,
-        ProfileKind::Sqlite,
-        None,
+        ConnectionKind::Sqlite.into(),
         i18n_key::DATABASE_DATABASE_FILE,
     );
 }
@@ -1165,21 +1167,11 @@ fn choosing_an_ssh_key_preserves_the_previous_path_and_undo_history(
             ..Default::default()
         },
     );
-    check_path_history(
-        app,
-        ProfileKind::Ssh,
-        Some(profile),
-        i18n_key::CONNECTIONS_PRIVATE_KEY_PATH,
-    );
+    check_path_history(app, profile.into(), i18n_key::CONNECTIONS_PRIVATE_KEY_PATH);
 }
 
-fn check_path_history(
-    app: &mut gpui::TestAppContext,
-    kind: ProfileKind,
-    profile: Option<Profile>,
-    key: &'static str,
-) {
-    let (form, cx) = database_form(app, kind, profile);
+fn check_path_history(app: &mut gpui::TestAppContext, source: ProfileSource, key: &'static str) {
+    let (form, cx) = profile_form(app, source);
     let directory = std::env::current_dir().unwrap();
     let draft = directory.join("draft.db");
     let picked = directory.join("chosen.db");
@@ -1217,7 +1209,7 @@ fn check_path_history(
 
 #[gpui::test]
 fn sqlite_feedback_applies_only_to_the_selected_file(app: &mut gpui::TestAppContext) {
-    let (form, cx) = database_form(app, ProfileKind::Sqlite, None);
+    let (form, cx) = profile_form(app, ConnectionKind::Sqlite.into());
     for error in [false, true] {
         form.update_in(cx, |form, _, cx| {
             if error {
@@ -1306,7 +1298,7 @@ fn renaming_a_local_connection_preserves_multiline_arguments_and_environment(
         ..Default::default()
     };
     let profile = Profile::local("Original", local.clone());
-    let (form, cx) = database_form(app, ProfileKind::Local, Some(profile));
+    let (form, cx) = profile_form(app, profile.into());
     form.update(cx, |form, cx| {
         form.fields
             .field(i18n_key::COMMON_NAME)

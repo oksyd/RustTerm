@@ -6,9 +6,7 @@ use crate::config::{
     VpnGateway,
 };
 
-use crate::session::{
-    FailureKind, HostKeyChallenge, SshOptions, TunnelConnector, VpnRoute, stream::NetworkStream,
-};
+use super::{FailureKind, NetworkStream, TunnelConnector, VpnRoute};
 
 #[derive(Clone)]
 pub(crate) enum Route<T> {
@@ -111,33 +109,25 @@ impl<C, T> Prepared<C, T> {
         self,
         open: impl AsyncFnOnce(T) -> Result<U, E>,
     ) -> Result<Prepared<C, U>, E> {
-        let route = match self.route {
-            Route::Direct => Route::Direct,
-            Route::Vpn(vpn) => Route::Vpn(vpn),
-            Route::Ssh(ssh) => Route::Ssh(open(ssh).await?),
-        };
         Ok(Prepared {
             destination: self.destination,
-            route,
+            route: self.route.try_map_ssh(open).await?,
+        })
+    }
+}
+impl<T> Route<T> {
+    pub(crate) async fn try_map_ssh<U, E>(
+        self,
+        open: impl AsyncFnOnce(T) -> Result<U, E>,
+    ) -> Result<Route<U>, E> {
+        Ok(match self {
+            Self::Direct => Route::Direct,
+            Self::Vpn(vpn) => Route::Vpn(vpn),
+            Self::Ssh(ssh) => Route::Ssh(open(ssh).await?),
         })
     }
 }
 pub(crate) type NetworkRoute = Route<TunnelConnector>;
-pub(crate) type SshRoute = (SshOptions, tokio::sync::mpsc::Sender<HostKeyChallenge>);
-
-impl<C> Prepared<C, SshRoute> {
-    pub(crate) async fn connect_ssh(
-        self,
-        stop: tokio_util::sync::CancellationToken,
-    ) -> Result<(C, NetworkRoute), (FailureKind, String)> {
-        self.try_map_ssh(async |(options, trust)| {
-            crate::session::connect_tunnel(options, trust, stop).await
-        })
-        .await
-        .map(Prepared::into_parts)
-    }
-}
-
 pub(crate) enum OpenError {
     Direct(std::io::Error),
     Ssh(FailureKind, String),

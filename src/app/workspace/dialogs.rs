@@ -1,5 +1,6 @@
 use super::{LeaveAction, Modal, Workspace};
-use crate::app::forms::{ProbeScope, ProfileKind};
+use crate::app::connection_kind::ConnectionKind;
+use crate::app::forms::ProbeScope;
 use crate::app::text_input::TextInput;
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
@@ -158,19 +159,7 @@ impl Workspace {
                 if form.read(cx).original.is_some() {
                     tr(i18n_key::WORKSPACE_EDIT_SESSION)
                 } else {
-                    match form.read(cx).kind {
-                        ProfileKind::Ssh => tr(i18n_key::WORKSPACE_ADD_SSH_PROFILE),
-                        ProfileKind::Telnet => tr(i18n_key::CONNECTIONS_ADD_TELNET_CONNECTION),
-                        ProfileKind::Local => tr(i18n_key::WORKSPACE_ADD_LOCAL_PROFILE),
-                        ProfileKind::Redis => tr(i18n_key::REDIS_ADD_REDIS_CONNECTION),
-                        ProfileKind::Pve => tr(i18n_key::PVE_ADD_CONNECTION),
-                        ProfileKind::Elasticsearch => tr(i18n_key::ES_ADD_CONNECTION),
-                        ProfileKind::Mysql => tr(i18n_key::DATABASE_ADD_MYSQL_CONNECTION),
-                        ProfileKind::ClickHouse => tr(i18n_key::DATABASE_ADD_CLICKHOUSE_CONNECTION),
-                        ProfileKind::Postgres => tr(i18n_key::DATABASE_ADD_POSTGRESQL_CONNECTION),
-                        ProfileKind::Sqlite => tr(i18n_key::DATABASE_ADD_SQLITE_DATABASE),
-                        ProfileKind::Rdp => tr(i18n_key::RDP_ADD_RDP_CONNECTION),
-                    }
+                    form.read(cx).kind.add_title()
                 },
                 form.clone().into_any_element(),
                 Some(tr(if self.retry_on_save(cx).is_some() {
@@ -182,7 +171,7 @@ impl Workspace {
             Modal::Settings(form) => (
                 tr(i18n_key::COMMON_SETTINGS),
                 form.clone().into_any_element(),
-                if self.save_failed {
+                if self.config_writer.failed() {
                     Some(tr(i18n_key::WORKSPACE_RETRY_SAVING))
                 } else {
                     let settings = form.read(cx);
@@ -307,7 +296,7 @@ impl Workspace {
             settings.then(|| SettingsPosition::constrained(self.settings_position.offset, window));
         let profile = matches!(modal, Modal::Profile { .. });
         let preferences = settings || profile;
-        let settings_dirty = settings && save_label.is_some() && !self.save_failed;
+        let settings_dirty = settings && save_label.is_some() && !self.config_writer.failed();
         let sync_pending =
             matches!(modal, Modal::Settings(form) if form.read(cx).has_sync_edits(cx));
         let profile_form = match modal {
@@ -450,7 +439,7 @@ impl Workspace {
             .dialog
             .error
             .as_ref()
-            .or(self.last_save_error.as_ref().filter(|_| settings))
+            .or(self.config_writer.error().filter(|_| settings))
         {
             card = card.child(
                 ui::feedback(ui::copyable_error(error.render()), true)
@@ -543,8 +532,8 @@ impl Workspace {
                                 .when(sync_pending && !settings_dirty, |status| status.child(tr(i18n_key::SYNC_PENDING))),
                         ))
                 })
-                .when_some(profile_form.filter(|form| !vpn_editor && form.kind != ProfileKind::Local), |footer, form| {
-                    let label = if form.kind == ProfileKind::Sqlite {
+                .when_some(profile_form.filter(|form| !vpn_editor && form.kind != ConnectionKind::Local), |footer, form| {
+                    let label = if form.kind == ConnectionKind::Sqlite {
                         i18n_key::DATABASE_CHECK_DATABASE_ACCESS
                     } else {
                         i18n_key::CONNECTIONS_TEST_CONNECTION

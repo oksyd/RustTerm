@@ -156,14 +156,14 @@ impl Workspace {
         {
             return false;
         }
-        if self.save_failed {
+        if self.save_failed() && !self.pending_saves() {
             self.lock_screen.error = Some(
                 i18n_key::TERMINAL_COULD_NOT_SAVE_SETTINGS_UNLOCK_TO_REVIEW_THE_ERROR_AND.into(),
             );
             cx.notify();
             return false;
         }
-        if self.saving || self.flush_pending_workspace(cx) || self.workspace_saving() {
+        if self.flush_pending_workspace(cx) || self.pending_saves() {
             self.confirming_close = true;
             self.set_lock_busy(true, cx);
             cx.spawn_in(window, async move |this, cx| {
@@ -172,7 +172,7 @@ impl Workspace {
                         .timer(Duration::from_millis(100))
                         .await;
                     let waiting = this
-                        .update(cx, |this, _| this.saving || this.workspace_saving())
+                        .update(cx, |this, _| this.pending_saves())
                         .unwrap_or(false);
                     if !waiting {
                         break;
@@ -188,13 +188,7 @@ impl Workspace {
             cx.notify();
             return false;
         }
-        self.closing = true;
-        self.ports.registry.stop_all();
-        self.files.clear();
-        self.files_subscriptions.clear();
-        for pane in self.panes.values() {
-            pane.close(cx);
-        }
+        self.begin_shutdown(cx);
         self.finish_exit(false, window, cx)
     }
     pub(super) fn initialize_lock(
@@ -304,13 +298,16 @@ impl Workspace {
         self.persist_workspace(cx);
         self.lock_git_sync();
         self.lock_screen.locked = true;
-        for ui in self.pane_ui.values_mut() {
-            ui.login_saves.clear();
-        }
         self.primary.history.cancel();
         self.primary.ui.suspend();
-        for auth in std::iter::once(&self.probe_auth).chain(self.session_auth.values()) {
-            auth.prompt.update(cx, |prompt, cx| prompt.suspend(cx));
+        self.probe_auth
+            .prompt
+            .update(cx, |prompt, cx| prompt.suspend(cx));
+        for entry in self.panes.entries_mut() {
+            entry.ui.login_saves.clear();
+            if let Some(auth) = &entry.authentication {
+                auth.prompt.update(cx, |prompt, cx| prompt.suspend(cx));
+            }
         }
         self.lock_screen.unlock_hash = Some(hash);
         self.lock_screen.error = None;

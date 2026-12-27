@@ -1,16 +1,18 @@
-use crate::{connection_route::Route, session::state::LifecycleEvent};
+use crate::{
+    network::{NetworkRoute, NetworkStream, OpenError, Route},
+    session::state::LifecycleEvent,
+};
 
 use crate::i18n::messages as i18n_key;
 
 use super::{
-    ActorCommand, FailureKind, SessionState, actor,
+    ActorCommand, FailureKind, SessionState, SshOptions, actor,
     state::Shared,
     transport::{
         OUTPUT_CAPACITY, Output, Transport, WRITE_CAPACITY, WRITE_STALL_TIMEOUT, WriteCommand,
         write_all_cancellable,
     },
 };
-use super::{SshOptions, stream::NetworkStream};
 use crate::terminal::Terminal;
 use std::{
     sync::{Arc, Mutex, atomic::Ordering},
@@ -61,49 +63,64 @@ async fn connect(
     rows: u16,
     shared: Arc<Shared>,
 ) -> TelnetResult<Transport> {
-    let vpn = match route {
-        Route::Direct => None,
-        Route::Vpn(vpn) => Some(vpn),
-        Route::Ssh(ssh) => {
-            let tunnel = super::ssh::connection::connect_tunnel_ui(
+    let route = route
+        .try_map_ssh(async |ssh| {
+            super::ssh::connection::connect_tunnel_ui(
                 ssh,
                 super::ssh::connection::Ui::Terminal(shared.clone()),
                 shared.io_stop.child_token(),
                 None,
             )
-            .await?;
-            crate::connection_progress::Step::Destination.begin();
-            let stream = tunnel.open(options.host, options.port).await?;
-            return Ok(transport(NetworkStream::Ssh(stream), columns, rows, shared));
-        }
-    };
-    crate::connection_progress::Step::Destination.begin();
-    let deadline =
-        tokio::time::Instant::now() + Duration::from_secs(options.timeout_secs.clamp(1, 600));
-    let connect = async {
-        if let Some(vpn) = vpn {
-            return Box::pin(vpn.open(&options.host, options.port))
-                .await
-                .map_err(|reason| (FailureKind::Network, reason));
-        }
-        let addresses: Vec<_> = tokio::net::lookup_host((options.host.as_str(), options.port))
             .await
-            .map_err(|error| (FailureKind::Dns, error.to_string()))?
-            .collect();
-        let stream = TcpStream::connect(addresses.as_slice())
-            .await
-            .map_err(|error| (FailureKind::Network, error.to_string()))?;
-        stream
-            .set_nodelay(true)
-            .map_err(|error| (FailureKind::Network, error.to_string()))?;
-        Ok(NetworkStream::Tcp(stream))
-    };
+        })
+        .await?;
     let stream = tokio::select! {
         _ = shared.io_stop.cancelled() => return Err((FailureKind::Network, String::new())),
-        result = tokio::time::timeout_at(deadline, connect) => result
-            .map_err(|_| (FailureKind::Timeout, crate::i18n::tr(i18n_key::CONNECTIONS_TELNET_CONNECTION_TIMED_OUT).into()))??,
+        result = open_destination(&route, &options.host, options.port, options.timeout_secs) => {
+            result.map_err(|error| match error {
+                DestinationError::Dns(error) => (FailureKind::Dns, error.to_string()),
+                DestinationError::Timeout => (FailureKind::Timeout, crate::i18n::tr(i18n_key::CONNECTIONS_TELNET_CONNECTION_TIMED_OUT).into()),
+                DestinationError::Open(OpenError::Direct(error)) => (FailureKind::Network, error.to_string()),
+                DestinationError::Open(OpenError::Vpn(message)) => (FailureKind::Network, message),
+                DestinationError::Open(OpenError::Ssh(kind, message)) => (kind, message),
+            })?
+        }
     };
     Ok(transport(stream, columns, rows, shared))
+}
+
+pub(crate) enum DestinationError {
+    Dns(std::io::Error),
+    Timeout,
+    Open(OpenError),
+}
+
+/// Probes and sessions apply the destination deadline after gateway authentication.
+pub(crate) async fn open_destination(
+    route: &NetworkRoute,
+    host: &str,
+    port: u16,
+    timeout_secs: u64,
+) -> Result<NetworkStream, DestinationError> {
+    crate::connection_progress::Step::Destination.begin();
+    let connect = async {
+        if !matches!(route, Route::Direct) {
+            return route.open(host, port).await.map_err(DestinationError::Open);
+        }
+        let addresses: Vec<_> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(DestinationError::Dns)?
+            .collect();
+        let direct = |error| DestinationError::Open(OpenError::Direct(error));
+        let stream = TcpStream::connect(addresses.as_slice())
+            .await
+            .map_err(direct)?;
+        stream.set_nodelay(true).map_err(direct)?;
+        Ok(NetworkStream::Tcp(stream))
+    };
+    tokio::time::timeout(Duration::from_secs(timeout_secs.clamp(1, 600)), connect)
+        .await
+        .map_err(|_| DestinationError::Timeout)?
 }
 
 fn transport(stream: NetworkStream, columns: u16, rows: u16, shared: Arc<Shared>) -> Transport {

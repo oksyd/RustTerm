@@ -2,8 +2,10 @@
 use super::*;
 use crate::{
     config::SqlConfig,
-    connection_route::NetworkRoute,
-    http_transport::{HttpConnector, RemoteResolver},
+    network::{
+        NetworkRoute,
+        http::{HttpConnector, RemoteResolver},
+    },
 };
 use base64::Engine as _;
 mod response;
@@ -307,7 +309,7 @@ impl Connection {
                 },
             )))
             .timeout_connect(Some(Duration::from_secs(self.config.timeout_secs)))
-            .tls_config(crate::http_transport::tls_config(roots))
+            .tls_config(crate::network::http::tls_config(roots))
             .build();
         let agent = ureq::Agent::with_parts(
             config,
@@ -412,7 +414,7 @@ enum RequestMode {
 fn transport_error(error: ureq::Error, stop: &CancellationToken) -> DatabaseError {
     if stop.is_cancelled() {
         DatabaseError::Cancelled
-    } else if let Some(message) = crate::http_transport::vpn_failure(&error) {
+    } else if let Some(message) = crate::network::http::vpn_failure(&error) {
         DatabaseError::Vpn(message)
     } else {
         match error {

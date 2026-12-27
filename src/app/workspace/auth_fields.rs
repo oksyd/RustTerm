@@ -1,4 +1,5 @@
-use super::connection_kind::{ConnectionKind, target};
+use super::connection_labels::target;
+use crate::app::connection_kind::ConnectionKind;
 use rustterm::config::{
     AuthMethod, Connection, ElasticsearchAuth, PveAuth, RedisConfig, RedisTopology,
 };

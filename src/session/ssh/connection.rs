@@ -1,16 +1,15 @@
 //! Shared SSH authentication and pinned-host verification for terminal and
 //! direct-tcpip transports. This module never starts a shell or allocates a PTY.
+use crate::network::{
+    NetworkRoute, Prepared, TunnelConnector,
+    tunnel::{SshResult, TunnelInfo},
+};
 use crate::session::state::LifecycleEvent;
 
 use crate::connection_progress::{Progress, Step};
 use crate::i18n::messages as i18n_key;
 
-use super::{
-    SshAuth, SshOptions,
-    broker::{self, TcpRequest},
-    forwarding::ForwardController,
-    wire::Traffic,
-};
+use super::{SshAuth, SshOptions, broker, forwarding::ForwardController, wire::Traffic};
 use crate::config::{HostKey, HostKeyStatus, KnownHosts};
 #[cfg(test)]
 use crate::session::SessionState;
@@ -23,18 +22,13 @@ use russh::{
     client,
     keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate},
 };
-use std::{
-    future::Future,
-    io::ErrorKind,
-    pin::Pin,
-    task::{Context as TaskContext, Poll},
-};
+use std::{future::Future, io::ErrorKind};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -52,12 +46,14 @@ pub struct HostKeyChallenge {
     pub reply: oneshot::Sender<bool>,
 }
 
-pub(super) type SshResult<T> = std::result::Result<T, (FailureKind, String)>;
+pub(crate) type SshRoute = (SshOptions, mpsc::Sender<HostKeyChallenge>);
 
-#[derive(Default)]
-pub(in crate::session) struct TunnelInfo {
-    server_identification: OnceLock<String>,
-    failure: OnceLock<ErrorKind>,
+impl<C> Prepared<C, SshRoute> {
+    pub(crate) async fn connect_ssh(self, stop: CancellationToken) -> SshResult<(C, NetworkRoute)> {
+        self.try_map_ssh(async |(options, trust)| connect_tunnel(options, trust, stop).await)
+            .await
+            .map(Prepared::into_parts)
+    }
 }
 
 #[derive(Clone)]
@@ -711,80 +707,6 @@ async fn connect_one(
     Ok(handle)
 }
 
-#[derive(Clone)]
-pub(crate) struct TunnelConnector(Arc<TunnelConnection>);
-struct TunnelConnection {
-    requests: mpsc::Sender<TcpRequest>,
-    stop: CancellationToken,
-    info: Arc<TunnelInfo>,
-}
-impl Drop for TunnelConnection {
-    fn drop(&mut self) {
-        self.stop.cancel();
-    }
-}
-impl TunnelConnector {
-    pub(crate) fn server_identification(&self) -> Option<&str> {
-        self.0.info.server_identification.get().map(String::as_str)
-    }
-    pub(crate) fn failure(&self) -> Option<ErrorKind> {
-        self.0.info.failure.get().copied()
-    }
-    pub(crate) async fn closed(&self) {
-        self.0.stop.cancelled().await;
-    }
-    pub(crate) async fn open(&self, host: String, port: u16) -> SshResult<DirectTcpStream> {
-        Step::Destination
-            .during(self.open_channel(host, port))
-            .await
-    }
-
-    async fn open_channel(&self, host: String, port: u16) -> SshResult<DirectTcpStream> {
-        let host = crate::config::known_hosts::normalize_host(&host)
-            .map_err(|e| (FailureKind::Dns, e.to_string()))?;
-        if port == 0 {
-            return Err((
-                FailureKind::Network,
-                crate::i18n::tr(i18n_key::CONNECTIONS_INVALID_SSH_ENDPOINT).into(),
-            ));
-        }
-        let (reply, response) = oneshot::channel();
-        tokio::select! { biased; _=self.0.stop.cancelled()=>return Err((FailureKind::Network,crate::i18n::tr(i18n_key::CONNECTIONS_CONNECTION_CANCELLED).into())), result=self.0.requests.send(TcpRequest {host,port,reply})=>result.map_err(|e|(FailureKind::Network,e.to_string()))? }
-        let stream = tokio::select! { biased; _=self.0.stop.cancelled()=>return Err((FailureKind::Network,crate::i18n::tr(i18n_key::CONNECTIONS_CONNECTION_CANCELLED).into())), result=response=>result.map_err(|e|(FailureKind::Network,e.to_string()))?? };
-        Ok(DirectTcpStream {
-            stream,
-            _connection: self.clone(),
-        })
-    }
-}
-pub(crate) struct DirectTcpStream {
-    stream: russh::ChannelStream<client::Msg>,
-    _connection: TunnelConnector,
-}
-impl AsyncRead for DirectTcpStream {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bytes: &mut ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_read(cx, bytes)
-    }
-}
-impl AsyncWrite for DirectTcpStream {
-    fn poll_write(
-        self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bytes: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, bytes)
-    }
-    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_flush(cx)
-    }
-    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.get_mut().stream).poll_shutdown(cx)
-    }
-}
 pub(crate) async fn connect_tunnel(
     options: SshOptions,
     trust: mpsc::Sender<HostKeyChallenge>,
@@ -817,12 +739,7 @@ pub(in crate::session) async fn connect_tunnel_ui(
         Ui::Forwarding { closed, .. } => (closed.clone(), Arc::default()),
     };
     let mut handle = connect_authenticated(options, ui, stop.clone()).await?;
-    let (requests, receiver) = mpsc::channel::<TcpRequest>(32);
-    let connection = TunnelConnector(Arc::new(TunnelConnection {
-        requests,
-        stop: stop.clone(),
-        info,
-    }));
+    let (connection, receiver) = TunnelConnector::channel(stop.clone(), info);
     tokio::spawn(async move {
         let _guard = stop.clone().drop_guard();
         broker::run_tunnel(&handle, receiver, &closed, timeout, latency).await;

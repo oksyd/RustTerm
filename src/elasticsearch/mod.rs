@@ -8,8 +8,9 @@ mod transport;
 
 use crate::{
     config::{ElasticsearchAuth, ElasticsearchConfig, Secret},
-    connection_route::{NetworkRoute, SshRoute},
     i18n::messages as msg,
+    network::NetworkRoute,
+    session::SshRoute,
 };
 use base64::Engine;
 use serde::Deserialize;
@@ -130,12 +131,12 @@ impl ElasticsearchClient {
         secret: Secret,
         ssh: Option<SshRoute>,
     ) -> Result<Self> {
-        let connection = crate::connection_route::Prepared::resolve(config, ssh)
+        let connection = crate::network::Prepared::resolve(config, ssh)
             .map_err(|_| ElasticsearchError::InvalidConfig)?;
         Self::connect_prepared(connection, secret).await
     }
     pub(crate) async fn connect_prepared(
-        connection: crate::connection_route::Prepared<ElasticsearchConfig, SshRoute>,
+        connection: crate::network::Prepared<ElasticsearchConfig, SshRoute>,
         secret: Secret,
     ) -> Result<Self> {
         connection

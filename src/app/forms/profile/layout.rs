@@ -1,6 +1,6 @@
 //! Presentation state stays separate from the draft that is saved and tested.
 use super::super::{column, rejected_input, row};
-use super::{ProfileForm, ProfileKind, SshAuthentication, ssh::SSH_ADVANCED};
+use super::{ConnectionKind, ProfileForm, SshAuthentication, ssh::SSH_ADVANCED};
 use crate::app::{text_input::TextInput, ui};
 use gpui::{AnyElement, App, Context, Entity, Window, div, prelude::*, px, rgb};
 use rustterm::{
@@ -13,7 +13,7 @@ impl ProfileForm {
         if let Some(inputs) = self.vpn_editor_inputs(cx) {
             return inputs;
         }
-        if self.kind == ProfileKind::Rdp {
+        if self.kind == ConnectionKind::Rdp {
             return self.rdp_inputs(cx);
         }
         self.page_inputs(self.advanced, cx)
@@ -26,7 +26,7 @@ impl ProfileForm {
         if let Some(inputs) = self.vpn_editor_inputs(cx) {
             return rejected_input(inputs, cx);
         }
-        let input = if self.kind == ProfileKind::Rdp {
+        let input = if self.kind == ConnectionKind::Rdp {
             self.rejected_rdp_input(cx)?
         } else {
             let (page, input) = [self.advanced, !self.advanced]
@@ -44,7 +44,7 @@ impl ProfileForm {
 
     fn page_inputs(&self, advanced: bool, cx: &App) -> Vec<Entity<TextInput>> {
         if advanced {
-            let mut inputs = if self.kind == ProfileKind::Local {
+            let mut inputs = if self.kind == ConnectionKind::Local {
                 let mut inputs = self
                     .arguments
                     .iter()
@@ -63,14 +63,14 @@ impl ProfileForm {
             return inputs;
         }
         let mut keys = match self.kind {
-            ProfileKind::Local => vec![key::WORKSPACE_SHELL, key::COMMON_WORKING_DIRECTORY],
-            ProfileKind::Sqlite => vec![key::DATABASE_DATABASE_FILE],
-            ProfileKind::Pve => {
+            ConnectionKind::Local => vec![key::WORKSPACE_SHELL, key::COMMON_WORKING_DIRECTORY],
+            ConnectionKind::Sqlite => vec![key::DATABASE_DATABASE_FILE],
+            ConnectionKind::Pve => {
                 let mut keys = vec![key::PVE_ENDPOINT];
                 keys.extend_from_slice(self.pve_auth.identity_fields());
                 keys
             }
-            ProfileKind::Elasticsearch => {
+            ConnectionKind::Elasticsearch => {
                 let mut keys = vec![key::ES_ENDPOINT];
                 if self.es_auth == ElasticsearchAuth::Basic {
                     keys.push(key::WORKSPACE_USERNAME);
@@ -80,7 +80,7 @@ impl ProfileForm {
             _ => self.address_fields(cx),
         };
         let database = match self.kind {
-            ProfileKind::Ssh => {
+            ConnectionKind::Ssh => {
                 keys.push(key::WORKSPACE_USERNAME);
                 match self.ssh_auth {
                     SshAuthentication::PrivateKey if self.managed.id.is_none() => {
@@ -93,11 +93,11 @@ impl ProfileForm {
                 }
                 None
             }
-            ProfileKind::Mysql | ProfileKind::Postgres | ProfileKind::ClickHouse => {
+            ConnectionKind::Mysql | ConnectionKind::Postgres | ConnectionKind::ClickHouse => {
                 keys.push(key::DATABASE_DATABASE_USERNAME);
                 Some(key::DATABASE_DATABASE_NAME)
             }
-            ProfileKind::Redis => {
+            ConnectionKind::Redis => {
                 if self.redis_topology != RedisTopology::Standalone {
                     keys.push(key::REDIS_ADDITIONAL_REDIS_NODES);
                 }
@@ -113,7 +113,7 @@ impl ProfileForm {
             _ => None,
         };
         let mut inputs = self.fields.selected_inputs(&keys);
-        if self.kind == ProfileKind::Ssh && self.ssh_auth == SshAuthentication::PrivateKey {
+        if self.kind == ConnectionKind::Ssh && self.ssh_auth == SshAuthentication::PrivateKey {
             inputs.extend(self.managed.inputs());
         }
         if self.credential_input_visible(cx) {
@@ -134,22 +134,24 @@ impl ProfileForm {
 
     pub(super) fn advanced_fields(&self, cx: &App) -> Vec<&'static str> {
         match self.kind {
-            ProfileKind::Ssh => SSH_ADVANCED.to_vec(),
-            ProfileKind::Sqlite => vec![key::DATABASE_QUERY_TIMEOUT_SECONDS],
-            ProfileKind::Pve => vec![key::PVE_CA_FILE, key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS],
-            ProfileKind::Elasticsearch if self.elasticsearch_uses_ca(cx) => vec![
+            ConnectionKind::Ssh => SSH_ADVANCED.to_vec(),
+            ConnectionKind::Sqlite => vec![key::DATABASE_QUERY_TIMEOUT_SECONDS],
+            ConnectionKind::Pve => {
+                vec![key::PVE_CA_FILE, key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS]
+            }
+            ConnectionKind::Elasticsearch if self.elasticsearch_uses_ca(cx) => vec![
                 key::ES_CA_FILE,
                 key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
                 key::DATABASE_QUERY_TIMEOUT_SECONDS,
             ],
-            ProfileKind::Elasticsearch
-            | ProfileKind::Mysql
-            | ProfileKind::Postgres
-            | ProfileKind::ClickHouse => vec![
+            ConnectionKind::Elasticsearch
+            | ConnectionKind::Mysql
+            | ConnectionKind::Postgres
+            | ConnectionKind::ClickHouse => vec![
                 key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
                 key::DATABASE_QUERY_TIMEOUT_SECONDS,
             ],
-            ProfileKind::Redis | ProfileKind::Telnet => {
+            ConnectionKind::Redis | ConnectionKind::Telnet => {
                 vec![key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS]
             }
             _ => Vec::new(),
@@ -205,7 +207,7 @@ impl ProfileForm {
     pub(super) fn page_label(&self, advanced: bool) -> &'static str {
         if !advanced {
             key::RDP_CONNECTION
-        } else if self.kind == ProfileKind::Local {
+        } else if self.kind == ConnectionKind::Local {
             key::CONNECTIONS_STARTUP_OPTIONS
         } else {
             key::CONNECTIONS_ADVANCED_TAB
@@ -269,10 +271,10 @@ impl ProfileForm {
 
     fn suggested_name(&self, cx: &App) -> String {
         let value = match self.kind {
-            ProfileKind::Local => self.fields.get(key::WORKSPACE_SHELL, cx),
-            ProfileKind::Sqlite => self.fields.get(key::DATABASE_DATABASE_FILE, cx),
-            ProfileKind::Elasticsearch => self.fields.get(key::ES_ENDPOINT, cx),
-            ProfileKind::Pve => self.fields.get(key::PVE_ENDPOINT, cx),
+            ConnectionKind::Local => self.fields.get(key::WORKSPACE_SHELL, cx),
+            ConnectionKind::Sqlite => self.fields.get(key::DATABASE_DATABASE_FILE, cx),
+            ConnectionKind::Elasticsearch => self.fields.get(key::ES_ENDPOINT, cx),
+            ConnectionKind::Pve => self.fields.get(key::PVE_ENDPOINT, cx),
             _ => self.address_name(cx).unwrap_or_default(),
         };
         suggested_name(self.kind, &value)
@@ -308,10 +310,10 @@ impl ProfileForm {
     }
 }
 
-fn suggested_name(kind: ProfileKind, value: &str) -> String {
+fn suggested_name(kind: ConnectionKind, value: &str) -> String {
     let value = value.trim();
     let suggestion = match kind {
-        ProfileKind::Elasticsearch | ProfileKind::Pve => url::Url::parse(value)
+        ConnectionKind::Elasticsearch | ConnectionKind::Pve => url::Url::parse(value)
             .ok()
             .and_then(|url| {
                 url.host_str().map(|host| match url.port() {
@@ -320,7 +322,7 @@ fn suggested_name(kind: ProfileKind, value: &str) -> String {
                 })
             })
             .unwrap_or_default(),
-        ProfileKind::Local | ProfileKind::Sqlite => value
+        ConnectionKind::Local | ConnectionKind::Sqlite => value
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or_default()
@@ -353,26 +355,26 @@ mod tests {
     #[test]
     fn generated_names_are_bounded_and_exclude_url_credentials_and_paths() {
         assert_eq!(
-            suggested_name(ProfileKind::Ssh, " server.example "),
+            suggested_name(ConnectionKind::Ssh, " server.example "),
             "server.example"
         );
         assert_eq!(
             suggested_name(
-                ProfileKind::Elasticsearch,
+                ConnectionKind::Elasticsearch,
                 "https://user:secret@search.example:9200/private?q=secret"
             ),
             "search.example:9200"
         );
         assert_eq!(
-            suggested_name(ProfileKind::Sqlite, r"C:\data\catalog.sqlite"),
+            suggested_name(ConnectionKind::Sqlite, r"C:\data\catalog.sqlite"),
             "catalog.sqlite"
         );
-        assert_eq!(suggested_name(ProfileKind::Local, "/bin/bash"), "bash");
-        let long = suggested_name(ProfileKind::Ssh, &"界".repeat(80));
+        assert_eq!(suggested_name(ConnectionKind::Local, "/bin/bash"), "bash");
+        let long = suggested_name(ConnectionKind::Ssh, &"界".repeat(80));
         assert!(long.len() <= 128);
         assert!(!long.is_empty());
         let address = format!("office.{}test:3390", "region.".repeat(20));
-        let long = suggested_name(ProfileKind::Rdp, &address);
+        let long = suggested_name(ConnectionKind::Rdp, &address);
         assert!(long.len() <= 128);
         assert!(long.starts_with("office.") && long.ends_with(".test:3390"));
     }

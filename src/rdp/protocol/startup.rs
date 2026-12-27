@@ -27,7 +27,7 @@ pub(super) enum Started {
     Ready(Box<Ready>),
     Redirect(crate::rdp::handoff::Handoff),
 }
-pub(super) struct Ready<S = TlsStream<NetworkStream>> {
+pub(super) struct Ready<S = TlsStream<DesktopStream>> {
     pub config: RdpConfig,
     pub broker: handoff::BrokerSession,
     pub gateway_idle: Option<Duration>,
@@ -215,7 +215,7 @@ pub(super) async fn connect(
     let mut config = config;
     #[cfg(feature = "rdp-enterprise")]
     let policy = match socket {
-        NetworkStream::Gateway { policy, .. } => Some(gateway::apply_policy(&mut config, policy)),
+        DesktopStream::Gateway { policy, .. } => Some(gateway::apply_policy(&mut config, policy)),
         _ => None,
     };
     let udp_route = udp::Route::from_stream(socket)
@@ -588,7 +588,8 @@ mod tests {
         use crate::rdp::transport::udp::Route;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = listener.local_addr().unwrap();
-        let socket = NetworkStream::Tcp(TcpStream::connect(peer).await.unwrap());
+        let socket =
+            DesktopStream::Network(NetworkStream::Tcp(TcpStream::connect(peer).await.unwrap()));
         let route = Route::from_stream(&socket).unwrap();
         assert!(matches!(route, Some(Route::Direct(addr)) if addr == peer));
         let profile = RdpConfig::default();

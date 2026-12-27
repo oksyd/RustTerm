@@ -24,6 +24,7 @@ use tokio::{net::TcpListener, sync::mpsc, task::JoinHandle};
 struct Events {
     gateway: Mutex<Option<server::Handle>>,
     routes: Mutex<std::collections::HashMap<(String, u32), std::net::SocketAddr>>,
+    forwarding_delay: Mutex<Duration>,
     authentications: AtomicUsize,
     shell_channels: AtomicUsize,
     connections: AtomicUsize,
@@ -97,6 +98,10 @@ impl server::Handler for Handler {
             .unwrap()
             .push((host.into(), port));
         if !self.reject_forward {
+            let delay = *self.events.forwarding_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let target = self
                 .events
                 .routes

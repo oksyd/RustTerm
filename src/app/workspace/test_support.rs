@@ -20,7 +20,10 @@ pub(in crate::app) fn open_files(
     owner: &Entity<Workspace>,
     dir: &std::path::Path,
     cx: &mut VisualTestContext,
-) -> (tokio::runtime::Runtime, Entity<super::FileTransferView>) {
+) -> (
+    tokio::runtime::Runtime,
+    Entity<crate::app::file_transfer::FileTransferView>,
+) {
     let (server, config, [session]) = crate::app::test_ssh::with_output(dir, "Ready");
     cx.simulate_resize(gpui::size(gpui::px(1480.), gpui::px(780.)));
     owner.update_in(cx, |ws, window, cx| {

@@ -1,8 +1,22 @@
 //! One connection attempt, shared by probes, interactive launches and retries.
 //! The observer only receives protocol stages. Credentials, addresses and server
 //! messages never enter this channel.
-use crate::rdp::ConnectionStage;
 use tokio::sync::watch;
+
+/// A connection phase, without addresses, account names or protocol payloads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionStage {
+    Resolve,
+    Connect,
+    SshTunnel,
+    SocketSetup,
+    Negotiation,
+    Tls,
+    Authentication,
+    SessionSetup,
+    Session,
+    Multitransport,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {

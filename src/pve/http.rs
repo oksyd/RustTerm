@@ -2,10 +2,7 @@ use super::{
     CertificateSender, Method, PromptSender, PveConfig, PveError, Result, Secret, SshRoute,
     auth::{Authentication, Login},
 };
-use crate::{
-    connection_route::{NetworkRoute, OpenError, Prepared},
-    session::stream::NetworkStream,
-};
+use crate::network::{NetworkRoute, NetworkStream, OpenError, Prepared};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Request, StatusCode,

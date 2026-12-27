@@ -4,6 +4,33 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
+use rustterm::config::{ShortcutAction, ShortcutChord, ShortcutModifiers, Shortcuts};
+
+// AltGr can arrive as Ctrl+Alt with a text payload. Leave it to the editor.
+fn shortcut_modifiers(stroke: &gpui::Keystroke) -> Option<ShortcutModifiers> {
+    let m = stroke.modifiers;
+    if m.function || (m.control && m.alt && !m.platform && stroke.key_char.is_some()) {
+        return None;
+    }
+    Some(ShortcutModifiers {
+        control: m.control,
+        alt: m.alt,
+        platform: m.platform,
+        shift: m.shift,
+    })
+}
+
+pub(super) fn capture_shortcut(stroke: &gpui::Keystroke) -> Option<ShortcutChord> {
+    ShortcutChord::capture(&stroke.key, shortcut_modifiers(stroke)?)
+}
+
+pub(super) fn shortcut_action(
+    shortcuts: &Shortcuts,
+    stroke: &gpui::Keystroke,
+) -> Option<ShortcutAction> {
+    shortcuts.action(&stroke.key, shortcut_modifiers(stroke)?)
+}
+
 /// Finish a window-scoped task where it started. An entity can be shared by
 /// multiple windows, and GPUI's entity lookup follows its most recent render.
 /// Closing either the originating window or the view cancels the callback.
@@ -231,6 +258,29 @@ impl WindowState {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recording_and_matching_leave_altgr_text_to_the_editor() {
+        use super::{ShortcutAction, Shortcuts, capture_shortcut, shortcut_action};
+        let read = |key| gpui::Keystroke::parse(key).unwrap();
+        let mut shortcuts = Shortcuts::default();
+        let chord = capture_shortcut(&read("ctrl-alt-a")).unwrap();
+        shortcuts.assign(ShortcutAction::QuickOpen, Some(chord));
+        assert_eq!(
+            shortcut_action(&shortcuts, &read("ctrl-alt-a")),
+            Some(ShortcutAction::QuickOpen)
+        );
+        for key in [
+            "a",
+            "shift-space",
+            "shift",
+            "ctrl-alt-a->ä",
+            "fn-ctrl-alt-a",
+        ] {
+            assert!(capture_shortcut(&read(key)).is_none(), "{key}");
+            assert_eq!(shortcut_action(&shortcuts, &read(key)), None);
+        }
+    }
+
     use super::*;
 
     #[test]

@@ -21,7 +21,7 @@ pub use session::TransactionStatus;
 use session::{CancelHandle, Command, Connection, QueryRows, TransactionAction, actor};
 
 use crate::config::{DatabaseConfig, Secret, SqlEngine, SqliteConfig};
-use crate::connection_route::SshRoute;
+use crate::session::SshRoute;
 use std::{
     sync::{
         Arc, Mutex, OnceLock,
@@ -277,12 +277,12 @@ impl DatabaseClient {
         secret: Secret,
         ssh: Option<SshRoute>,
     ) -> Result<Self> {
-        let connection = crate::connection_route::Prepared::resolve(config, ssh)
+        let connection = crate::network::Prepared::resolve(config, ssh)
             .map_err(|_| DatabaseError::InvalidConfig)?;
         Self::connect_prepared(connection, secret).await
     }
     pub(crate) async fn connect_prepared(
-        connection: crate::connection_route::Prepared<DatabaseConfig, SshRoute>,
+        connection: crate::network::Prepared<DatabaseConfig, SshRoute>,
         secret: Secret,
     ) -> Result<Self> {
         let config = connection.destination();
@@ -760,8 +760,8 @@ fn runtime() -> Result<&'static Runtime> {
         .as_ref()
         .map_err(|_| DatabaseError::Runtime)
 }
-fn ssh_error(kind: crate::session::FailureKind) -> DatabaseError {
-    use crate::session::FailureKind;
+fn ssh_error(kind: crate::network::FailureKind) -> DatabaseError {
+    use crate::network::FailureKind;
     match kind {
         FailureKind::Authentication | FailureKind::PrivateKey => DatabaseError::SshAuthentication,
         FailureKind::HostKeyMismatch | FailureKind::HostKeyRejected => DatabaseError::SshHostKey,

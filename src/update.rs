@@ -162,7 +162,7 @@ fn client(proxy: &str, timeout: Duration) -> Result<ureq::Agent> {
         .user_agent(concat!("RustTerm/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .proxy(proxy)
-        .tls_config(crate::http_transport::tls_config(roots))
+        .tls_config(crate::network::http::tls_config(roots))
         .max_redirects(5)
         .timeout_global(Some(timeout))
         .timeout_connect(Some(Duration::from_secs(10)))

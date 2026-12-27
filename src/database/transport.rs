@@ -1,5 +1,5 @@
 use super::{DatabaseError, Result};
-use crate::connection_route::NetworkRoute;
+use crate::network::NetworkRoute;
 use std::net::{Ipv4Addr, SocketAddr};
 use tokio::{
     io::{AsyncRead, AsyncWrite, copy_bidirectional},
@@ -41,7 +41,7 @@ impl Route {
             biased;
             _ = self.stop.cancelled() => return Err(DatabaseError::Disconnected),
             stream = self.network.open(&self.host, self.port) => stream.map_err(|error| {
-                use crate::connection_route::OpenError;
+                use crate::network::OpenError;
                 match error {
                     OpenError::Ssh(kind, _) => super::ssh_error(kind),
                     OpenError::Vpn(message) => DatabaseError::Vpn(message),

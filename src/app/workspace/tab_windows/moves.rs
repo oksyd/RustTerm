@@ -57,17 +57,16 @@ pub(super) struct Split {
 
 impl Workspace {
     fn can_move_pane(&self, id: usize, cx: &App) -> bool {
-        self.panes
-            .get(&id)
-            .is_some_and(|pane| !pane.input_composing(cx))
-            && self
-                .session_auth
-                .get(&id)
-                .is_none_or(|auth| !auth.prompt.read(cx).has_pending_input(cx))
-            && self
-                .files
-                .get(&id)
-                .is_none_or(|files| !files.read(cx).has_pending_input(cx))
+        self.panes.mounted(id).is_some_and(|entry| {
+            !entry.pane.input_composing(cx)
+                && entry
+                    .authentication
+                    .as_ref()
+                    .is_none_or(|auth| !auth.prompt.read(cx).has_pending_input(cx))
+                && entry
+                    .files()
+                    .is_none_or(|files| !files.read(cx).has_pending_input(cx))
+        })
     }
 
     fn movable(&self, window: WindowId, cx: &App) -> bool {

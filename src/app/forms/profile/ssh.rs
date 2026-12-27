@@ -693,7 +693,7 @@ mod tests {
     fn pending_forward_keeps_the_saved_credential_until_identity_changes(
         app: &mut gpui::TestAppContext,
     ) {
-        use crate::app::forms::{ProfileForm, ProfileKind};
+        use crate::app::forms::ProfileForm;
         let profile = Profile::ssh(
             "Server",
             SshConfig {
@@ -706,15 +706,7 @@ mod tests {
             },
         );
         let (form, cx) = app.add_window_view(|_, cx| {
-            ProfileForm::new(
-                Some(profile),
-                ProfileKind::Ssh,
-                vec![],
-                vec![],
-                None,
-                Default::default(),
-                cx,
-            )
+            ProfileForm::new(profile.into(), vec![], vec![], None, Default::default(), cx)
         });
         form.update_in(cx, |form, window, cx| {
             assert!(!form.credential_input_visible(cx));
@@ -738,13 +730,13 @@ mod tests {
         gpui::Entity<crate::app::forms::ProfileForm>,
         &mut gpui::VisualTestContext,
     ) {
-        use crate::app::forms::{ProfileForm, ProfileKind};
+        use crate::app::connection_kind::ConnectionKind;
+        use crate::app::forms::ProfileForm;
 
         let (form, cx) = app.add_window_view(|window, cx| {
             window.activate_window();
             let mut form = ProfileForm::new(
-                None,
-                ProfileKind::Ssh,
+                ConnectionKind::Ssh.into(),
                 vec![],
                 vec![],
                 None,
@@ -901,7 +893,7 @@ mod tests {
     fn production_protection_preserves_auto_discovery_and_allows_manual_rules(
         app: &mut gpui::TestAppContext,
     ) {
-        use crate::app::forms::profile::{ProfileForm, ProfileKind};
+        use crate::app::forms::profile::ProfileForm;
         use gpui::{px, size};
 
         let (form, cx) = app.add_window_view(|window, cx| {
@@ -919,15 +911,8 @@ mod tests {
                 group: None,
                 connection: Connection::Ssh(config),
             };
-            let mut form = ProfileForm::new(
-                Some(profile),
-                ProfileKind::Ssh,
-                vec![],
-                vec![],
-                None,
-                Default::default(),
-                cx,
-            );
+            let mut form =
+                ProfileForm::new(profile.into(), vec![], vec![], None, Default::default(), cx);
             form.select_page(true, window, cx);
             form
         });

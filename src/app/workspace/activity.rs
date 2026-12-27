@@ -38,13 +38,17 @@ impl Workspace {
         };
         let needs_files = tool == SessionTool::Files
             && self
-                .files
-                .get(&focused)
+                .panes
+                .files(focused)
                 .is_none_or(|files| !files.read(cx).is_connected())
             && matches!(self.panes.get(&focused), Some(Pane::Terminal(view)) if view.read(cx).sftp_client().is_some());
         if needs_files
             || (tool == SessionTool::Commands
-                && !self.command_views.contains_key(&focused)
+                && self
+                    .panes
+                    .mounted(focused)
+                    .and_then(|entry| entry.commands())
+                    .is_none()
                 && matches!(self.panes.get(&focused), Some(Pane::Terminal(_))))
         {
             self.bind_session_tool(tool, window, cx);
@@ -78,7 +82,7 @@ impl Workspace {
             Pane::Terminal(view) => Some(view.read(cx)),
             _ => None,
         });
-        let files_available = self.files.contains_key(&focused)
+        let files_available = self.panes.files(focused).is_some()
             || terminal.is_some_and(|view| view.sftp_client().is_some());
         for (id, tool, icon, label, available) in [
             (

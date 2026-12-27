@@ -1,6 +1,6 @@
 //! Physical monitor selection for full desktop sessions. Display identities
 //! persist in profiles. Re-read coordinates and DPI after a topology change.
-use super::{RdpError, Result};
+use super::{RdpConfig, RdpError, Result};
 use rustrdp::Monitor;
 
 #[cfg(target_os = "linux")]
@@ -18,6 +18,14 @@ pub struct Display {
     pub primary: bool,
     pub scale: u32,
     pub orientation: u16,
+}
+
+/// Only full desktops with a physical display selection need a local query.
+pub fn selection(config: &RdpConfig) -> Option<&[String]> {
+    config
+        .local_monitors
+        .as_deref()
+        .filter(|_| config.remote_app.is_none())
 }
 
 #[cfg(target_os = "linux")]
@@ -221,6 +229,42 @@ mod tests {
             primary: id == "laptop",
             orientation: 0,
             scale,
+        }
+    }
+
+    #[test]
+    fn only_physical_desktops_use_the_supplied_display_snapshot() {
+        use crate::config::Secret;
+        use crate::rdp::{RdpClient, RdpDirectories, RdpLocalDevices};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        for physical in [false, true] {
+            let config = RdpConfig {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().port(),
+                username: "test".into(),
+                local_monitors: physical.then(|| vec!["laptop".into()]),
+                ..Default::default()
+            };
+            let handle = RdpClient::connect_with_display_query(
+                config,
+                Secret::new(String::new()),
+                RdpDirectories::default(),
+                None,
+                RdpLocalDevices::default(),
+                None,
+                || {
+                    assert!(physical, "single-window launch queried local monitors");
+                    vec![display("laptop", [0, 0, 1920, 1080], 125)]
+                },
+            )
+            .unwrap();
+            handle.close();
+            assert_eq!(
+                handle
+                    .physical_layout
+                    .map(|layout| (layout.size(), layout.primary_scale())),
+                physical.then_some(((1920, 1080), 125))
+            );
         }
     }
 

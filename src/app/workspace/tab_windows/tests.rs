@@ -156,6 +156,32 @@ fn closing_the_focused_split_follows_its_replacement(app: &mut gpui::TestAppCont
 }
 
 #[gpui::test]
+fn replacing_a_pane_retires_the_previous_login_challenge(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    let (id, mut reply) = owner.update_in(cx, |ws, _, cx| {
+        let id = ws.primary.focused();
+        (
+            id,
+            request_code(&ws.start_authentication(id, cx), AuthenticationService::Ssh),
+        )
+    });
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, _, cx| {
+        assert!(ws.awaiting_verification(id, cx));
+        let pending = cx.new(|cx| {
+            crate::app::pane::PendingSession::new(id, "New session".into(), Default::default(), cx)
+        });
+        ws.install_pane(id, Pane::Pending(pending), cx);
+        assert!(!ws.awaiting_verification(id, cx));
+    });
+    cx.run_until_parked();
+    assert!(matches!(
+        reply.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
+}
+
+#[gpui::test]
 fn a_challenge_in_one_split_keeps_the_neighboring_session_accessible(
     app: &mut gpui::TestAppContext,
 ) {
@@ -190,7 +216,12 @@ fn a_challenge_in_one_split_keeps_the_neighboring_session_accessible(
     owner.update_in(cx, |ws, window, cx| {
         assert_eq!(ws.primary.focused(), right);
         assert!(
-            ws.session_auth[&right]
+            ws.panes
+                .mounted(right)
+                .unwrap()
+                .authentication
+                .as_ref()
+                .unwrap()
                 .prompt
                 .read(cx)
                 .owns_focus(window, cx)

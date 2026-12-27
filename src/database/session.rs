@@ -49,7 +49,7 @@ impl Connection {
     pub(super) async fn open(
         config: DatabaseConfig,
         secret: Secret,
-        route: crate::connection_route::NetworkRoute,
+        route: crate::network::NetworkRoute,
         stop: CancellationToken,
     ) -> Result<Self> {
         match config {

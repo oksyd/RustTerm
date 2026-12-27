@@ -165,7 +165,6 @@ impl ProfileForm {
 #[cfg(all(test, target_os = "linux"))]
 #[test]
 fn pve_edit_preserves_current_vm_links_and_keeps_credentials_bound_to_their_recipient() {
-    use crate::app::forms::ProfileKind;
     use rustterm::config::{CredentialRef, Uuid};
     gpui_platform::headless().run(|cx| {
         let mut settings = PveConfig {
@@ -175,8 +174,7 @@ fn pve_edit_preserves_current_vm_links_and_keeps_credentials_bound_to_their_reci
         let old = Profile::pve("PVE", settings.clone());
         let form = cx.new(|cx| {
             ProfileForm::new(
-                Some(old.clone()),
-                ProfileKind::Pve,
+                old.clone().into(),
                 vec![],
                 vec![],
                 None,
@@ -244,7 +242,6 @@ fn pve_edit_preserves_current_vm_links_and_keeps_credentials_bound_to_their_reci
 fn editing_a_pve_directory_account_keeps_its_username_realm_and_saved_password(
     app: &mut gpui::TestAppContext,
 ) {
-    use crate::app::forms::ProfileKind;
     use rustterm::config::CredentialRef;
 
     let reference = CredentialRef::new();
@@ -258,8 +255,7 @@ fn editing_a_pve_directory_account_keeps_its_username_realm_and_saved_password(
     );
     let (form, cx) = app.add_window_view(|_, cx| {
         ProfileForm::new(
-            Some(profile.clone()),
-            ProfileKind::Pve,
+            profile.clone().into(),
             vec![],
             vec![],
             None,
@@ -298,11 +294,10 @@ fn editing_a_pve_directory_account_keeps_its_username_realm_and_saved_password(
 fn new_pve_connection_accepts_a_realm_password_and_drops_it_when_switching_methods(
     app: &mut gpui::TestAppContext,
 ) {
-    use crate::app::forms::ProfileKind;
+    use crate::app::connection_kind::ConnectionKind;
     let (form, cx) = app.add_window_view(|_, cx| {
         ProfileForm::new(
-            None,
-            ProfileKind::Pve,
+            ConnectionKind::Pve.into(),
             vec![],
             vec![],
             None,

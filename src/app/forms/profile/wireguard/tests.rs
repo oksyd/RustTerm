@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::forms::ProfileKind;
+use crate::app::connection_kind::ConnectionKind;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rustterm::config::{CredentialRef, Profile, RdpConfig, SshConfig};
 
@@ -30,17 +30,17 @@ fn network_services_keep_wireguard_on_edit_and_clear_it_when_selecting_ssh(
         },
     );
     for kind in [
-        ProfileKind::Telnet,
-        ProfileKind::Redis,
-        ProfileKind::Elasticsearch,
-        ProfileKind::Mysql,
-        ProfileKind::Postgres,
-        ProfileKind::ClickHouse,
+        ConnectionKind::Telnet,
+        ConnectionKind::Redis,
+        ConnectionKind::Elasticsearch,
+        ConnectionKind::Mysql,
+        ConnectionKind::Postgres,
+        ConnectionKind::ClickHouse,
     ] {
         let new = app
-            .new(|cx| ProfileForm::new(None, kind, vec![], vec![], None, Default::default(), cx));
+            .new(|cx| ProfileForm::new(kind.into(), vec![], vec![], None, Default::default(), cx));
         let mut saved = new.update(app, |form, cx| {
-            if kind == ProfileKind::Elasticsearch {
+            if kind == ConnectionKind::Elasticsearch {
                 form.es_auth = rustterm::config::ElasticsearchAuth::ApiKey;
             } else {
                 form.fields
@@ -77,8 +77,7 @@ fn network_services_keep_wireguard_on_edit_and_clear_it_when_selecting_ssh(
         let profiles = vec![saved.clone(), tunnel.clone()];
         let edit = app.new(|cx| {
             ProfileForm::new(
-                Some(saved.clone()),
-                kind,
+                saved.clone().into(),
                 vec![],
                 profiles.clone(),
                 None,
@@ -133,8 +132,7 @@ fn saved_route_is_reusable_and_replacement_is_private_and_cleared_on_lock(
     let profiles = [profile.clone()];
     let (view, cx) = app.add_window_view(|_, cx| {
         ProfileForm::new(
-            Some(profile),
-            ProfileKind::Rdp,
+            profile.into(),
             vec![],
             profiles.to_vec(),
             None,

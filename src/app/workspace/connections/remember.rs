@@ -14,15 +14,19 @@ impl Workspace {
         secret: Secret,
         cx: &mut Context<Self>,
     ) {
-        let Some(attempt) = self.pane_ui.get(&pane).and_then(|ui| ui.attempt.as_ref()) else {
+        let Some(attempt) = self
+            .panes
+            .mounted(pane)
+            .and_then(|entry| entry.ui.attempt.as_ref())
+        else {
             return;
         };
         let mut progress = attempt.subscribe();
         let id = profile.id;
         let predecessor = self.pending_credential_writes.get(&id).copied();
         // A second submission supersedes an earlier handshake even in another window.
-        for ui in self.pane_ui.values_mut() {
-            ui.login_saves.remove(&id);
+        for entry in self.panes.entries_mut() {
+            entry.ui.login_saves.remove(&id);
         }
         let task = cx.spawn(async move |owner, cx| {
             // SSH can authenticate before a later shell or direct-tcpip request fails.
@@ -69,11 +73,9 @@ impl Workspace {
                 }
             }
         });
-        self.pane_ui
-            .entry(pane)
-            .or_default()
-            .login_saves
-            .insert(id, task);
+        if let Some(entry) = self.panes.mounted_mut(pane) {
+            entry.ui.login_saves.insert(id, task);
+        }
     }
 
     fn login_still_current(
@@ -83,7 +85,7 @@ impl Workspace {
         predecessor: Option<CredentialRef>,
         cx: &gpui::App,
     ) -> bool {
-        if self.closing || self.primary.state.is_locked() || self.save_failed {
+        if self.closing || self.primary.state.is_locked() || self.config_writer.failed() {
             return false;
         }
         // Cancelling the desktop handshake leaves its pane mounted. A tunnel

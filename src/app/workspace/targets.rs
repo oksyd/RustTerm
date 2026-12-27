@@ -1,4 +1,4 @@
-use super::connection_kind::{describe, display_authority, host};
+use super::connection_labels::{describe, display_authority, host};
 use crate::app::ui;
 use rustterm::config::{Connection, Profile, SshConfig, Uuid, VpnGateway};
 use rustterm::i18n::messages as i18n_key;

@@ -1107,14 +1107,7 @@ impl RdpView {
             .images
             .update(frame.sequence, &frame.tiles, native, &mut retired)
         {
-            self.window_state.record_with_context(
-                error.diagnostic_code(),
-                error.diagnostic_context(),
-                self.index,
-            );
-            self.disconnect();
-            self.state = State::Failed;
-            self.error = Some(Message::from_error(error));
+            self.presentation_failed(error);
             self.clear_images(window);
             retire_images(window, retired);
             return;

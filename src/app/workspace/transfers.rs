@@ -96,7 +96,7 @@ impl Workspace {
                         metric: activity.metric,
                     });
                 };
-                if let Some(files) = self.files.get(&pane) {
+                if let Some(files) = self.panes.files(pane) {
                     if expand_queues {
                         for (job, paths) in files.read(cx).transfer_jobs() {
                             add(files.entity_id(), job, paths.into());
@@ -125,7 +125,7 @@ impl Workspace {
 
     fn transfer_exists(&self, target: TransferTarget, cx: &App) -> bool {
         match target.source {
-            Source::Sftp(id) => self.files.get(&target.pane).is_some_and(|files| {
+            Source::Sftp(id) => self.panes.files(target.pane).is_some_and(|files| {
                 files.entity_id() == target.view && files.read(cx).has_transfer(id)
             }),
             _ => match self.panes.get(&target.pane) {
@@ -158,7 +158,7 @@ impl Workspace {
             match target.source {
                 Source::Sftp(id) => {
                     ws.open_session_tool(SessionTool::Files, window, cx);
-                    if let Some(files) = ws.files.get(&target.pane) {
+                    if let Some(files) = ws.panes.files(target.pane) {
                         files.update(cx, |view, cx| view.reveal_transfer(id, cx));
                     }
                 }

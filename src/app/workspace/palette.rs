@@ -580,8 +580,10 @@ impl Workspace {
             if self.host_state(window).shortcuts.consume(event, window, cx) {
                 self.open_general_settings(window, cx);
             }
-        } else if let Some(action) = self.config.settings.shortcuts.action(&event.keystroke)
-            && self.modal_in(window).is_none()
+        } else if let Some(action) = crate::app::interaction::shortcut_action(
+            &self.config.settings.shortcuts,
+            &event.keystroke,
+        ) && self.modal_in(window).is_none()
             && !self.host_state(window).prompts.is_busy()
             && !self.input_composing(window, cx)
         {
@@ -1040,9 +1042,7 @@ impl Workspace {
                     return;
                 };
                 self.close_palette(window, cx);
-                let kind =
-                    super::connection_kind::ConnectionKind::of(&profile.connection).profile_kind();
-                self.edit_profile(Some(profile), kind, window, cx);
+                self.edit_profile(profile.into(), window, cx);
                 if let Some(super::Modal::Profile { form, .. }) = self.modal_in(window) {
                     form.update(cx, |form, cx| form.focus_route(window, cx));
                 }

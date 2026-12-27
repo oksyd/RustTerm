@@ -27,6 +27,7 @@ pub use credentials::CredentialChange;
 use self::ssh::SshAuthentication;
 use super::{Fields, column, hint, input, parse_value};
 use crate::app::{
+    connection_kind::ConnectionKind,
     interaction::PromptGate,
     text_input::{TextInput, single_line},
     ui,
@@ -37,40 +38,20 @@ use rustterm::config::{
 };
 use std::path::PathBuf;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProfileKind {
-    Local,
-    Ssh,
-    Telnet,
-    Redis,
-    Elasticsearch,
-    Pve,
-    Mysql,
-    ClickHouse,
-    Postgres,
-    Sqlite,
-    Rdp,
+pub(crate) enum ProfileSource {
+    New(ConnectionKind),
+    Edit(Box<Profile>),
 }
 
-impl ProfileKind {
-    fn uses_network(self) -> bool {
-        !matches!(self, Self::Local | Self::Sqlite)
+impl From<ConnectionKind> for ProfileSource {
+    fn from(kind: ConnectionKind) -> Self {
+        Self::New(kind)
     }
+}
 
-    pub fn icon(self) -> ui::Icon {
-        match self {
-            Self::Local => ui::Icon::Local,
-            Self::Ssh => ui::Icon::Ssh,
-            Self::Telnet => ui::Icon::Telnet,
-            Self::Pve => ui::Icon::Pve,
-            Self::Redis => ui::Icon::Redis,
-            Self::Elasticsearch => ui::Icon::Elasticsearch,
-            Self::Mysql => ui::Icon::Mysql,
-            Self::ClickHouse => ui::Icon::ClickHouse,
-            Self::Postgres => ui::Icon::Postgres,
-            Self::Sqlite => ui::Icon::Sqlite,
-            Self::Rdp => ui::Icon::Desktop,
-        }
+impl From<Profile> for ProfileSource {
+    fn from(profile: Profile) -> Self {
+        Self::Edit(Box::new(profile))
     }
 }
 
@@ -121,7 +102,7 @@ pub struct ProfileForm {
     pub(crate) test: Option<super::ProfileTest>,
     id: Uuid,
     pub original: Option<Profile>,
-    pub kind: ProfileKind,
+    pub kind: ConnectionKind,
     fields: Fields,
     groups: Vec<(Uuid, String)>,
     group: Option<Uuid>,
@@ -173,14 +154,20 @@ pub struct ProfileForm {
 }
 impl ProfileForm {
     pub fn new(
-        profile: Option<Profile>,
-        kind: ProfileKind,
+        source: ProfileSource,
         groups: Vec<Group>,
         profiles: Vec<Profile>,
         default_group: Option<Uuid>,
         prompts: PromptGate,
         cx: &mut Context<Self>,
     ) -> Self {
+        let (profile, kind) = match source {
+            ProfileSource::New(kind) => (None, kind),
+            ProfileSource::Edit(profile) => {
+                let kind = ConnectionKind::of(&profile.connection);
+                (Some(*profile), kind)
+            }
+        };
         // The picker uses full paths in tree order so identically named projects
         // under different companies remain distinguishable.
         let groups = Group::tree(&groups)
@@ -220,10 +207,10 @@ impl ProfileForm {
         }
         let mut rdp = rdp::RdpFormState::default();
         match kind {
-            ProfileKind::Ssh => {
+            ConnectionKind::Ssh => {
                 ssh_auth = ssh::initial_fields(profile.as_ref(), &mut values);
             }
-            ProfileKind::Telnet => {
+            ConnectionKind::Telnet => {
                 let settings = profile
                     .as_ref()
                     .and_then(|profile| match &profile.connection {
@@ -240,7 +227,7 @@ impl ProfileForm {
                     ),
                 ]);
             }
-            ProfileKind::Local => {
+            ConnectionKind::Local => {
                 let settings = profile
                     .as_ref()
                     .and_then(|p| match &p.connection {
@@ -277,11 +264,11 @@ impl ProfileForm {
                     next_row += 1;
                 }
             }
-            ProfileKind::Pve => pve_auth = pve::initial_fields(profile.as_ref(), &mut values),
-            ProfileKind::Elasticsearch => {
+            ConnectionKind::Pve => pve_auth = pve::initial_fields(profile.as_ref(), &mut values),
+            ConnectionKind::Elasticsearch => {
                 es_auth = elasticsearch::initial_fields(profile.as_ref(), &mut values);
             }
-            ProfileKind::Redis => {
+            ConnectionKind::Redis => {
                 let settings = profile
                     .as_ref()
                     .and_then(|profile| match &profile.connection {
@@ -325,10 +312,10 @@ impl ProfileForm {
                     ),
                 ]);
             }
-            ProfileKind::Mysql | ProfileKind::Postgres | ProfileKind::ClickHouse => {
-                let engine = if kind == ProfileKind::Mysql {
+            ConnectionKind::Mysql | ConnectionKind::Postgres | ConnectionKind::ClickHouse => {
+                let engine = if kind == ConnectionKind::Mysql {
                     SqlEngine::Mysql
-                } else if kind == ProfileKind::ClickHouse {
+                } else if kind == ConnectionKind::ClickHouse {
                     SqlEngine::ClickHouse
                 } else {
                     SqlEngine::Postgres
@@ -344,9 +331,9 @@ impl ProfileForm {
                         _ => None,
                     })
                     .unwrap_or_else(|| {
-                        if kind == ProfileKind::Mysql {
+                        if kind == ConnectionKind::Mysql {
                             SqlConfig::mysql()
-                        } else if kind == ProfileKind::ClickHouse {
+                        } else if kind == ConnectionKind::ClickHouse {
                             SqlConfig::clickhouse()
                         } else {
                             SqlConfig::postgres()
@@ -368,10 +355,10 @@ impl ProfileForm {
                     ),
                 ]);
             }
-            ProfileKind::Rdp => {
+            ConnectionKind::Rdp => {
                 rdp = rdp::initial_fields(profile.as_ref(), &mut values);
             }
-            ProfileKind::Sqlite => {
+            ConnectionKind::Sqlite => {
                 let settings = profile
                     .as_ref()
                     .and_then(|profile| match &profile.connection {
@@ -458,17 +445,17 @@ impl ProfileForm {
             credentials: credentials::CredentialEditor::new(cx),
             input_subscriptions: Vec::new(),
             default_port: match kind {
-                ProfileKind::Ssh => Some(rustterm::config::SshConfig::default().port),
-                ProfileKind::Telnet => Some(TelnetConfig::default().port),
-                ProfileKind::Rdp => Some(rustterm::config::RdpConfig::default().port),
-                ProfileKind::Redis => Some(rustterm::config::RedisConfig::default().port),
-                ProfileKind::Mysql => Some(SqlConfig::mysql().port),
-                ProfileKind::Postgres => Some(SqlConfig::postgres().port),
-                ProfileKind::ClickHouse => Some(SqlConfig::clickhouse().port),
-                ProfileKind::Local
-                | ProfileKind::Sqlite
-                | ProfileKind::Elasticsearch
-                | ProfileKind::Pve => None,
+                ConnectionKind::Ssh => Some(rustterm::config::SshConfig::default().port),
+                ConnectionKind::Telnet => Some(TelnetConfig::default().port),
+                ConnectionKind::Rdp => Some(rustterm::config::RdpConfig::default().port),
+                ConnectionKind::Redis => Some(rustterm::config::RedisConfig::default().port),
+                ConnectionKind::Mysql => Some(SqlConfig::mysql().port),
+                ConnectionKind::Postgres => Some(SqlConfig::postgres().port),
+                ConnectionKind::ClickHouse => Some(SqlConfig::clickhouse().port),
+                ConnectionKind::Local
+                | ConnectionKind::Sqlite
+                | ConnectionKind::Elasticsearch
+                | ConnectionKind::Pve => None,
             },
             name_suggestion: String::new(),
         };
@@ -484,7 +471,7 @@ impl ProfileForm {
                     input.set_placeholder(i18n_key::CONNECTIONS_PROXY_ANONYMOUS, cx)
                 });
         }
-        if kind == ProfileKind::Pve {
+        if kind == ConnectionKind::Pve {
             form.fields
                 .field(i18n_key::PVE_USERNAME)
                 .update(cx, |input, cx| input.set_placeholder("root", cx));
@@ -599,7 +586,7 @@ impl ProfileForm {
 
     // Renaming and regrouping a profile do not change the running desktop.
     pub fn has_desktop_edits(&self, cx: &App) -> bool {
-        self.kind == ProfileKind::Rdp
+        self.kind == ConnectionKind::Rdp
             && (self.connection_draft(cx) != self.initial.connection
                 || self.credentials_changed(cx))
     }
@@ -680,8 +667,8 @@ impl ProfileForm {
             anyhow::bail!(rustterm::i18n::tr(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE));
         }
         let connection = match self.kind {
-            ProfileKind::Ssh => Connection::Ssh(self.ssh_config(current_profiles, cx)?),
-            ProfileKind::Telnet => {
+            ConnectionKind::Ssh => Connection::Ssh(self.ssh_config(current_profiles, cx)?),
+            ConnectionKind::Telnet => {
                 let (host, port) = self.host_and_port(cx)?;
                 let config = TelnetConfig {
                     ssh_profile: self.ssh_profile,
@@ -696,25 +683,27 @@ impl ProfileForm {
                 config.validate()?;
                 Connection::Telnet(config)
             }
-            ProfileKind::Local => Connection::Local(self.local_config(cx)?),
-            ProfileKind::Pve => Connection::Pve(self.pve_config(current_profiles, cx)?),
-            ProfileKind::Elasticsearch => {
+            ConnectionKind::Local => Connection::Local(self.local_config(cx)?),
+            ConnectionKind::Pve => Connection::Pve(self.pve_config(current_profiles, cx)?),
+            ConnectionKind::Elasticsearch => {
                 Connection::Elasticsearch(self.elasticsearch_config(current_profiles, cx)?)
             }
-            ProfileKind::Redis => Connection::Redis(self.redis_config(current_profiles, cx)?),
-            ProfileKind::ClickHouse => Connection::ClickHouse(self.sql_config(
+            ConnectionKind::Redis => Connection::Redis(self.redis_config(current_profiles, cx)?),
+            ConnectionKind::ClickHouse => Connection::ClickHouse(self.sql_config(
                 SqlEngine::ClickHouse,
                 current_profiles,
                 cx,
             )?),
-            ProfileKind::Mysql => {
+            ConnectionKind::Mysql => {
                 Connection::Mysql(self.sql_config(SqlEngine::Mysql, current_profiles, cx)?)
             }
-            ProfileKind::Postgres => {
+            ConnectionKind::Postgres => {
                 Connection::Postgres(self.sql_config(SqlEngine::Postgres, current_profiles, cx)?)
             }
-            ProfileKind::Sqlite => Connection::Sqlite(self.sqlite_config(cx)?),
-            ProfileKind::Rdp => Connection::Rdp(Box::new(self.rdp_config(current_profiles, cx)?)),
+            ConnectionKind::Sqlite => Connection::Sqlite(self.sqlite_config(cx)?),
+            ConnectionKind::Rdp => {
+                Connection::Rdp(Box::new(self.rdp_config(current_profiles, cx)?))
+            }
         };
         Ok(Profile {
             vpn_profile: self.library.selected,
@@ -735,7 +724,7 @@ impl Render for ProfileForm {
             < px(720.);
         let content = if self.editing_vpn() {
             self.vpn_editor_body(cx)
-        } else if self.kind == ProfileKind::Rdp {
+        } else if self.kind == ConnectionKind::Rdp {
             self.rdp_body(compact, cx)
         } else {
             self.standard_pages(compact, cx)
@@ -748,23 +737,23 @@ impl ProfileForm {
     fn standard_pages(&self, compact: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let body = if self.advanced {
             match self.kind {
-                ProfileKind::Ssh => self.ssh_advanced(cx),
-                ProfileKind::Local => self.local_body(cx),
+                ConnectionKind::Ssh => self.ssh_advanced(cx),
+                ConnectionKind::Local => self.local_body(cx),
                 _ => self.network_options(cx),
             }
         } else {
             column().gap(px(16.)).child(match self.kind {
-                ProfileKind::Local => self.local_body(cx),
-                ProfileKind::Ssh => self.ssh_body(cx),
-                ProfileKind::Telnet => column().child(self.host_port(cx))
+                ConnectionKind::Local => self.local_body(cx),
+                ConnectionKind::Ssh => self.ssh_body(cx),
+                ConnectionKind::Telnet => column().child(self.host_port(cx))
                     .child(hint(i18n_key::CONNECTIONS_TELNET_IS_UNENCRYPTED_ENTER_LOGIN_CREDENTIALS_IN_THE_TERMINAL_WHEN))
                     .into_any_element(),
-                ProfileKind::Pve => self.pve_body(cx),
-                ProfileKind::Redis => self.redis_body(cx),
-                ProfileKind::Elasticsearch => self.elasticsearch_body(cx),
-                ProfileKind::Mysql | ProfileKind::Postgres | ProfileKind::ClickHouse => self.sql_body(cx),
-                ProfileKind::Sqlite => self.sqlite_body(cx),
-                ProfileKind::Rdp => self.rdp_body(compact, cx),
+                ConnectionKind::Pve => self.pve_body(cx),
+                ConnectionKind::Redis => self.redis_body(cx),
+                ConnectionKind::Elasticsearch => self.elasticsearch_body(cx),
+                ConnectionKind::Mysql | ConnectionKind::Postgres | ConnectionKind::ClickHouse => self.sql_body(cx),
+                ConnectionKind::Sqlite => self.sqlite_body(cx),
+                ConnectionKind::Rdp => self.rdp_body(compact, cx),
             }).child(self.profile_details(cx)).into_any_element()
         };
         let navigation = ui::preferences_navigation(compact).children(

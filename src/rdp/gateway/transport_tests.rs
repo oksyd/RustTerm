@@ -109,7 +109,7 @@ async fn gateway_https_child() {
             return;
         }
         let mut stream = result.unwrap();
-        let NetworkStream::Gateway { policy, .. } = &stream else {
+        let DesktopStream::Gateway { policy, .. } = &stream else {
             panic!("missing tunnel")
         };
         assert_eq!(policy.redirection_flags, Some(8));
@@ -424,7 +424,7 @@ async fn paired_gateway(
     };
     let desktop = async {
         let mut stream = client.open(config).await.unwrap();
-        let NetworkStream::Gateway { policy, .. } = &stream else {
+        let DesktopStream::Gateway { policy, .. } = &stream else {
             panic!()
         };
         assert_eq!(policy.redirection_flags, Some(8));

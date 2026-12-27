@@ -1,5 +1,4 @@
-use crate::connection_route::NetworkRoute;
-use crate::session::stream::NetworkStream;
+use super::{NetworkRoute, NetworkStream, OpenError};
 use std::{fmt, future::Future, io, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
@@ -70,7 +69,6 @@ impl Connector for HttpConnector {
             .port_or_known_default()
             .ok_or(ureq::Error::ConnectionFailed)?;
         let stream = wait(&self.handle, details.timeout, &self.stop, async {
-            use crate::connection_route::OpenError;
             self.route
                 .open(&host, port)
                 .await

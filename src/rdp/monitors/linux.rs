@@ -9,12 +9,16 @@ pub fn attached() -> Vec<Display> {
 }
 
 pub(super) fn snapshot() -> super::Snapshot {
-    let (outputs, wayland) = match gpui::guess_compositor() {
-        "Wayland" => wayland::outputs()
+    // Match the desktop's compositor preference, including empty display names.
+    let configured = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    let (outputs, wayland) = if configured("WAYLAND_DISPLAY") {
+        wayland::outputs()
             .map(|(outputs, conn)| (outputs, Some(conn)))
-            .unwrap_or_default(),
-        "X11" => (x11::outputs().unwrap_or_default(), None),
-        _ => Default::default(),
+            .unwrap_or_default()
+    } else if configured("DISPLAY") {
+        (x11::outputs().unwrap_or_default(), None)
+    } else {
+        Default::default()
     };
     super::Snapshot {
         displays: arrange(outputs),

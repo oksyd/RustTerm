@@ -27,20 +27,10 @@ use startup::Restore;
 pub(super) struct Recovery {
     closed: std::collections::VecDeque<closed::ClosedTab>,
     restoring: Option<Restore>,
-    save_task: Option<gpui::Task<()>>,
-    pending_save: bool,
-    writer: Writer,
     retry_task: Option<gpui::Task<()>>,
     retries: HashMap<usize, Retry>,
     stopped: HashMap<usize, StoppedRetry>,
     gateway_retries: Vec<gateway::Batch>,
-}
-#[derive(Default, PartialEq, Eq)]
-enum Writer {
-    #[default]
-    Ready,
-    Saving,
-    Unavailable,
 }
 enum StoppedRetry {
     Summary,
@@ -746,66 +736,6 @@ impl Workspace {
         })
     }
 
-    pub(super) fn initialize_workspace_storage(
-        &mut self,
-        status: rustterm::config::WorkspaceStatus,
-    ) {
-        use rustterm::config::WorkspaceStatus;
-        let message = match status {
-            WorkspaceStatus::Ready => return,
-            WorkspaceStatus::Recovered => i18n_key::WORKSPACE_LAYOUT_RECOVERED,
-            WorkspaceStatus::Unavailable => {
-                self.recovery.writer = Writer::Unavailable;
-                i18n_key::WORKSPACE_LAYOUT_UNAVAILABLE
-            }
-        };
-        self.notices.report(NoticeSource::Workspace, message.into());
-    }
-
-    pub(super) fn workspace_saving(&self) -> bool {
-        self.recovery.writer == Writer::Saving
-    }
-
-    pub(super) fn flush_pending_workspace(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.recovery.pending_save || self.recovery.writer != Writer::Ready {
-            return false;
-        }
-        self.recovery.save_task = None;
-        self.recovery.pending_save = false;
-        self.recovery.writer = Writer::Saving;
-        let paths = self.paths.clone();
-        let local = self.local.clone();
-        let write = cx
-            .background_executor()
-            .spawn(async move { paths.save_workspace(&local) });
-        cx.spawn(async move |this, cx| {
-            let result = write.await;
-            let _ = this.update(cx, |this, cx| {
-                this.recovery.writer = Writer::Ready;
-                if let Err(error) = result {
-                    this.notices.report(
-                        NoticeSource::Layout,
-                        rustterm::msg!(
-                            i18n_key::WORKSPACE_LAYOUT_SAVE_FAILED,
-                            error = Message::from_error(error)
-                        ),
-                    );
-                    cx.notify();
-                } else {
-                    this.notices.resolve(NoticeSource::Layout);
-                }
-                // A resize can mark the layout dirty while the previous snapshot
-                // is being written, before the next capture timer has fired.
-                if this.recovery.pending_save {
-                    this.capture_workspace(cx);
-                    this.flush_pending_workspace(cx);
-                }
-            });
-        })
-        .detach();
-        true
-    }
-
     pub(super) fn remember_opened_connection(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if !self.opening_initial_tabs
             && self.config.profiles.iter().any(|profile| profile.id == id)
@@ -813,51 +743,6 @@ impl Workspace {
         {
             self.invalidate_connection_results();
             self.mark_workspace_dirty(cx);
-        }
-    }
-
-    pub(super) fn mark_workspace_dirty(&mut self, cx: &mut Context<Self>) {
-        self.recovery.pending_save = true;
-        self.schedule_workspace_persistence(cx);
-    }
-
-    pub(super) fn persist_workspace(&mut self, cx: &mut Context<Self>) {
-        self.capture_workspace(cx);
-        if self.recovery.pending_save {
-            self.schedule_workspace_persistence(cx);
-        }
-    }
-
-    pub(super) fn schedule_workspace_persistence(&mut self, cx: &mut Context<Self>) {
-        if self.recovery.save_task.is_some()
-            || self.closing
-            || self.recovery.writer == Writer::Unavailable
-        {
-            return;
-        }
-        // Child views can repaint at video rates. Coalesce snapshot construction
-        // as well as disk writes, while capturing the latest state when due.
-        self.recovery.save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(Duration::from_secs(1)).await;
-            let _ = this.update(cx, |this, cx| {
-                this.recovery.save_task = None;
-                if this.closing {
-                    return;
-                }
-                this.capture_workspace(cx);
-                this.flush_pending_workspace(cx);
-            });
-        }));
-    }
-
-    fn capture_workspace(&mut self, cx: &mut Context<Self>) {
-        if self.lock_screen.locked || self.closing || self.recovery.writer == Writer::Unavailable {
-            return;
-        }
-        let snapshot = self.workspace_for_profiles(&self.config.profiles, cx);
-        if snapshot != self.local.snapshot && snapshot.validate().is_ok() {
-            self.local.snapshot = snapshot;
-            self.recovery.pending_save = true;
         }
     }
 
@@ -1034,7 +919,7 @@ impl Workspace {
         let now = Instant::now();
         let waiting = self.gateway_waiters(foreground, cx);
         let mut ready = Vec::new();
-        for (&id, pane) in &self.panes {
+        for (&id, pane) in self.panes.iter() {
             if !waiting.contains(&id)
                 && self.recovery.retry_ready(
                     id,
@@ -2563,6 +2448,87 @@ mod tests {
     }
 
     #[gpui::test]
+    fn unchanged_layout_retries_after_a_failed_write(app: &mut gpui::TestAppContext) {
+        let (dir, owner, ref mut cx) = workspace(app);
+        // Keep only window state. A launching shell can publish a new working directory.
+        owner.update_in(cx, |ws, window, cx| {
+            ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        });
+        cx.run_until_parked();
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, []).unwrap();
+        let (paths, expected) = owner.update_in(cx, |ws, window, cx| {
+            let paths = ws.paths.clone();
+            ws.paths.state = blocked;
+            ws.toggle_sidebar(window, cx);
+            ws.persist_workspace(cx);
+            assert!(ws.flush_pending_workspace(cx));
+            (paths, ws.local.snapshot.clone())
+        });
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, _, cx| {
+            ws.paths = paths.clone();
+            assert_eq!(ws.workspace_for_profiles(&ws.config.profiles, cx), expected);
+            ws.persist_workspace(cx);
+            ws.flush_pending_workspace(cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(paths.load_workspace().0.snapshot, expected);
+    }
+
+    #[gpui::test]
+    fn returning_from_a_failed_quit_preserves_the_live_session(app: &mut gpui::TestAppContext) {
+        check_failed_quit(app, |ws, blocked, cx| {
+            ws.paths.config = blocked;
+            ws.save(cx);
+        });
+    }
+
+    #[gpui::test]
+    fn a_layout_failure_alone_requires_quit_confirmation(app: &mut gpui::TestAppContext) {
+        check_failed_quit(app, |ws, blocked, cx| {
+            ws.paths.state = blocked;
+            ws.mark_workspace_dirty(cx);
+        });
+    }
+
+    fn check_failed_quit(
+        app: &mut gpui::TestAppContext,
+        fail: impl FnOnce(&mut Workspace, PathBuf, &mut Context<Workspace>),
+    ) {
+        let (dir, owner, ref mut cx) = workspace(app);
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, []).unwrap();
+        let id = owner.update_in(cx, |ws, _, cx| {
+            fail(ws, blocked, cx);
+            ws.primary.focused()
+        });
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.panes[&id].is_running(cx));
+            ws.request_exit(window, cx);
+        });
+        cx.cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_QUIT));
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+        let (title, _) = cx.cx.pending_prompt().expect("review unsaved changes");
+        assert_eq!(
+            title,
+            tr(i18n_key::WORKSPACE_SOME_SAVE_OPERATIONS_ARE_STILL_UNCONFIRMED)
+        );
+        cx.cx
+            .simulate_prompt_answer(tr(i18n_key::WORKSPACE_GO_BACK));
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert!(
+                ws.panes[&id].is_running(cx),
+                "return disconnected the session"
+            );
+        });
+    }
+
+    #[gpui::test]
     fn an_in_flight_layout_write_coalesces_to_the_latest_window_state(
         app: &mut gpui::TestAppContext,
     ) {
@@ -2572,7 +2538,7 @@ mod tests {
         let paths = owner.update_in(cx, |ws, window, cx| {
             ws.persist_workspace(cx);
             assert!(ws.flush_pending_workspace(cx));
-            assert!(ws.workspace_saving());
+            assert!(ws.layout_writer.saving());
             ws.toggle_sidebar(window, cx);
             assert!(!ws.flush_pending_workspace(cx), "at most one writer");
             ws.paths.clone()

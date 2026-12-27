@@ -1,6 +1,5 @@
 use super::{Result, invalid};
 use crate::i18n::{messages as key, tr};
-use gpui::{Keystroke, Modifiers, OperatingSystem};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +31,7 @@ impl ShortcutAction {
         };
         ShortcutChord::new(
             key,
-            Modifiers {
+            ShortcutModifiers {
                 control: true,
                 shift: true,
                 ..Default::default()
@@ -41,10 +40,31 @@ impl ShortcutAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShortcutModifiers {
+    pub control: bool,
+    pub alt: bool,
+    pub platform: bool,
+    pub shift: bool,
+}
+
+impl ShortcutModifiers {
+    fn names(self) -> impl Iterator<Item = &'static str> {
+        [
+            (self.control, "Ctrl"),
+            (self.alt, "Alt"),
+            (self.platform, "Super"),
+            (self.shift, "Shift"),
+        ]
+        .into_iter()
+        .filter_map(|(active, name)| active.then_some(name))
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShortcutChord {
     key: String,
-    modifiers: Modifiers,
+    modifiers: ShortcutModifiers,
     label: String,
 }
 
@@ -58,18 +78,12 @@ fn binding_key(key: &str) -> &str {
 }
 
 impl ShortcutChord {
-    fn new(key: &str, modifiers: Modifiers) -> Self {
+    fn new(key: &str, modifiers: ShortcutModifiers) -> Self {
         let key = binding_key(key).to_ascii_lowercase();
         let mut label = String::new();
-        for (active, name) in [
-            (modifiers.control, "Ctrl+"),
-            (modifiers.alt, "Alt+"),
-            (modifiers.platform, "Super+"),
-            (modifiers.shift, "Shift+"),
-        ] {
-            if active {
-                label.push_str(name);
-            }
+        for name in modifiers.names() {
+            label.push_str(name);
+            label.push('+');
         }
         let mut chars = key.chars();
         if let Some(first) = chars.next() {
@@ -83,18 +97,14 @@ impl ShortcutChord {
         }
     }
 
-    pub fn capture(stroke: &Keystroke) -> Option<Self> {
-        let mods = stroke.modifiers;
-        let key = binding_key(&stroke.key);
+    pub fn capture(key: &str, mods: ShortcutModifiers) -> Option<Self> {
+        let key = binding_key(key);
         let function_key = key
             .strip_prefix('f')
             .filter(|number| !number.starts_with('0'))
             .and_then(|s| s.parse::<u8>().ok())
             .is_some_and(|n| (1..=24).contains(&n));
-        if mods.function
-            || (!mods.control && !mods.alt && !mods.platform && !function_key)
-            || (mods.control && mods.alt && !mods.platform && stroke.key_char.is_some())
-        {
+        if !mods.control && !mods.alt && !mods.platform && !function_key {
             return None;
         }
         let supported = key.chars().count() == 1 && !key.chars().any(char::is_control)
@@ -198,10 +208,27 @@ impl ShortcutChord {
             _ => return None,
         })
     }
+}
 
-    fn matches(&self, stroke: &Keystroke) -> bool {
-        self.modifiers == stroke.modifiers
-            && self.key.eq_ignore_ascii_case(binding_key(&stroke.key))
+// Config files use the same modifier spelling on every desktop.
+impl std::str::FromStr for ShortcutChord {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        let mut modifiers = ShortcutModifiers::default();
+        let mut key = value;
+        while let Some((prefix, rest)) = key.split_once('-') {
+            match prefix.to_ascii_lowercase().as_str() {
+                "ctrl" | "secondary" => modifiers.control = true,
+                "alt" => modifiers.alt = true,
+                "cmd" | "super" | "win" => modifiers.platform = true,
+                "shift" => modifiers.shift = true,
+                _ => break,
+            }
+            key = rest;
+        }
+        modifiers.shift |= key.len() == 1 && key.as_bytes()[0].is_ascii_uppercase();
+        Self::capture(&key.to_ascii_lowercase(), modifiers).ok_or("invalid shortcut")
     }
 }
 
@@ -215,27 +242,23 @@ impl TryFrom<String> for Binding {
         if value.is_empty() {
             return Ok(Self(None));
         }
-        // Synced profiles use the same modifier spelling on every desktop.
-        let stroke = Keystroke::parse_with_os(&value, OperatingSystem::Unknown)
-            .map_err(|_| "invalid shortcut")?;
-        ShortcutChord::capture(&stroke)
-            .map(|k| Self(Some(k)))
-            .ok_or("invalid shortcut")
+        Ok(Self(Some(value.parse()?)))
     }
 }
+
 impl From<Binding> for String {
     fn from(binding: Binding) -> Self {
-        binding
-            .0
-            .map(|k| {
-                Keystroke {
-                    key: k.key,
-                    modifiers: k.modifiers,
-                    key_char: None,
-                }
-                .unparse(OperatingSystem::Unknown)
-            })
-            .unwrap_or_default()
+        let Some(chord) = binding.0 else {
+            return String::new();
+        };
+        let mut value = String::new();
+        for name in chord.modifiers.names() {
+            value.push_str(name);
+            value.push('-');
+        }
+        value.make_ascii_lowercase();
+        value.push_str(&chord.key);
+        value
     }
 }
 
@@ -285,17 +308,13 @@ impl Shortcuts {
             .into_iter()
             .find(|a| self.binding(*a) == Some(chord))
     }
-    pub fn action(&self, stroke: &Keystroke) -> Option<ShortcutAction> {
-        if stroke.modifiers.control
-            && stroke.modifiers.alt
-            && !stroke.modifiers.platform
-            && stroke.key_char.is_some()
-        {
-            return None;
-        }
-        ShortcutAction::ALL
-            .into_iter()
-            .find(|a| self.binding(*a).is_some_and(|k| k.matches(stroke)))
+    pub fn action(&self, key: &str, modifiers: ShortcutModifiers) -> Option<ShortcutAction> {
+        let key = binding_key(key);
+        ShortcutAction::ALL.into_iter().find(|action| {
+            self.binding(*action).is_some_and(|chord| {
+                chord.modifiers == modifiers && chord.key.eq_ignore_ascii_case(key)
+            })
+        })
     }
     pub fn assign(&mut self, action: ShortcutAction, chord: Option<ShortcutChord>) {
         if let Some(other) = chord.as_ref().and_then(|k| self.owner(k))

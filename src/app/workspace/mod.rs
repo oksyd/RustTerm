@@ -5,16 +5,19 @@ mod chrome;
 pub(super) use chrome::tab_drag::pane_grip;
 mod closing;
 mod command_notice;
-mod connection_kind;
+mod connection_labels;
 mod connections;
 mod diagnosis;
 mod dialogs;
 mod editing;
+mod exit;
 mod git_sync;
 mod layout;
+mod layout_storage;
 mod locking;
 mod menus;
 mod palette;
+mod pane_store;
 mod panes;
 mod persistence;
 mod ports;
@@ -37,20 +40,20 @@ mod transfers;
 mod utilities;
 mod window_ui;
 
-use crate::app::command_view::CommandHistoryView;
-use crate::app::file_transfer::FileTransferView;
 use crate::app::forms::{ProfileForm, SettingsForm};
 use crate::app::interaction::{ShortcutKeys, WindowState};
 use crate::app::layout::{Axis, DockPanel, PaneNode};
 use crate::app::pane::{Pane, SessionTool};
 use crate::app::text_input::{InputEvent, TextInput};
-use crate::app::{ExitUpdate, Startup, UpdateAction, diagnostics};
+use crate::app::{ExitUpdate, Startup};
 use gpui::prelude::*;
-use gpui::{Context, Entity, FocusHandle, Pixels, PromptLevel, Subscription, Window};
+use gpui::{Context, Entity, FocusHandle, Pixels, Subscription, Window};
 use menus::Menu;
 use rustterm::config::{AppConfig, ConfigLock, CredentialRef, KnownHosts, Profile, Uuid};
 use rustterm::i18n::messages as i18n_key;
-use rustterm::i18n::{Message, set_language, tr};
+#[cfg(test)]
+use rustterm::i18n::tr;
+use rustterm::i18n::{Message, set_language};
 use rustterm::session::Session;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -157,24 +160,19 @@ pub struct Workspace {
     detached: BTreeMap<gpui::WindowId, tab_windows::SessionWindow>,
     opening_initial_tabs: bool,
     save_confirmation: Option<gpui::Task<()>>,
-    panes: HashMap<usize, Pane>,
-    pane_ui: HashMap<usize, window_ui::PaneUi>,
+    panes: pane_store::Panes,
     last_visited_pane: Option<usize>,
     // Quick open can move focus to another window before key-up.
     navigation_keys: std::rc::Rc<ShortcutKeys>,
     pane_profiles: targets::PaneProfiles,
     session_names: session_names::SessionNames,
-    subscriptions: HashMap<usize, Subscription>,
     next_id: usize,
     notices: status::Notices,
     command_notices: Vec<crate::app::pane::CommandCompletion>,
     confirming_close: bool,
     library_folds: sidebar::LibraryFolds,
-    saving: bool,
-    save_failed: bool,
-    last_save_error: Option<Message>,
-    diagnostic_states: HashMap<usize, &'static str>,
-    save_again: bool,
+    config_writer: persistence::ConfigWriter,
+    layout_writer: layout_storage::LayoutWriter,
     _bounds: Subscription,
     #[cfg(windows)]
     window_placement: super::window_placement::Tracker,
@@ -187,12 +185,8 @@ pub struct Workspace {
     session_filter: Entity<TextInput>,
     _filter_subscription: Subscription,
     settings_position: dialogs::SettingsPosition,
-    files: HashMap<usize, Entity<FileTransferView>>,
-    files_subscriptions: HashMap<usize, Subscription>,
-    connection_type: Option<connection_kind::ConnectionKind>,
+    connection_type: Option<crate::app::connection_kind::ConnectionKind>,
     connection_query: String,
-    command_views: HashMap<usize, Entity<CommandHistoryView>>,
-    command_subscriptions: HashMap<usize, Subscription>,
     resources: resources::Resources,
     ports: ports::Ports,
     library_selection: Option<sidebar::LibraryItem>,
@@ -207,7 +201,6 @@ pub struct Workspace {
     lock_screen: locking::LockState,
     git_sync: git_sync::GitSync,
     probe_auth: authentication::Authentication,
-    session_auth: HashMap<usize, authentication::Authentication>,
     recovery: recovery::Recovery,
     updates: Entity<crate::app::updates::Updates>,
     updates_subscription: Subscription,
@@ -303,23 +296,18 @@ impl Workspace {
             detached: BTreeMap::new(),
             opening_initial_tabs: false,
             save_confirmation: None,
-            panes: HashMap::new(),
-            pane_ui: HashMap::new(),
+            panes: Default::default(),
             last_visited_pane: None,
             navigation_keys: Default::default(),
             pane_profiles: targets::PaneProfiles::default(),
             session_names: session_names::SessionNames::default(),
-            subscriptions: HashMap::new(),
             next_id: 1,
             notices: Default::default(),
             command_notices: Vec::new(),
             confirming_close: false,
             library_folds: Default::default(),
-            saving: false,
-            save_failed: false,
-            last_save_error: None,
-            diagnostic_states: HashMap::new(),
-            save_again: false,
+            config_writer: Default::default(),
+            layout_writer: Default::default(),
             _bounds: bounds,
             #[cfg(windows)]
             window_placement: super::window_placement::Tracker::default(),
@@ -332,12 +320,8 @@ impl Workspace {
             session_filter,
             _filter_subscription: filter_subscription,
             settings_position: Default::default(),
-            files: HashMap::new(),
-            files_subscriptions: HashMap::new(),
             connection_type: None,
             connection_query: String::new(),
-            command_views: HashMap::new(),
-            command_subscriptions: HashMap::new(),
             resources: resources::Resources::default(),
             ports: ports::Ports::default(),
             library_selection: None,
@@ -352,7 +336,6 @@ impl Workspace {
             lock_screen,
             git_sync: git_sync::GitSync::default(),
             probe_auth,
-            session_auth: HashMap::new(),
             recovery: recovery::Recovery::default(),
         };
         this.primary.ui.placement =
@@ -371,219 +354,5 @@ impl Workspace {
         let id = self.next_id;
         self.next_id += 1;
         id
-    }
-    fn request_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        self.confirm_exit(false, window, cx)
-    }
-    fn confirm_exit(&mut self, restart: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.lock_screen.locked {
-            return self.close_locked(window, cx);
-        }
-        if self.modal_saving || self.primary.ui.dialog.has_pending_input(cx) {
-            return false;
-        }
-        if self.modal_dirty(cx) {
-            // A detached window can request Quit, but only the primary window
-            // can resolve its draft before the application-wide confirmation.
-            let generation = self.modal_generation;
-            self.in_workspace_window(
-                self.primary.state.handle,
-                window,
-                cx,
-                move |ws, window, cx| {
-                    if ws.modal_generation == generation {
-                        ws.request_leave_modal(LeaveAction::Exit, window, cx);
-                    }
-                },
-            );
-            return false;
-        }
-        self.primary.ui.menu.close();
-        if self.confirming_close {
-            return false;
-        }
-        // The quit dialog lists losses across the application. Hold each
-        // window's gate until the user cancels or the exit transaction ends.
-        let Some(permits) = self
-            .hosts()
-            .map(|host| host.state.prompts.acquire())
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        let still_valid = move || permits.iter().all(|permit| permit.is_valid());
-        self.confirming_close = true;
-        let response = self.exit_prompt(cx).map(|prompt| prompt.ask(window, cx));
-        cx.spawn_in(window, async move |this, cx| {
-            if let Some(response) = response
-                && !response.await
-            {
-                let _ = this.update(cx, |this, _| {
-                    this.confirming_close = false;
-                });
-                return;
-            }
-            let started = this
-                .update(cx, |this, cx| {
-                    if !still_valid() {
-                        this.confirming_close = false;
-                        cx.notify();
-                        return false;
-                    }
-                    if this.capture_port_settings() || this.save_failed {
-                        this.save(cx);
-                    }
-                    this.persist_workspace(cx);
-                    this.flush_pending_workspace(cx);
-                    this.closing = true;
-                    this.ports.registry.stop_all();
-                    this.files.clear();
-                    this.files_subscriptions.clear();
-                    this.dismiss_modal(cx);
-                    let mut runs = 0;
-                    let mut snapshots = 0;
-                    for pane in this.panes.values() {
-                        if let Pane::Terminal(view) = pane {
-                            let (count, generated) = view.read(cx).metrics();
-                            runs += count;
-                            snapshots += generated;
-                        }
-                        pane.close(cx);
-                    }
-                    diagnostics::metrics(&this.paths.logs(), this.panes.len(), runs, snapshots);
-                    cx.notify();
-                    true
-                })
-                .unwrap_or(false);
-            if !started {
-                return;
-            }
-            for _ in 0..60 {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                if this
-                    .update(cx, |this, cx| {
-                        !this.saving
-                            && !this.workspace_saving()
-                            && this.pending_credentials == 0
-                            && this.panes.values().all(|p| !p.is_running(cx))
-                    })
-                    .unwrap_or(true)
-                {
-                    break;
-                }
-            }
-            let incomplete = this
-                .update(cx, |this, cx| {
-                    let forced = this.panes.values().any(|p| p.is_running(cx));
-                    if forced {
-                        this.primary.state.record("forced-application-exit", 0);
-                    }
-                    this.saving
-                        || this.workspace_saving()
-                        || this.save_failed
-                        || this.pending_credentials > 0
-                })
-                .unwrap_or(false);
-            if incomplete {
-                let response = cx.update(|window, cx| {
-                    if !still_valid() {
-                        return None;
-                    }
-                    Some(window.prompt(
-                        PromptLevel::Warning,
-                        tr(i18n_key::WORKSPACE_SOME_SAVE_OPERATIONS_ARE_STILL_UNCONFIRMED),
-                        Some(tr(
-                            i18n_key::WORKSPACE_GO_BACK_TO_REVIEW_ERRORS_AND_RETRY_QUITTING_NOW_MAY,
-                        )),
-                        &[
-                            tr(i18n_key::WORKSPACE_GO_BACK),
-                            tr(i18n_key::WORKSPACE_QUIT_ANYWAY),
-                        ],
-                        cx,
-                    ))
-                });
-                let confirmed = match response {
-                    Ok(Some(response)) => response.await == Ok(1),
-                    _ => false,
-                };
-                if !confirmed || !still_valid() {
-                    let _ = this.update(cx, |this, cx| {
-                        this.confirming_close = false;
-                        this.closing = false;
-                        cx.notify();
-                    });
-                    return;
-                }
-            }
-            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
-                if still_valid() {
-                    this.finish_exit(restart, window, cx);
-                } else {
-                    this.confirming_close = false;
-                    this.closing = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-        false
-    }
-
-    fn finish_exit(&mut self, restart: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        if self.try_finish_exit(restart, window, cx) {
-            return true;
-        }
-        // The install may have started while we were confirming or saving.
-        // Resume this confirmed exit when the updater reports completion.
-        self.confirming_close = true;
-        if self.lock_screen.locked {
-            self.lock_screen.error = Some(i18n_key::UPDATES_BUSY_EXIT.into());
-        } else {
-            self.notices
-                .report(NoticeSource::Workspace, i18n_key::UPDATES_BUSY_EXIT.into());
-        }
-        self.updates_subscription =
-            cx.observe_in(&self.updates, window, move |this, _, window, cx| {
-                if !this.try_finish_exit(restart, window, cx) {
-                    cx.notify();
-                }
-            });
-        cx.notify();
-        false
-    }
-
-    fn try_finish_exit(
-        &mut self,
-        restart: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let updates = self.updates.read(cx);
-        if !updates.prepare_exit() {
-            return false;
-        }
-        if let Some(installation) = &updates.installation
-            && let Some(action) = UpdateAction::on_close(installation.is_portable(), restart)
-        {
-            *self.exit_update.borrow_mut() = Some((action, installation.clone()));
-        }
-        #[cfg(windows)]
-        drop(self.activation.take());
-        // The workspace owns all sessions. After the confirmed exit, release
-        // every native window so the app's final-window hook can terminate.
-        let others = std::mem::take(&mut self.detached)
-            .into_values()
-            .map(|host| host.state.handle);
-        for handle in std::iter::once(self.primary.state.handle).chain(others) {
-            if handle != window.window_handle() {
-                cx.defer(move |cx| {
-                    let _ = handle.update(cx, |_, window, _| window.remove_window());
-                });
-            }
-        }
-        window.remove_window();
-        true
     }
 }

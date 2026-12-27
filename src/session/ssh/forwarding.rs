@@ -9,11 +9,11 @@ pub use discovery::{DiscoveredService, DiscoveryStatus};
 pub use registry::ForwardRegistry;
 
 use super::{
-    SshOptions,
-    broker::{self, TcpRequest},
+    SshOptions, broker,
     connection::{HostVerifier, Ui, connect_authenticated},
 };
 use crate::config::{ForwardKind, PortForward};
+use crate::network::tunnel::TcpRequest;
 use crate::session::{SendError, transport::IO_TIMEOUT};
 use russh::client;
 use std::{

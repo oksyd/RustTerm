@@ -232,7 +232,7 @@ impl ProfileForm {
 fn selecting_a_sign_in_certificate_confirms_redirection_without_saving_the_pin(
     app: &mut gpui::TestAppContext,
 ) {
-    use crate::app::forms::{CredentialChange, ProfileKind};
+    use crate::app::forms::CredentialChange;
     let mut config = RdpConfig {
         host: "desktop.example.org".into(),
         username: "user@example.org".into(),
@@ -244,8 +244,7 @@ fn selecting_a_sign_in_certificate_confirms_redirection_without_saving_the_pin(
     let profile = Profile::rdp("Desktop", config);
     let (form, cx) = app.add_window_view(|_, cx| {
         ProfileForm::new(
-            Some(profile.clone()),
-            ProfileKind::Rdp,
+            profile.clone().into(),
             vec![],
             vec![],
             None,

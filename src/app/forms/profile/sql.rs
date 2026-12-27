@@ -1,5 +1,5 @@
 use super::super::{column, hint, parse_value};
-use super::{ProfileForm, ProfileKind};
+use super::{ConnectionKind, ProfileForm};
 use crate::app::ui;
 use gpui::{AnyElement, App, Context, prelude::*};
 use rustterm::i18n::messages as i18n_key;
@@ -57,9 +57,9 @@ impl ProfileForm {
                 self.fields
                     .selected_rows(&[i18n_key::DATABASE_DATABASE_NAME]),
             )
-            .child(hint(if self.kind == ProfileKind::Mysql {
+            .child(hint(if self.kind == ConnectionKind::Mysql {
                 i18n_key::DATABASE_LEAVE_THE_DATABASE_NAME_BLANK_TO_CHOOSE_A_DATABASE_AFTER
-            } else if self.kind == ProfileKind::ClickHouse {
+            } else if self.kind == ConnectionKind::ClickHouse {
                 i18n_key::DATABASE_CLICKHOUSE_CONNECTION_HINT
             } else {
                 i18n_key::DATABASE_POSTGRESQL_OPENS_ONE_DATABASE_PER_CONNECTION_LEAVE_BLANK_TO_USE
@@ -83,7 +83,7 @@ impl ProfileForm {
         .border_b_0()
         .on_click(cx.listener(|this, _, _, cx| {
             this.database_tls = !this.database_tls;
-            if this.kind == ProfileKind::ClickHouse {
+            if this.kind == ConnectionKind::ClickHouse {
                 let old = if this.database_tls { "8123" } else { "8443" };
                 if this.fields.get(i18n_key::WORKSPACE_PORT, cx) == old {
                     let port = if this.database_tls { "8443" } else { "8123" };

@@ -1,7 +1,7 @@
 //! HTTPS RD Gateway endpoint and RDS session-host trust boundaries.
-use super::endpoints::{endpoint, validate_broker_target};
+use super::transport::DesktopStream;
 use super::{RdpConfig, RdpError, Result, Secret};
-use crate::session::stream::NetworkStream;
+use crate::config::rdp::endpoints::{endpoint, validate_broker_target};
 use rustrdp::gateway::Policy;
 use std::{sync::Arc, time::Duration};
 
@@ -61,7 +61,7 @@ impl Gateway {
         })
     }
 
-    pub async fn open(&self, config: &RdpConfig) -> Result<NetworkStream> {
+    pub async fn open(&self, config: &RdpConfig) -> Result<DesktopStream> {
         transport::connect(self, config).await
     }
 }

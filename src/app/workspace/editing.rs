@@ -4,7 +4,9 @@ use super::locking;
 use super::persistence::profile_reference;
 use super::sidebar::LibraryItem;
 use super::{CredentialState, LeaveAction, Modal, NoticeSource, Workspace};
-use crate::app::forms::{ProfileForm, ProfileKind, SettingsAction, SettingsForm, SettingsSection};
+use crate::app::forms::{
+    ProfileForm, ProfileSource, SettingsAction, SettingsForm, SettingsSection,
+};
 use crate::app::text_input::{InputEvent, TextInput};
 use gpui::Focusable;
 use gpui::prelude::*;
@@ -16,6 +18,11 @@ use rustterm::session::Session;
 use std::time::Duration;
 
 mod credential_commit;
+
+struct FormCommit {
+    original: AppConfig,
+    saved: credential_commit::SaveOutcome,
+}
 
 enum DraftOutcome {
     Discarded,
@@ -228,7 +235,7 @@ impl Workspace {
         crate::app::ui::set_theme(self.config.settings.app_theme, cx);
         crate::app::ui::set_file_icon_theme(self.config.settings.sftp_icon_theme, cx);
         Session::set_global_history_budget(self.config.settings.global_history_bytes);
-        for (id, pane) in &self.panes {
+        for (id, pane) in self.panes.iter() {
             let saved = self.pane_profiles.current(id).and_then(|original| {
                 self.config
                     .profiles
@@ -251,7 +258,7 @@ impl Workspace {
             }
             pane.apply_settings(&self.config.settings, cx);
         }
-        for files in self.files.values() {
+        for files in self.panes.file_views() {
             files.update(cx, |files, cx| files.apply_settings(cx));
         }
         self.session_filter.update(cx, |_, cx| cx.notify());
@@ -451,7 +458,9 @@ impl Workspace {
             return false;
         }
         match &self.ui_for(window).dialog.modal {
-            Some(Modal::Settings(form)) => self.save_failed || form.read(cx).is_dirty(cx),
+            Some(Modal::Settings(form)) => {
+                self.config_writer.failed() || form.read(cx).is_dirty(cx)
+            }
             Some(Modal::Auth { auto_connect, .. }) => {
                 !auto_connect && !self.ui_for(window).dialog.auth_credentials_loading()
             }
@@ -488,15 +497,15 @@ impl Workspace {
     }
     pub(super) fn edit_profile(
         &mut self,
-        profile: Option<Profile>,
-        kind: ProfileKind,
+        source: ProfileSource,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.primary.state.is_locked() {
             return;
         }
-        if let Some(Connection::Rdp(config)) = profile.as_ref().map(|p| &p.connection)
+        if let ProfileSource::Edit(profile) = &source
+            && let Connection::Rdp(config) = &profile.connection
             && let Err(error) = rustterm::rdp::check_support(config)
         {
             self.notices.report(
@@ -510,8 +519,7 @@ impl Workspace {
         let default_group = self.selected_library_group();
         let form = cx.new(|cx| {
             let mut form = ProfileForm::new(
-                profile,
-                kind,
+                source,
                 self.config.groups.clone(),
                 self.config.profiles.clone(),
                 default_group,
@@ -829,7 +837,7 @@ impl Workspace {
             self.finish_leaving_modal(LeaveAction::CloseModal, DraftOutcome::Saved, window, cx);
             return;
         }
-        if !self.save_failed
+        if !self.config_writer.failed()
             && matches!(&self.primary.ui.dialog.modal, Some(Modal::Settings(form)) if !form.read(cx).is_dirty(cx))
         {
             return;
@@ -944,7 +952,7 @@ impl Workspace {
             // Other windows can keep browsing while the shared configuration is committed.
             while this
                 .update(cx, |this, _| {
-                    this.saving || !this.pending_credential_writes.is_empty()
+                    this.config_writer.saving() || !this.pending_credential_writes.is_empty()
                 })
                 .unwrap_or(false)
             {
@@ -954,10 +962,13 @@ impl Workspace {
             }
             let candidate = this.update(cx, |this, cx| {
                 let candidate = this.edited_config(cx)?;
-                this.saving = true;
-                Ok::<_, anyhow::Error>((candidate, this.paths.clone()))
+                let original = this
+                    .config_writer
+                    .begin(&this.config)
+                    .ok_or_else(|| anyhow::anyhow!(tr(i18n_key::WORKSPACE_SAVING)))?;
+                Ok::<_, anyhow::Error>((candidate, this.paths.clone(), original))
             });
-            let (mut candidate, path) = match candidate {
+            let (mut candidate, path, original) = match candidate {
                 Ok(Ok(candidate)) => candidate,
                 Ok(Err(error)) => {
                     let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
@@ -995,11 +1006,12 @@ impl Workspace {
                 .await;
             crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
                 this.modal_saving = false;
-                this.saving = false;
                 let (saved, binding) = match prepared {
                     Ok(prepared) => prepared,
                     Err(error) => {
-                        this.save_again = false;
+                        if this.config_writer.finish() {
+                            this.save(cx);
+                        }
                         this.reject_lock_change(
                             generation,
                             error,
@@ -1012,12 +1024,17 @@ impl Workspace {
                     }
                 };
                 let sync_error = this.apply_git_lock_change(binding, cx);
-                this.finish_form_save(saved, changing_lock, action, previous, window, cx);
+                this.finish_form_save(
+                    FormCommit { original, saved },
+                    changing_lock,
+                    action,
+                    previous,
+                    window,
+                    cx,
+                );
                 if let Some(error) = sync_error {
                     this.notices.report(NoticeSource::Sync, error);
                 }
-                // No automatic writes can supersede an uncertain form commit.
-                this.save_again = false;
                 cx.notify();
             });
         })
@@ -1026,18 +1043,19 @@ impl Workspace {
 
     fn finish_form_save(
         &mut self,
-        saved: credential_commit::SaveOutcome,
+        commit: FormCommit,
         changing_lock: bool,
         action: LeaveAction,
         previous: Option<WeakFocusHandle>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let queued = self.config_writer.finish();
         let credential_commit::SaveOutcome {
             config: candidate,
             result,
             unused_credentials,
-        } = saved;
+        } = commit.saved;
         let committed = result
             .as_ref()
             .map_or_else(|error| error.was_committed(), |_| true);
@@ -1050,7 +1068,17 @@ impl Workspace {
             }
         }
         if committed {
-            self.adopt_committed_config(candidate, result.is_ok(), cx);
+            if let Err(error) = self.adopt_config_write(
+                queued.then_some(&commit.original),
+                candidate,
+                result.is_ok(),
+                cx,
+            ) {
+                let message = self.record_save_failure(Message::from_error(error));
+                self.primary.ui.dialog.error = Some(message);
+                self.resume_editor(previous, window, cx);
+                return;
+            }
             if result.is_ok() {
                 self.note_git_config_saved();
             }
@@ -1076,15 +1104,11 @@ impl Workspace {
             }
             Err(error) => {
                 let message = if matches!(&error, credential_commit::SaveError::Configuration(_)) {
-                    self.save_failed = true;
-                    let message = rustterm::msg!(
-                        i18n_key::WORKSPACE_CONFIGURATION_NEEDS_ATTENTION_ERROR,
-                        error = Message::from_error(error)
-                    );
-                    self.last_save_error = Some(message.clone());
-                    self.notices.report(NoticeSource::Save, message.clone());
-                    message
+                    self.record_save_failure(Message::from_error(error))
                 } else {
+                    if queued {
+                        self.save(cx);
+                    }
                     Message::from_error(error)
                 };
                 self.primary.ui.dialog.error = Some(message);
@@ -1240,6 +1264,67 @@ mod tests {
     use rustterm::config::CredentialRef;
     use rustterm::config::{RedisConfig, SqlConfig, SshConfig};
 
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn form_commit_keeps_desktop_changes_made_during_the_write(app: &mut gpui::TestAppContext) {
+        use crate::app::pane::PaneEvent;
+        use rustterm::config::{RdpConfig, RdpViewState};
+
+        let desktop = Profile::rdp(
+            "Lab",
+            RdpConfig {
+                host: "lab.example.test".into(),
+                username: "operator".into(),
+                ..Default::default()
+            },
+        );
+        let config = AppConfig {
+            profiles: vec![desktop.clone()],
+            ..Default::default()
+        };
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        let index = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_test_desktop(&desktop, None, window, cx);
+            ws.edit_group(None, None, window, cx);
+            ws.primary.focused()
+        });
+        cx.run_until_parked();
+        cx.simulate_input("Operations");
+        let view = RdpViewState {
+            pan: (320, 450),
+            ..Default::default()
+        };
+        let paths = owner.update_in(cx, |ws, window, cx| {
+            // Deliver a window event between writing the candidate and handling completion.
+            let config = ws.edited_config(cx).unwrap();
+            let original = ws.config_writer.begin(&ws.config).unwrap();
+            ws.paths.save_config(&config).unwrap();
+            ws.pane_event(&PaneEvent::RdpViewChanged { index, view }, window, cx);
+            let saved = credential_commit::SaveOutcome {
+                config,
+                result: Ok(()),
+                unused_credentials: Vec::new(),
+            };
+            ws.finish_form_save(
+                FormCommit { original, saved },
+                false,
+                LeaveAction::CloseModal,
+                None,
+                window,
+                cx,
+            );
+            ws.paths.clone()
+        });
+        cx.run_until_parked();
+        let disk = paths.load_config().unwrap();
+        assert_eq!(disk.groups[0].name, "Operations");
+        assert_eq!(disk.rdp_views.get(&desktop.id), Some(&view));
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.config.rdp_views.get(&desktop.id), Some(&view))
+        });
+    }
+
     #[gpui::test]
     fn retrying_an_uncertain_group_save_keeps_one_group(app: &mut gpui::TestAppContext) {
         let (_dir, owner, ref mut cx) =
@@ -1250,7 +1335,7 @@ mod tests {
         });
         cx.run_until_parked();
         cx.simulate_input("Operations");
-        let id = owner.update_in(cx, |ws, window, cx| {
+        let (id, line_numbers) = owner.update_in(cx, |ws, window, cx| {
             let saved =
                 credential_commit::SaveOutcome {
                     config: ws.edited_config(cx).unwrap(),
@@ -1261,10 +1346,25 @@ mod tests {
                     unused_credentials: Vec::new(),
                 };
             let id = saved.config.groups[0].id;
-            ws.finish_form_save(saved, false, LeaveAction::CloseModal, None, window, cx);
+            let original = ws.config_writer.begin(&ws.config).unwrap();
+            let line_numbers = !ws.config.settings.line_numbers;
+            ws.config.settings.line_numbers = line_numbers;
+            ws.save(cx);
+            ws.finish_form_save(
+                FormCommit { original, saved },
+                false,
+                LeaveAction::CloseModal,
+                None,
+                window,
+                cx,
+            );
             assert!(ws.primary.ui.dialog.error.is_some());
+            assert!(
+                !ws.config_writer.saving(),
+                "do not overwrite an uncertain commit before review"
+            );
             ws.save_modal(window, cx);
-            id
+            (id, line_numbers)
         });
         cx.run_until_parked();
         owner.read_with(cx, |ws, _| {
@@ -1274,6 +1374,9 @@ mod tests {
             );
             assert_eq!(ws.config.groups.len(), 1);
             assert_eq!(ws.config.groups[0].id, id);
+            let disk = ws.paths.load_config().unwrap();
+            assert_eq!(disk.settings.line_numbers, line_numbers);
+            assert_eq!(disk.groups[0].id, id);
         });
     }
 
@@ -1291,7 +1394,7 @@ mod tests {
         let profile = config.profiles[0].clone();
         let (_dir, owner, ref mut cx) = workspace(app, config);
         owner.update_in(cx, |ws, window, cx| {
-            ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+            ws.edit_profile(profile.into(), window, cx);
             let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
                 panic!("missing editor");
             };
@@ -1304,15 +1407,23 @@ mod tests {
                 ),
                 unused_credentials: Vec::new(),
             };
-            ws.finish_form_save(saved, false, LeaveAction::CloseModal, None, window, cx);
+            let original = ws.config_writer.begin(&ws.config).unwrap();
+            ws.finish_form_save(
+                FormCommit { original, saved },
+                false,
+                LeaveAction::CloseModal,
+                None,
+                window,
+                cx,
+            );
             assert_eq!(ws.config.vpn_gateways[0].name, "Branch");
-            assert!(ws.save_failed && ws.primary.ui.dialog.error.is_some());
+            assert!(ws.config_writer.failed() && ws.primary.ui.dialog.error.is_some());
             ws.save_modal(window, cx);
             assert!(ws.modal_saving, "retry was rejected as a stale edit");
         });
         cx.run_until_parked();
         owner.read_with(cx, |ws, _| {
-            assert!(!ws.save_failed && ws.primary.ui.dialog.modal.is_none());
+            assert!(!ws.config_writer.failed() && ws.primary.ui.dialog.modal.is_none());
             assert_eq!(ws.config.vpn_gateways.len(), 2);
             assert_eq!(ws.config.vpn_gateways[0].name, "Branch");
         });
@@ -1382,7 +1493,7 @@ mod tests {
             ws.persist_workspace(cx);
             assert_eq!(ws.local.snapshot.panes.len(), 1);
             profile.name = "new name".into();
-            ws.edit_profile(Some(profile.clone()), ProfileKind::Ssh, window, cx);
+            ws.edit_profile(profile.clone().into(), window, cx);
             let renamed = ws.edited_config(cx).unwrap();
             assert_eq!(
                 ws.workspace_for_profiles(&renamed.profiles, cx).panes.len(),
@@ -1393,7 +1504,7 @@ mod tests {
                 panic!("expected SSH")
             };
             ssh.host = "two.example.org".into();
-            ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+            ws.edit_profile(profile.into(), window, cx);
             let candidate = ws.edited_config(cx).unwrap();
             assert!(
                 ws.workspace_for_profiles(&candidate.profiles, cx)

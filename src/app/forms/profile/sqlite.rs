@@ -1,5 +1,5 @@
 use super::super::{column, hint, parse_value, row};
-use super::{ProfileForm, ProfileKind, preserved_path};
+use super::{ConnectionKind, ProfileForm, preserved_path};
 use crate::app::ui::{self, ButtonStyle};
 use futures_util::future::Either;
 use gpui::{AnyElement, App, Context, PathPromptOptions, Window, div, prelude::*, rgb};
@@ -38,7 +38,7 @@ impl ProfileForm {
     }
 
     fn choose_sqlite(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kind != ProfileKind::Sqlite || self.native_pending {
+        if self.kind != ConnectionKind::Sqlite || self.native_pending {
             return;
         }
         let Some(permit) = self.prompts.acquire() else {

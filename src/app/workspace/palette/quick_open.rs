@@ -1,4 +1,4 @@
-use super::super::connection_kind::{ConnectionRank, describe_profile, matches_connection};
+use super::super::connection_labels::{ConnectionRank, describe_profile, matches_connection};
 use super::super::targets::saved_target_changed;
 use super::*;
 use crate::app::route_labels::{DestinationRank, RouteLabels};
@@ -306,7 +306,9 @@ impl Workspace {
                 };
                 let other_window = host != window.window_handle().window_id();
                 let visited = if by_visit {
-                    self.pane_ui.get(&pane).and_then(|ui| ui.last_visit)
+                    self.panes
+                        .mounted(pane)
+                        .and_then(|entry| entry.ui.last_visit)
                 } else {
                     None
                 };

@@ -1,7 +1,5 @@
 use super::*;
 use crate::app::tunnel_panel::{PortSource, TunnelPanel};
-#[cfg(test)]
-use gpui::Focusable;
 use gpui::Task;
 use rustterm::{
     config::Connection,
@@ -191,7 +189,7 @@ impl Workspace {
         {
             for source in namesakes.iter_mut() {
                 if let Some(profile) = profiles.get(&source.id) {
-                    let target = super::connection_kind::describe(&profile.connection);
+                    let target = super::connection_labels::describe(&profile.connection);
                     source.detail = Some(match profile.group.and_then(|id| groups.get(&id)) {
                         Some(group) => format!("{group} · {target}"),
                         None => target,
@@ -359,6 +357,7 @@ mod tests {
         rustterm::session::ForwardController,
         gpui::VisualTestContext,
     ) {
+        use gpui::Focusable;
         use rustterm::config::Profile;
         let (dir, ws, mut cx) = super::super::test_support::workspace(app, Default::default());
         let registry = ws.read_with(&cx, |ws, _| ws.ports.registry.clone());

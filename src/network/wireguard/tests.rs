@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     config::{Secret, VpnGateway, WireGuardGateway},
-    session::{VpnRoute, stream::NetworkStream},
+    network::{NetworkStream, VpnRoute},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use boringtun::x25519;

@@ -1,7 +1,7 @@
 //! Explicit Kerberos transport. The SSPI producer handles AS, TGS and KKDCP
 //! encoding. Only the endpoint selected before connecting may receive a request.
 use super::{RdpError, Result, protocol::Tunnel, tls};
-use crate::session::stream::NetworkStream;
+use crate::network::NetworkStream;
 use sspi::{
     NetworkProtocol,
     generator::{GeneratorState, NetworkRequest},

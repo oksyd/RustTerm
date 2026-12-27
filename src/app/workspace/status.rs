@@ -1,8 +1,5 @@
-use super::{
-    Menu, Workspace,
-    connection_kind::{ConnectionKind, describe},
-    tab_windows::SessionWindow,
-};
+use super::{Menu, Workspace, connection_labels::describe, tab_windows::SessionWindow};
+use crate::app::connection_kind::ConnectionKind;
 use crate::app::{
     pane::Pane,
     ui::{self, Icon},
@@ -464,9 +461,9 @@ impl Workspace {
             .flex()
             .items_center()
             .justify_center();
-        let (icon, label, color) = if self.saving || self.pending_credentials > 0 {
+        let (icon, label, color) = if self.config_writer.saving() || self.pending_credentials > 0 {
             (Icon::More, i18n_key::WORKSPACE_SAVING, ui::colors().muted)
-        } else if self.save_failed {
+        } else if self.config_writer.failed() {
             return slot.child(
                 ui::icon_button(
                     "retry-save",
@@ -1110,7 +1107,11 @@ mod tests {
             assert!(initial[3].right() <= initial[1].right());
             for saving in [true, false] {
                 ws.update_in(cx, |ws, _, cx| {
-                    ws.saving = saving;
+                    if saving {
+                        ws.config_writer.begin(&ws.config).unwrap();
+                    } else {
+                        ws.config_writer.finish();
+                    }
                     cx.notify();
                 });
                 cx.run_until_parked();

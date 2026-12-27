@@ -1,5 +1,5 @@
 use super::super::{column, field_error, hint, row};
-use super::{ProfileForm, ProfileKind, SshAuthentication};
+use super::{ConnectionKind, ProfileForm, SshAuthentication};
 use crate::app::{
     text_input::TextInput,
     ui::{self, ButtonStyle},
@@ -74,20 +74,20 @@ impl ProfileForm {
     }
 
     fn supports_credential(&self, cx: &App) -> bool {
-        if self.kind == ProfileKind::Rdp {
+        if self.kind == ConnectionKind::Rdp {
             return self.rdp_requires_password(cx);
         }
-        if self.kind == ProfileKind::Elasticsearch {
+        if self.kind == ConnectionKind::Elasticsearch {
             return self.es_auth != rustterm::config::ElasticsearchAuth::None;
         }
         matches!(
             self.kind,
-            ProfileKind::Pve
-                | ProfileKind::Redis
-                | ProfileKind::Mysql
-                | ProfileKind::Postgres
-                | ProfileKind::ClickHouse
-        ) || self.kind == ProfileKind::Ssh
+            ConnectionKind::Pve
+                | ConnectionKind::Redis
+                | ConnectionKind::Mysql
+                | ConnectionKind::Postgres
+                | ConnectionKind::ClickHouse
+        ) || self.kind == ConnectionKind::Ssh
             && matches!(
                 self.ssh_auth,
                 SshAuthentication::Password | SshAuthentication::PrivateKey
@@ -95,7 +95,7 @@ impl ProfileForm {
     }
 
     fn saved_credential(&self, cx: &App) -> Option<CredentialRef> {
-        if self.kind == ProfileKind::Rdp {
+        if self.kind == ConnectionKind::Rdp {
             return self.saved_rdp_draft(cx)?.credential;
         }
         let original = self.original.as_ref()?;
@@ -128,7 +128,7 @@ impl ProfileForm {
     }
 
     pub fn credential_change(&self, cx: &App) -> anyhow::Result<CredentialChange> {
-        if self.kind == ProfileKind::Rdp && (self.rdp.public_mode() || self.rdp.card_logon()) {
+        if self.kind == ConnectionKind::Rdp && (self.rdp.public_mode() || self.rdp.card_logon()) {
             return Ok(CredentialChange::Keep);
         }
         if !self.supports_credential(cx) {
@@ -211,7 +211,7 @@ impl ProfileForm {
         if !self.supports_credential(cx) {
             return div().into_any_element();
         }
-        if self.kind == ProfileKind::Rdp && (self.rdp.public_mode() || self.rdp.card_logon()) {
+        if self.kind == ConnectionKind::Rdp && (self.rdp.public_mode() || self.rdp.card_logon()) {
             return column()
                 .child(row(
                     if self.rdp.card_logon() {
@@ -231,15 +231,18 @@ impl ProfileForm {
                 .into_any_element();
         }
         let saved = self.saved_credential(cx).is_some();
-        let label = if self.kind == ProfileKind::Rdp && !self.rdp.uses_nla() {
+        let label = if self.kind == ConnectionKind::Rdp && !self.rdp.uses_nla() {
             i18n_key::RDP_GATEWAY_PASSWORD
-        } else if self.kind == ProfileKind::Pve && self.pve_auth == super::pve::AuthMode::ApiToken {
+        } else if self.kind == ConnectionKind::Pve
+            && self.pve_auth == super::pve::AuthMode::ApiToken
+        {
             i18n_key::PVE_TOKEN_SECRET
-        } else if self.kind == ProfileKind::Elasticsearch
+        } else if self.kind == ConnectionKind::Elasticsearch
             && self.es_auth == rustterm::config::ElasticsearchAuth::ApiKey
         {
             i18n_key::ES_ENCODED_API_KEY
-        } else if self.kind == ProfileKind::Ssh && self.ssh_auth == SshAuthentication::PrivateKey {
+        } else if self.kind == ConnectionKind::Ssh && self.ssh_auth == SshAuthentication::PrivateKey
+        {
             i18n_key::CONNECTIONS_PRIVATE_KEY_PASSPHRASE
         } else {
             i18n_key::WORKSPACE_PASSWORD
@@ -248,7 +251,7 @@ impl ProfileForm {
             .input
             .update(cx, |input, cx| input.set_placeholder(label, cx));
         let mut body = column();
-        if self.kind == ProfileKind::Elasticsearch
+        if self.kind == ConnectionKind::Elasticsearch
             && self.es_auth == rustterm::config::ElasticsearchAuth::ApiKey
         {
             body = body.child(hint(i18n_key::ES_AUTH_HELP));

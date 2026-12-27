@@ -1,4 +1,4 @@
-use super::{ProfileForm, ProfileKind};
+use super::{ConnectionKind, ProfileForm};
 use gpui::{App, Context};
 use rustterm::{
     config::{Connection, Profile, PveConfig, SshConfig},
@@ -42,7 +42,7 @@ impl ProfileForm {
         profiles: &[Profile],
         cx: &App,
     ) -> Option<PveTrustTarget> {
-        if self.kind != ProfileKind::Pve {
+        if self.kind != ConnectionKind::Pve {
             return None;
         }
         let config = self.base_pve_config(profiles, cx).ok()?;
@@ -68,7 +68,7 @@ impl ProfileForm {
         challenge: &CertificateChallenge,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.kind != ProfileKind::Pve {
+        if self.kind != ConnectionKind::Pve {
             return false;
         }
         let Ok(mut config) = self.base_pve_config(profiles, cx) else {
@@ -109,8 +109,7 @@ fn probe_trust_is_saved_only_with_the_matching_profile_draft(cx: &mut gpui::Test
     let profiles = [original.clone()];
     let (form, cx) = cx.add_window_view(|_, cx| {
         ProfileForm::new(
-            Some(original.clone()),
-            ProfileKind::Pve,
+            original.clone().into(),
             vec![],
             vec![],
             None,

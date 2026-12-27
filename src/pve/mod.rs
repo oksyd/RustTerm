@@ -9,9 +9,8 @@ mod tests;
 
 use crate::{
     config::{PveConfig, Secret},
-    connection_route::SshRoute,
     i18n::{messages as key, tr},
-    session::AuthenticationChallenge,
+    session::{AuthenticationChallenge, SshRoute},
 };
 use http::Transport;
 use hyper::Method;
@@ -369,7 +368,7 @@ impl PveClient {
 }
 
 struct ConsoleTransport {
-    stream: tokio_rustls::client::TlsStream<crate::session::stream::NetworkStream>,
+    stream: tokio_rustls::client::TlsStream<crate::network::NetworkStream>,
     url: url::Url,
     headers: hyper::HeaderMap,
     password: Secret,

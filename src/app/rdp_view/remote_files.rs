@@ -420,10 +420,9 @@ impl RdpView {
     ) {
         let publisher = export.clone();
         let cancelled = export.cancellation();
-        let executor = cx.background_executor().clone();
         let publication = cx.background_executor().spawn(async move {
             publisher.publish_virtual_files(files, move |index, offset, length| {
-                executor.block(async {
+                gpui::block_on(async {
                     tokio::select! {
                         biased;
                         _ = cancelled.cancelled() => Err(ExportError::Changed),

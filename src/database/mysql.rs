@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     config::{Secret, SqlConfig},
-    connection_route::NetworkRoute,
+    network::NetworkRoute,
 };
 use futures_util::TryStreamExt;
 use mysql_async::{

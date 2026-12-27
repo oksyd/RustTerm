@@ -1,5 +1,7 @@
 use super::{ConnectionFailure, ConnectionStage, RdpError, RdpLatency, Result};
 pub(super) mod sidebands;
+mod stream;
+pub(super) use stream::DesktopStream;
 pub(super) mod udp;
 use rustrdp::wire;
 use std::{

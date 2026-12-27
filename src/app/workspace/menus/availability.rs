@@ -131,7 +131,7 @@ impl Workspace {
         match action {
             Session(command) => self.layout_actions(window, id, cx).disabled_reason(command),
             Files
-                if !self.files.contains_key(&id)
+                if self.panes.files(id).is_none()
                     && !matches!(pane, Pane::Terminal(view) if view.read(cx).sftp_client().is_some()) =>
             {
                 Some(key::WORKSPACE_TOOL_NEEDS_SSH)

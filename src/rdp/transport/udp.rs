@@ -8,7 +8,7 @@ mod lossy;
 use datagram::Datagram;
 pub(in crate::rdp) use datagram::Route;
 #[cfg(feature = "rdp-enterprise")]
-pub(crate) use gateway::GatewayUdp;
+pub(in crate::rdp) use gateway::GatewayUdp;
 use rustrdp::multitransport::{self, Request, TransportProtocol, TunnelPdu};
 use rustrdp::udp::{Config, Connection, Event, Mode};
 use sha2::{Digest, Sha256};

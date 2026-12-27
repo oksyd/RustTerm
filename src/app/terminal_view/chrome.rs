@@ -576,8 +576,7 @@ impl TerminalView {
         if !self.menu_focus.is_focused(window)
             || !window.is_window_active()
             || epoch != self.window_state.prompts.lock_epoch()
-            || !self.visible
-            || !self.window_state.content_visible()
+            || !self.content_visible()
         {
             return;
         }

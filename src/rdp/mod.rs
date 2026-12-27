@@ -20,7 +20,6 @@ mod downloads;
 #[cfg(not(any(target_os = "linux", windows)))]
 #[path = "unsupported/downloads.rs"]
 mod downloads;
-mod endpoints;
 mod file_transfer;
 #[cfg(any(target_os = "linux", windows))]
 mod files;
@@ -55,12 +54,9 @@ pub use clipboard_image::{
     MAX_CLIPBOARD_IMAGE_PIXELS, clipboard_content_from_image, clipboard_dib_from_rgba,
 };
 pub use connection_error::{ConnectionFailure, ConnectionStage};
-pub(crate) use endpoints::{validate_broker_target, validate_gateway};
 pub use peripherals::cameras;
 #[cfg(feature = "rdp-enterprise")]
 pub use peripherals::{portable_devices, printers};
-#[cfg(feature = "rdp-enterprise")]
-pub(crate) use transport::udp::GatewayUdp;
 
 use crate::config::{RdpConfig, Secret};
 use std::sync::{
@@ -85,7 +81,7 @@ pub enum RdpError {
     Vpn(String),
     #[error("{message}")]
     Ssh {
-        kind: crate::session::FailureKind,
+        kind: crate::network::FailureKind,
         message: String,
     },
     #[error("{}", crate::i18n::tr(i18n_key::RDP_INVALID_RDP_CONNECTION_SETTINGS))]
@@ -94,6 +90,12 @@ pub enum RdpError {
     EnterpriseRequired,
     #[error("{}", crate::i18n::tr(i18n_key::RDP_LOCAL_MONITORS_INVALID))]
     MonitorSelection,
+    #[error("{}", crate::trf!(
+        i18n_key::RDP_REMOTE_APP_LAUNCH_FAILED,
+        result = result,
+        status = format!("0x{status:08x}")
+    ))]
+    RemoteAppLaunch { result: u16, status: u32 },
     #[error("{}", crate::i18n::tr(i18n_key::RDP_LICENSE_STORE))]
     LicenseStore,
     #[error("{}", crate::i18n::tr(i18n_key::RDP_LICENSE_WRITE))]
@@ -237,6 +239,7 @@ impl RdpError {
             Self::Ssh { .. } => "rdp-error-ssh",
             Self::Vpn(_) => "rdp-error-vpn",
             Self::MonitorSelection => "rdp-error-monitor-selection",
+            Self::RemoteAppLaunch { .. } => "rdp-error-remote-app-launch",
             Self::LicenseStore => "rdp-license-store",
             Self::LicenseWrite => "rdp-license-write",
             Self::InvalidConfig => "rdp-error-invalid-config",
@@ -296,7 +299,8 @@ impl RdpError {
 
     pub fn server_code(&self) -> Option<u32> {
         match self {
-            Self::Server(code)
+            Self::RemoteAppLaunch { status: code, .. }
+            | Self::Server(code)
             | Self::ServerNegotiation { code }
             | Self::ServerDisconnect { code } => Some(*code),
             Self::CredSspNegotiation(status) | Self::CredSspStatus(status) => Some(status.0),
@@ -1351,21 +1355,40 @@ impl RdpClient {
         devices: RdpLocalDevices,
         reconnect: Option<RdpReconnectTicket>,
     ) -> Result<RdpHandle> {
+        Self::connect_with_display_query(
+            config,
+            password,
+            directories,
+            ssh,
+            devices,
+            reconnect,
+            monitors::attached,
+        )
+    }
+
+    /// A UI can supply a snapshot collected off its event thread. The query
+    /// is only used for physical displays after the configuration is validated.
+    pub fn connect_with_display_query(
+        config: RdpConfig,
+        password: impl Into<RdpSecrets>,
+        directories: impl Into<RdpDirectories>,
+        ssh: Option<crate::session::SshOptions>,
+        devices: RdpLocalDevices,
+        reconnect: Option<RdpReconnectTicket>,
+        displays: impl FnOnce() -> Vec<monitors::Display>,
+    ) -> Result<RdpHandle> {
         check_support(&config)?;
         let password = password.into();
-        let connection = crate::connection_route::Prepared::resolve(config, ssh)
-            .map_err(|_| RdpError::InvalidConfig)?;
+        let connection =
+            crate::network::Prepared::resolve(config, ssh).map_err(|_| RdpError::InvalidConfig)?;
         let (mut config, route) = connection.into_parts();
         config.validate().map_err(|_| RdpError::InvalidConfig)?;
         config.host = crate::config::known_hosts::normalize_host(&config.host)
             .map_err(|_| RdpError::InvalidConfig)?;
         check_dimensions(config.width, config.height)?;
-        let physical_layout = config
-            .local_monitors
-            .as_deref()
-            .filter(|_| config.remote_app.is_none())
+        let physical_layout = monitors::selection(&config)
             .map(|selected| {
-                monitors::PhysicalLayout::connected(&monitors::attached(), selected).map(Arc::new)
+                monitors::PhysicalLayout::connected(&displays(), selected).map(Arc::new)
             })
             .transpose()?;
         static RUNTIME: OnceLock<std::result::Result<tokio::runtime::Runtime, std::io::Error>> =
@@ -1381,7 +1404,7 @@ impl RdpClient {
         let (presented_tx, presented) = watch::channel(None);
         let (display_tx, display_updates) = watch::channel(DisplayUpdates::default());
         let (latency_tx, ssh_latency) = (config.remote_app.is_none()
-            && matches!(route, crate::connection_route::Route::Ssh(_)))
+            && matches!(route, crate::network::Route::Ssh(_)))
         .then(|| watch::channel(Default::default()))
         .unzip();
         let stop = CancellationToken::new();
@@ -1427,7 +1450,7 @@ impl RdpClient {
                 biased;
                 _ = stop.cancelled() => Ok(()),
                 result = async {
-                    use crate::connection_route::Route;
+                    use crate::network::Route;
                     let gateway = match route {
                         Route::Ssh(ssh) => {
                             // Stopping the desktop closes its SSH connection, never the reverse.
@@ -1469,12 +1492,12 @@ impl RdpClient {
 /// Verifies TLS and NLA without joining channels or activating a remote desktop.
 /// Certificate decisions use the same trust gate as an interactive connection.
 pub(crate) async fn probe(
-    connection: crate::connection_route::Prepared<RdpConfig, crate::session::TunnelConnector>,
+    connection: crate::network::Prepared<RdpConfig, crate::network::TunnelConnector>,
     password: Secret,
     gateway: Option<Secret>,
     events: &mpsc::Sender<RdpEvent>,
 ) -> Result<()> {
-    use crate::connection_route::Route;
+    use crate::network::Route;
     let (mut config, route) = connection.into_parts();
     let password = RdpSecrets {
         desktop: password,
@@ -1516,7 +1539,7 @@ fn create_runtime() -> std::io::Result<tokio::runtime::Runtime> {
 }
 
 async fn run_over_ssh(
-    ssh: crate::session::TunnelConnector,
+    ssh: crate::network::TunnelConnector,
     desktop: impl Future<Output = Result<()>>,
 ) -> Result<()> {
     // A gateway failure also wakes the RDP reader with EOF. Preserve explicit
@@ -1534,7 +1557,7 @@ async fn open_ssh_tunnel(
     events: &mpsc::Sender<RdpEvent>,
     stop: CancellationToken,
     latency: Option<watch::Sender<crate::session::SshLatency>>,
-) -> Result<crate::session::TunnelConnector> {
+) -> Result<crate::network::TunnelConnector> {
     let (trust, mut requests) = mpsc::channel(1);
     let connection = crate::session::connect_desktop_tunnel(options, trust, stop, latency);
     tokio::pin!(connection);

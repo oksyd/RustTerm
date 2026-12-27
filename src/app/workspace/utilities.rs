@@ -60,7 +60,7 @@ impl SessionDock {
 impl Workspace {
     pub(super) fn sync_tool_selection(&mut self, window: &Window, cx: &mut gpui::App) {
         let pane = self.window_focus(window);
-        let tool = self.pane_ui.get(&pane).and_then(|ui| ui.tool);
+        let tool = self.panes.mounted(pane).and_then(|entry| entry.ui.tool);
         let target = tool.map(|tool| (pane, tool));
         let dock = self.window_dock(window);
         // Keep an open overlay or a tool in use. When the session has focus,
@@ -91,8 +91,8 @@ impl Workspace {
 
     pub(super) fn hide_session_tool(&mut self, window: &Window) {
         let pane = self.window_focus(window);
-        if let Some(ui) = self.pane_ui.get_mut(&pane) {
-            ui.select_tool(None);
+        if let Some(entry) = self.panes.mounted_mut(pane) {
+            entry.ui.select_tool(None);
         }
         self.window_dock_mut(window).close();
     }
@@ -141,7 +141,7 @@ impl Workspace {
     pub(super) fn active_commands(&self, window: &Window) -> Option<&Entity<CommandHistoryView>> {
         let pane = self.window_focus(window);
         (self.window_dock(window).tool_for(pane) == Some(SessionTool::Commands))
-            .then(|| self.command_views.get(&pane))
+            .then(|| self.panes.mounted(pane)?.commands())
             .flatten()
     }
 
@@ -171,7 +171,7 @@ impl Workspace {
                         view.set_active_tool(dock.tool_for(id), cx);
                         view.set_header_external(external_header == Some(id), cx);
                     });
-                    if let Some(files) = self.files.get(&id) {
+                    if let Some(files) = self.panes.files(id) {
                         self.sync_file_directory(id, files, cx);
                     }
                 }
@@ -230,10 +230,10 @@ impl Workspace {
         self.release_rdp_control(cx);
         self.remember_pane_input(window, cx);
         let pane = self.window_focus(window);
-        self.pane_ui
-            .entry(pane)
-            .or_default()
-            .select_tool(Some(tool));
+        let Some(entry) = self.panes.mounted_mut(pane) else {
+            return;
+        };
+        entry.ui.select_tool(Some(tool));
         self.window_dock_mut(window).bound = Some((pane, tool));
         self.bind_session_tool(tool, window, cx);
         self.focus_active_tool(window, cx);
@@ -258,10 +258,13 @@ impl Workspace {
 
     fn bind_commands(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pane = self.window_focus(window);
-        let Some(Pane::Terminal(terminal)) = self.panes.get(&pane) else {
+        let Some(entry) = self.panes.mounted_mut(pane) else {
             return;
         };
-        if let std::collections::hash_map::Entry::Vacant(entry) = self.command_views.entry(pane) {
+        let Pane::Terminal(terminal) = &entry.pane else {
+            return;
+        };
+        if entry.commands().is_none() {
             let terminal = terminal.clone();
             let view = cx.new(|cx| CommandHistoryView::new(terminal, window, cx));
             let subscription = Self::subscribe_hosted(
@@ -309,8 +312,7 @@ impl Workspace {
                     }
                 },
             );
-            entry.insert(view);
-            self.command_subscriptions.insert(pane, subscription);
+            entry.bind_commands(view, subscription);
         }
         cx.notify();
     }

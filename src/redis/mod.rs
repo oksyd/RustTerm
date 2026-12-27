@@ -359,7 +359,7 @@ struct Request {
     deadline: Instant,
     reply: oneshot::Sender<Result<Response>>,
 }
-type Prepared = crate::connection_route::Prepared<RedisConfig, crate::connection_route::SshRoute>;
+type Prepared = crate::network::Prepared<RedisConfig, crate::session::SshRoute>;
 
 fn runtime() -> Result<&'static Runtime> {
     static RUNTIME: OnceLock<std::result::Result<Runtime, std::io::Error>> = OnceLock::new();
@@ -430,7 +430,7 @@ impl RedisClient {
         config: RedisConfig,
         secret: Option<Secret>,
         sentinel_secret: Option<Secret>,
-        ssh: Option<crate::connection_route::SshRoute>,
+        ssh: Option<crate::session::SshRoute>,
     ) -> Result<Self> {
         let connection = Prepared::resolve(config, ssh).map_err(|_| RedisError::InvalidConfig)?;
         Self::connect_prepared(connection, secret, sentinel_secret).await
@@ -616,8 +616,8 @@ impl RedisClient {
     }
 }
 
-fn ssh_error(kind: crate::session::FailureKind) -> RedisError {
-    use crate::session::FailureKind;
+fn ssh_error(kind: crate::network::FailureKind) -> RedisError {
+    use crate::network::FailureKind;
     match kind {
         FailureKind::Authentication => RedisError::SshAuthentication,
         FailureKind::HostKeyRejected => RedisError::SshHostKeyRejected,

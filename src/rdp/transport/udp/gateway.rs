@@ -11,7 +11,7 @@ use std::{
 use tokio::net::UdpSocket;
 use tokio_util::bytes::BytesMut;
 
-pub(crate) struct GatewayUdp {
+pub(in crate::rdp) struct GatewayUdp {
     pub(super) address: SocketAddr,
     name: String,
     fingerprint: String,

@@ -539,8 +539,7 @@ mod draft_tests {
         let (form, cx) = app.add_window_view(|window, cx| {
             window.activate_window();
             let mut form = ProfileForm::new(
-                Some(Profile::rdp("Desktop", settings)),
-                crate::app::forms::ProfileKind::Rdp,
+                Profile::rdp("Desktop", settings).into(),
                 vec![],
                 vec![],
                 None,
@@ -768,8 +767,7 @@ fn desktop_effects_can_be_edited_under_a_preset_and_survive_reopening(
         let profile = Profile::rdp("Desktop", config);
         move |_: &mut Window, cx: &mut Context<ProfileForm>| {
             let mut form = ProfileForm::new(
-                Some(profile.clone()),
-                crate::app::forms::ProfileKind::Rdp,
+                profile.clone().into(),
                 vec![],
                 vec![],
                 None,
@@ -835,8 +833,7 @@ fn virtual_monitor_controls_reach_the_protocol_limit_and_keep_the_layout_valid(
     );
     let (form, cx) = app.add_window_view(|_, cx| {
         ProfileForm::new(
-            Some(profile.clone()),
-            crate::app::forms::ProfileKind::Rdp,
+            profile.clone().into(),
             vec![],
             vec![],
             None,

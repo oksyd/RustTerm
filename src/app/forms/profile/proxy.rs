@@ -1,5 +1,5 @@
 use super::super::{column, field_error, hint, row};
-use super::{ProfileForm, ProfileKind, ui, vpn::VpnKind};
+use super::{ConnectionKind, ProfileForm, ui, vpn::VpnKind};
 use gpui::{App, Context, Div, div, prelude::*, rgb};
 use rustterm::{
     config::{ElasticsearchConfig, ProxyProtocol, PveConfig, known_hosts, ssh},
@@ -76,23 +76,23 @@ impl ProfileForm {
             Ok(field.value())
         };
         let url = match self.kind {
-            ProfileKind::Pve => PveConfig {
+            ConnectionKind::Pve => PveConfig {
                 endpoint: get(key::PVE_ENDPOINT)?.trim().to_owned(),
                 ..Default::default()
             }
             .url()?,
-            ProfileKind::Elasticsearch => ElasticsearchConfig {
+            ConnectionKind::Elasticsearch => ElasticsearchConfig {
                 endpoint: get(key::ES_ENDPOINT)?.to_owned(),
                 ..Default::default()
             }
             .url()?,
-            ProfileKind::Local | ProfileKind::Sqlite => {
+            ConnectionKind::Local | ConnectionKind::Sqlite => {
                 anyhow::bail!(tr(
                     key::CONNECTIONS_THIS_CONNECTION_TYPE_DOES_NOT_SUPPORT_A_CONNECTION_TEST
                 ));
             }
             _ => {
-                if self.kind == ProfileKind::Ssh
+                if self.kind == ConnectionKind::Ssh
                     && let Some(hop) =
                         ssh::first_jump_endpoint(get(key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED)?)?
                 {

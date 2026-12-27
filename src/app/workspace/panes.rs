@@ -61,10 +61,10 @@ impl Workspace {
             return;
         };
         pane.rehost(state, window, cx);
-        if let Some(files) = self.files.get(&id) {
+        if let Some(files) = self.panes.files(id) {
             files.update(cx, |view, cx| view.rehost(&state.prompts, window, cx));
         }
-        if let Some(commands) = self.command_views.get(&id) {
+        if let Some(commands) = self.panes.mounted(id).and_then(|entry| entry.commands()) {
             commands.update(cx, |view, cx| view.rehost(window, cx));
         }
         self.rehost_monitors(id, state, cx);
@@ -90,6 +90,14 @@ impl Workspace {
                 {
                     return;
                 }
+                if matches!(event, PaneEvent::Activity)
+                    && let Some(entry) = ws.panes.mounted_mut(id)
+                {
+                    let state = entry.pane.diagnostic_state(cx);
+                    if entry.diagnostic.replace(state) != Some(state) {
+                        ws.primary.state.record(state, id);
+                    }
+                }
                 ws.pane_event(event, window, cx)
             },
         )
@@ -107,16 +115,10 @@ impl Workspace {
             Pane::Database(view) => Self::pane_subscription(id, view, cx),
             Pane::Rdp(view) => Self::pane_subscription(id, view, cx),
         };
-        self.subscriptions.insert(id, subscription);
-        if let Some(previous) = self.panes.insert(id, pane) {
-            self.pane_ui.remove(&id);
+        if let Some(previous) = self.panes.install(id, pane, subscription) {
             if let Pane::Pending(pending) = &previous {
                 self.apply_restored_position(id, &pending.read(cx).position.clone(), cx);
             }
-            self.files.remove(&id);
-            self.files_subscriptions.remove(&id);
-            self.command_views.remove(&id);
-            self.command_subscriptions.remove(&id);
             self.close_removed_pane(id, previous, cx);
         }
     }
@@ -172,7 +174,7 @@ impl Workspace {
         pane: usize,
         groups: &HashMap<rustterm::config::Uuid, &rustterm::config::Group>,
     ) -> Vec<String> {
-        use super::connection_kind::{display_authority, host};
+        use super::connection_labels::{display_authority, host};
         use crate::app::ui::display_name;
 
         let Some(profile) = self.pane_profiles.get(&pane) else {
@@ -349,12 +351,12 @@ impl Workspace {
     pub(super) fn active_files(&self, window: &Window) -> Option<&Entity<FileTransferView>> {
         let pane = self.window_focus(window);
         (self.window_dock(window).tool_for(pane) == Some(SessionTool::Files))
-            .then(|| self.files.get(&pane))
+            .then(|| self.panes.files(pane))
             .flatten()
     }
     pub(super) fn bind_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pane_id = self.window_focus(window);
-        let previous = self.files.get(&pane_id);
+        let previous = self.panes.files(pane_id);
         if let Some(files) = previous.filter(|files| files.read(cx).is_connected()) {
             self.sync_file_directory(pane_id, files, cx);
             cx.notify();
@@ -386,7 +388,7 @@ impl Workspace {
             &files,
             cx,
             move |this, source, event, window, cx| {
-                if this.files.get(&pane_id) != Some(source) {
+                if this.panes.files(pane_id) != Some(source) {
                     return;
                 }
                 if matches!(event, FileTransferEvent::ToggleFollow) {
@@ -405,8 +407,9 @@ impl Workspace {
                     return;
                 }
                 if matches!(event, FileTransferEvent::Close) {
-                    this.files.remove(&pane_id);
-                    this.files_subscriptions.remove(&pane_id);
+                    if let Some(entry) = this.panes.mounted_mut(pane_id) {
+                        entry.close_files();
+                    }
                     if this.active_tool(pane_id) == Some(SessionTool::Files) {
                         this.close_utility_panel(window, cx);
                     }
@@ -414,8 +417,9 @@ impl Workspace {
                 }
             },
         );
-        self.files_subscriptions.insert(pane_id, subscription);
-        self.files.insert(pane_id, files);
+        if let Some(entry) = self.panes.mounted_mut(pane_id) {
+            entry.bind_files(files, subscription);
+        }
         cx.notify();
     }
     pub(super) fn profile_open_action(
@@ -677,6 +681,7 @@ impl Workspace {
                 }
             };
             if let Some(Pane::Terminal(pane)) = self.panes.get(&id) {
+                let pane = pane.clone();
                 let same_target =
                     self.pane_profiles
                         .same_terminal_target(id, &profile, &self.config.profiles);
@@ -693,10 +698,11 @@ impl Workspace {
                 // Keep the disconnected browser until the new SSH transport can provide SFTP.
                 // A different route or login must start with a fresh browser.
                 if !same_target {
-                    self.pane_ui.remove(&id);
                     self.session_names.set_alias(id, "");
-                    self.files.remove(&id);
-                    self.files_subscriptions.remove(&id);
+                    if let Some(entry) = self.panes.mounted_mut(id) {
+                        entry.ui = Default::default();
+                        entry.close_files();
+                    }
                 }
                 pane.update(cx, |pane, cx| {
                     if !same_target {
@@ -987,8 +993,6 @@ impl Workspace {
         if let Some(pane) = self.panes.remove(&id) {
             self.close_removed_pane(id, pane, cx);
         }
-        self.subscriptions.remove(&id);
-        self.session_auth.remove(&id);
         cx.notify();
     }
 
@@ -1163,7 +1167,7 @@ impl Workspace {
                     && matches!(self.panes.get(index), Some(Pane::Terminal(pane)) if pane.read(cx).history_run() == Some(*run))
                 {
                     self.open_session_tool(SessionTool::Files, window, cx);
-                    if let Some(files) = self.files.get(index) {
+                    if let Some(files) = self.panes.files(*index) {
                         files.update(cx, |files, cx| files.reveal_path(path.clone(), cx));
                     }
                 }
@@ -1226,7 +1230,7 @@ impl Workspace {
             PaneEvent::DisconnectTerminal(id) => {
                 if let Some(Pane::Terminal(view)) = self.panes.get(id) {
                     let mut warnings = Vec::new();
-                    if let Some(files) = self.files.get(id) {
+                    if let Some(files) = self.panes.files(*id) {
                         files.read(cx).append_close_warnings(&mut warnings);
                     }
                     view.update(cx, |view, cx| view.request_disconnect(warnings, window, cx));
@@ -1310,15 +1314,7 @@ impl Workspace {
                 self.remember_server_certificate(*index, fingerprint, cx);
             }
             PaneEvent::Close(id) => self.confirm_hosted_close(vec![*id], window, cx),
-            PaneEvent::TransferChanged => {}
-            PaneEvent::Activity => {
-                for (id, pane) in &self.panes {
-                    let state = pane.diagnostic_state(cx);
-                    if self.diagnostic_states.insert(*id, state) != Some(state) {
-                        self.primary.state.record(state, *id);
-                    }
-                }
-            }
+            PaneEvent::TransferChanged | PaneEvent::Activity => {}
         }
         cx.notify();
     }
@@ -1330,7 +1326,12 @@ impl Workspace {
             self.connect_profile(profile, Some(axis), window, cx);
         }
     }
-    fn save_rdp_view(&mut self, index: usize, view: RdpViewState, cx: &mut Context<Self>) {
+    pub(super) fn save_rdp_view(
+        &mut self,
+        index: usize,
+        view: RdpViewState,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(profile) = self.pane_profiles.get(&index)
             && matches!(profile.connection, Connection::Rdp(_))
             && self
@@ -1358,19 +1359,11 @@ impl Workspace {
             self.notices.resolve(NoticeSource::Session(*id));
             self.reset_reconnect(*id);
             self.acknowledge_command(*id);
-            self.command_views.remove(id);
-            self.command_subscriptions.remove(id);
-            self.files.remove(id);
-            self.files_subscriptions.remove(id);
             if let Some(pane) = self.panes.remove(id) {
                 self.close_removed_pane(*id, pane, cx);
             }
-            self.subscriptions.remove(id);
             self.pane_profiles.remove(id);
-            self.pane_ui.remove(id);
-            self.session_auth.remove(id);
             self.session_names.remove(*id);
-            self.diagnostic_states.remove(id);
             self.primary.state.record("session-closed", *id);
         }
     }
@@ -2308,7 +2301,7 @@ mod tests {
             let slot = ws.reserve_pane(None, None);
             ws.add_session(profile.clone(), Ok(first), slot, window, cx);
             ws.open_session_tool(SessionTool::Files, window, cx);
-            let files = ws.files[&slot.id].clone();
+            let files = ws.panes.files(slot.id).unwrap().clone();
             let Pane::Terminal(pane) = &ws.panes[&slot.id] else {
                 panic!("terminal")
             };
@@ -2316,7 +2309,10 @@ mod tests {
             assert!(!files.read(cx).is_connected());
             let slot = ws.reserve_pane(Some(slot.id), None);
             ws.add_session(profile, Ok(second), slot, window, cx);
-            assert_eq!(ws.files[&slot.id].entity_id(), files.entity_id());
+            assert_eq!(
+                ws.panes.files(slot.id).unwrap().entity_id(),
+                files.entity_id()
+            );
         });
         cx.run_until_parked();
         ws.update_in(cx, |ws, window, cx| {

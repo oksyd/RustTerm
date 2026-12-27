@@ -1,102 +1,11 @@
+use crate::app::connection_kind::ConnectionKind;
 pub(super) use crate::app::route_labels::{ConnectionRank, host};
 use crate::app::route_labels::{RouteLabels, matches_terms, without_port};
-use crate::app::ui::Icon;
 use gpui::{Div, TextOverflow, div, prelude::*};
 use rustterm::config::{Connection, Profile, RedisTopology};
 use rustterm::i18n::{messages as key, tr};
 use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ConnectionKind {
-    Local,
-    Ssh,
-    Telnet,
-    Rdp,
-    Pve,
-    Redis,
-    Elasticsearch,
-    Mysql,
-    ClickHouse,
-    Postgres,
-    Sqlite,
-}
-impl ConnectionKind {
-    pub const ALL: [Self; 11] = [
-        Self::Ssh,
-        Self::Rdp,
-        Self::Pve,
-        Self::Mysql,
-        Self::Postgres,
-        Self::Redis,
-        Self::Elasticsearch,
-        Self::ClickHouse,
-        Self::Sqlite,
-        Self::Telnet,
-        Self::Local,
-    ];
-    pub fn of(connection: &Connection) -> Self {
-        match connection {
-            Connection::Local(_) => Self::Local,
-            Connection::Ssh(_) => Self::Ssh,
-            Connection::Telnet(_) => Self::Telnet,
-            Connection::Rdp(_) => Self::Rdp,
-            Connection::Redis(_) => Self::Redis,
-            Connection::Elasticsearch(_) => Self::Elasticsearch,
-            Connection::Pve(_) => Self::Pve,
-            Connection::Mysql(_) => Self::Mysql,
-            Connection::ClickHouse(_) => Self::ClickHouse,
-            Connection::Postgres(_) => Self::Postgres,
-            Connection::Sqlite(_) => Self::Sqlite,
-        }
-    }
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Local => tr(key::WORKSPACE_LOCAL),
-            Self::Ssh => "SSH",
-            Self::Telnet => "Telnet",
-            Self::Rdp => "RDP",
-            Self::Redis => "Redis",
-            Self::Elasticsearch => "Elasticsearch",
-            Self::Pve => "Proxmox VE",
-            Self::Mysql => "MySQL",
-            Self::ClickHouse => "ClickHouse",
-            Self::Postgres => "PostgreSQL",
-            Self::Sqlite => "SQLite",
-        }
-    }
-    pub fn profile_kind(self) -> crate::app::forms::ProfileKind {
-        use crate::app::forms::ProfileKind;
-        match self {
-            Self::Local => ProfileKind::Local,
-            Self::Ssh => ProfileKind::Ssh,
-            Self::Telnet => ProfileKind::Telnet,
-            Self::Rdp => ProfileKind::Rdp,
-            Self::Redis => ProfileKind::Redis,
-            Self::Elasticsearch => ProfileKind::Elasticsearch,
-            Self::Pve => ProfileKind::Pve,
-            Self::Mysql => ProfileKind::Mysql,
-            Self::ClickHouse => ProfileKind::ClickHouse,
-            Self::Postgres => ProfileKind::Postgres,
-            Self::Sqlite => ProfileKind::Sqlite,
-        }
-    }
-    pub fn icon(self) -> Icon {
-        match self {
-            Self::Local => Icon::Local,
-            Self::Ssh => Icon::Ssh,
-            Self::Telnet => Icon::Telnet,
-            Self::Rdp => Icon::Desktop,
-            Self::Redis => Icon::Redis,
-            Self::Elasticsearch => Icon::Elasticsearch,
-            Self::Pve => Icon::Pve,
-            Self::Mysql => Icon::Mysql,
-            Self::ClickHouse => Icon::ClickHouse,
-            Self::Postgres => Icon::Postgres,
-            Self::Sqlite => Icon::Sqlite,
-        }
-    }
-}
 
 /// Reserve the port and let the text layout preserve both ends of a long host.
 pub(super) fn address_label(mut address: String) -> Div {

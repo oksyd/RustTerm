@@ -1,7 +1,7 @@
 //! Group only explicit VPN, proxy setup or SSH transport failures on the same saved route.
 //! Never infer an outage from localised error messages or target login failures.
-use super::super::connection_kind::ConnectionKind;
 use super::{StoppedRetry, Workspace};
+use crate::app::connection_kind::ConnectionKind;
 use crate::app::{pane::PaneEvent, ui};
 use gpui::{App, Context, Div, Window, div, prelude::*, px, rgb};
 use rustterm::{
@@ -80,7 +80,7 @@ impl Workspace {
     }
 
     fn failed_gateway(&self, id: usize, cx: &App) -> Option<Gateway> {
-        let attempt = self.pane_ui.get(&id)?.attempt.as_ref()?;
+        let attempt = self.panes.mounted(id)?.ui.attempt.as_ref()?;
         let pane = self.panes.get(&id)?;
         let gateway = if let Some(failure) = attempt.ssh_outage() {
             Gateway::Ssh {
@@ -411,9 +411,9 @@ impl Workspace {
             return;
         }
         let reached = self
-            .pane_ui
-            .get(&id)
-            .and_then(|ui| ui.attempt.as_ref())
+            .panes
+            .mounted(id)
+            .and_then(|entry| entry.ui.attempt.as_ref())
             .is_some_and(|attempt| batch.gateway.reached(attempt));
         if !reached {
             cx.notify();

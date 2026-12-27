@@ -19,7 +19,7 @@ pub(crate) fn validate_gateway(value: &str) -> bool {
     endpoint(value).is_some()
 }
 
-pub(super) fn endpoint(value: &str) -> Option<&str> {
+pub(crate) fn endpoint(value: &str) -> Option<&str> {
     let authority = value.trim_prefix("https://").trim_suffix('/');
     let port = if let Some(ip) = authority.strip_prefix('[') {
         let (host, tail) = ip.split_once(']')?;

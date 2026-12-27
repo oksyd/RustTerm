@@ -5,7 +5,8 @@ use super::{
     gateway::{Channel, GatewayUdp},
 };
 use super::{Config, Connection, RdpError, Result, SocketAddr};
-use crate::session::{stream::NetworkStream, wireguard};
+use crate::network::{NetworkStream, wireguard};
+use crate::rdp::transport::DesktopStream;
 use std::io;
 use tokio::net::UdpSocket;
 
@@ -20,7 +21,15 @@ pub(in crate::rdp) enum Route {
 impl Route {
     /// Derive the sideband from the established stream, including the exact
     /// address chosen by its DNS resolver. A tunnel never implies a direct route.
-    pub(in crate::rdp) fn from_stream(stream: &NetworkStream) -> io::Result<Option<Self>> {
+    pub(in crate::rdp) fn from_stream(stream: &DesktopStream) -> io::Result<Option<Self>> {
+        match stream {
+            DesktopStream::Network(stream) => Self::from_network(stream),
+            #[cfg(feature = "rdp-enterprise")]
+            DesktopStream::Gateway { sideband, .. } => Ok(sideband.clone().map(Self::Gateway)),
+        }
+    }
+
+    fn from_network(stream: &NetworkStream) -> io::Result<Option<Self>> {
         Ok(match stream {
             NetworkStream::Tcp(socket) => Some(Self::Direct(socket.peer_addr()?)),
             NetworkStream::Ssh(_)
@@ -31,8 +40,6 @@ impl Route {
                 wireguard_fits_udp(*peer, session.mtu())
                     .then(|| Self::WireGuard(session.clone(), *peer))
             }
-            #[cfg(feature = "rdp-enterprise")]
-            NetworkStream::Gateway { sideband, .. } => sideband.clone().map(Self::Gateway),
         })
     }
 }
@@ -131,7 +138,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         for protocol in [ProxyProtocol::Socks5, ProxyProtocol::Http] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let route = crate::session::VpnRoute::from(VpnGateway::Proxy(ProxyGateway {
+            let route = crate::network::VpnRoute::from(VpnGateway::Proxy(ProxyGateway {
                 protocol,
                 endpoint: listener.local_addr().unwrap().to_string(),
                 username: String::new(),
@@ -160,7 +167,11 @@ mod tests {
             })
             .await
             .unwrap();
-            assert!(Route::from_stream(&socket.unwrap()).unwrap().is_none());
+            assert!(
+                Route::from_stream(&DesktopStream::Network(socket.unwrap()))
+                    .unwrap()
+                    .is_none()
+            );
         }
     }
 
@@ -168,6 +179,7 @@ mod tests {
     async fn both_rdp_udp_modes_use_the_tunnels_exact_tcp_destination() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (stream, _tcp, server) = wireguard::tests::desktop().await;
+            let stream = DesktopStream::Network(stream);
             let route = Route::from_stream(&stream).unwrap().unwrap();
             assert!(matches!(&route, Route::WireGuard(_, _)));
             for mode in [Mode::Reliable, Mode::Lossy] {

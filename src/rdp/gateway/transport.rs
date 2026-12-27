@@ -1,7 +1,7 @@
 //! MS-TSGU 1.3.2.1.1, 3.3.5.1 and 3.3.5.3. WebSocket and paired HTTPS
 //! use the same authenticated tunnel and desktop policy.
 mod http;
-use super::{Gateway, NetworkStream, RdpConfig, RdpError, Result, auth};
+use super::{DesktopStream, Gateway, RdpConfig, RdpError, Result, auth};
 use crate::rdp::tls;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Empty, Limited};
@@ -103,7 +103,7 @@ impl Inbound {
     }
 }
 
-pub(super) async fn connect(gateway: &Gateway, config: &RdpConfig) -> Result<NetworkStream> {
+pub(super) async fn connect(gateway: &Gateway, config: &RdpConfig) -> Result<DesktopStream> {
     let authority = gateway
         .endpoint
         .parse::<hyper::http::uri::Authority>()
@@ -177,11 +177,11 @@ pub(super) async fn connect(gateway: &Gateway, config: &RdpConfig) -> Result<Net
     let stop = CancellationToken::new();
     let guard = stop.clone().drop_guard();
     tokio::spawn(relay(sender, receiver, bridge, stop));
-    Ok(NetworkStream::Gateway {
+    Ok(DesktopStream::Gateway {
         stream,
         policy,
         sideband: opening.take_udp().map(|authorization| {
-            Arc::new(crate::rdp::GatewayUdp::new(
+            Arc::new(crate::rdp::transport::udp::GatewayUdp::new(
                 peer.address,
                 peer.host,
                 tls::fingerprint(&peer.cert),

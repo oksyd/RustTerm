@@ -1,41 +1,113 @@
 use super::Workspace;
 use crate::app::workspace::NoticeSource;
 use gpui::Context;
-use rustterm::config::CredentialStore;
+use rustterm::config::{AppConfig, CredentialStore, sync::rebase_local_edits};
 use rustterm::config::{CredentialRef, ProcessCredentialStore, Profile};
 use rustterm::i18n::Message;
 use rustterm::i18n::messages as i18n_key;
 use std::collections::HashSet;
 
+/// Exactly one configuration snapshot can be in flight. A live session may
+/// request a follow-up save while an editor or Git writes a different candidate.
+#[derive(Default)]
+pub(super) struct ConfigWriter {
+    state: WriteState,
+    error: Option<Message>,
+}
+
+#[derive(Default)]
+enum WriteState {
+    #[default]
+    Idle,
+    Writing,
+    Queued,
+}
+
+impl ConfigWriter {
+    pub(super) fn saving(&self) -> bool {
+        !matches!(self.state, WriteState::Idle)
+    }
+
+    pub(super) fn failed(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub(super) fn error(&self) -> Option<&Message> {
+        self.error.as_ref()
+    }
+
+    pub(super) fn begin(&mut self, config: &AppConfig) -> Option<AppConfig> {
+        if self.saving() {
+            self.state = WriteState::Queued;
+            return None;
+        }
+        self.state = WriteState::Writing;
+        Some(config.clone())
+    }
+
+    /// Release the writer and report whether another edit arrived.
+    pub(super) fn finish(&mut self) -> bool {
+        matches!(std::mem::take(&mut self.state), WriteState::Queued)
+    }
+}
+
 impl Workspace {
     pub(super) fn clear_save_failure(&mut self) {
-        self.save_failed = false;
         self.notices.resolve(NoticeSource::Save);
-        if let Some(previous) = self.last_save_error.take()
+        if let Some(previous) = self.config_writer.error.take()
             && self.primary.ui.dialog.error.as_ref() == Some(&previous)
         {
             self.primary.ui.dialog.error = None;
         }
     }
 
+    pub(super) fn record_save_failure(&mut self, error: Message) -> Message {
+        let message = rustterm::msg!(
+            i18n_key::WORKSPACE_CONFIGURATION_NEEDS_ATTENTION_ERROR,
+            error = error
+        );
+        self.config_writer.error = Some(message.clone());
+        self.notices.report(NoticeSource::Save, message.clone());
+        message
+    }
+
+    pub(super) fn adopt_config_write(
+        &mut self,
+        rebase_from: Option<&AppConfig>,
+        applied: AppConfig,
+        durable: bool,
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<()> {
+        let config = if let Some(original) = rebase_from {
+            // Keep the disk snapshot's credentials until its replacement is durable.
+            self.persisted_credentials
+                .extend(applied.credential_references());
+            rebase_local_edits(original, &self.config, applied)?
+        } else {
+            applied
+        };
+        self.adopt_committed_config(config, durable && rebase_from.is_none(), cx);
+        // An uncertain commit must remain visible until the user retries.
+        if durable && rebase_from.is_some() {
+            self.save(cx);
+        }
+        Ok(())
+    }
+
     pub(super) fn save(&mut self, cx: &mut Context<Self>) {
         self.invalidate_connection_results();
-        if self.saving {
-            self.save_again = true;
+        let Some(config) = self.config_writer.begin(&self.config) else {
             return;
-        }
-        self.saving = true;
-        self.save_failed = false;
-        let config = self.config.clone();
+        };
         let paths = self.paths.clone();
-        let saved = config.clone();
-        let task = cx
-            .background_executor()
-            .spawn(async move { paths.save_config(&config) });
+        let task = cx.background_executor().spawn(async move {
+            let result = paths.save_config(&config);
+            (config, result)
+        });
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (saved, result) = task.await;
             let _ = this.update(cx, |this, cx| {
-                this.saving = false;
+                let queued = this.config_writer.finish();
                 match result {
                     Ok(()) => {
                         this.clear_save_failure();
@@ -48,18 +120,10 @@ impl Workspace {
                             this.persisted_credentials
                                 .extend(saved.credential_references());
                         }
-                        this.save_failed = true;
-                        let message = rustterm::msg!(
-                            i18n_key::WORKSPACE_CONFIGURATION_NEEDS_ATTENTION_ERROR,
-                            error = Message::from_error(error)
-                        );
-                        this.last_save_error = Some(message.clone());
-                        this.notices.report(NoticeSource::Save, message);
-                        // Do not remove either old or new secrets after an uncertain commit.
+                        this.record_save_failure(Message::from_error(error));
                     }
                 }
-                if this.save_again {
-                    this.save_again = false;
+                if queued {
                     this.save(cx);
                 }
                 cx.notify();

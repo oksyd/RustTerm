@@ -6,9 +6,9 @@ mod search;
 pub(super) use search::MenuSearch;
 mod tabs;
 
-use super::connection_kind::ConnectionKind;
 use super::sidebar::LibraryItem;
 use super::{Modal, Workspace};
+use crate::app::connection_kind::ConnectionKind;
 use crate::app::forms::SettingsSection;
 use crate::app::layout::Axis;
 use crate::app::pane::{Pane, PaneCommand, PaneEvent, SessionTool};
@@ -1060,8 +1060,7 @@ impl Workspace {
                 let Some(profile) = profile else { return };
                 match action {
                     EditProfile => {
-                        let kind = ConnectionKind::of(&profile.connection).profile_kind();
-                        self.edit_profile(Some(profile), kind, window, cx);
+                        self.edit_profile(profile.into(), window, cx);
                     }
                     OpenProfile => self.open_or_focus_profile(profile, window, cx),
                     OpenProfileRight => {
@@ -1077,7 +1076,7 @@ impl Workspace {
             }
             Session(command) => self.pane_event(&command.event(focused), window, cx),
             ReopenClosedTab(id) => self.reopen_closed_tab(id, window, cx),
-            NewProfile(kind) => self.edit_profile(None, kind.profile_kind(), window, cx),
+            NewProfile(kind) => self.edit_profile(kind.into(), window, cx),
             ImportRdp => self.pick_rdp_file(None, window, cx),
             ExportRdp => {
                 if let Some(profile) = profile {

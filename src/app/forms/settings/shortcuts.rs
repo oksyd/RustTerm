@@ -191,7 +191,7 @@ impl SettingsForm {
         if event.is_held {
             return true;
         }
-        if let Some(chord) = ShortcutChord::capture(stroke) {
+        if let Some(chord) = crate::app::interaction::capture_shortcut(stroke) {
             self.choose_shortcut(action, chord, window, cx);
         } else {
             self.shortcut_editor.notice = Some(tr(key::SETTINGS_SHORTCUT_UNSUPPORTED).to_owned());
@@ -762,7 +762,10 @@ mod tests {
         let action = ShortcutAction::Palette;
         cx.simulate_input("ctrl shift p");
         cx.run_until_parked();
-        let new = ShortcutChord::capture(&gpui::Keystroke::parse("ctrl-shift-o").unwrap()).unwrap();
+        let new = crate::app::interaction::capture_shortcut(
+            &gpui::Keystroke::parse("ctrl-shift-o").unwrap(),
+        )
+        .unwrap();
         form.update_in(cx, |form, window, cx| {
             assert_eq!(form.shortcut_editor.filter.read(cx).value(), "ctrl shift p");
             form.choose_shortcut(action, new.clone(), window, cx);

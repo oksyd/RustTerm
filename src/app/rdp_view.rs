@@ -116,12 +116,9 @@ enum ReconnectPolicy {
 impl ReconnectPolicy {
     fn after(error: &rustterm::rdp::RdpError) -> Self {
         use rustterm::rdp::RdpError;
-        use sspi::credssp::NStatusCode;
         match error {
             RdpError::Connection | RdpError::Network { .. } | RdpError::Timeout => Self::Automatic,
-            RdpError::CredSspStatus(NStatusCode::LOGON_FAILURE | NStatusCode::WRONG_PASSWORD) => {
-                Self::ReenterPassword
-            }
+            error if error.credentials_rejected() => Self::ReenterPassword,
             _ => Self::Manual,
         }
     }
@@ -1094,6 +1091,11 @@ impl RdpView {
     fn disconnect(&mut self) {
         self.menu = None;
         self.finish_connection(Ok(()));
+    }
+
+    fn presentation_failed(&mut self, error: rustterm::rdp::RdpError) {
+        self.menu = None;
+        self.finish_connection(Err(error));
     }
 
     #[cfg(any(windows, target_os = "linux"))]

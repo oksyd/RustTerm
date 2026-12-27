@@ -1,5 +1,5 @@
 use super::{CertificateSender, PveError, Result};
-use crate::session::stream::NetworkStream;
+use crate::network::NetworkStream;
 use rustls::{
     CertificateError, DigitallySignedStruct, Error, RootCertStore, SignatureScheme,
     client::{

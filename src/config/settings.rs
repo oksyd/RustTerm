@@ -1,7 +1,7 @@
 use crate::i18n::messages as i18n_key;
 
 mod shortcuts;
-pub use shortcuts::{ShortcutAction, ShortcutChord, Shortcuts};
+pub use shortcuts::{ShortcutAction, ShortcutChord, ShortcutModifiers, Shortcuts};
 mod theme;
 pub use theme::{AppTheme, Theme};
 
@@ -308,28 +308,41 @@ mod tests {
     }
 
     #[test]
+    fn portable_shortcuts_normalize_key_aliases_without_losing_modifiers() {
+        for (saved, normalized) in [
+            ("ctrl-page-up", "ctrl-pageup"),
+            ("alt-page-down", "alt-pagedown"),
+            ("win-shift-return", "super-shift-enter"),
+            ("secondary-O", "ctrl-shift-o"),
+            ("alt--", "alt--"),
+        ] {
+            let settings: Settings =
+                toml::from_str(&format!("[shortcuts]\nquick_open = '{saved}'")).unwrap();
+            let serialized = toml::to_string(&settings).unwrap();
+            let values: toml::Table = toml::from_str(&serialized).unwrap();
+            assert_eq!(values["shortcuts"]["quick_open"].as_str(), Some(normalized));
+        }
+    }
+
+    #[test]
     fn workspace_shortcuts_reassign_clear_restore_and_round_trip() {
         use super::ShortcutAction::{Palette, QuickOpen};
-        use gpui::Keystroke;
         let mut settings: Settings = toml::from_str("font_size = 15").unwrap();
-        let pressed = |key| Keystroke::parse(key).unwrap();
+        let pressed = |key: &str| key.parse().unwrap();
         let original = settings.shortcuts.clone();
         assert_eq!(
-            original.action(&pressed("ctrl-shift-space")),
+            original.owner(&pressed("ctrl-shift-space")),
             Some(QuickOpen)
         );
         let choice = original.binding(Palette).cloned();
         assert_eq!(original.owner(choice.as_ref().unwrap()), Some(Palette));
         settings.shortcuts.assign(QuickOpen, choice);
         assert_eq!(
-            settings.shortcuts.action(&pressed("ctrl-shift-p")),
+            settings.shortcuts.owner(&pressed("ctrl-shift-p")),
             Some(QuickOpen)
         );
         assert!(settings.shortcuts.binding(Palette).is_none());
-        assert_eq!(
-            settings.shortcuts.action(&pressed("ctrl-shift-space")),
-            None
-        );
+        assert_eq!(settings.shortcuts.owner(&pressed("ctrl-shift-space")), None);
         let loaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
         assert_eq!(loaded.shortcuts, settings.shortcuts);
         settings.shortcuts.assign(QuickOpen, None);
@@ -343,24 +356,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_shortcuts_respect_text_input_and_fixed_bindings() {
-        use super::{ShortcutAction, ShortcutChord};
-        use gpui::Keystroke;
-
-        let read = |key| Keystroke::parse(key).unwrap();
-        for key in ["a", "shift-space", "shift", "ctrl-alt-a->ä"] {
-            assert!(ShortcutChord::capture(&read(key)).is_none(), "{key}");
-        }
-        let mut settings = Settings::default();
-        let chord = ShortcutChord::capture(&read("ctrl-alt-a")).unwrap();
-        settings
-            .shortcuts
-            .assign(ShortcutAction::QuickOpen, Some(chord));
-        assert_eq!(
-            settings.shortcuts.action(&read("ctrl-alt-a")),
-            Some(ShortcutAction::QuickOpen)
-        );
-        assert_eq!(settings.shortcuts.action(&read("ctrl-alt-a->ä")), None);
+    fn workspace_shortcuts_respect_fixed_bindings() {
         for fixed in [
             "ctrl-,",
             "ctrl-shift-r",

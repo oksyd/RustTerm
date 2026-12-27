@@ -211,7 +211,7 @@ pub(super) fn initial_fields(
 impl ProfileForm {
     #[cfg(feature = "rdp-enterprise")]
     pub(super) fn rdg_enabled(&self, cx: &App) -> bool {
-        self.kind == super::ProfileKind::Rdp
+        self.kind == super::ConnectionKind::Rdp
             && !self.fields.get(i18n_key::RDP_GATEWAY, cx).trim().is_empty()
     }
     pub(super) fn rdp_requires_password(&self, _cx: &App) -> bool {
@@ -529,7 +529,6 @@ mod tests {
         app: &mut gpui::TestAppContext,
     ) {
         use super::{ProfileForm, i18n_key};
-        use crate::app::forms::ProfileKind;
         let mut settings = RdpConfig {
             host: "desktop.example.org".into(),
             username: "alice".into(),
@@ -540,8 +539,7 @@ mod tests {
         let profile = Profile::rdp("desktop", settings);
         let (form, cx) = app.add_window_view(|_, cx| {
             ProfileForm::new(
-                Some(profile.clone()),
-                ProfileKind::Rdp,
+                profile.clone().into(),
                 vec![],
                 vec![],
                 None,

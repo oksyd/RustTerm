@@ -86,7 +86,7 @@ impl Workspace {
     }
     pub(in crate::app::workspace) fn refresh_pve_links(&self, cx: &mut Context<Self>) {
         let mut candidates = None;
-        for (index, pane) in &self.panes {
+        for (index, pane) in self.panes.iter() {
             let Pane::Pve(view) = pane else { continue };
             let saved = self.saved_pve(*index).map(|(_, pve)| pve);
             let links = candidates.get_or_insert_with(|| self.guest_profiles());

@@ -140,7 +140,9 @@ impl Handoff {
                         .find_map(|name| {
                             config.broker_targets.iter().find(|allowed| {
                                 allowed.eq_ignore_ascii_case(name)
-                                    && super::validate_broker_target(allowed)
+                                    && crate::config::rdp::endpoints::validate_broker_target(
+                                        allowed,
+                                    )
                             })
                         })
                         .ok_or(RdpError::Unsupported("RDS broker target not authorized"))?;

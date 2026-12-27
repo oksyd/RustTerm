@@ -62,7 +62,7 @@ impl VpnRoute {
         Ok(())
     }
 
-    pub(super) fn gateway(&self) -> &VpnGateway {
+    pub(crate) fn gateway(&self) -> &VpnGateway {
         &self.gateway
     }
 

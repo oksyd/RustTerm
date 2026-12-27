@@ -1,5 +1,5 @@
 use super::Workspace;
-use crate::app::auth_prompt::{AuthPrompt, ChallengeSender};
+use crate::app::auth_prompt::AuthPrompt;
 use crate::app::interaction::PromptGate;
 use gpui::{App, AppContext, Context, Entity, Subscription, Window};
 
@@ -46,7 +46,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut gpui::App,
     ) {
-        if let Some(previous) = self.session_auth.remove(&id)
+        if let Some(previous) = self
+            .panes
+            .mounted_mut(id)
+            .and_then(|entry| entry.authentication.take())
             && self.window_focus(window) == id
             && previous.prompt.read(cx).owns_focus(window, cx)
         {
@@ -54,14 +57,15 @@ impl Workspace {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn start_authentication(
         &mut self,
         id: usize,
         cx: &mut Context<Self>,
-    ) -> ChallengeSender {
+    ) -> crate::app::auth_prompt::ChallengeSender {
         let binding = Authentication::new(Some(id), self.primary.state.prompts.clone(), cx);
         let sender = binding.prompt.read(cx).sender();
-        self.session_auth.insert(id, binding);
+        self.panes.mounted_mut(id).unwrap().authentication = Some(binding);
         sender
     }
 
@@ -91,7 +95,11 @@ impl Workspace {
         if self.ui_for(window).blocks_session_change() {
             return None;
         }
-        let binding = self.session_auth.get(&self.window_focus(window))?;
+        let binding = self
+            .panes
+            .mounted(self.window_focus(window))?
+            .authentication
+            .as_ref()?;
         binding
             .prompt
             .read(cx)
@@ -118,8 +126,9 @@ impl Workspace {
     }
 
     pub(super) fn awaiting_verification(&self, id: usize, cx: &App) -> bool {
-        self.session_auth
-            .get(&id)
+        self.panes
+            .mounted(id)
+            .and_then(|entry| entry.authentication.as_ref())
             .is_some_and(|auth| auth.prompt.read(cx).is_active())
     }
 }

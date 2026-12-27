@@ -26,9 +26,7 @@ impl TerminalView {
                     {
                         return false;
                     }
-                    if this.visible
-                        && this.window_state.visibility.is_visible()
-                        && !this.window_state.is_locked()
+                    if this.content_visible()
                         && !this.show_final_alternate
                         && this.apply_snapshot(snapshot, cx)
                     {

@@ -128,7 +128,7 @@ impl Session {
         Ok(allowed)
     }
 
-    pub(in crate::session) async fn open_tcp(
+    pub(in crate::network) async fn open_tcp(
         &self,
         host: &str,
         port: u16,

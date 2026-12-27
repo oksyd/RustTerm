@@ -154,7 +154,7 @@ impl Workspace {
     }
     pub(super) fn sync_visibility(&self, cx: &mut App) {
         let visible: HashSet<_> = self.hosts().flat_map(|host| host.visible_ids()).collect();
-        for (id, pane) in &self.panes {
+        for (id, pane) in self.panes.iter() {
             pane.set_visible(!self.lock_screen.locked && visible.contains(id), cx);
         }
     }

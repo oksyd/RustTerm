@@ -4,6 +4,7 @@ use super::credentials::{CredentialRef, validate_reference};
 use super::{Result, invalid, known_hosts, validate_path, validate_text};
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, time::Duration};
+pub(crate) mod endpoints;
 mod security;
 mod session;
 pub use security::{
@@ -379,7 +380,7 @@ impl RdpConfig {
         if let Some(gateway) = &self.gateway
             && (self.vpn.is_some()
                 || self.ssh_profile.is_some()
-                || !crate::rdp::validate_gateway(gateway))
+                || !endpoints::validate_gateway(gateway))
         {
             return Err(invalid(i18n_key::RDP_GATEWAY_INVALID).at_field(i18n_key::RDP_GATEWAY));
         }
@@ -419,7 +420,7 @@ impl RdpConfig {
             || self
                 .broker_targets
                 .iter()
-                .any(|host| !crate::rdp::validate_broker_target(host))
+                .any(|host| !endpoints::validate_broker_target(host))
         {
             return Err(
                 invalid(i18n_key::RDP_BROKER_INVALID).at_field(i18n_key::RDP_BROKER_TARGETS)

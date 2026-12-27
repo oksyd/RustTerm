@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     config::{ProxyGateway, ProxyProtocol},
     connection_progress::{Progress, Step},
-    session::VpnRoute,
+    network::VpnRoute,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},

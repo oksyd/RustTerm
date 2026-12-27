@@ -1,6 +1,7 @@
 use crate::i18n::messages as i18n_key;
 
-use super::{connection::SshResult, forwarding::ForwardRequest};
+use super::forwarding::ForwardRequest;
+use crate::network::tunnel::TcpRequest;
 use crate::session::{
     FailureKind,
     resources::{self, ResourceError},
@@ -19,12 +20,6 @@ const MAX_SFTP_OPENS: usize = 8;
 const MAX_FORWARD_OPENS: usize = 16;
 const MAX_REMOTE_REQUESTS: usize = 8;
 const MAX_RESOURCE_OPENS: usize = 2;
-
-pub(super) struct TcpRequest {
-    pub host: String,
-    pub port: u16,
-    pub reply: oneshot::Sender<SshResult<russh::ChannelStream<client::Msg>>>,
-}
 
 pub(super) async fn run_shell<H: client::Handler>(
     handle: &client::Handle<H>,

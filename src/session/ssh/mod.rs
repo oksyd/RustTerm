@@ -23,7 +23,7 @@ pub(super) fn test_server_config(key: russh::keys::PrivateKey) -> Arc<russh::ser
 }
 
 pub use connection::HostKeyChallenge;
-pub(crate) use connection::{TunnelConnector, connect_desktop_tunnel, connect_tunnel};
+pub(crate) use connection::{SshRoute, connect_desktop_tunnel, connect_tunnel};
 pub use forwarding::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
     ForwardState, ForwardStatus,
@@ -38,8 +38,9 @@ use super::{
     },
 };
 use crate::config::{AuthMethod, ForwardKind, Secret, SshConfig, known_hosts::normalize_host};
+use crate::network::tunnel::SshResult;
 use crate::terminal::Terminal;
-use connection::{SshResult, Ui, connect_authenticated};
+use connection::{Ui, connect_authenticated};
 use russh::{ChannelMsg, client};
 use std::future::Future;
 use std::{

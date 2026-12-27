@@ -2,7 +2,7 @@
 //! Hiding only suppresses snapshots; disconnecting freezes a readable archive;
 //! closing releases the actor and its retained history.
 
-use crate::connection_route::{Prepared, Route};
+use crate::network::{Prepared, Route};
 use crate::session::state::LifecycleEvent;
 
 use crate::i18n::messages as i18n_key;
@@ -17,19 +17,15 @@ mod local;
 #[cfg(windows)]
 #[path = "local/windows.rs"]
 mod local;
-mod proxy;
 mod resources;
 mod sftp;
 mod ssh;
 mod state;
-pub(crate) mod stream;
-mod telnet;
+pub(crate) mod telnet;
 mod transport;
-mod vpn;
-pub(crate) mod wireguard;
-pub use vpn::VpnRoute;
 mod zmodem;
 
+pub use crate::network::{FailureKind, VpnRoute};
 pub use crate::terminal::SelectionKind;
 pub use local::LocalOptions;
 pub use resources::{
@@ -44,7 +40,7 @@ pub use ssh::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
     ForwardState, ForwardStatus, HostKeyChallenge, SshAuth, SshLatency, SshOptions,
 };
-pub(crate) use ssh::{TunnelConnector, connect_desktop_tunnel, connect_tunnel};
+pub(crate) use ssh::{SshRoute, connect_desktop_tunnel, connect_tunnel};
 pub use telnet::TelnetOptions;
 pub use zmodem::{
     Direction as ZmodemDirection, Progress as ZmodemProgress, Selection as ZmodemSelection,
@@ -105,26 +101,6 @@ impl DownloadLocation {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FailureKind {
-    Spawn,
-    Read,
-    Write,
-    Resize,
-    Process,
-    Backpressure,
-    Dns,
-    Network,
-    Timeout,
-    Authentication,
-    HostKeyMismatch,
-    HostKeyRejected,
-    KnownHosts,
-    PrivateKey,
-    RemoteClosed,
-    ShellIntegrationRefused,
-    Protocol,
-}
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostKeyFingerprint {
     pub algorithm: String,
@@ -908,6 +884,10 @@ impl Session {
     }
     pub fn is_evicted(&self) -> bool {
         self.shared.evicted.load(Ordering::Acquire)
+    }
+    /// Visible sessions have priority when reserving scrollback history.
+    pub fn is_visible(&self) -> bool {
+        self.shared.visible.load(Ordering::Acquire)
     }
     pub fn set_visible(&self, visible: bool) {
         if self.shared.visible.swap(visible, Ordering::AcqRel) != visible {

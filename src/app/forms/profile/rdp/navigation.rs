@@ -138,7 +138,7 @@ impl ProfileForm {
         if self.editing_vpn() {
             return self.vpn_editor_scroll();
         }
-        Some(if self.kind == super::super::ProfileKind::Rdp {
+        Some(if self.kind == super::super::ConnectionKind::Rdp {
             self.rdp_view.page_scroll()
         } else {
             self.page_scroll[usize::from(self.advanced)].clone()
@@ -468,8 +468,7 @@ mod tests {
     fn gateway_inputs_follow_the_displayed_order(app: &mut gpui::TestAppContext) {
         let (form, cx) = app.add_window_view(|_, cx| {
             ProfileForm::new(
-                None,
-                crate::app::forms::ProfileKind::Rdp,
+                crate::app::connection_kind::ConnectionKind::Rdp.into(),
                 vec![],
                 vec![],
                 None,
@@ -500,8 +499,7 @@ mod tests {
     fn rejected_rdp_edit_reopens_the_collapsed_section(app: &mut gpui::TestAppContext) {
         let (form, cx) = app.add_window_view(|_, cx| {
             ProfileForm::new(
-                None,
-                crate::app::forms::ProfileKind::Rdp,
+                crate::app::connection_kind::ConnectionKind::Rdp.into(),
                 vec![],
                 vec![],
                 None,
@@ -532,8 +530,7 @@ mod tests {
         );
         let (form, cx) = app.add_window_view(|_, cx| {
             ProfileForm::new(
-                Some(original.clone()),
-                crate::app::forms::ProfileKind::Rdp,
+                original.clone().into(),
                 vec![],
                 vec![],
                 None,
@@ -580,8 +577,7 @@ mod tests {
     fn returning_to_a_desktop_section_restores_its_own_scroll(app: &mut gpui::TestAppContext) {
         let (form, cx) = app.add_window_view(|_, cx| {
             ProfileForm::new(
-                None,
-                crate::app::forms::ProfileKind::Rdp,
+                crate::app::connection_kind::ConnectionKind::Rdp.into(),
                 vec![],
                 vec![],
                 None,

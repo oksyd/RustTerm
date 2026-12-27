@@ -2,11 +2,11 @@ use super::menus::{Menu, MenuAction};
 use super::panes::ProfileOpen;
 use super::{
     Workspace,
-    connection_kind::{
-        ConnectionKind, ConnectionRank, address_label, describe_profile, login_address,
-        matches_connection, target,
+    connection_labels::{
+        ConnectionRank, address_label, describe_profile, login_address, matches_connection, target,
     },
 };
+use crate::app::connection_kind::ConnectionKind;
 use crate::app::route_labels::RouteLabels;
 use crate::app::ui;
 use crate::app::ui::{Icon, icon, icon_button};
@@ -154,11 +154,11 @@ fn profile_rows<'a>(
 fn open_panes_by_profile<'a, T>(
     pane_order: impl Iterator<Item = usize>,
     profiles: &PaneProfiles,
-    panes: &'a HashMap<usize, T>,
+    pane_at: impl Fn(usize) -> Option<&'a T>,
 ) -> HashMap<Uuid, Vec<&'a T>> {
     let mut open = HashMap::<_, Vec<_>>::new();
     for id in pane_order {
-        if let (Some(profile), Some(pane)) = (profiles.current(&id), panes.get(&id)) {
+        if let (Some(profile), Some(pane)) = (profiles.current(&id), pane_at(id)) {
             open.entry(profile.id).or_default().push(pane);
         }
     }
@@ -686,8 +686,7 @@ impl Workspace {
                             if key == "delete" {
                                 self.delete_profile(id, window, cx);
                             } else {
-                                let kind = ConnectionKind::of(&profile.connection).profile_kind();
-                                self.edit_profile(Some(profile), kind, window, cx);
+                                self.edit_profile(profile.into(), window, cx);
                             }
                         }
                     }
@@ -939,7 +938,7 @@ impl Workspace {
             open_panes_by_profile(
                 self.all_tabs().flat_map(|tab| tab.layout.pane_ids()),
                 &self.pane_profiles,
-                &self.panes,
+                |id| self.panes.get(&id),
             )
         });
         for (group_index, section) in sections.into_iter().enumerate() {
@@ -1279,7 +1278,6 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::forms::ProfileKind;
     use crate::app::repeat_key;
     use crate::app::workspace::test_support::workspace;
     use rustterm::config::LocalConfig;
@@ -1386,7 +1384,7 @@ mod tests {
         owner.update_in(cx, |ws, window, cx| {
             assert_eq!(ws.selected_library_group(), Some(id));
             assert_eq!(ws.library_rows().len(), 1);
-            ws.edit_profile(None, ProfileKind::Local, window, cx);
+            ws.edit_profile(ConnectionKind::Local.into(), window, cx);
         });
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
@@ -2054,7 +2052,7 @@ mod tests {
             else {
                 panic!("expected a new profile");
             };
-            assert_eq!(form.read(cx).kind, ProfileKind::Rdp);
+            assert_eq!(form.read(cx).kind, ConnectionKind::Rdp);
             assert!(form.read(cx).original.is_none());
         });
     }
@@ -2082,7 +2080,7 @@ mod tests {
                 panic!("expected the local connection editor");
             };
             let form = form.read(cx);
-            assert_eq!(form.kind, ProfileKind::Local);
+            assert_eq!(form.kind, ConnectionKind::Local);
             assert_eq!(
                 form.profile(&ws.config.profiles, cx).unwrap().group,
                 Some(group)
@@ -3011,12 +3009,12 @@ mod tests {
         let mut panes =
             HashMap::from([(1, "stopped"), (2, "other"), (3, "running"), (5, "unsaved")]);
         let order = [5, 3, 2, 4, 1];
-        let open = open_panes_by_profile(order.into_iter(), &profiles, &panes);
+        let open = open_panes_by_profile(order.into_iter(), &profiles, |id| panes.get(&id));
         assert_eq!(open.len(), 2);
         assert_eq!(open[&ssh.id], [&"running", &"stopped"]);
         assert_eq!(open[&other.id], [&"other"]);
         panes.remove(&3);
-        let open = open_panes_by_profile(order.into_iter(), &profiles, &panes);
+        let open = open_panes_by_profile(order.into_iter(), &profiles, |id| panes.get(&id));
         assert_eq!(open[&ssh.id], [&"stopped"]);
     }
 

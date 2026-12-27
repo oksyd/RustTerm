@@ -1,4 +1,4 @@
-use super::{Modal, Workspace, connection_kind::ConnectionKind};
+use super::{Modal, Workspace};
 use crate::app::{
     connection_progress::{Note, gateway_step},
     pane::PaneEvent,
@@ -19,7 +19,7 @@ pub(super) struct ReviewedAttempt {
 
 impl Workspace {
     pub(super) fn connection_note(&self, id: usize, cx: &App) -> Option<Note> {
-        let attempt = self.pane_ui.get(&id)?.attempt.as_ref()?;
+        let attempt = self.panes.mounted(id)?.ui.attempt.as_ref()?;
         let pane = self.panes.get(&id)?;
         let failed = pane.connection_failed(cx);
         if !failed && !pane.is_connecting(cx) {
@@ -55,7 +55,7 @@ impl Workspace {
     }
 
     fn failed_attempt(&self, pane: usize, cx: &App) -> Option<ReviewedAttempt> {
-        let attempt = self.pane_ui.get(&pane)?.attempt.as_ref()?;
+        let attempt = self.panes.mounted(pane)?.ui.attempt.as_ref()?;
         let origin = self.pane_window(pane)?.window_id();
         self.panes
             .get(&pane)?
@@ -168,8 +168,7 @@ impl Workspace {
                 };
                 let shared_gateway =
                     matches!(step, Step::Vpn | Step::Proxy) && profile.vpn_profile.is_some();
-                let kind = ConnectionKind::of(&profile.connection).profile_kind();
-                ws.edit_profile(Some(profile), kind, window, cx);
+                ws.edit_profile(profile.into(), window, cx);
                 if let Some(Modal::Profile {
                     form,
                     retry: pending,

@@ -598,9 +598,9 @@ impl Workspace {
         routes: &RouteLabels<'_>,
     ) -> String {
         if self.pane_profiles.saved_target(pane) {
-            super::connection_kind::describe_profile(profile, routes)
+            super::connection_labels::describe_profile(profile, routes)
         } else {
-            super::connection_kind::describe(&profile.connection)
+            super::connection_labels::describe(&profile.connection)
         }
     }
 

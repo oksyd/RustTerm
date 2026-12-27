@@ -182,9 +182,7 @@ impl TerminalView {
             }
             self.flush_resize(window, cx);
         }
-        if self.visible
-            && self.window_state.visibility.is_visible()
-            && !self.window_state.is_locked()
+        if self.content_visible()
             && !self.show_final_alternate
             && let Some(session) = self.runs.get(self.viewed_run)
         {

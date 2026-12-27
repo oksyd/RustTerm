@@ -1,8 +1,8 @@
 //! Keep only restorable positions in memory. A closed tab owns no live sessions.
 use super::*;
+use crate::app::connection_kind::ConnectionKind;
 use crate::app::route_labels::RouteLabels;
 use crate::app::workspace::{
-    connection_kind::ConnectionKind,
     panes::{ProfileOpen, profile_for_launch},
     targets::TargetChange,
 };

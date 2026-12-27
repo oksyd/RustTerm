@@ -725,11 +725,7 @@ impl TerminalView {
             self.trust_prompt = None;
             self.show_final_alternate = false;
             self.resume_search(cx);
-            self.snapshot = self.runs.get(self.viewed_run).map(Session::snapshot);
-            self.requested_revision = 0;
-            self.observed_view_revision = 0;
-            self.resize = ResizeScheduler::new((0, 0));
-            self.resize_receipt = None;
+            self.reset_viewport();
             self.watch_snapshot(cx);
             self.notices.report(
                 i18n_key::TERMINAL_HISTORY_FROM_AN_EARLIER_CONNECTION_WAS_EVICTED_BY_THE_HISTORY
@@ -741,17 +737,18 @@ impl TerminalView {
                 self.report_focus(true);
             }
         }
-        for (index, run) in self.runs.iter().enumerate() {
-            run.set_visible(
-                self.visible
-                    && self.window_state.visibility.is_visible()
-                    && !self.window_state.is_locked()
-                    && index == self.viewed_run,
-            );
-        }
+        self.sync_run_visibility(self.content_visible());
         self.apply_history_budget();
         cx.emit(PaneEvent::Activity);
         cx.notify();
+    }
+
+    fn reset_viewport(&mut self) {
+        self.snapshot = self.runs.get(self.viewed_run).map(Session::snapshot);
+        self.requested_revision = 0;
+        self.observed_view_revision = 0;
+        self.resize = ResizeScheduler::new((0, 0));
+        self.resize_receipt = None;
     }
 
     pub(super) fn toggle_final_alternate(&mut self, cx: &mut Context<Self>) {
@@ -764,11 +761,7 @@ impl TerminalView {
         self.selection_drag = None;
         if self.show_final_alternate {
             self.show_final_alternate = false;
-            self.snapshot = self.runs.get(self.viewed_run).map(Session::snapshot);
-            self.requested_revision = 0;
-            self.observed_view_revision = 0;
-            self.resize = ResizeScheduler::new((0, 0));
-            self.resize_receipt = None;
+            self.reset_viewport();
         } else if let Some(snapshot) = self
             .runs
             .get(self.viewed_run)
@@ -794,6 +787,30 @@ impl TerminalView {
         }
     }
 
+    pub(super) fn content_visible(&self) -> bool {
+        self.visible && self.window_state.content_visible()
+    }
+
+    fn sync_run_visibility(&mut self, visible: bool) {
+        // Reconnect and history navigation can observe a window change before
+        // the next poll. Keep the snapshot cache and history priority in step.
+        if visible != self.surface_visible {
+            self.surface_visible = visible;
+            if visible {
+                self.unread = false;
+                self.requested_revision = 0;
+                self.observed_view_revision = 0;
+            } else {
+                self.frame_motion.discard();
+                self.row_cache.clear();
+                self.gutter_cache = Default::default();
+            }
+        }
+        for (index, run) in self.runs.iter().enumerate() {
+            run.set_visible(visible && index == self.viewed_run);
+        }
+    }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
@@ -804,8 +821,6 @@ impl TerminalView {
         self.release_input();
         if !visible {
             self.search_seed = super::search::Seed::Idle;
-            self.row_cache.clear();
-            self.gutter_cache = Default::default();
             self.paste_preview = None;
             self.report_focus(false);
         }
@@ -814,16 +829,10 @@ impl TerminalView {
         if !visible {
             self.dismiss_menu();
         }
-        self.surface_visible =
-            visible && self.window_state.visibility.is_visible() && !self.window_state.is_locked();
+        self.sync_run_visibility(self.content_visible());
         self.observe_output(cx);
-        for (i, run) in self.runs.iter().enumerate() {
-            run.set_visible(self.surface_visible && i == self.viewed_run);
-        }
         if visible {
             self.unread = false;
-            self.requested_revision = 0;
-            self.observed_view_revision = 0;
         }
         cx.notify();
     }
@@ -868,31 +877,19 @@ impl TerminalView {
         if let Some(old) = self.current_run() {
             old.disconnect();
         }
-        for run in &self.runs {
-            run.set_visible(false);
-        }
         self.paste_preview = None;
         self.generation += 1;
         if self.runs.len() >= super::MAX_RETAINED_RUNS {
             self.runs.remove(0).close();
             self.viewed_run = self.viewed_run.saturating_sub(1);
         }
-        session.set_visible(
-            self.visible
-                && self.window_state.visibility.is_visible()
-                && !self.window_state.is_locked(),
-        );
         apply_view_settings(&session, &self.settings);
         self.evicted_connection = None;
         self.runs.push(session);
+        self.sync_run_visibility(self.content_visible());
         self.observe_output(cx);
         self.awaiting_reconnect = following_live && self.runs.len() > 1;
-        self.runs[self.viewed_run].set_visible(self.visible && !self.window_state.is_locked());
-        self.snapshot = Some(self.runs[self.viewed_run].snapshot());
-        self.requested_revision = 0;
-        self.observed_view_revision = 0;
-        self.resize = ResizeScheduler::new((0, 0));
-        self.resize_receipt = None;
+        self.reset_viewport();
         self.notices.clear_error();
         if self.history_run() != viewed_id || self.search_scope.includes_history() {
             self.resume_search(cx);
@@ -916,19 +913,8 @@ impl TerminalView {
         self.trust_prompt = None;
         self.viewed_run = run.min(self.runs.len().saturating_sub(1));
         self.switch_search_run(cx);
-        for (i, session) in self.runs.iter().enumerate() {
-            session.set_visible(
-                self.visible
-                    && self.window_state.visibility.is_visible()
-                    && !self.window_state.is_locked()
-                    && i == self.viewed_run,
-            );
-        }
-        self.snapshot = self.runs.get(self.viewed_run).map(Session::snapshot);
-        self.requested_revision = 0;
-        self.observed_view_revision = 0;
-        self.resize = ResizeScheduler::new((0, 0));
-        self.resize_receipt = None;
+        self.sync_run_visibility(self.content_visible());
+        self.reset_viewport();
         self.watch_snapshot(cx);
         if self.visible && window.is_window_active() && self.focus.is_focused(window) {
             self.report_focus(true);
@@ -1083,23 +1069,10 @@ impl TerminalView {
         } else if self.menu.is_some() && !window.is_window_active() {
             self.close_menu_restoring_focus(window, cx);
         }
-        let surface_visible = self.visible
-            && self.window_state.visibility.is_visible()
-            && !self.window_state.is_locked();
+        let surface_visible = self.content_visible();
         if surface_visible != self.surface_visible {
-            self.surface_visible = surface_visible;
-            if !surface_visible {
-                self.frame_motion.discard();
-                self.row_cache.clear();
-                self.gutter_cache = Default::default();
-            }
-            for (index, run) in self.runs.iter().enumerate() {
-                run.set_visible(surface_visible && index == self.viewed_run);
-            }
+            self.sync_run_visibility(surface_visible);
             if surface_visible {
-                self.unread = false;
-                self.requested_revision = 0;
-                self.observed_view_revision = 0;
                 cx.notify();
             }
         }
@@ -1223,11 +1196,7 @@ impl TerminalView {
             self.resize_receipt = None;
             self.resize.complete();
         }
-        if !self.resize.is_pending()
-            || !self.visible
-            || !self.window_state.content_visible()
-            || self.show_final_alternate
-        {
+        if !self.resize.is_pending() || !self.content_visible() || self.show_final_alternate {
             return;
         }
         let now = Instant::now();
@@ -1438,6 +1407,36 @@ pub(super) fn state_label(state: SessionState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn reconnect_reserves_foreground_history_only_for_the_viewed_run(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{ready_terminal_pair, terminal};
+        let directory = tempfile::tempdir().unwrap();
+        let (first, _first_peer) = ready_terminal_pair();
+        let (second, _second_peer) = ready_terminal_pair();
+        let (third, _third_peer) = ready_terminal_pair();
+        let (pane, ref mut cx) = terminal(app, first, &directory);
+        pane.update_in(cx, |view, window, cx| {
+            view.reconnect(second, cx);
+            assert!(view.runs[0].is_visible());
+            assert!(!view.runs[1].is_visible());
+            view.poll(window, cx);
+            assert!(!view.runs[0].is_visible());
+            assert!(view.runs[1].is_visible());
+            view.choose_run(0, window, cx);
+            view.window_state.visibility.simulate_visibility(false);
+            view.reconnect(third, cx);
+            assert!(!view.runs.iter().any(Session::is_visible));
+            // The window can reappear before the next visibility poll.
+            view.window_state.visibility.simulate_visibility(true);
+            view.poll(window, cx);
+            assert!(view.runs[0].is_visible());
+            assert!(!view.runs[1..].iter().any(Session::is_visible));
+            view.close(cx);
+        });
+    }
 
     #[gpui::test]
     fn an_idle_hidden_terminal_signals_first_output_without_waiting_for_maintenance(

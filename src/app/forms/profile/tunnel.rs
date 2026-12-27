@@ -2,7 +2,7 @@
 use super::super::{column, hint, row};
 use super::picker::{Choice, Field};
 use super::vpn::VpnKind;
-use super::{ProfileForm, ProfileKind};
+use super::{ConnectionKind, ProfileForm};
 use crate::app::route_labels::{RouteLabels, host};
 use gpui::{AnyElement, Context, prelude::*};
 use rustterm::i18n::messages as i18n_key;
@@ -58,7 +58,7 @@ impl Route<'_> {
 
 impl ProfileForm {
     fn routes(&self) -> impl Iterator<Item = Route<'_>> {
-        let ssh_profiles = if self.kind == ProfileKind::Ssh {
+        let ssh_profiles = if self.kind == ConnectionKind::Ssh {
             &[][..]
         } else {
             self.ssh_profiles.as_slice()
@@ -148,16 +148,16 @@ impl ProfileForm {
 }
 
 #[cfg(test)]
-const NETWORK_KINDS: [ProfileKind; 9] = [
-    ProfileKind::Ssh,
-    ProfileKind::Rdp,
-    ProfileKind::Pve,
-    ProfileKind::Telnet,
-    ProfileKind::Redis,
-    ProfileKind::Elasticsearch,
-    ProfileKind::Mysql,
-    ProfileKind::Postgres,
-    ProfileKind::ClickHouse,
+const NETWORK_KINDS: [ConnectionKind; 9] = [
+    ConnectionKind::Ssh,
+    ConnectionKind::Rdp,
+    ConnectionKind::Pve,
+    ConnectionKind::Telnet,
+    ConnectionKind::Redis,
+    ConnectionKind::Elasticsearch,
+    ConnectionKind::Mysql,
+    ConnectionKind::Postgres,
+    ConnectionKind::ClickHouse,
 ];
 
 #[cfg(test)]
@@ -165,7 +165,7 @@ const NETWORK_KINDS: [ProfileKind; 9] = [
 fn proxy_routes_are_available_for_each_network_profile(app: &mut gpui::TestAppContext) {
     for kind in NETWORK_KINDS {
         let form = app
-            .new(|cx| ProfileForm::new(None, kind, vec![], vec![], None, Default::default(), cx));
+            .new(|cx| ProfileForm::new(kind.into(), vec![], vec![], None, Default::default(), cx));
         form.update(app, |form, cx| {
             for (key, field) in &form.fields.0 {
                 match *key {
@@ -208,8 +208,7 @@ fn same_named_tunnels_show_their_distinct_saved_gateways(app: &mut gpui::TestApp
     let config = crate::app::workspace::test_support::routed_desktops();
     let form = app.new(|cx| {
         let mut form = ProfileForm::new(
-            None,
-            ProfileKind::Rdp,
+            ConnectionKind::Rdp.into(),
             vec![],
             config.profiles.clone(),
             None,
@@ -235,7 +234,7 @@ fn wireguard_is_available_for_each_vpn_capable_profile_and_never_reuses_a_vpn_pa
 ) {
     for kind in NETWORK_KINDS {
         let form = app
-            .new(|cx| ProfileForm::new(None, kind, vec![], vec![], None, Default::default(), cx));
+            .new(|cx| ProfileForm::new(kind.into(), vec![], vec![], None, Default::default(), cx));
         form.update(app, |form, cx| {
             let choices = form.route_choices();
             let wireguard = choices
@@ -319,12 +318,11 @@ fn editing_gateway_identity_requires_its_own_password_for_ssh_and_rdp() {
                 ..Default::default()
             },
         );
-        for (kind, profile) in [(ProfileKind::Ssh, ssh), (ProfileKind::Rdp, rdp)] {
+        for profile in [ssh, rdp] {
             let profiles = vec![profile.clone()];
             let form = cx.new(|cx| {
                 ProfileForm::new(
-                    Some(profile),
-                    kind,
+                    profile.into(),
                     vec![],
                     profiles.clone(),
                     None,
@@ -409,8 +407,7 @@ fn editing_destination_preserves_named_vpn_binding(app: &mut gpui::TestAppContex
     let profiles = vec![profile.clone()];
     let form = app.new(|cx| {
         ProfileForm::new(
-            Some(profile.clone()),
-            ProfileKind::Ssh,
+            profile.clone().into(),
             vec![],
             profiles.clone(),
             None,

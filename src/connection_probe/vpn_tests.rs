@@ -84,7 +84,7 @@ async fn wireguard_probes_reach_services_and_read_versions_inside_the_tunnel() {
     .enumerate()
     {
         let (gateway, secret, peer) =
-            crate::session::wireguard::tests::service(100 + index as u8).await;
+            crate::network::wireguard::tests::service(100 + index as u8).await;
         let request = ProbeRequest {
             profile: service_profile(protocol, "10.42.0.99", 1234, Some(gateway)).unwrap(),
             secret: Secret::new(String::new()),
@@ -160,7 +160,7 @@ async fn wireguard_probes_reach_services_and_read_versions_inside_the_tunnel() {
     }
 }
 
-async fn http_reply(stream: &mut crate::session::wireguard::TcpStream, body: &str) {
+async fn http_reply(stream: &mut crate::network::wireguard::TcpStream, body: &str) {
     let mut headers = Vec::new();
     while !headers.ends_with(b"\r\n\r\n") {
         headers.push(stream.read_u8().await.unwrap());
@@ -232,7 +232,7 @@ impl russh::server::Handler for JumpHost {
 
 #[tokio::test]
 async fn wireguard_reaches_the_ssh_jump_host_which_resolves_the_redis_destination() {
-    let (gateway, secret, peer) = crate::session::wireguard::tests::service(106).await;
+    let (gateway, secret, peer) = crate::network::wireguard::tests::service(106).await;
     redis_over_ssh(gateway, Some(secret), "10.42.0.99", async {
         peer.await.accept_service(22).await
     })
@@ -268,7 +268,7 @@ pub(super) async fn redis_over_ssh<S>(
         &Secret::new("fixture".into()),
         directory.path().join("hosts.toml"),
     );
-    ssh.vpn = Some(crate::session::VpnRoute::for_probe(gateway, password));
+    ssh.vpn = Some(crate::network::VpnRoute::for_probe(gateway, password));
     let (trust, mut prompts) = mpsc::channel::<HostKeyChallenge>(1);
     let request = ProbeRequest {
         profile: Profile::redis(

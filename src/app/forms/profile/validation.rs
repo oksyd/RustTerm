@@ -1,5 +1,5 @@
 use super::local::{StartupError, StartupField};
-use super::{ProfileForm, ProfileKind};
+use super::{ConnectionKind, ProfileForm};
 use crate::app::forms::validation_details;
 use gpui::{Context, Window};
 use rustterm::i18n::messages as i18n_key;
@@ -7,7 +7,7 @@ use rustterm::{connection_progress::Step, rdp::ConnectionStage};
 
 impl ProfileForm {
     pub(in crate::app) fn focus_route(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.kind == ProfileKind::Rdp {
+        if self.kind == ConnectionKind::Rdp {
             self.rdp_view.page = super::rdp::RdpPage::Advanced;
         } else {
             self.advanced = true;
@@ -58,7 +58,7 @@ impl ProfileForm {
         if self.editing_vpn() {
             return;
         }
-        if self.kind == ProfileKind::Rdp {
+        if self.kind == ConnectionKind::Rdp {
             self.reveal_rdp_field(field);
         } else {
             self.advanced = self.advanced_fields(cx).contains(&field) || Self::is_vpn_field(field);
@@ -112,7 +112,7 @@ impl ProfileForm {
             return true;
         }
         if field == i18n_key::ES_CA_FILE
-            && self.kind == ProfileKind::Elasticsearch
+            && self.kind == ConnectionKind::Elasticsearch
             && !self.elasticsearch_uses_ca(cx)
         {
             return false;

@@ -19,7 +19,7 @@ use super::frames::{CompletedFrame, FrameClock, FrameSnapshot};
 use super::{
     tls,
     transport::{
-        Framed, Writer,
+        DesktopStream, Framed, Writer,
         sidebands::{self, Sidebands},
     },
     *,
@@ -38,13 +38,13 @@ use tokio::{
 use tokio_rustls::client::TlsStream;
 use zeroize::Zeroizing;
 
-use crate::session::{TunnelConnector, stream::NetworkStream};
-type Stream = Framed<TlsStream<NetworkStream>>;
+use crate::network::{NetworkStream, TunnelConnector};
+type Stream = Framed<TlsStream<DesktopStream>>;
 
 #[derive(Clone)]
 pub(super) enum Tunnel {
     Ssh(TunnelConnector),
-    Vpn(crate::session::VpnRoute),
+    Vpn(crate::network::VpnRoute),
     #[cfg(feature = "rdp-enterprise")]
     Gateway(Arc<gateway::Gateway>),
 }
@@ -88,7 +88,7 @@ impl Tunnel {
         }
     }
 
-    async fn open(&self, config: &RdpConfig) -> Result<NetworkStream> {
+    async fn open(&self, config: &RdpConfig) -> Result<DesktopStream> {
         match self {
             #[cfg(feature = "rdp-enterprise")]
             Self::Gateway(gateway) => gateway.open(config).await,
@@ -96,10 +96,12 @@ impl Tunnel {
                 .open(config.host.clone(), config.port)
                 .await
                 .map(NetworkStream::Ssh)
+                .map(DesktopStream::Network)
                 .map_err(|(kind, message)| RdpError::Ssh { kind, message }),
             Self::Vpn(vpn) => vpn
                 .open(&config.host, config.port)
                 .await
+                .map(DesktopStream::Network)
                 .map_err(RdpError::Vpn),
         }
     }
@@ -474,7 +476,7 @@ pub(super) async fn probe(
     #[cfg(feature = "rdp-enterprise")]
     let mut config = config;
     #[cfg(feature = "rdp-enterprise")]
-    if let NetworkStream::Gateway { policy, .. } = framed.get_ref().get_ref().0 {
+    if let DesktopStream::Gateway { policy, .. } = framed.get_ref().get_ref().0 {
         gateway::apply_policy(&mut config, policy);
     }
     timeout(
@@ -601,7 +603,7 @@ async fn begin_with_request(
             .set_nodelay(true)
             .map_err(|error| RdpError::io(ConnectionStage::SocketSetup, error))?;
         super::keepalive::configure(&socket, config.keepalive_secs)?;
-        NetworkStream::Tcp(socket)
+        DesktopStream::Network(NetworkStream::Tcp(socket))
     };
     Step::Destination.passed();
     Step::Rdp(ConnectionStage::Negotiation).begin();

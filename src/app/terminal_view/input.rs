@@ -353,7 +353,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.settings.shortcuts.action(&event.keystroke)
+        if crate::app::interaction::shortcut_action(&self.settings.shortcuts, &event.keystroke)
             != Some(rustterm::config::ShortcutAction::Search)
         {
             return false;

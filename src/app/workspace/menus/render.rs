@@ -459,7 +459,7 @@ impl Workspace {
 }
 
 fn item_details(details: &[String]) -> gpui::Div {
-    use super::super::connection_kind::address_label;
+    use super::super::connection_labels::address_label;
     let mut line = div()
         .flex()
         .min_w_0()

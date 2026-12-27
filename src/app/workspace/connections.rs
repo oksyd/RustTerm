@@ -148,8 +148,7 @@ impl Workspace {
         fingerprint: &str,
         cx: &mut Context<Self>,
     ) {
-        // A form commit replaces the in-memory config with its saved snapshot.
-        // Merge trust after that commit rather than letting the snapshot erase it.
+        // Recheck the destination against the committed profile before applying trust.
         if self.modal_saving {
             let original = self.pane_profiles.get(&index).cloned();
             let fingerprint = fingerprint.to_owned();
@@ -175,7 +174,7 @@ impl Workspace {
                                 return true;
                             }
                             // Preserve an uncertain disk commit and its visible error.
-                            if this.save_failed {
+                            if this.config_writer.failed() {
                                 return false;
                             }
                             this.remember_server_certificate(index, &fingerprint, cx);
@@ -302,13 +301,19 @@ impl Workspace {
             tunnel,
         } = login;
         self.end_authentication(slot.id, window, cx);
-        let authentication = (matches!(mode, LaunchMode::Interactive(_))
+        let binding = (matches!(mode, LaunchMode::Interactive(_))
             && (tunnel.is_some()
                 || matches!(profile.connection, Connection::Ssh(_) | Connection::Pve(_))))
-        .then(|| self.start_authentication(slot.id, cx));
+        .then(|| {
+            super::authentication::Authentication::new(
+                Some(slot.id),
+                self.primary.state.prompts.clone(),
+                cx,
+            )
+        });
+        let authentication = binding.as_ref().map(|auth| auth.prompt.read(cx).sender());
         let ssh = if let Some((route, secret)) = tunnel {
             let Connection::Ssh(config) = &route.connection else {
-                self.session_auth.remove(&slot.id);
                 self.notices.report_in(
                     window,
                     NoticeSource::Profile(profile.id),
@@ -411,10 +416,10 @@ impl Workspace {
                 self.add_session(profile, session, slot, window, cx);
             }
         });
-        if self.panes.contains_key(&id) {
-            let ui = self.pane_ui.entry(id).or_default();
-            ui.login_saves.clear();
-            ui.attempt = attempt;
+        if let Some(entry) = self.panes.mounted_mut(id) {
+            entry.authentication = binding;
+            entry.ui.login_saves.clear();
+            entry.ui.attempt = attempt;
         }
     }
 
@@ -535,9 +540,9 @@ impl Workspace {
         }
         let rejected = reconnect
             .filter(|id| {
-                self.pane_ui
-                    .get(id)
-                    .and_then(|ui| ui.attempt.as_ref())
+                self.panes
+                    .mounted(*id)
+                    .and_then(|entry| entry.ui.attempt.as_ref())
                     .is_some_and(|attempt| attempt.ssh_password_rejected())
             })
             .and_then(|id| self.pane_profiles.ssh_login(id));
@@ -1794,7 +1799,7 @@ mod tests {
                 },
             );
             ws.launch_restored(profile, closed, Login::empty(), window, cx);
-            assert!(!ws.session_auth.contains_key(&closed));
+            assert!(!ws.awaiting_verification(closed, cx));
             assert!(!ws.panes.contains_key(&closed));
         });
     }

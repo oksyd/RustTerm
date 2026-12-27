@@ -86,11 +86,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.visible
-            || !self.window_state.visibility.is_visible()
-            || self.window_state.is_locked()
-            || self.chrome_blocked(cx)
-        {
+        if !self.content_visible() || self.chrome_blocked(cx) {
             return;
         }
         let block = block

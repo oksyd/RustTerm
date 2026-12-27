@@ -1,7 +1,7 @@
 use super::*;
 use gpui::PromptLevel;
 use rustterm::i18n::messages as i18n_key;
-use rustterm::rdp::{CertificateDecision, RdpError};
+use rustterm::rdp::{CertificateDecision, RdpError, monitors};
 use std::time::Duration;
 
 impl RdpView {
@@ -20,15 +20,30 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.zoom != Zoom::Dynamic {
-            self.connect(secret, ssh, window, cx);
-            return;
-        }
         self.pending_launch = Some(PendingLaunch {
             secret,
             ssh,
             progress: rustterm::connection_progress::Progress::current(),
         });
+        if monitors::selection(&self.config).is_some() {
+            // Native display queries can wait on the compositor. Credentials
+            // stay with the pane so disconnecting cancels the pending launch.
+            cx.spawn_in(window, async move |this, cx| {
+                let displays = cx
+                    .background_executor()
+                    .spawn(async { monitors::attached() })
+                    .await;
+                crate::app::interaction::update_origin(&this, cx, |view, window, cx| {
+                    view.connect_pending(displays, window, cx);
+                });
+            })
+            .detach();
+            return;
+        }
+        if self.zoom != Zoom::Dynamic {
+            self.connect_pending(Vec::new(), window, cx);
+            return;
+        }
         cx.on_next_frame(window, move |this, window, cx| {
             if this.closed
                 || this.state != State::Connecting
@@ -43,25 +58,30 @@ impl RdpView {
                 // before the handshake; background or zero-sized panes retain
                 // their configured fallback and synchronize when shown.
                 cx.on_next_frame(window, move |this, window, cx| {
-                    this.connect_pending(window, cx);
+                    this.connect_pending(Vec::new(), window, cx);
                 });
                 // This callback runs outside drawing. Animation requests need
                 // a current rendered view; refreshing the window does not.
                 window.refresh();
             } else {
-                this.connect_pending(window, cx);
+                this.connect_pending(Vec::new(), window, cx);
             }
         });
         window.refresh();
     }
 
-    fn connect_pending(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn connect_pending(
+        &mut self,
+        displays: Vec<monitors::Display>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.event_window.get() == window.window_handle()
             && let Some(pending) = self.pending_launch.take()
         {
             pending
                 .progress
-                .enter(|| self.connect(pending.secret, pending.ssh, window, cx));
+                .enter(|| self.connect(pending.secret, pending.ssh, displays, window, cx));
         }
     }
 
@@ -80,10 +100,11 @@ impl RdpView {
         }
     }
 
-    pub(super) fn connect(
+    fn connect(
         &mut self,
         secret: RdpSecrets,
         ssh: Option<rustterm::session::SshOptions>,
+        displays: Vec<monitors::Display>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -118,7 +139,7 @@ impl RdpView {
                 u64::from(config.height),
             ],
         );
-        let handle = match RdpClient::connect_with_recovery(
+        let handle = match RdpClient::connect_with_display_query(
             config,
             secret,
             self.window_state.rdp_directories.clone(),
@@ -137,12 +158,13 @@ impl RdpView {
                 touch_max_contacts: 0,
             },
             self.reconnect_ticket.clone(),
+            || displays,
         ) {
             Ok(handle) => handle,
             Err(error) => {
-                self.record_error(&error);
-                self.state = State::Failed;
-                self.error = Some(Message::from_error(error));
+                self.finish_connection(Err(error));
+                cx.emit(PaneEvent::Activity);
+                cx.notify();
                 return;
             }
         };
@@ -906,6 +928,62 @@ fn connection_config(saved: &RdpConfig, layout: (f32, f32), device_scale: f32) -
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn physical_monitor_launch_yields_to_the_window_and_can_be_cancelled(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(directory.path().into())).unwrap();
+        for cancel in [false, true] {
+            let (view, cx) = app.add_window_view(|window, cx| {
+                let launch = RdpLaunch {
+                    reconnect: None,
+                    config: RdpConfig {
+                        host: "127.0.0.1".into(),
+                        username: "test".into(),
+                        local_monitors: Some(vec!["rustterm-absent-display".into()]),
+                        ..Default::default()
+                    },
+                    secret: rustterm::config::Secret::new(String::new()).into(),
+                    ssh: None,
+                    view: None,
+                };
+                let mut view = RdpView::new(
+                    0,
+                    "Multi-monitor".into(),
+                    launch,
+                    SessionAudio::default(),
+                    WindowState::new(window, &paths),
+                    window,
+                    cx,
+                );
+                assert!(
+                    view.is_connecting(),
+                    "monitor discovery blocked pane creation"
+                );
+                if cancel {
+                    view.disconnect();
+                }
+                view
+            });
+            cx.run_until_parked();
+            cx.update(|_, cx| {
+                let view = view.read(cx);
+                if cancel {
+                    assert_eq!(view.status_text(), tr(i18n_key::COMMON_DISCONNECTED));
+                    assert_eq!(view.status_details(), view.target());
+                } else {
+                    assert!(view.connection_failed());
+                    assert!(
+                        view.status_details()
+                            .contains(&RdpError::MonitorSelection.to_string())
+                    );
+                }
+            });
+        }
+    }
+
     #[cfg(not(windows))]
     #[gpui::test]
     fn desktop_outcome_survives_locking_on_either_side_of_a_clean_disconnect(
@@ -963,6 +1041,30 @@ mod tests {
                 assert_eq!(v.prompts_for_password(&v.config), password);
             });
         }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn remote_app_launch_failure_keeps_its_result_after_worker_shutdown(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, mut session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            let launch = rustrdp::remote_app::RemoteAppEvent::ExecuteResult {
+                result: 5,
+                status: 0xc000_0001,
+            };
+            view.handle_event(RdpEvent::RemoteApp(launch), window, cx);
+            view.handle_event(session.stop_worker(), window, cx);
+            assert!(view.connection_failed());
+            assert!(view.can_retry_now() && !view.may_auto_reconnect());
+            let reason = rustterm::trf!(
+                i18n_key::RDP_REMOTE_APP_LAUNCH_FAILED,
+                result = 5u16,
+                status = "0xc0000001"
+            );
+            assert!(view.status_details().contains(&reason));
+        });
     }
 
     #[cfg(not(windows))]

@@ -1,6 +1,6 @@
 use super::{ElasticsearchError, Result, runtime};
-use crate::http_transport::{HttpConnector, RemoteResolver};
-use crate::{config::ElasticsearchConfig, connection_route::NetworkRoute};
+use crate::network::http::{HttpConnector, RemoteResolver};
+use crate::{config::ElasticsearchConfig, network::NetworkRoute};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use ureq::unversioned::transport::{Connector, RustlsConnector};
@@ -49,7 +49,7 @@ pub(super) fn agent(
         .http_status_as_error(false)
         .timeout_global(Some(Duration::from_secs(config.query_timeout_secs)))
         .timeout_connect(Some(Duration::from_secs(config.timeout_secs)))
-        .tls_config(crate::http_transport::tls_config(roots))
+        .tls_config(crate::network::http::tls_config(roots))
         .build();
     Ok(ureq::Agent::with_parts(
         config,
@@ -66,7 +66,7 @@ pub(super) fn agent(
 pub(super) fn error(error: ureq::Error, stop: &CancellationToken) -> ElasticsearchError {
     if stop.is_cancelled() {
         ElasticsearchError::Cancelled
-    } else if let Some(message) = crate::http_transport::vpn_failure(&error) {
+    } else if let Some(message) = crate::network::http::vpn_failure(&error) {
         ElasticsearchError::Vpn(message)
     } else if matches!(error, ureq::Error::Timeout(_)) {
         ElasticsearchError::Timeout

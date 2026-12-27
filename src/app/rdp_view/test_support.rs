@@ -28,6 +28,7 @@ pub(super) struct TestConnection {
 
 impl TestConnection {
     /// Stop the real command receiver before delivering the final event to the view.
+    #[cfg(not(windows))]
     pub(super) fn stop_worker(&mut self) -> RdpEvent {
         self.handle.close();
         loop {

@@ -29,7 +29,7 @@ fn edit_ssh(
             },
         );
         ws.config.profiles.push(profile.clone());
-        ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+        ws.edit_profile(profile.into(), window, cx);
         match ws.modal_in(window) {
             Some(Modal::Profile { form, .. }) => Some(form.clone()),
             _ => None,
@@ -156,7 +156,7 @@ fn check_late_cancel(app: &mut TestAppContext, scope: ProbeScope, selector: &'st
     let form = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
         // Leave both endpoints empty so a fresh test only runs local validation.
-        ws.edit_profile(None, ProfileKind::Ssh, window, cx);
+        ws.edit_profile(ConnectionKind::Ssh.into(), window, cx);
         let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
             panic!("expected the SSH editor");
         };
@@ -320,7 +320,7 @@ fn check_resume_editing(app: &mut TestAppContext, fail_save: bool) {
             ws.save_modal(window, cx);
         });
         cx.run_until_parked();
-        assert!(owner.read_with(cx, |ws, _| ws.save_failed));
+        assert!(owner.read_with(cx, |ws, _| ws.config_writer.failed()));
     } else {
         cx.simulate_keystrokes("escape");
         assert!(cx.has_pending_prompt());
@@ -404,20 +404,18 @@ fn showing_and_dismissing_a_global_error_never_resizes_the_session(app: &mut Tes
 #[gpui::test]
 fn dismissing_the_workspace_banner_keeps_the_failed_save_retry(app: &mut TestAppContext) {
     let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
-    let failure = rustterm::i18n::Message::from_error("write failed");
-    workspace.update_in(cx, |ws, _, cx| {
-        ws.save_failed = true;
-        ws.last_save_error = Some(failure.clone());
-        ws.notices.report(NoticeSource::Save, failure.clone());
+    let failure = workspace.update_in(cx, |ws, _, cx| {
+        let failure = ws.record_save_failure(rustterm::i18n::Message::from_error("write failed"));
         cx.notify();
+        failure
     });
     let close = cx.debug_bounds("dismiss-workspace-error").unwrap();
     cx.simulate_click(close.center(), Modifiers::default());
     cx.update(|_, cx| {
         let ws = workspace.read(cx);
         assert!(ws.notices.latest().is_none());
-        assert!(ws.save_failed);
-        assert_eq!(ws.last_save_error, Some(failure));
+        assert!(ws.config_writer.failed());
+        assert_eq!(ws.config_writer.error(), Some(&failure));
     });
 }
 
@@ -445,8 +443,7 @@ fn successful_save_only_clears_its_own_errors(app: &mut TestAppContext) {
     let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     workspace.update_in(cx, |ws, _, _| {
         let failure = rustterm::i18n::Message::from_error("write failed");
-        ws.last_save_error = Some(failure.clone());
-        ws.primary.ui.dialog.error = Some(failure);
+        ws.primary.ui.dialog.error = Some(ws.record_save_failure(failure));
         ws.notices
             .report(NoticeSource::Workspace, i18n_key::UPDATES_BUSY_EXIT.into());
         ws.clear_save_failure();
@@ -730,7 +727,7 @@ fn connection_footer_distinguishes_renaming_from_changes_to_a_live_desktop(
             window,
             cx,
         );
-        ws.edit_profile(Some(profile), ProfileKind::Rdp, window, cx);
+        ws.edit_profile(profile.into(), window, cx);
     });
     assert!(cx.debug_bounds("profile-unsaved").is_none());
     assert!(cx.debug_bounds("profile-next-connection").is_none());
@@ -887,7 +884,7 @@ fn settings_footer_tracks_edits_and_keeps_save_retries_available(app: &mut TestA
     cx.run_until_parked();
     assert_eq!(cx.debug_bounds("settings-cancel"), Some(close));
     workspace.update_in(cx, |ws, _, cx| {
-        ws.save_failed = true;
+        ws.record_save_failure(rustterm::i18n::Message::from_error("write failed"));
         cx.notify();
     });
     assert!(cx.debug_bounds("settings-cancel").unwrap().right() < close.left());
@@ -1528,7 +1525,7 @@ fn vpn_edits_commit_independently_and_used_gateways_cannot_be_deleted(app: &mut 
             .cloned()
             .unwrap();
         assert!(ws.config.remove_vpn_profile(gateway.id).is_err());
-        ws.edit_profile(Some(profile), ProfileKind::Ssh, window, cx);
+        ws.edit_profile(profile.into(), window, cx);
     });
     cx.run_until_parked();
     click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);

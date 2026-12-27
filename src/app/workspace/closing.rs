@@ -295,7 +295,7 @@ impl Workspace {
         {
             direction.append_warning(&mut warnings);
         }
-        if let Some(files) = self.files.get(&id) {
+        if let Some(files) = self.panes.files(id) {
             files.read(cx).append_close_warnings(&mut warnings);
         }
         let remote = self
@@ -371,9 +371,9 @@ impl Workspace {
             .rev()
             .max_by_key(|host| {
                 let visited = self
-                    .pane_ui
-                    .get(&host.focused())
-                    .and_then(|ui| ui.last_visit);
+                    .panes
+                    .mounted(host.focused())
+                    .and_then(|entry| entry.ui.last_visit);
                 (Some(host.state.handle) == active, visited)
             })
             .map(|host| host.state.handle)

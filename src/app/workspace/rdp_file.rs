@@ -1,8 +1,5 @@
 use super::*;
-use crate::app::{
-    forms::ProfileKind,
-    local_picker::{self, Purpose},
-};
+use crate::app::local_picker::{self, Purpose};
 use rustterm::config::{Connection, RdpConfig};
 use std::{
     fs,
@@ -182,7 +179,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         profile.group = self.selected_library_group();
-        self.edit_profile(Some(profile), ProfileKind::Rdp, window, cx);
+        self.edit_profile(profile.into(), window, cx);
         if let Some(Modal::Profile { form, .. }) = &self.primary.ui.dialog.modal {
             form.update(cx, |form, _| form.mark_imported_rdp());
         }

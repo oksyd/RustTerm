@@ -2,20 +2,7 @@ use super::RdpError;
 use crate::i18n::{messages as key, tr};
 use std::{fmt, io::ErrorKind};
 
-/// A connection phase, without addresses, account names or protocol payloads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ConnectionStage {
-    Resolve,
-    Connect,
-    SshTunnel,
-    SocketSetup,
-    Negotiation,
-    Tls,
-    Authentication,
-    SessionSetup,
-    Session,
-    Multitransport,
-}
+pub use crate::connection_progress::ConnectionStage;
 
 impl ConnectionStage {
     pub(super) fn code(self) -> &'static str {
@@ -113,6 +100,12 @@ impl fmt::Display for ConnectionFailure {
 }
 
 impl RdpError {
+    /// Only an explicit logon response identifies rejected credentials. The
+    /// same status during protocol negotiation does not implicate the password.
+    pub fn credentials_rejected(&self) -> bool {
+        matches!(self, Self::CredSspStatus(status) if rejected_logon(*status))
+    }
+
     pub(super) fn network(stage: ConnectionStage, failure: ConnectionFailure) -> Self {
         Self::Network { stage, failure }
     }
@@ -157,11 +150,19 @@ impl From<sspi::Error> for RdpError {
     }
 }
 
-pub(super) fn credssp_message(status: sspi::credssp::NStatusCode) -> &'static str {
+fn rejected_logon(status: sspi::credssp::NStatusCode) -> bool {
     use sspi::credssp::NStatusCode;
-    tr(match status {
-        NStatusCode::LOGON_FAILURE | NStatusCode::WRONG_PASSWORD => key::RDP_CREDENTIALS_REJECTED,
-        _ => key::RDP_CREDSSP_SERVER_ERROR,
+    matches!(
+        status,
+        NStatusCode::LOGON_FAILURE | NStatusCode::WRONG_PASSWORD
+    )
+}
+
+pub(super) fn credssp_message(status: sspi::credssp::NStatusCode) -> &'static str {
+    tr(if rejected_logon(status) {
+        key::RDP_CREDENTIALS_REJECTED
+    } else {
+        key::RDP_CREDSSP_SERVER_ERROR
     })
 }
 

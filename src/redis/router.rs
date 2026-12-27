@@ -1,6 +1,6 @@
 use super::{KeyPage, MAX_PAGE_ITEMS, PAGE_SIZE, RedisError, Result, transport};
 use crate::config::{RedisConfig, RedisEndpoint, RedisTopology, Secret};
-use crate::connection_route::NetworkRoute;
+use crate::network::NetworkRoute;
 use redis::Value;
 use std::collections::{BTreeMap, HashMap};
 
@@ -157,11 +157,8 @@ impl Connection {
         transport::Connection::over_stream(config, secret, stream).await
     }
 
-    async fn open_stream(
-        &self,
-        config: &RedisConfig,
-    ) -> Result<crate::session::stream::NetworkStream> {
-        use crate::{connection_route::OpenError, session::stream::NetworkStream};
+    async fn open_stream(&self, config: &RedisConfig) -> Result<crate::network::NetworkStream> {
+        use crate::network::{NetworkStream, OpenError};
         let host = crate::config::known_hosts::normalize_host(&config.host)
             .map_err(|_| RedisError::InvalidConfig)?;
         let socket = self
