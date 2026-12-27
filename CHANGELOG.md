@@ -1,8 +1,17 @@
+## [0.1.56] - 2026-12-27
+
+### 🚀 Features
+
+- Adapt rendering to display and power settings
 ## [0.1.55] - 2026-12-26
 
 ### 🚀 Features
 
 - Add SOCKS5 and HTTP(S) proxies and reduce RDP stalls over SSH
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.55
 ## [0.1.54] - 2026-12-26
 
 ### 🐛 Bug Fixes
