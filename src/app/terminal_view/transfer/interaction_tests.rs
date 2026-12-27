@@ -27,10 +27,14 @@ fn wait_for_transfer(session: &Session, ready: impl Fn(&ZmodemStatus) -> bool) -
 
 pub(crate) fn upload_request() -> (Session, std::net::TcpStream, ZmodemStatus) {
     let (session, mut peer) = connected_pair();
+    let request = invite_upload(&session, &mut peer);
+    (session, peer, request)
+}
+
+fn invite_upload(session: &Session, peer: &mut std::net::TcpStream) -> ZmodemStatus {
     // A receiving peer requests an upload and waits for the file offer.
     peer.write_all(b"**\x18B0100000063f694\r\x8a\x11").unwrap();
-    let request = wait_for_transfer(&session, |s| s.phase == ZmodemPhase::Waiting);
-    (session, peer, request)
+    wait_for_transfer(session, |s| s.phase == ZmodemPhase::Waiting)
 }
 
 #[gpui::test]
@@ -77,11 +81,8 @@ fn open_details_follow_progress_and_cancellation(app: &mut gpui::TestAppContext)
     });
     assert_eq!(details(cx), cancelled);
     // A new batch must not reuse a stale dialog or leave its file picker blocked.
-    peer.write_all(b"**\x18B0100000063f694\r\x8a\x11").unwrap();
     view.update_in(cx, |v, window, cx| {
-        wait_for_transfer(&v.runs[0], |s| {
-            s.phase == ZmodemPhase::Waiting && s.id != request.id
-        });
+        assert_ne!(invite_upload(&v.runs[0], &mut peer).id, request.id);
         v.poll_transfer(window, cx);
     });
     cx.run_until_parked();
@@ -150,6 +151,43 @@ fn cancelling_the_rz_file_picker_cancels_the_transfer(app: &mut gpui::TestAppCon
 }
 
 #[gpui::test]
+fn dismiss_press_does_not_carry_over_to_the_next_zmodem_batch(app: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (session, mut peer, first) = upload_request();
+    let cancel = |session: &Session, id| {
+        session.cancel_zmodem(id).unwrap();
+        wait_for_transfer(session, |s| s.id == id && s.phase == ZmodemPhase::Cancelled);
+    };
+    cancel(&session, first.id);
+    let (view, ref mut cx) = terminal(app, session, &directory);
+    view.update_in(cx, |view, window, cx| view.poll_transfer(window, cx));
+    cx.run_until_parked();
+    let point = cx.debug_bounds("zmodem-dismiss").unwrap().center();
+    cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+
+    // The second result replaces the first between frames while the button is held.
+    view.update_in(cx, |view, window, cx| {
+        let session = &view.runs[0];
+        let next = invite_upload(session, &mut peer);
+        assert_ne!(next.id, first.id);
+        cancel(session, next.id);
+        view.poll_transfer(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("zmodem-dismiss").unwrap().contains(&point));
+    cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("zmodem-bar").is_some(),
+        "stale click dismissed the next batch"
+    );
+    cx.simulate_click(point, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("zmodem-bar").is_none());
+    view.read_with(cx, |view, _| view.runs[0].close());
+}
+
+#[gpui::test]
 fn narrow_terminal_keeps_the_transfer_above_output_and_cancel_clickable(
     app: &mut gpui::TestAppContext,
 ) {
@@ -165,6 +203,10 @@ fn narrow_terminal_keeps_the_transfer_above_output_and_cancel_clickable(
     wait_for_transfer(&session, |s| s.progress.total_bytes == Some(4));
     let (view, ref mut cx) = terminal(app, session, &directory);
     cx.simulate_resize(size(px(256.), px(320.)));
+    cx.update(|window, cx| {
+        window.activate_window();
+        view.read(cx).focus.clone().focus(window, cx);
+    });
     cx.run_until_parked();
     let row = cx.debug_bounds("zmodem-bar").unwrap();
     let cancel = cx.debug_bounds("zmodem-cancel").unwrap();
@@ -179,12 +221,19 @@ fn narrow_terminal_keeps_the_transfer_above_output_and_cancel_clickable(
     assert!(cancel.size.width > px(0.) && row.contains(&cancel.center()));
     assert!(cancel.right() <= px(256.));
     cx.simulate_click(cancel.center(), Default::default());
-    cx.update(|_, cx| {
+    view.update_in(cx, |view, window, cx| {
+        wait_for_transfer(&view.runs[0], |s| s.phase == ZmodemPhase::Cancelled);
+        view.poll_transfer(window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert!(
+            view.read(cx).focus.is_focused(window),
+            "cancel stole the terminal's keyboard focus"
+        );
         let session = &view.read(cx).runs[0];
-        wait_for_transfer(session, |s| s.phase == ZmodemPhase::Cancelled);
         // The peer starts another batch before the user dismisses the previous result.
-        peer.write_all(b"**\x18B0100000063f694\r\x8a\x11").unwrap();
-        let next = wait_for_transfer(session, |s| s.phase == ZmodemPhase::Waiting);
+        let next = invite_upload(session, &mut peer);
         assert_ne!(next.id, request.id);
         let run_id = session.id();
         view.update(cx, |view, cx| view.dismiss_transfer(run_id, request.id, cx));

@@ -393,6 +393,21 @@ struct Dialog {
     scroll: ScrollHandle,
 }
 
+pub(in crate::app) fn page_body(scroll: &ScrollHandle, key: &str) -> bool {
+    let height = scroll.bounds().size.height;
+    // Leave one row in view for continuity, even when the footer wraps.
+    let page = (height - px(metrics::ROW)).max(height / 2.);
+    let delta = match key {
+        "pageup" | "page-up" => page,
+        "pagedown" | "page-down" => -page,
+        _ => return false,
+    };
+    let mut offset = scroll.offset();
+    offset.y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
+    scroll.set_offset(offset);
+    true
+}
+
 impl Dialog {
     fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(field) = self.fields.get(index) {
@@ -449,17 +464,8 @@ impl Dialog {
             "right" | "down" | "tab" => self.selected = (self.selected + 1) % count,
             "home" => self.selected = 0,
             "end" => self.selected = count - 1,
-            "pageup" | "pagedown" => {
-                let mut offset = self.scroll.offset();
-                let step = (f32::from(window.viewport_size().height) * 0.5).max(40.);
-                offset.y += px(if event.keystroke.key == "pageup" {
-                    step
-                } else {
-                    -step
-                });
-                self.scroll.set_offset(offset);
-            }
-            _ => {}
+            _ if page_body(&self.scroll, key) => {}
+            _ => return,
         }
         cx.notify();
     }
@@ -708,6 +714,39 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(result.try_recv().unwrap().unwrap().expose(), "1234");
+    }
+
+    #[gpui::test]
+    fn paging_a_compact_confirmation_never_skips_lines(app: &mut gpui::TestAppContext) {
+        let cx = app.add_empty_window();
+        cx.simulate_resize(gpui::size(px(340.), px(234.)));
+        let answer = cx.update(|window, cx| {
+            install(cx);
+            window.prompt(
+                PromptLevel::Warning,
+                "Review files",
+                Some(&"Selected document\n".repeat(60)),
+                &[PromptButton::new("Replace"), PromptButton::cancel("Cancel")],
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        let scroll =
+            cx.update(|window, cx| current_dialog(window, cx).unwrap().read(cx).scroll.clone());
+        let visible = scroll.bounds().size.height;
+        assert!(visible > px(0.) && scroll.max_offset().y > visible);
+        cx.simulate_keystrokes("pagedown");
+        cx.run_until_parked();
+        let step = -scroll.offset().y;
+        assert!(
+            step > px(0.) && step <= visible,
+            "moved {step:?} in {visible:?}"
+        );
+        cx.simulate_keystrokes("pageup");
+        cx.run_until_parked();
+        assert_eq!(scroll.offset().y, px(0.));
+        cx.simulate_keystrokes("enter");
+        assert_eq!(answer.now_or_never(), Some(Ok(1)));
     }
 
     #[gpui::test]

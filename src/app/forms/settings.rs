@@ -147,6 +147,7 @@ impl SettingsForm {
         settings: &Settings,
         lock: &AppLockConfig,
         updates: Entity<Updates>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let mut field_values = vec![
@@ -240,12 +241,17 @@ impl SettingsForm {
                         cx.notify();
                     } else if matches!(event, InputEvent::Changed) {
                         this.clear_related_error(&input, cx);
-                        this.refresh_lock_inputs(cx);
                         cx.notify();
                     }
                 })
             })
             .collect();
+        // A partial edit (e.g. 10 on the way to 100) can match the saved timeout.
+        form._subscriptions.push(cx.on_blur(
+            &form.lock.idle.read(cx).focus_handle(),
+            window,
+            |this, _, cx| this.refresh_lock_inputs(cx),
+        ));
         form._subscriptions
             .push(cx.observe(&form.updates, |_, _, cx| cx.notify()));
         form
@@ -299,6 +305,10 @@ impl SettingsForm {
         }
     }
 
+    fn has_pending_input(&self, cx: &App) -> bool {
+        super::has_pending_input(&self.inputs(cx), cx)
+    }
+
     pub fn inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
         if self.section == SettingsSection::Updates && !self.update_proxy_expanded {
             return Vec::new();
@@ -349,11 +359,7 @@ impl SettingsForm {
         if self.section == SettingsSection::Sync && self.sync.busy {
             return;
         }
-        if self
-            .inputs(cx)
-            .iter()
-            .any(|input| input.read(cx).is_composing())
-        {
+        if self.has_pending_input(cx) {
             return;
         }
         self.shortcut_editor.cancel();
@@ -448,6 +454,9 @@ impl Render for SettingsForm {
                 self.updates_page(ui::RenderPolicy::for_window(window, cx), cx)
             }
         };
+        let body = body.when(self.has_pending_input(cx), |page| {
+            page.map(ui::preserve_input_focus)
+        });
         let navigation =
             ui::preferences_navigation(compact).children(SettingsSection::ALL.into_iter().map(
                 |section| {
@@ -557,14 +566,63 @@ fn setting_row(
     ui::setting_row(tr(label), description.map(tr), control)
 }
 
-fn toggle(
-    id: &'static str,
-    label: &'static str,
-    description: Option<&'static str>,
-    selected: bool,
-) -> gpui::Stateful<Div> {
-    ui::toggle_row(id, tr(label), description.map(tr), selected)
+impl SettingsForm {
+    fn toggle(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        description: Option<&'static str>,
+        selected: bool,
+        change: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> SettingsRow {
+        self.focus_row(
+            id,
+            ui::toggle_row(id, tr(label), description.map(tr), selected).on_click(change),
+        )
+    }
+
+    fn focus_row(&self, id: &'static str, row: impl IntoElement) -> SettingsRow {
+        SettingsRow {
+            id,
+            row: row.into_any_element(),
+            reveal: false,
+            scroll: self.scroll_handle(),
+        }
+    }
 }
+
+#[derive(gpui::IntoElement)]
+struct SettingsRow {
+    id: &'static str,
+    row: gpui::AnyElement,
+    reveal: bool,
+    scroll: ScrollHandle,
+}
+
+impl gpui::RenderOnce for SettingsRow {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Follow a newly focused control once, leaving subsequent scrolling to the user.
+        let (focus, reveal) = window.with_global_id(self.id.into(), |id, window| {
+            window.with_element_state(id, |previous, window| {
+                let (focus, last) = previous.unwrap_or_else(|| (cx.focus_handle(), None));
+                let current = window.focused(cx).map(|handle| handle.downgrade());
+                let reveal = last != current && focus.contains_focused(window, cx);
+                ((focus.clone(), reveal), (focus, current))
+            })
+        });
+        div()
+            .track_focus(&focus)
+            .child(self.row)
+            .when(self.reveal || reveal, |row| {
+                row.on_children_prepainted(move |children, window, cx| {
+                    if let Some(bounds) = children.first() {
+                        ui::reveal_bounds(&self.scroll, *bounds, false, window, cx);
+                    }
+                })
+            })
+    }
+}
+
 // Valid history budgets fit exactly in f64 (maximum 64 GiB). Dividing by a
 // power of two preserves every byte, unlike the old integer-MiB display.
 fn format_mib(bytes: usize) -> String {
@@ -607,10 +665,10 @@ mod tests {
     fn shortcut_reference_finds_actions_by_binding_and_keeps_shell_shortcuts_separate(
         app: &mut gpui::TestAppContext,
     ) {
-        let (form, cx) = app.add_window_view(|_, cx| {
+        let (form, cx) = app.add_window_view(|window, cx| {
             let settings = Settings::default();
             let updates = cx.new(|cx| Updates::new(&settings, cx));
-            SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx)
+            SettingsForm::new(&settings, &AppLockConfig::default(), updates, window, cx)
         });
         form.update_in(cx, |form, window, cx| {
             window.activate_window();
@@ -644,10 +702,10 @@ mod tests {
     fn narrow_navigation_gives_the_selected_label_room_and_keeps_every_section_clickable(
         app: &mut gpui::TestAppContext,
     ) {
-        let (form, cx) = app.add_window_view(|_, cx| {
+        let (form, cx) = app.add_window_view(|window, cx| {
             let settings = Settings::default();
             let updates = cx.new(|cx| Updates::new(&settings, cx));
-            SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx)
+            SettingsForm::new(&settings, &AppLockConfig::default(), updates, window, cx)
         });
         cx.simulate_resize(gpui::size(px(560.), px(520.)));
         cx.run_until_parked();
@@ -673,13 +731,55 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tab_reveals_terminal_toggles_without_overriding_manual_scrolling(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = app.add_window_view(|window, cx| {
+            let settings = Settings::default();
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            let mut form =
+                SettingsForm::new(&settings, &AppLockConfig::default(), updates, window, cx);
+            window.activate_window();
+            form.select_section(SettingsSection::Terminal, window, cx);
+            form
+        });
+        cx.simulate_resize(gpui::size(px(850.), px(360.)));
+        cx.run_until_parked();
+        let scroll = form.read_with(cx, |form, _| form.scroll_handle());
+        for id in ["line-toggle", "timestamp-toggle"] {
+            cx.update(|window, _| {
+                scroll.scroll_to_bottom();
+                window.refresh();
+            });
+            cx.run_until_parked();
+            assert!(scroll.offset().y < px(-100.), "manual scroll was reset");
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            let target = cx.debug_bounds(id).unwrap();
+            assert!(
+                ui::fully_visible(target, scroll.bounds()),
+                "{id} at {target:?} outside {:?}",
+                scroll.bounds()
+            );
+        }
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.values.line_numbers, form.initial.line_numbers);
+            assert_ne!(form.values.line_timestamps, form.initial.line_timestamps);
+        });
+    }
+
+    #[gpui::test]
     fn restoring_the_saved_color_in_a_recovered_draft_clears_unsaved_changes(
         app: &mut gpui::TestAppContext,
     ) {
-        let (form, cx) = app.add_window_view(|_, cx| {
+        let (form, cx) = app.add_window_view(|window, cx| {
             let settings = Settings::default();
             let updates = cx.new(|cx| Updates::new(&settings, cx));
-            SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx)
+            SettingsForm::new(&settings, &AppLockConfig::default(), updates, window, cx)
         });
         form.update_in(cx, |form, _, cx| {
             let warn = form
@@ -704,25 +804,81 @@ mod tests {
         assert_eq!(parse_color("+12345"), None);
     }
 
-    #[gpui::test]
-    fn comparing_presets_keeps_custom_colors_and_partial_edits(app: &mut gpui::TestAppContext) {
-        use rustterm::terminal::AnsiPalette;
+    fn appearance_page(
+        app: &mut gpui::TestAppContext,
+    ) -> (Entity<SettingsForm>, &mut gpui::VisualTestContext) {
         let (form, cx) = app.add_window_view(|window, cx| {
             let settings = Settings {
                 check_updates: false,
                 ..Settings::default()
             };
             let updates = cx.new(|cx| Updates::new(&settings, cx));
-            let mut form = SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx);
+            let mut form =
+                SettingsForm::new(&settings, &AppLockConfig::default(), updates, window, cx);
+            window.activate_window();
             form.select_section(SettingsSection::Appearance, window, cx);
             form
         });
         cx.simulate_resize(gpui::size(px(1080.), px(1480.)));
-        let click = |cx: &mut gpui::VisualTestContext, label| {
-            let bounds = cx.debug_bounds(label).expect(label);
-            cx.simulate_click(bounds.center(), Default::default());
-            cx.run_until_parked();
-        };
+        (form, cx)
+    }
+
+    fn click(cx: &mut gpui::VisualTestContext, label: &'static str) {
+        let bounds = cx.debug_bounds(label).expect(label);
+        cx.simulate_click(bounds.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn palette_choices_preserve_an_uncommitted_color_edit(app: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler;
+        use rustterm::terminal::AnsiPalette;
+        let (form, cx) = appearance_page(app);
+        let warn = form.read_with(cx, |form, _| {
+            form.fields
+                .field(i18n_key::WORKSPACE_WARN_COLOR_RGB)
+                .clone()
+        });
+        cx.update(|window, cx| warn.read(cx).focus_handle().focus(window, cx));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("#112233");
+        click(cx, i18n_key::SETTINGS_PALETTE_NORD);
+        warn.update_in(cx, |field, window, cx| {
+            field.focus_handle().focus(window, cx);
+            field.select_all(cx);
+            field.replace_and_mark_text_in_range(None, "ab", None, window, cx);
+        });
+        cx.run_until_parked();
+        for choice in [
+            i18n_key::SETTINGS_PALETTE_GRUVBOX,
+            i18n_key::SETTINGS_PALETTE_DRAFT,
+        ] {
+            click(cx, choice);
+            warn.read_with(cx, |field, _| assert!(field.is_composing(), "{choice}"));
+        }
+        warn.update_in(cx, |field, window, cx| {
+            field.replace_text_in_range(None, "abcdef", window, cx)
+        });
+        cx.run_until_parked();
+        click(cx, i18n_key::SETTINGS_PALETTE_GRUVBOX);
+        form.read_with(cx, |form, cx| {
+            assert_eq!(
+                form.settings(cx).unwrap().theme,
+                AnsiPalette::GruvboxDark.preset()
+            );
+        });
+        click(cx, i18n_key::SETTINGS_PALETTE_DRAFT);
+        form.read_with(cx, |form, cx| {
+            let theme = form.settings(cx).unwrap().theme;
+            assert_eq!(theme.ansi, AnsiPalette::Nord);
+            assert_eq!(theme.warn, 0xabcdef);
+        });
+    }
+
+    #[gpui::test]
+    fn comparing_presets_keeps_custom_colors_and_partial_edits(app: &mut gpui::TestAppContext) {
+        use rustterm::terminal::AnsiPalette;
+        let (form, cx) = appearance_page(app);
         click(cx, i18n_key::SETTINGS_PALETTE_NORD);
         for code in ["#3355AA", "#12"] {
             form.update_in(cx, |form, _, cx| {
@@ -759,10 +915,10 @@ mod tests {
 
     #[gpui::test]
     fn git_sync_is_reachable_without_changing_preferences(app: &mut gpui::TestAppContext) {
-        let (form, cx) = app.add_window_view(|_, cx| {
+        let (form, cx) = app.add_window_view(|window, cx| {
             let settings = Settings::default();
             let updates = cx.new(|cx| Updates::new(&settings, cx));
-            SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx)
+            SettingsForm::new(&settings, &AppLockConfig::default(), updates, window, cx)
         });
         let sync = SettingsSection::ALL
             .into_iter()

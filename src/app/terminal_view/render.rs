@@ -105,6 +105,7 @@ impl TerminalView {
         )?;
         Some(
             div()
+                .id(("terminal-feedback", self.notices.revision))
                 .flex()
                 .min_w_0()
                 .max_w(gpui::relative(0.4))
@@ -132,6 +133,7 @@ impl TerminalView {
                 .child(
                     pane_button("feedback-dismiss", self.index, Icon::Close)
                         .debug_selector(|| "terminal-dismiss-notice".into())
+                        .map(ui::preserve_input_focus)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notices.dismiss(this.snapshot.as_deref());
                             cx.notify();
@@ -289,6 +291,31 @@ impl TerminalView {
     }
 }
 
+// GPUI keeps an open tooltip alive across frames. Read the current target
+// when it paints, including when output scrolls under a stationary pointer.
+struct LinkHint(gpui::WeakEntity<TerminalView>);
+
+impl Render for LinkHint {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(view) = self.0.upgrade() else {
+            return div();
+        };
+        let Some(link) = view.read(cx).hovered_link(cx) else {
+            return div();
+        };
+        let target = match link {
+            rustterm::terminal::TerminalLink::Url(value)
+            | rustterm::terminal::TerminalLink::RemotePath(value) => {
+                value.chars().take(512).collect::<String>()
+            }
+        };
+        ui::tooltip_surface(
+            rustterm::trf!(i18n_key::TERMINAL_OPEN_LINK_HINT, target = target),
+            window,
+        )
+    }
+}
+
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
@@ -300,19 +327,14 @@ impl Render for TerminalView {
             .min_h_0()
             .overflow_hidden();
         if self.visible && self.window_state.visibility.is_visible() {
+            let hovering_link = self.hovered_link(cx).is_some();
             body = body
                 .pr(px(ui::SCROLLBAR_WIDTH))
-                .when_some(self.hovered_link.as_ref(), |body, link| {
-                    let target = match link {
-                        rustterm::terminal::TerminalLink::Url(value)
-                        | rustterm::terminal::TerminalLink::RemotePath(value) => {
-                            value.chars().take(512).collect::<String>()
-                        }
-                    };
-                    let hint = rustterm::trf!(i18n_key::TERMINAL_OPEN_LINK_HINT, target = target);
-                    body.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(hint.clone())).into())
+                .when(hovering_link, |body| {
+                    let view = entity.downgrade();
+                    body.tooltip(move |_, cx| cx.new(|_| LinkHint(view.clone())).into())
                 })
-                .cursor(if self.hovered_link.is_some() {
+                .cursor(if hovering_link {
                     CursorStyle::PointingHand
                 } else {
                     CursorStyle::IBeam
@@ -506,7 +528,7 @@ impl Render for TerminalView {
                     this.update_link_hover(
                         window.mouse_position(),
                         event.modifiers,
-                        this.selection_drag.is_some() || this.mouse_button.is_some(),
+                        this.selection_drag.is_some() || this.mouse_buttons.contains(&true),
                         cx,
                     );
                 },
@@ -568,6 +590,26 @@ mod tests {
     use super::*;
     use rustterm::terminal::{SearchHighlight, Terminal};
 
+    fn dismiss_after_repeat(
+        cx: &mut gpui::VisualTestContext,
+        repeat: impl FnOnce(&mut gpui::VisualTestContext),
+    ) {
+        let close = "terminal-dismiss-notice";
+        let point = cx.debug_bounds(close).unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+        repeat(cx);
+        assert!(cx.debug_bounds(close).unwrap().contains(&point));
+        cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(close).is_some(),
+            "dismissed the later notice"
+        );
+        cx.simulate_click(point, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(close).is_none());
+    }
+
     #[gpui::test]
     fn dismissing_a_notice_does_not_hide_the_next_failed_paste(app: &mut gpui::TestAppContext) {
         use super::super::test_support::{connected_pair, terminal};
@@ -587,11 +629,7 @@ mod tests {
             cx.run_until_parked();
         };
         fail_paste(cx);
-        let dismiss = cx.debug_bounds("terminal-dismiss-notice").unwrap().center();
-        cx.simulate_click(dismiss, Default::default());
-        pane.update_in(cx, |_, _, cx| cx.notify());
-        cx.run_until_parked();
-        pane.update_in(cx, |view, _, cx| assert!(view.header_notice(cx).is_none()));
+        dismiss_after_repeat(cx, fail_paste);
         fail_paste(cx);
         pane.update_in(cx, |view, _, cx| assert!(view.header_notice(cx).is_some()));
         pane.update_in(cx, |view, _, cx| view.close(cx));
@@ -599,45 +637,44 @@ mod tests {
 
     #[gpui::test]
     fn repeated_failed_command_navigation_shows_the_notice_again(app: &mut gpui::TestAppContext) {
-        use super::super::test_support::{connected_pair, terminal};
-        use std::time::{Duration, Instant};
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
 
         let dir = tempfile::tempdir().unwrap();
-        let (session, _peer) = connected_pair();
-        let (pane, ref mut cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
         let navigate = |cx: &mut gpui::VisualTestContext| {
-            let version = pane.update_in(cx, |view, window, cx| {
+            let previous = pane.update_in(cx, |view, window, cx| {
                 window.activate_window();
                 view.navigate_command(true, false, cx);
-                view.snapshot.as_ref().unwrap().version
+                view.snapshot.as_ref().unwrap().shell.command_unavailable
             });
-            let deadline = Instant::now() + Duration::from_secs(3);
-            loop {
-                cx.run_until_parked();
-                if pane.read_with(cx, |view, _| {
-                    view.runs[0].request_snapshot();
-                    view.snapshot.as_ref().is_some_and(|s| {
-                        s.version != version && s.shell.command_unavailable.is_some()
-                    })
-                }) {
-                    break;
-                }
-                assert!(
-                    Instant::now() < deadline,
-                    "command navigation did not settle"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            wait_for_terminal(&pane, cx, "new navigation warning", |view, _| {
+                view.snapshot.as_ref().is_some_and(|s| {
+                    s.shell.command_unavailable.is_some() && s.shell.command_unavailable != previous
+                })
+            });
         };
         navigate(cx);
-        let dismiss = cx.debug_bounds("terminal-dismiss-notice").unwrap().center();
-        cx.simulate_click(dismiss, Default::default());
-        pane.update_in(cx, |view, _, cx| assert!(view.header_notice(cx).is_none()));
-        navigate(cx);
-        pane.update_in(cx, |view, _, cx| {
-            assert!(view.header_notice(cx).is_some());
-            view.close(cx);
+        dismiss_after_repeat(cx, navigate);
+        cx.update(|window, cx| {
+            assert!(
+                pane.read(cx).focus.is_focused(window),
+                "dismiss interrupted shell input"
+            )
         });
+        navigate(cx);
+        let close = "terminal-dismiss-notice";
+        let point = cx.debug_bounds(close).unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+        peer.write_all(b"ordinary output").unwrap();
+        wait_for_terminal(&pane, cx, "ordinary output", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.has_content)
+        });
+        assert!(cx.debug_bounds(close).unwrap().contains(&point));
+        cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(close).is_none());
+        pane.update_in(cx, |view, _, cx| view.close(cx));
     }
 
     #[test]
@@ -650,13 +687,14 @@ mod tests {
         notices.dismiss(Some(&snapshot));
         term.feed(b"ordinary output");
         let refreshed = term.snapshot();
-        notices.retain_warnings(Some(&refreshed));
+        notices.update_warnings(Some(&snapshot), Some(&refreshed));
         assert!(notices.header(Some(&refreshed), true).is_none());
         term.scroll_to_bottom();
-        notices.retain_warnings(Some(&term.snapshot()));
+        let recovered = term.snapshot();
+        notices.update_warnings(Some(&refreshed), Some(&recovered));
         term.navigate_command(true, false);
         let repeated = term.snapshot();
-        notices.retain_warnings(Some(&repeated));
+        notices.update_warnings(Some(&recovered), Some(&repeated));
         assert_eq!(notices.header(Some(&repeated), true), Some(message));
     }
 

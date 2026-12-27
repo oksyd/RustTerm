@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 impl TerminalView {
     pub(super) fn watch_snapshot(&mut self, cx: &mut Context<Self>) {
-        self.notices.retain_warnings(None);
+        self.notices.update_warnings(self.snapshot.as_deref(), None);
         self.snapshot_task = None;
         let Some(session) = self.runs.get(self.viewed_run) else {
             return;
@@ -63,9 +63,10 @@ impl TerminalView {
         };
         let details_changed = self.snapshot.as_deref().map(details) != Some(details(&snapshot));
         if !snapshot.mouse_reporting {
-            self.mouse_button = None;
+            self.mouse_buttons.fill(false);
         }
-        self.notices.retain_warnings(Some(&snapshot));
+        self.notices
+            .update_warnings(self.snapshot.as_deref(), Some(&snapshot));
         self.snapshot = Some(snapshot);
         if details_changed || previous_status != self.status_text() {
             cx.emit(PaneEvent::Activity);

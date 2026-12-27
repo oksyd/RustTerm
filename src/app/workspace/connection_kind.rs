@@ -2,8 +2,9 @@ pub(super) use crate::app::route_labels::{ConnectionRank, host};
 use crate::app::route_labels::{RouteLabels, matches_terms, without_port};
 use crate::app::ui::Icon;
 use gpui::{Div, TextOverflow, div, prelude::*};
-use rustterm::config::{Connection, Profile};
+use rustterm::config::{Connection, Profile, RedisTopology};
 use rustterm::i18n::{messages as key, tr};
+use std::borrow::Cow;
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -126,7 +127,7 @@ pub(super) fn address_label(mut address: String) -> Div {
         })
 }
 
-/// Keep userinfo, paths and query strings out of connection labels and comparisons.
+/// Keep compact addresses and host comparisons independent of URL paths and userinfo.
 pub(super) fn display_authority(endpoint: &str) -> &str {
     endpoint
         .split_once("://")
@@ -161,11 +162,11 @@ pub(super) fn target(connection: &Connection) -> String {
 /// Include useful account or database context, keeping endpoint formatting common to every view.
 pub(super) fn describe(connection: &Connection) -> String {
     let kind = ConnectionKind::of(connection).label();
-    let address = target(connection);
+    let address = match connection {
+        Connection::Ssh(_) | Connection::Rdp(_) => login_address(connection, true),
+        _ => target(connection),
+    };
     match connection {
-        Connection::Ssh(_) | Connection::Rdp(_) => {
-            format!("{kind} · {}", login_address(connection, address, true))
-        }
         Connection::Mysql(c) | Connection::Postgres(c) | Connection::ClickHouse(c)
             if !c.database.is_empty() =>
         {
@@ -181,7 +182,9 @@ pub(super) fn describe_profile(profile: &Profile, routes: &RouteLabels<'_>) -> S
         Connection::Mysql(_)
         | Connection::Postgres(_)
         | Connection::ClickHouse(_)
-        | Connection::Redis(_) => super::auth_fields::identity(&profile.connection),
+        | Connection::Redis(_)
+        | Connection::Elasticsearch(_)
+        | Connection::Pve(_) => super::auth_fields::identity(&profile.connection),
         connection => describe(connection),
     };
     if let Some(route) = routes.via(profile) {
@@ -199,20 +202,25 @@ fn database_username(connection: &Connection) -> &str {
     }
 }
 
-fn login_address(connection: &Connection, address: String, include_domain: bool) -> String {
+pub(super) fn login_address(connection: &Connection, include_domain: bool) -> String {
+    let address = target(connection);
     let user = match connection {
         Connection::Ssh(c) => c.username.as_str(),
+        Connection::Rdp(c) if include_domain => {
+            return crate::app::route_labels::rdp_login(c, address);
+        }
         Connection::Rdp(c) => c.username.as_str(),
+        Connection::Pve(c) => c.auth.identity(),
+        Connection::Redis(c) if c.topology == RedisTopology::Sentinel => {
+            c.sentinel_username.as_deref().unwrap_or_default()
+        }
+        Connection::Elasticsearch(c) if c.auth == rustterm::config::ElasticsearchAuth::Basic => {
+            c.username.as_str()
+        }
         other => database_username(other),
     };
     if user.is_empty() {
         return address;
-    }
-    if include_domain
-        && let Connection::Rdp(c) = connection
-        && let Some(domain) = c.domain.as_deref().filter(|domain| !domain.is_empty())
-    {
-        return format!("{domain}\\{user}@{address}");
     }
     format!("{user}@{address}")
 }
@@ -223,10 +231,7 @@ impl ConnectionRank {
         if query.is_empty() || rank == Self::Name {
             return rank;
         }
-        let mut address = target(&profile.connection);
-        if query.contains('@') || query.contains(char::is_whitespace) {
-            address = login_address(&profile.connection, address, query.contains('\\'));
-        }
+        let address = login_address(&profile.connection, query.contains('\\'));
         rank.with_address(&address, query)
     }
 }
@@ -239,14 +244,23 @@ pub(super) fn matches_connection(query: &str, profile: &Profile, name: &str, det
     }
     // Some account names are searchable but omitted from the compact description.
     let account = match &profile.connection {
-        Connection::Rdp(c) => c.domain.as_deref().unwrap_or_default(),
-        other => database_username(other),
+        Connection::Rdp(c) => Cow::Borrowed(c.domain.as_deref().unwrap_or_default()),
+        // URL-based profiles show the account and URL separately.
+        Connection::Elasticsearch(_) | Connection::Pve(_) if query.contains('@') => {
+            Cow::Owned(login_address(&profile.connection, true))
+        }
+        other => Cow::Borrowed(database_username(other)),
     };
     let ungrouped = if profile.group.is_none() {
         tr(key::WORKSPACE_UNGROUPED)
     } else {
         ""
     };
-    let text = format!("{name}\n{detail}\n{account}\n{ungrouped}").to_lowercase();
+    let abbreviation = match profile.connection {
+        Connection::Pve(_) => "pve",
+        Connection::Elasticsearch(_) => "es",
+        _ => "",
+    };
+    let text = format!("{name}\n{detail}\n{account}\n{ungrouped}\n{abbreviation}").to_lowercase();
     matches_terms(&text, query)
 }

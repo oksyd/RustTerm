@@ -442,6 +442,10 @@ impl ProfileForm {
                         .map(|(index, (value, label))| {
                             ui::choice_button((id, index), label, selected == value, true)
                                 .debug_selector(move || format!("{id}-{index}"))
+                                .when(
+                                    self.rdp_view.page == RdpPage::Display,
+                                    ui::preserve_input_focus,
+                                )
                                 .whitespace_nowrap()
                                 .focus(|style| style.border_color(rgb(ui::colors().text)))
                                 .on_click(cx.listener(move |this, _, window, cx| {

@@ -41,6 +41,7 @@ impl TransferTarget {
 pub(super) struct TransferStatus {
     pub target: TransferTarget,
     pub label: String,
+    pub details: Vec<String>,
     count: usize,
     failed: usize,
     metric: Option<String>,
@@ -64,7 +65,7 @@ impl Workspace {
         let mut entries = Vec::new();
         for tab in self.window_tabs(host).0 {
             for pane in tab.layout.pane_ids() {
-                let mut add = |view, activity: Activity| {
+                let mut add = |view, activity: Activity, details| {
                     let session = self
                         .pane_display_name(pane)
                         .unwrap_or_else(|| tab.title.clone());
@@ -89,6 +90,7 @@ impl Workspace {
                             source: activity.source,
                         },
                         label,
+                        details,
                         count: activity.count,
                         failed: activity.failed,
                         metric: activity.metric,
@@ -96,22 +98,22 @@ impl Workspace {
                 };
                 if let Some(files) = self.files.get(&pane) {
                     if expand_queues {
-                        for job in files.read(cx).transfer_jobs() {
-                            add(files.entity_id(), job);
+                        for (job, paths) in files.read(cx).transfer_jobs() {
+                            add(files.entity_id(), job, paths.into());
                         }
                     } else if let Some(activity) = files.read(cx).transfer_activity() {
-                        add(files.entity_id(), activity);
+                        add(files.entity_id(), activity, Vec::new());
                     }
                 }
                 match self.panes.get(&pane) {
                     Some(Pane::Terminal(view)) => {
                         if let Some(activity) = view.read(cx).transfer_activity() {
-                            add(view.entity_id(), activity);
+                            add(view.entity_id(), activity, Vec::new());
                         }
                     }
                     Some(Pane::Rdp(view)) => {
                         if let Some(activity) = view.read(cx).transfer_activity() {
-                            add(view.entity_id(), activity);
+                            add(view.entity_id(), activity, Vec::new());
                         }
                     }
                     _ => {}
@@ -275,6 +277,12 @@ impl Workspace {
             Icon::Folder
         };
         let menu = Menu::Transfers(window.window_handle().window_id());
+        // Keep a press tied to its action across queue updates.
+        let id = match target {
+            Some(job) => job.element_id(),
+            None if count == 0 => "review-rdp-files".into(),
+            None => "background-transfers".into(),
+        };
         let metric = if count == 0 {
             let size = format_bytes(storage?);
             if width >= 120. {
@@ -294,7 +302,7 @@ impl Workspace {
         };
         Some(
             div()
-                .id("background-transfers")
+                .id(id)
                 .debug_selector(|| "background-transfers".into())
                 .relative()
                 .h_full()

@@ -320,6 +320,23 @@ impl PaneProfiles {
         })
     }
 
+    pub(super) fn same_terminal_target(
+        &self,
+        id: usize,
+        next: &Profile,
+        profiles: &[Profile],
+    ) -> bool {
+        self.0.get(&id).is_some_and(|entry| {
+            if matches!(next.connection, Connection::Ssh(_)) {
+                // Switching authentication methods can still reconnect the same account.
+                entry.opened.vpn_profile == next.vpn_profile
+                    && super::panes::same_ssh_target(&entry.opened.connection, &next.connection)
+            } else {
+                entry.change(Some(next), profiles).is_none()
+            }
+        })
+    }
+
     pub(super) fn change(&self, id: usize, profiles: &[Profile]) -> Option<TargetChange> {
         let entry = self.0.get(&id)?;
         let saved = profiles.iter().find(|item| item.id == entry.opened.id);

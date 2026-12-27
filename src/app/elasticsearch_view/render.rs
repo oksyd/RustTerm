@@ -223,9 +223,15 @@ impl ElasticsearchView {
         heading
             .when(self.editor_open, |d| {
                 d.child(
-                    ui::icon_button("es-format", Icon::FileJson, msg::ES_FORMAT_QUERY)
-                        .debug_selector(|| "es-format".into())
-                        .on_click(cx.listener(|this, _, window, cx| this.format_query(window, cx))),
+                    ui::icon_button_with_reason(
+                        "es-format",
+                        Icon::FileJson,
+                        msg::ES_FORMAT_QUERY,
+                        self.query.read(cx).submission_blocker(),
+                    )
+                    .debug_selector(|| "es-format".into())
+                    .map(ui::preserve_input_focus)
+                    .on_click(cx.listener(|this, _, window, cx| this.format_query(window, cx))),
                 )
             })
             .child(
@@ -271,17 +277,14 @@ impl ElasticsearchView {
                 .on_click(cx.listener(|this, _, _, cx| this.run(Target::Mapping, cx))),
             )
         } else {
+            let blocker = self.search_blocker(cx);
             heading.child(
-                ui::text_button_with_reason(
-                    "es-run",
-                    msg::ES_RUN,
-                    ButtonStyle::Primary,
-                    self.request_blocker(),
-                )
-                .when(self.request_blocker().is_none(), |button| {
-                    button.tooltip(ui::hint(format!("{} · Ctrl+Enter", tr(msg::ES_RUN))))
-                })
-                .on_click(cx.listener(|this, _, _, cx| this.run(Target::Search, cx))),
+                ui::text_button_with_reason("es-run", msg::ES_RUN, ButtonStyle::Primary, blocker)
+                    .map(ui::preserve_input_focus)
+                    .when(blocker.is_none(), |button| {
+                        button.tooltip(ui::hint(format!("{} · Ctrl+Enter", tr(msg::ES_RUN))))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.run(Target::Search, cx))),
             )
         }
     }

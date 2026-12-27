@@ -51,6 +51,7 @@ struct Strip {
     viewport: Bounds<Pixels>,
     selected: Option<usize>,
     following: Option<usize>,
+    visible_pins: usize,
     slots: Vec<Slot>,
     /// The current frame's input handler owns this token. A hidden tab bar must
     /// never accept a drop at an old position (fullscreen, lock, closed window).
@@ -86,6 +87,7 @@ struct Active {
     serial: u64,
     source: AnyWindowHandle,
     drag: Dragged,
+    pinned: bool,
     owner: WeakEntity<Workspace>,
     marker: Option<Marker>,
     native_preview_visible: bool,
@@ -164,6 +166,7 @@ pub(in crate::app::workspace) fn draggable_pane(
         };
         begin(
             Dragged::Pane { tab, pane },
+            false,
             owner,
             &Label(title),
             window,
@@ -287,17 +290,19 @@ pub(in crate::app::workspace) fn drop_slot(element: Stateful<Div>, id: usize) ->
 
 pub(in crate::app::workspace) fn tab(
     element: Stateful<Div>,
-    id: usize,
+    tab: &super::Tab,
     title: String,
     owner: WeakEntity<Workspace>,
 ) -> Stateful<Div> {
+    let (id, pinned) = (tab.id, tab.pinned);
     drop_slot(element, id).on_drag(Label(title), move |label, _, window, cx| {
-        begin(Dragged::Tab(id), owner.clone(), label, window, cx)
+        begin(Dragged::Tab(id), pinned, owner.clone(), label, window, cx)
     })
 }
 
 fn begin(
     drag: Dragged,
+    pinned: bool,
     owner: WeakEntity<Workspace>,
     label: &Label,
     window: &mut Window,
@@ -328,6 +333,7 @@ fn begin(
         serial,
         source: window.window_handle(),
         drag,
+        pinned,
         owner,
         marker: None,
         native_preview_visible: false,
@@ -363,6 +369,7 @@ pub(in crate::app::workspace) fn strip(
     element: Stateful<Div>,
     selected: Option<usize>,
     following: Option<usize>,
+    visible_pins: usize,
     owner: WeakEntity<Workspace>,
 ) -> Stateful<Div> {
     element
@@ -399,6 +406,7 @@ pub(in crate::app::workspace) fn strip(
                             viewport: Bounds::new(Point::default(), window.viewport_size()),
                             selected,
                             following,
+                            visible_pins,
                             slots,
                             live: Rc::downgrade(&live),
                             native,
@@ -461,7 +469,8 @@ pub(in crate::app::workspace) fn strip(
 }
 
 impl Targets {
-    fn hit(&self, drag: Dragged, window: WindowId, position: Point<Pixels>) -> Option<Marker> {
+    fn hit(&self, active: &Active, window: WindowId, position: Point<Pixels>) -> Option<Marker> {
+        let drag = active.drag;
         let strip = self.strips.get(&window)?;
         if strip.live.strong_count() == 0 {
             return None;
@@ -490,7 +499,12 @@ impl Targets {
                 edge: drop_site::edge(bounds, position)?,
             });
         }
-        let (before, edge) = insertion(&strip.slots, position.x.into());
+        let (before, edge) = insertion(
+            &strip.slots,
+            position.x.into(),
+            strip.visible_pins,
+            active.pinned,
+        );
         Some(Marker::Strip {
             window,
             before: before.or(strip.following),
@@ -503,7 +517,7 @@ impl Targets {
     }
 
     fn hit_target(&mut self, position: Point<Pixels>, window: &Window) -> Option<Marker> {
-        let drag = self.active.as_ref()?.drag;
+        let active = self.active.as_ref()?;
         #[cfg(target_os = "linux")]
         let native = self.platform.target(&self.strips);
         #[cfg(windows)]
@@ -511,11 +525,11 @@ impl Targets {
         #[cfg(any(windows, target_os = "linux"))]
         if let Some(over) = native {
             return match over {
-                NativeTarget::Workspace(id, local) => self.hit(drag, id, local),
+                NativeTarget::Workspace(id, local) => self.hit(active, id, local),
                 NativeTarget::Outside => Some(Marker::Detach),
             };
         }
-        self.hit(drag, window.window_handle().window_id(), position)
+        self.hit(active, window.window_handle().window_id(), position)
     }
 }
 
@@ -631,6 +645,73 @@ mod tests {
         start(cx, from);
         cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn dragging_a_regular_tab_over_a_pin_previews_its_actual_drop_position(
+        app: &mut gpui::TestAppContext,
+    ) {
+        check_pin_boundary(app, false);
+    }
+
+    #[gpui::test]
+    fn dragging_a_pin_over_regular_tabs_previews_its_actual_drop_position(
+        app: &mut gpui::TestAppContext,
+    ) {
+        check_pin_boundary(app, true);
+    }
+
+    fn check_pin_boundary(app: &mut gpui::TestAppContext, dragging_pin: bool) {
+        let (_dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        cx.simulate_resize(size(px(1480.), px(700.)));
+        ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            for name in ["Second", "Third", "Fourth"] {
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(
+                    Profile::local(name, LocalConfig::default()),
+                    Err(anyhow::anyhow!("Disconnected")),
+                    slot,
+                    window,
+                    cx,
+                );
+            }
+            ws.set_tab_pinned(ws.primary.tabs[0].id, true, cx);
+            ws.set_tab_pinned(ws.primary.tabs[1].id, true, cx);
+            ws.set_active(if dragging_pin { 0 } else { 3 }, window, cx);
+        });
+        cx.run_until_parked();
+        let (to, boundary) = cx.update(|window, cx| {
+            let strip = &cx.global::<Targets>().strips[&window.window_handle().window_id()];
+            let [first, second, _, last] = strip.slots.as_slice() else {
+                panic!("expected two pinned and two regular tabs");
+            };
+            let x = if dragging_pin {
+                last.right - 4.
+            } else {
+                first.left + 4.
+            };
+            (point(px(x), strip.bounds.center().y), px(second.right))
+        });
+        let from = cx.debug_bounds("active-workspace-tab").unwrap().center();
+        drag(cx, from, to);
+        let preview = cx.update(|_, cx| {
+            let active = cx.global::<Targets>().active.as_ref().unwrap();
+            let Some(Marker::Strip { x, .. }) = active.marker else {
+                panic!("expected an insertion line");
+            };
+            x
+        });
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        let dropped = cx.debug_bounds("active-workspace-tab").unwrap();
+        let edge = if dragging_pin {
+            dropped.right()
+        } else {
+            dropped.left()
+        };
+        assert_eq!(edge, boundary);
+        assert_eq!(preview, edge);
     }
 
     #[gpui::test]

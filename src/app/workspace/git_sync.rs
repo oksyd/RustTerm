@@ -467,6 +467,7 @@ impl Workspace {
                                         &this.config.settings,
                                         &this.config.app_lock,
                                         this.updates.clone(),
+                                        window,
                                         cx,
                                     );
                                     form.sync.set_binding(

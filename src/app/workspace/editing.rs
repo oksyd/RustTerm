@@ -22,6 +22,15 @@ enum DraftOutcome {
     Saved,
 }
 
+fn name_input(placeholder: &'static str, value: &str, cx: &mut App) -> Entity<TextInput> {
+    cx.new(|cx| {
+        let mut input = TextInput::new(placeholder, false, cx);
+        input.set_value(value, cx);
+        input.select_all(cx);
+        input
+    })
+}
+
 impl Modal {
     fn library_item(&self, cx: &App) -> Option<LibraryItem> {
         match self {
@@ -43,8 +52,9 @@ impl super::window_ui::DialogState {
             }) => Vec::new(),
             Some(Modal::Profile { form, .. }) => form.read(cx).inputs(cx),
             Some(Modal::Settings(form)) => form.read(cx).inputs(cx),
-            Some(Modal::Group { fields, .. }) => fields.inputs(),
-            Some(Modal::SessionAlias { input, .. }) => vec![input.clone()],
+            Some(Modal::Group { input, .. } | Modal::SessionAlias { input, .. }) => {
+                vec![input.clone()]
+            }
             Some(Modal::Auth {
                 profile,
                 secret,
@@ -88,10 +98,8 @@ impl super::window_ui::DialogState {
         }
     }
 
-    pub(super) fn composing(&self, cx: &App) -> bool {
-        self.inputs(cx)
-            .iter()
-            .any(|input| input.read(cx).is_composing())
+    pub(super) fn has_pending_input(&self, cx: &App) -> bool {
+        crate::app::forms::has_pending_input(&self.inputs(cx), cx)
     }
 
     pub(super) fn focus_rejected_edit(&self, window: &mut Window, cx: &mut App) -> bool {
@@ -123,6 +131,7 @@ impl Workspace {
             || self.modal_saving
             || self.active_authentication(window, cx).is_some()
             || self.host_state(window).prompts.is_busy()
+            || self.input_composing(window, cx)
         {
             return;
         }
@@ -148,6 +157,7 @@ impl Workspace {
                 &self.config.settings,
                 &self.config.app_lock,
                 self.updates.clone(),
+                window,
                 cx,
             )
         });
@@ -256,7 +266,11 @@ impl Workspace {
             Some(Modal::Settings(form)) => {
                 form.read(cx).is_dirty(cx) || form.read(cx).has_sync_edits(cx)
             }
-            Some(Modal::Group { fields, .. }) => fields.is_dirty(cx),
+            Some(Modal::Group {
+                input,
+                original_name,
+                ..
+            }) => input.read(cx).value() != original_name.as_deref().unwrap_or_default(),
             _ => false,
         }
     }
@@ -290,7 +304,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.modal_in(window).is_none() || self.ui_for(window).dialog.composing(cx) {
+        if self.modal_in(window).is_none()
+            || !crate::app::ui::popup::accepts_modifiers(&event.keystroke)
+            || self.ui_for(window).dialog.has_pending_input(cx)
+        {
             return false;
         }
         match event.keystroke.key.as_str() {
@@ -402,7 +419,7 @@ impl Workspace {
             return;
         }
         if self.primary.state.is_locked()
-            || self.ui_for(window).dialog.composing(cx)
+            || self.ui_for(window).dialog.has_pending_input(cx)
             || self.closing
             || self.modal_saving
         {
@@ -544,7 +561,7 @@ impl Workspace {
     ) {
         if self.primary.state.is_locked()
             || (self.modal_saving && window.window_handle() == self.primary.state.handle)
-            || self.ui_for(window).dialog.composing(cx)
+            || self.ui_for(window).dialog.has_pending_input(cx)
             || self.host_state(window).prompts.is_busy()
         {
             return;
@@ -711,15 +728,15 @@ impl Workspace {
             }
             Some(Modal::Group {
                 id,
-                creating,
                 parent,
-                fields,
+                original_name,
+                input,
             }) => {
-                let name = fields.get(i18n_key::WORKSPACE_GROUP_NAME, cx);
+                let name = input.read(cx).value().to_owned();
                 // A retry after an uncertain commit edits the already installed group.
                 if let Some(group) = config.groups.iter_mut().find(|group| group.id == *id) {
                     group.name = name;
-                } else if *creating {
+                } else if original_name.is_none() {
                     config.groups.push(Group {
                         id: *id,
                         name,
@@ -734,6 +751,46 @@ impl Workspace {
         config.validate()?;
         Ok(config)
     }
+
+    pub(super) fn edit_group(
+        &mut self,
+        editing: Option<Uuid>,
+        parent: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.closing
+            || self.lock_screen.locked
+            || self.modal_in(window).is_some()
+            || self.host_state(window).prompts.is_busy()
+        {
+            return;
+        }
+        let (id, parent, original_name) = match editing {
+            Some(id) => {
+                let Some(group) = self.config.groups.iter().find(|g| g.id == id) else {
+                    return;
+                };
+                (id, group.parent, Some(group.name.clone()))
+            }
+            None => (Uuid::new_v4(), parent, None),
+        };
+        let input = name_input(
+            i18n_key::WORKSPACE_GROUP_NAME,
+            original_name.as_deref().unwrap_or_default(),
+            cx,
+        );
+        self.remember_popup_focus(window, cx);
+        input.read(cx).focus_handle().focus(window, cx);
+        self.primary.ui.dialog.modal = Some(Modal::Group {
+            id,
+            parent,
+            original_name,
+            input,
+        });
+        cx.notify();
+    }
+
     pub(super) fn edit_session_alias(
         &mut self,
         pane: usize,
@@ -741,12 +798,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let alias = self.session_names.alias(pane).unwrap_or_default();
-        let input = cx.new(|cx| {
-            let mut input = TextInput::new(i18n_key::WORKSPACE_SESSION_ALIAS, false, cx);
-            input.set_value(alias, cx);
-            input.select_all(cx);
-            input
-        });
+        let input = name_input(i18n_key::WORKSPACE_SESSION_ALIAS, alias, cx);
         self.remember_popup_focus(window, cx);
         self.ui_for_mut(window).dialog.modal = Some(Modal::SessionAlias { pane, input });
         cx.notify();
@@ -756,7 +808,7 @@ impl Workspace {
         if let Some(Modal::SessionAlias { pane, input }) = self.modal_in(window) {
             if self.closing
                 || self.primary.state.is_locked()
-                || self.ui_for(window).dialog.composing(cx)
+                || self.ui_for(window).dialog.has_pending_input(cx)
                 || self.host_state(window).prompts.is_busy()
                 || !self.modal_submit_enabled(window, cx)
                 || self.ui_for(window).dialog.focus_rejected_edit(window, cx)
@@ -802,7 +854,7 @@ impl Workspace {
         if self.closing
             || self.primary.state.is_locked()
             || self.modal_saving
-            || self.primary.ui.dialog.composing(cx)
+            || self.primary.ui.dialog.has_pending_input(cx)
             || self.host_state(window).prompts.is_busy()
             || self.primary.ui.dialog.focus_rejected_edit(window, cx)
         {
@@ -852,6 +904,16 @@ impl Workspace {
                     Some(Modal::Settings(form)) => form.update(cx, |form, cx| {
                         form.reveal_validation_error(&error, window, cx)
                     }),
+                    Some(Modal::Group { input, .. })
+                        if let Some((i18n_key::COMMON_NAME, message)) =
+                            crate::app::forms::validation_details(&error) =>
+                    {
+                        input.update(cx, |name, cx| {
+                            name.set_validation_error(message, cx);
+                            name.focus_handle().focus(window, cx);
+                        });
+                        true
+                    }
                     _ => false,
                 };
                 self.primary.ui.dialog.error = (!shown).then(|| Message::from_error(error));
@@ -999,7 +1061,7 @@ impl Workspace {
                 if matches!(action, LeaveAction::CloseModal)
                     && let Some(item) = self.modal_in(window).and_then(|form| form.library_item(cx))
                 {
-                    self.reveal_library_item(item, cx);
+                    self.reveal_library_item(item);
                 }
                 self.clear_save_failure();
                 self.cleanup_credentials(cx);

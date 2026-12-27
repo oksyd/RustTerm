@@ -346,6 +346,8 @@ connections-ssh-import-credentials = 连接目标或认证方式将改变，如�
 connections-ssh-import-jump-auth = 跳板机的认证信息将改变。
 connections-ssh-import-retry = 连接信息已变更，请重新读取 SSH 配置。
 
+connections-remove = 移除
+
 connections-remove-argument = 移除参数
 
 connections-remove-environment-variable = 移除环境变量

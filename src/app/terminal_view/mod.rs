@@ -3,6 +3,7 @@
 
 mod activity;
 mod chrome;
+pub(super) use chrome::ConnectionTarget;
 mod clipboard;
 mod colors;
 mod completion;
@@ -10,6 +11,7 @@ mod context_menu;
 pub(super) use context_menu::Action as TerminalAction;
 mod feedback;
 mod folding;
+mod ime;
 mod input;
 mod lifecycle;
 mod links;
@@ -35,13 +37,13 @@ use crate::app::{
     text_input::TextInput,
 };
 use gpui::{
-    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Font, Pixels, Point, ScrollHandle,
+    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Font, Pixels, ScrollHandle,
     Subscription, Task,
 };
 use rustterm::config::{Connection, Profile, Settings};
 use rustterm::session::{ResizeReceipt, Session, ZmodemStatus};
 use rustterm::terminal::Snapshot;
-use std::{ops::Range, sync::Arc};
+use std::sync::Arc;
 
 const PADDING: f32 = 8.;
 const MAX_RETAINED_RUNS: usize = 8;
@@ -81,7 +83,6 @@ pub struct TerminalView {
     transfer_feedback: transfer::TransferFeedback,
     window_state: WindowState,
     selection_drag: Option<input::SelectionDrag>,
-    selection_pointer: Option<Point<Pixels>>,
     search_input: Entity<TextInput>,
     search_seed: search::Seed,
     search_origin: Option<search::Origin>,
@@ -97,7 +98,7 @@ pub struct TerminalView {
     focus: FocusHandle,
     menu_focus: FocusHandle,
     menu: Option<chrome::TerminalMenu>,
-    local_keys_down: std::collections::BTreeSet<String>,
+    local_keys_down: crate::app::interaction::ShortcutKeys,
     selected_pane_action: chrome::PaneMenuAction,
     layout_actions: crate::app::pane::LayoutActions,
     context_menu_index: usize,
@@ -130,15 +131,15 @@ pub struct TerminalView {
     notices: feedback::Notices,
     visible: bool,
     surface_visible: bool,
-    preedit: String,
-    preedit_selection: Range<usize>,
-    hovered_link: Option<rustterm::terminal::TerminalLink>,
+    preedit: ime::Preedit,
+    link_pointer: Option<gpui::Point<Pixels>>,
     link_press: Option<links::LinkPress>,
     paste_preview: Option<paste_preview::PastePreview>,
     pending_paste: Option<Task<()>>,
     copy_task: Option<Task<()>>,
     primary_copy_task: Option<Task<()>>,
-    mouse_button: Option<u8>,
+    // Only the three physical buttons have matching releases. Wheel codes do not.
+    mouse_buttons: [bool; 3],
     last_mouse: (u16, u16),
     wheel: input::WheelState,
     frame_motion: input::FrameMotion,
@@ -312,17 +313,13 @@ impl TerminalView {
         cx.notify();
     }
 
-    pub fn composing(&self) -> bool {
-        !self.preedit.is_empty()
-    }
-
     pub fn input_composing(&self, cx: &App) -> bool {
         self.composing()
-            || self.search_input.read(cx).is_composing()
+            || self.search_input.read(cx).has_pending_input()
             || self
                 .paste_preview
                 .as_ref()
-                .is_some_and(|preview| preview.input.read(cx).is_composing())
+                .is_some_and(|preview| preview.input.read(cx).has_pending_input())
     }
 
     pub fn metrics(&self) -> (usize, u64) {

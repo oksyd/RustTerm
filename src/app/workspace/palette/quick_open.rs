@@ -1,13 +1,22 @@
 use super::super::connection_kind::{ConnectionRank, describe_profile, matches_connection};
 use super::super::targets::saved_target_changed;
 use super::*;
-use crate::app::route_labels::RouteLabels;
+use crate::app::route_labels::{DestinationRank, RouteLabels};
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 type Groups = HashMap<Uuid, (usize, String)>;
 type ListOrder = HashMap<Uuid, (usize, usize)>;
+
+// Compare the requested destination before preferring an already open session.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct SessionRank {
+    destination: DestinationRank,
+    previous_target: bool,
+    inactive: bool,
+    label: ConnectionRank,
+}
 
 fn group_paths(config: &AppConfig) -> Groups {
     Group::tree(&config.groups)
@@ -145,7 +154,8 @@ fn ranked_connections(
         }
         matches.push((
             (
-                ConnectionRank::profile(profile, &query),
+                ConnectionRank::profile(profile, &query)
+                    .with_group(group.map(|(_, path)| path.as_str()), &query),
                 recent.get(&profile.id).copied().unwrap_or(usize::MAX),
                 if initial_list {
                     group.map_or(0, |(index, _)| *index)
@@ -274,7 +284,7 @@ impl Workspace {
                 if let Some(original) = self.original_name_if_aliased(pane) {
                     detail.insert_str(0, &format!("{original} · "));
                 }
-                if let Some(path) = self.session_directory(pane, cx) {
+                if let Some(path) = self.session_directory(pane, &opened.connection, cx) {
                     detail.insert_str(0, &format!("{path} · "));
                 }
                 if profile.is_none() && self.pane_profiles.previous_target(pane) {
@@ -301,7 +311,7 @@ impl Workspace {
                     None
                 };
                 let rank = (
-                    self.session_rank(&item, &query, cx),
+                    self.session_rank(&item, &query, window, cx),
                     initial && pane == current,
                     Reverse(visited),
                     list_order
@@ -317,18 +327,28 @@ impl Workspace {
         items.into_iter().map(|(_, item)| item).collect()
     }
 
-    fn session_rank(
-        &self,
-        item: &Item,
-        query: &str,
-        cx: &App,
-    ) -> (bool, ConnectionRank, bool, ConnectionRank) {
+    fn session_rank(&self, item: &Item, query: &str, window: &Window, cx: &App) -> SessionRank {
         let mut name = ConnectionRank::name(&item.label, query);
-        let profile = self
-            .palette_connection_profile(item)
-            .map_or(name, |profile| ConnectionRank::profile(profile, query));
+        let saved = self.palette_connection_profile(item);
+        let profile = saved.map_or(name, |profile| ConnectionRank::profile(profile, query));
+        let group = saved
+            .filter(|_| !query.is_empty())
+            .and_then(|p| p.group)
+            .and_then(|id| {
+                self.ui_for(window)
+                    .palette
+                    .quick_open
+                    .groups(&self.config)
+                    .get(&id)
+            })
+            .map(|(_, path)| path.as_str());
         let Action::Switch { pane, .. } = item.action else {
-            return (false, profile, true, ConnectionRank::Name);
+            return SessionRank {
+                destination: profile.with_group(group, query),
+                previous_target: false,
+                inactive: true,
+                label: ConnectionRank::Name,
+            };
         };
         if let Some(original) = self.original_name_if_aliased(pane) {
             name = name.min(ConnectionRank::name(&original, query));
@@ -337,12 +357,12 @@ impl Workspace {
             .panes
             .get(&pane)
             .is_none_or(|v| !v.is_running(cx) && !v.is_connecting(cx));
-        (
-            self.pane_profiles.previous_target(pane),
-            profile.min(name),
+        SessionRank {
+            destination: profile.min(name).with_group(group, query),
+            previous_target: self.pane_profiles.previous_target(pane),
             inactive,
-            name,
-        )
+            label: name,
+        }
     }
 
     pub(super) fn saved_matches(
@@ -385,7 +405,8 @@ impl Workspace {
         // On ties, prefer the live session and keep the new-session row explicit.
         let saved_first = saved.first().is_some_and(|first| {
             sessions.first().is_none_or(|best_session| {
-                self.session_rank(first, &query, cx) <= self.session_rank(best_session, &query, cx)
+                self.session_rank(first, &query, window, cx)
+                    <= self.session_rank(best_session, &query, window, cx)
             })
         });
         if saved_first {

@@ -3,7 +3,6 @@ use super::*;
 use alacritty_terminal::{
     index::Side,
     selection::{Selection, SelectionType},
-    term::cell::LineLength,
 };
 use std::{ops::Range, time::Duration};
 
@@ -95,7 +94,7 @@ struct ReflowAnchor {
     fingerprint: u64,
 }
 
-struct Projection {
+pub(super) struct Projection {
     hidden: Vec<Range<usize>>,
     total: usize,
     history: usize,
@@ -243,7 +242,7 @@ impl Terminal {
         let mut text = String::new();
         for row in block.output {
             let line = Line(row as i32 - grid.history_size() as i32);
-            text.push_str(&self.row_text(line, 0..self.content_columns(line), false));
+            text.push_str(&self.row_text(line, 0..self.content_columns(line)));
             if !grid[line][Column(grid.columns() - 1)]
                 .flags
                 .contains(Flags::WRAPLINE)
@@ -293,7 +292,6 @@ impl Terminal {
                 .row_text(
                     Line(block.header as i32 - viewport.raw_history as i32),
                     0..usize::from(self.size.columns),
-                    false,
                 )
                 .trim_end_matches(' ')
                 .to_owned(),
@@ -327,7 +325,7 @@ impl Terminal {
             Column(0),
         );
         let last = Line(block.output.end as i32 - grid.history_size() as i32 - 1);
-        let end = Point::new(last, Column(grid[last].line_length().0.saturating_sub(1)));
+        let end = Point::new(last, Column(self.content_columns(last).saturating_sub(1)));
         let trailing_newline = self
             .blocks
             .items
@@ -590,18 +588,22 @@ impl Terminal {
         projection
     }
 
+    fn projected_offset(&self, projection: &Projection) -> usize {
+        let grid = self.term.grid();
+        if grid.display_offset() == 0 {
+            return 0;
+        }
+        let top = projection.visual(grid.history_size() - grid.display_offset());
+        projection.history.saturating_sub(top)
+    }
+
     pub(super) fn viewport(&self) -> Viewport {
         let grid = self.term.grid();
         let markers = self.block_ranges();
         let projection = self.projection(&markers);
         let history = projection.history;
-        let start = if grid.display_offset() == 0 {
-            history
-        } else {
-            projection
-                .visual(grid.history_size() - grid.display_offset())
-                .min(history)
-        };
+        let offset = self.projected_offset(&projection);
+        let start = history - offset;
         let rows = usize::from(self.size.rows)
             + usize::from(self.scroll_fraction > 0. && !self.is_alternate());
         let lines = (start..(start + rows).min(projection.total))
@@ -610,15 +612,60 @@ impl Terminal {
         Viewport {
             lines,
             history,
-            offset: history - start,
+            offset,
             markers,
             raw_history: grid.history_size(),
         }
     }
 
+    // Scrolling only needs the mapping between visible and physical rows.
+    fn scroll_projection(&self) -> Projection {
+        if self.blocks.items.iter().any(|block| block.collapsed) {
+            self.projection(&self.block_ranges())
+        } else {
+            self.projection(&[])
+        }
+    }
+
+    pub fn scroll(&mut self, lines: i32) {
+        let projection = self.scroll_projection();
+        let offset = self
+            .projected_offset(&projection)
+            .saturating_add_signed(lines as isize);
+        self.scroll_in_projection(&projection, offset);
+        self.finish_history_scroll();
+    }
+
+    pub fn scroll_fractional(&mut self, lines: f64) {
+        if !lines.is_finite() || lines == 0. || self.is_alternate() {
+            return;
+        }
+        let projection = self.scroll_projection();
+        let position = (self.projected_offset(&projection) as f64 - self.scroll_fraction + lines)
+            .clamp(0., projection.history as f64);
+        let offset = position.ceil() as usize;
+        self.scroll_in_projection(&projection, offset);
+        self.scroll_fraction = (offset as f64 - position).clamp(0., 1.);
+        self.finish_history_scroll();
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_to(0);
+    }
+
+    /// Set the viewport's distance from the live bottom, clamped to retained history.
+    pub fn scroll_to(&mut self, offset: usize) {
+        self.scroll_projected(offset);
+        self.finish_history_scroll();
+    }
+
     pub(super) fn scroll_projected(&mut self, offset: usize) {
+        let projection = self.scroll_projection();
+        self.scroll_in_projection(&projection, offset);
+    }
+
+    fn scroll_in_projection(&mut self, projection: &Projection, offset: usize) {
         self.scroll_fraction = 0.;
-        let projection = self.projection(&self.block_ranges());
         let history = projection.history;
         let offset = offset.min(history);
         if offset == 0 {
@@ -651,19 +698,37 @@ impl Terminal {
         }
     }
 
-    pub(super) fn expand_at(&mut self, line: Line) {
+    /// Open only the output containing the target and reuse the same row map for scrolling.
+    pub(super) fn expand_at(&mut self, line: Line) -> Projection {
         let row = (line.0 + self.term.grid().history_size() as i32) as usize;
-        let ids: Vec<_> = self
-            .block_ranges()
-            .iter()
-            .filter(|block| block.output.contains(&row))
-            .map(|block| block.marker.id)
-            .collect();
-        for block in &mut self.blocks.items {
-            if ids.contains(&block.id) {
-                block.collapsed = false;
-            }
+        let mut ranges = self.block_ranges();
+        if let Some(range) = ranges
+            .iter_mut()
+            .find(|b| b.marker.collapsed && b.output.contains(&row))
+            && let Some(block) = self
+                .blocks
+                .items
+                .iter_mut()
+                .find(|b| b.id == range.marker.id)
+        {
+            block.collapsed = false;
+            range.marker.collapsed = false;
         }
+        self.projection(&ranges)
+    }
+
+    pub(super) fn reveal_search_point(&mut self, point: Point) {
+        self.scroll_fraction = 0.;
+        let projection = self.expand_at(point.line);
+        let grid = self.term.grid();
+        let top = projection.visual(grid.history_size() - grid.display_offset());
+        let hit = projection.visual((grid.history_size() as i32 + point.line.0) as usize);
+        // The top can be anywhere from the hit's first to its last visible position.
+        let next = top.clamp((hit + 1).saturating_sub(grid.screen_lines()), hit);
+        if next != top {
+            self.scroll_in_projection(&projection, projection.history.saturating_sub(next));
+        }
+        self.anchor_viewport();
     }
 }
 
@@ -714,6 +779,21 @@ mod tests {
     }
 
     #[test]
+    fn manually_selecting_one_word_of_output_does_not_copy_the_command_newline() {
+        let mut terminal = Terminal::new(24, 5, 100);
+        command(&mut terminal, "echo alpha", "alpha\r\n");
+        terminal.select_command_output(Some(1));
+        assert_eq!(terminal.selected_text().as_deref(), Some("alpha\n"));
+
+        terminal.begin_selection(1, 1, SelectionKind::Word);
+        assert_eq!(terminal.selected_text().as_deref(), Some("alpha"));
+        assert_eq!(terminal.selection_search_query().as_deref(), Some("alpha"));
+        terminal.begin_selection(0, 1, SelectionKind::Character);
+        terminal.update_selection(4, 1);
+        assert_eq!(terminal.selected_text_bounded(5).as_deref(), Some("alpha"));
+    }
+
+    #[test]
     fn copying_block_output_preserves_emitted_spaces_without_screen_padding() {
         let mut terminal = Terminal::new(40, 8, 100);
         command(&mut terminal, "printf", "   \r\nend  \r\n");
@@ -724,6 +804,41 @@ mod tests {
                 .as_deref(),
             Some("   \nend  \n")
         );
+        terminal.select_command_block(1);
+        assert_eq!(
+            terminal.selected_text().as_deref(),
+            Some("$ printf\n   \nend  \n")
+        );
+    }
+
+    #[test]
+    fn selection_and_block_copy_only_include_visible_output() {
+        let mut terminal = Terminal::new(40, 8, 100);
+        command(&mut terminal, "build", "a\x1b[8mxyz\x1b[28mb\r\n");
+        terminal.select_command_output(Some(1));
+        assert_eq!(terminal.selected_text().as_deref(), Some("a   b\n"));
+        terminal.select_command_block(1);
+        assert_eq!(
+            terminal.selected_text().as_deref(),
+            Some("$ build\na   b\n")
+        );
+        assert_eq!(
+            terminal.copy_command_block(1, BlockCopy::Output).as_deref(),
+            Some("a   b\n")
+        );
+        terminal.begin_selection(1, 1, SelectionKind::Character);
+        terminal.update_selection(3, 1);
+        assert_eq!(terminal.selected_text().as_deref(), Some("   "));
+        assert_eq!(terminal.selection_search_query(), None);
+    }
+
+    #[test]
+    fn selecting_uncached_output_preserves_emitted_spaces_on_the_last_line() {
+        let mut terminal = Terminal::new(40, 8, 100);
+        terminal.set_command_output_cache(false);
+        command(&mut terminal, "printf", "left\r\nend  \r\n");
+        terminal.select_command_output(Some(1));
+        assert_eq!(terminal.selected_text().as_deref(), Some("left\nend  "));
     }
 
     #[test]
@@ -823,6 +938,65 @@ mod tests {
             snapshot.lines[0].cells[0].search_highlight,
             Some(SearchHighlight::Current)
         );
+    }
+
+    #[test]
+    fn scrolling_across_a_fold_counts_only_visible_rows() {
+        let mut terminal = Terminal::new(24, 3, 100);
+        command(&mut terminal, "first", "one\r\ntwo\r\nthree\r\nfour\r\n");
+        command(&mut terminal, "second", "next\r\nlast\r\n");
+        terminal.toggle_command_fold(1);
+        terminal.scroll_to(usize::MAX);
+        let top = terminal.snapshot().history_size;
+        assert_eq!(lines(&terminal)[0], "$ first");
+        terminal.scroll(-1);
+        assert_eq!(lines(&terminal)[0], "$ second");
+        terminal.scroll_fractional(0.25);
+        let frame = terminal.snapshot();
+        assert_eq!(frame.display_offset, top);
+        assert_eq!(frame.scroll_fraction, 0.75);
+        assert_eq!(lines(&terminal)[0], "$ first");
+        terminal.scroll_to(top - 1);
+        assert_eq!(terminal.snapshot().scroll_fraction, 0.);
+        assert_eq!(lines(&terminal)[0], "$ second");
+    }
+
+    #[test]
+    fn finding_a_visible_hit_after_folded_output_keeps_the_same_reading_rows() {
+        let mut terminal = Terminal::new(24, 4, 100);
+        command(&mut terminal, "first", "one\r\ntwo\r\nthree\r\nfour\r\n");
+        command(&mut terminal, "second", "needle\r\nnext\r\nlast\r\n");
+        terminal.toggle_command_fold(1);
+        terminal.scroll_to(usize::MAX);
+        let before = lines(&terminal);
+        assert_eq!(before, ["$ first", "$ second", "needle", "next"]);
+
+        terminal.start_search("needle".into(), true);
+        while !terminal.search_step(64).complete {}
+        assert!(terminal.search_next(false));
+        assert_eq!(lines(&terminal), before);
+        assert_eq!(
+            terminal.snapshot().lines[2].cells[0].search_highlight,
+            Some(SearchHighlight::Current)
+        );
+    }
+
+    #[test]
+    fn finding_a_hit_below_a_fold_scrolls_only_the_visible_distance() {
+        let mut terminal = Terminal::new(24, 4, 100);
+        command(&mut terminal, "before", "context\r\n");
+        command(&mut terminal, "fold", "one\r\ntwo\r\nthree\r\nfour\r\n");
+        command(&mut terminal, "after", "needle\r\nnext\r\n");
+        terminal.toggle_command_fold(2);
+        terminal.scroll_to(usize::MAX);
+        assert_eq!(
+            lines(&terminal),
+            ["$ before", "context", "$ fold", "$ after"]
+        );
+        terminal.start_search("needle".into(), true);
+        while !terminal.search_step(64).complete {}
+        assert!(terminal.search_next(false));
+        assert_eq!(lines(&terminal), ["context", "$ fold", "$ after", "needle"]);
     }
 
     #[test]

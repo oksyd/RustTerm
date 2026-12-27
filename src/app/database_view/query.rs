@@ -69,6 +69,7 @@ impl DatabaseView {
         let toolbar = ui::dock_toolbar()
             .px_2()
             .when(document.editor_open, |d| {
+                let blocker = self.query_blocker(cx);
                 d.child(
                     render::action(
                         "database-run",
@@ -77,11 +78,11 @@ impl DatabaseView {
                         } else {
                             i18n_key::DATABASE_RUN_STATEMENT
                         },
-                        self.request_blocker(),
+                        blocker,
                         ButtonStyle::Primary,
                     )
                     .debug_selector(|| "database-run".into())
-                    .when(self.available(), |button| {
+                    .when(blocker.is_none(), |button| {
                         button.tooltip(ui::hint(tr(
                             i18n_key::DATABASE_EXECUTE_SELECTION_OR_STATEMENT_AT_CURSOR_CTRL_ENTER,
                         )))
@@ -92,7 +93,7 @@ impl DatabaseView {
                     render::action(
                         "database-run-script",
                         i18n_key::DATABASE_RUN_SCRIPT,
-                        self.request_blocker(),
+                        blocker,
                         ButtonStyle::Neutral,
                     )
                     .debug_selector(|| "database-run-script".into())

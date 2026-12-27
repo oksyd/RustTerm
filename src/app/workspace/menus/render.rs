@@ -120,11 +120,7 @@ impl Workspace {
             Menu::Tab(_) => 240.,
             Menu::Notices(_) => 460.,
             Menu::ConnectionType | Menu::Create | Menu::Child(ChildMenu::NewConnection) => 196.,
-            Menu::Tabs(_) | Menu::Child(ChildMenu::RecentlyClosed(_))
-                if items.iter().any(|item| !item.details.is_empty()) =>
-            {
-                440.
-            }
+            _ if menu.searchable() && items.iter().any(|item| !item.details.is_empty()) => 440.,
             Menu::Tabs(_) => 320.,
             Menu::File => 320.,
             Menu::Child(_) | Menu::Profile(_) | Menu::Group(_) => 300.,
@@ -155,6 +151,8 @@ impl Workspace {
         let state = &self.ui_for(window).menu;
         let pane = self.panes.get(&self.window_focus(window));
         let active = state.open == Some(menu);
+        let searching = state.match_indices().is_some();
+        let pending = state.has_pending_input(cx);
         let scroll = state.scroll_for(menu);
         let mut popup = ui::popup::surface(
             ui::RenderPolicy::for_window(window, cx),
@@ -220,13 +218,9 @@ impl Workspace {
             );
         }
         let mut items = div()
-            .when(
-                matches!(
-                    menu,
-                    Menu::Tabs(_) | Menu::Child(ChildMenu::RecentlyClosed(_))
-                ),
-                |list| ui::reveal_on_resize(list, scroll, state.index, cx),
-            )
+            .when(active, |list| {
+                ui::keep_selection_visible(list, scroll, state.index, cx)
+            })
             .id(if child {
                 "connection-submenu-items"
             } else {
@@ -245,9 +239,9 @@ impl Workspace {
             }
             let submenu = matches!(action, MenuAction::OpenChild(_));
             let disabled = self.action_disabled_reason(action, window, cx);
-            let enabled = disabled.is_none();
+            let enabled = disabled.is_none() && !pending;
             let selected = if active {
-                index == state.index && state.matches_row(index)
+                state.selected(index, action) && state.matches_row(index)
             } else {
                 matches!(action, MenuAction::OpenChild(child) if state.open == Some(Menu::Child(child)))
             };
@@ -269,16 +263,13 @@ impl Workspace {
                 (MenuAction::Disconnect, Some(Pane::PveConsole(_))) => {
                     i18n_key::WORKSPACE_CLOSE_CURRENT_PANE
                 }
-                (MenuAction::Disconnect, Some(Pane::Terminal(view))) => {
-                    view.read(cx).connection_menu_item().label
-                }
                 (MenuAction::Disconnect, Some(pane)) if pane.is_running(cx) => {
                     i18n_key::COMMON_DISCONNECT
                 }
                 (MenuAction::Disconnect, Some(_)) => i18n_key::COMMON_RECONNECT,
                 _ => item.label.as_ref(),
             };
-            let shortcut = item.binding(&self.config.settings, pane, cx);
+            let shortcut = item.binding(&self.config.settings);
             let dynamic_label = matches!(item.label, std::borrow::Cow::Owned(_));
             let caption = if dynamic_label { label } else { tr(label) }.to_owned();
             let tab = match (menu, action) {
@@ -302,12 +293,9 @@ impl Workspace {
                 _ => false,
             };
             let title = match (tab, action) {
-                (Some(tab), MenuAction::ActivateTab { pane, .. })
-                    if state.match_indices().is_some() =>
-                {
-                    self.pane_label(pane, &tab.title, self.pane_protected(pane, cx))
-                        .into_any_element()
-                }
+                (Some(tab), MenuAction::ActivateTab { pane, .. }) if searching => self
+                    .pane_label(pane, &tab.title, self.pane_protected(pane, cx))
+                    .into_any_element(),
                 (Some(tab), _) => {
                     self.workspace_tab_label(tab, self.pane_protected(tab.focused, cx))
                 }
@@ -327,26 +315,33 @@ impl Workspace {
                         MenuAction::ReopenClosedTab(id) => ("reopen-tab", id).into(),
                         MenuAction::ShowTransfers(target) => target.element_id(),
                         MenuAction::ReviewRdpFiles => "review-rdp-files".into(),
+                        MenuAction::TerminalConnection(target) => target.element_id(),
                         MenuAction::DisconnectDesktop(target) => {
                             target.element_id("disconnect-desktop")
                         }
                         MenuAction::ReconnectDesktop(target) => {
                             target.element_id("reconnect-desktop")
                         }
-                        _ => (if child { "submenu-item" } else { "menu-item" }, index).into(),
+                        // Static entries have a stable, untranslated message key.
+                        _ => gpui::SharedString::from(item.label.as_ref()).into(),
+                    })
+                    .when(selected && tab.is_some(), |row| {
+                        row.debug_selector(|| "selected-tab-menu-row".into())
                     })
                     .when(
                         action == MenuAction::Session(super::PaneCommand::Zoom),
                         |row| row.debug_selector(|| "menu-zoom".into()),
                     )
                     .when_some(disabled, |row, reason| row.tooltip(ui::hint(tr(reason))))
-                    .when(dynamic_label && enabled, |row| match tab {
-                        Some(tab) => row.tooltip(Self::tab_hint(tab.id, caption.clone(), cx)),
-                        None => row.tooltip(ui::hint(if item.details.is_empty() {
-                            caption
-                        } else {
-                            format!("{caption}\n{}", item.details.join(" · "))
-                        })),
+                    .when(dynamic_label && enabled, |row| {
+                        match tab.filter(|_| !searching) {
+                            Some(tab) => row.tooltip(Self::tab_hint(tab.id, caption.clone(), cx)),
+                            None => row.tooltip(ui::hint(if item.details.is_empty() {
+                                caption
+                            } else {
+                                format!("{caption}\n{}", item.details.join(" · "))
+                            })),
+                        }
                     })
                     .h(px(item.height()))
                     .px_3()
@@ -383,13 +378,22 @@ impl Workspace {
                                 {
                                     if submenu {
                                         this.menu_action(action, window, cx);
-                                    } else if this.ui_for(window).menu.index != index
+                                    } else if !this.ui_for(window).menu.selected(index, action)
                                         && this.ui_for(window).menu.matches_row(index)
                                     {
                                         this.ui_for_mut(window).menu.select(index, action);
                                         cx.notify();
                                     }
                                 }
+                            }))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this
+                                    .menu_in(window)
+                                    .is_some_and(|open| open == menu || open.root() == menu)
+                                {
+                                    this.menu_action(action, window, cx);
+                                }
+                                cx.stop_propagation();
                             }))
                     })
                     .child(
@@ -426,7 +430,7 @@ impl Workspace {
                             .flex_1()
                             .min_w_0()
                             .child(div().flex().min_w_0().child(title))
-                            .child(tab_details(&item.details))
+                            .child(item_details(&item.details))
                             .into_any_element()
                     })
                     .when(submenu, |d| d.child(icon(Icon::ChevronRight).size(px(12.))))
@@ -445,16 +449,7 @@ impl Workspace {
                                 .text_color(rgb(ui::colors().muted))
                                 .child(shortcut.to_owned()),
                         )
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this
-                            .menu_in(window)
-                            .is_some_and(|open| open == menu || open.root() == menu)
-                        {
-                            this.menu_action(action, window, cx);
-                        }
-                        cx.stop_propagation();
-                    })),
+                    }),
             );
         }
         popup
@@ -463,7 +458,7 @@ impl Workspace {
     }
 }
 
-fn tab_details(details: &[String]) -> gpui::Div {
+fn item_details(details: &[String]) -> gpui::Div {
     use super::super::connection_kind::address_label;
     let mut line = div()
         .flex()

@@ -28,6 +28,8 @@ sftp-could-not-read-directory-error = 读取目录失败：{ $error }
 sftp-previous-directory-unavailable = 无法重新打开上次浏览的目录（{ $path }）。
 sftp-terminal-directory-unavailable = SFTP 无法打开终端当前目录（{ $path }）。
 sftp-skipped-missing-folders = 已跳过历史记录中不存在的目录。
+sftp-entry-not-found = 当前目录中找不到“{ $name }”。
+sftp-invalid-input = 请输入不含制表符、换行符等控制字符的名称或路径。
 
 sftp-could-not-rename-item-error = 重命名失败：{ $error }
 

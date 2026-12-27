@@ -162,13 +162,13 @@ impl SettingsForm {
 
     fn sync_options(&self, cx: &Context<Self>) -> Div {
         let option = |id, label, help, selected, set: fn(&mut SyncForm, bool)| {
-            toggle(id, label, Some(help), selected).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    if this
-                        .inputs(cx)
-                        .iter()
-                        .any(|input| input.read(cx).is_composing())
-                    {
+            self.toggle(
+                id,
+                label,
+                Some(help),
+                selected,
+                cx.listener(move |this, _, window, cx| {
+                    if this.has_pending_input(cx) {
                         return;
                     }
                     let needed_password = this.sync.needs_password();
@@ -181,8 +181,8 @@ impl SettingsForm {
                         }
                     }
                     cx.notify();
-                },
-            ))
+                }),
+            )
         };
         column()
             .child(section_heading(key::SYNC_CONTENT))
@@ -242,7 +242,7 @@ impl SettingsForm {
                         None,
                     )
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this.sync.remote_secret.read(cx).is_composing() {
+                        if this.has_pending_input(cx) {
                             return;
                         }
                         this.sync.restore = !this.sync.restore;
@@ -307,7 +307,7 @@ impl SettingsForm {
         let open = !matches!(self.sync.recovery, Recovery::Closed);
         let toggle = ui::disclosure("sync-recovery-toggle", tr(key::SYNC_RECOVERY), open, None)
             .on_click(cx.listener(move |this, _, window, cx| {
-                if this.sync.password.read(cx).is_composing() {
+                if this.has_pending_input(cx) {
                     return;
                 }
                 this.sync.clear_secrets(cx);
@@ -342,9 +342,10 @@ impl SettingsForm {
                     .debug_selector(|| "copy-sync-recovery".into())
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Recovery::Ready(secret) = &this.sync.recovery {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                secret.expose().to_owned(),
-                            ));
+                            crate::app::clipboard::write(
+                                cx,
+                                gpui::ClipboardItem::new_string(secret.expose().to_owned()),
+                            );
                             this.sync.recovery = Recovery::Copied;
                             cx.notify();
                         }

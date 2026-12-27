@@ -1,8 +1,8 @@
 use super::{PADDING, TerminalKind, TerminalView};
 use crate::app::ui;
 use gpui::{
-    App, Bounds, ContentMask, Context, Font, FontFeatures, Pixels, SharedString, TextRun,
-    UnderlineStyle, Window, fill, font, outline, point, px, rgb, size,
+    App, Bounds, ContentMask, Context, Font, FontFeatures, Pixels, TextRun, UnderlineStyle, Window,
+    fill, font, outline, point, px, rgb, size,
 };
 use rustterm::{
     color::{contrast, mix, readable_on},
@@ -168,18 +168,14 @@ impl TerminalView {
             .floor()
             .clamp(1., MAX_ROWS as f32) as u16;
         if !self.show_final_alternate {
-            if self.selection_drag.is_some()
-                && self
-                    .snapshot
-                    .as_ref()
-                    .is_some_and(|snapshot| snapshot.columns != columns || snapshot.rows != rows)
-            {
-                self.flush_motion(cx);
-                self.selection_drag = None;
-                self.selection_pointer = None;
-                self.link_press = None;
-            }
             if self.resize.request((columns, rows)) {
+                // Only a new layout invalidates the gesture. A delayed snapshot
+                // must not cancel a press made in the new layout.
+                if self.selection_drag.is_some() {
+                    self.flush_motion(cx);
+                    self.selection_drag = None;
+                    self.link_press = None;
+                }
                 // Layout may change during the resize cooldown. Wake the poller
                 // once; subsequent retries already follow the frame cadence.
                 self.poll_wake.notify_one();
@@ -254,7 +250,8 @@ pub(super) fn paint_terminal(
     let visible_columns = (f32::from(bounds.right() - origin.x) / f32::from(view.cell_width))
         .ceil()
         .max(0.) as usize;
-    let cursor_shape = if !snapshot.cursor.visible
+    let cursor_shape = if view.composing()
+        || !snapshot.cursor.visible
         || snapshot.cursor.row >= visible_rows
         || snapshot.cursor.column >= visible_columns
     {
@@ -425,34 +422,7 @@ pub(super) fn paint_terminal(
                 CursorShape::Block | CursorShape::Hidden => {}
             }
         }
-        if !view.preedit.is_empty()
-            && let Some(cursor) = view.cursor_bounds()
-        {
-            let text: SharedString = view.preedit.clone().into();
-            let run = TextRun {
-                len: text.len(),
-                font: view.font.clone(),
-                color: rgb(ui::colors().text).into(),
-                background_color: Some(rgb(ui::colors().raised).into()),
-                underline: Some(UnderlineStyle {
-                    thickness: px(1.),
-                    color: None,
-                    wavy: false,
-                }),
-                strikethrough: None,
-            };
-            let line = window
-                .text_system()
-                .shape_line(text, px(view.font_size), &[run], None);
-            let _ = line.paint(
-                cursor.origin,
-                view.line_height,
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        }
+        view.paint_preedit(window, cx);
     });
 }
 

@@ -249,10 +249,13 @@ impl Workspace {
                             .child(description)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, window, _| {
+                                cx.listener(move |this, _, window, cx| {
                                     let panel = &mut this.ui_for_mut(window).palette;
-                                    panel.pressed =
-                                        panel.displayed_action(index).map(Pressed::Mouse);
+                                    panel.pressed = if panel.has_pending_input(cx) {
+                                        None
+                                    } else {
+                                        panel.displayed_action(index).map(Pressed::Mouse)
+                                    };
                                 }),
                             )
                             .on_click(cx.listener(move |this, event, window, cx| {

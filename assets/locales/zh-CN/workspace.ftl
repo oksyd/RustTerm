@@ -407,8 +407,6 @@ workspace-restoring-workspace-done-total = 正在恢复工作区：{ $done }/{ $
 workspace-save-and-retry = 保存并重试
 workspace-retry-saving = 重试保存
 
-workspace-running = 运行中
-
 workspace-running-sessions = 运行会话
 
 workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that = 已打开的会话会继续运行。可同时删除仅供此配置使用的登录凭据。

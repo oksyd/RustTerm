@@ -533,11 +533,11 @@ impl DatabaseView {
             self.paste_cell(window, cx);
             return;
         }
-        if self.query_editor_visible()
-            && let Some(text) = crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx)
-        {
-            let input = &self.documents[self.active_document].sql_input;
-            input.update(cx, |input, cx| input.insert_text(&text, cx));
+        if !self.query_editor_visible() {
+            return;
+        }
+        let input = &self.documents[self.active_document].sql_input;
+        if input.update(cx, |input, cx| input.paste(window, cx)) {
             input.read(cx).focus_handle().focus(window, cx);
             cx.notify();
         }
@@ -716,8 +716,18 @@ impl DatabaseView {
         self.run_sql_mode(true, cx);
     }
 
+    fn query_blocker(&self, cx: &App) -> Option<&'static str> {
+        let doc = &self.documents[self.active_document];
+        self.request_blocker()
+            .or_else(|| doc.sql_input.read(cx).submission_blocker())
+            .or_else(|| doc.row_limit.read(cx).submission_blocker())
+    }
+
     fn run_sql_mode(&mut self, entire_script: bool, cx: &mut Context<Self>) {
-        if !self.available() || !self.query_editor_visible() || self.input_composing(cx) {
+        if self.query_blocker(cx).is_some()
+            || !self.query_editor_visible()
+            || self.input_composing(cx)
+        {
             return;
         }
         self.documents[self.active_document].output_editor_revision = None;

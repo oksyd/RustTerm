@@ -130,6 +130,8 @@ pub struct Snapshot {
     pub new_output: bool,
     pub shell: ShellSnapshot,
     pub search: SearchStatus,
+    /// Match indices intersecting this viewport. An empty range is the insertion point.
+    pub search_viewport: std::ops::Range<usize>,
     pub search_markers: SearchMarkers,
     pub has_selection: bool,
     pub has_content: bool,
@@ -810,6 +812,7 @@ impl Terminal {
         self.redraws.clear();
         if self.is_alternate() {
             self.final_alternate = Some(Arc::new(self.snapshot()));
+            self.clear_selection();
             self.term.swap_alt();
         }
         self.frozen_colors = Some(*self.term.colors());
@@ -824,8 +827,9 @@ impl Terminal {
             self.events.clone(),
         );
         std::mem::swap(readonly.grid_mut(), self.term.grid_mut());
+        // The selection and its drag origin refer to this same main grid.
+        readonly.selection = self.term.selection.take();
         self.term = readonly;
-        self.clear_selection();
         self.reconcile_rows();
         self.restore_primary();
         self.restore_viewport();
@@ -863,40 +867,6 @@ impl Terminal {
     }
     pub fn dimensions(&self) -> (u16, u16) {
         (self.size.columns, self.size.rows)
-    }
-    pub fn scroll(&mut self, lines: i32) {
-        self.shell.snapshot.focused_command = None;
-        self.shell.snapshot.command_unavailable = None;
-        let offset = self.viewport().offset.saturating_add_signed(lines as isize);
-        self.scroll_projected(offset);
-        self.viewport_evicted = false;
-        self.anchor_viewport();
-        self.version = self.version.wrapping_add(1);
-    }
-    pub fn scroll_fractional(&mut self, lines: f64) {
-        if !lines.is_finite() || lines == 0. || self.is_alternate() {
-            return;
-        }
-        let viewport = self.viewport();
-        let position = (viewport.offset as f64 - self.scroll_fraction + lines)
-            .clamp(0., viewport.history as f64);
-        let offset = position.ceil() as usize;
-        self.scroll_projected(offset);
-        self.scroll_fraction = (offset as f64 - position).clamp(0., 1.);
-        self.shell.snapshot.focused_command = None;
-        self.shell.snapshot.command_unavailable = None;
-        self.viewport_evicted = false;
-        self.anchor_viewport();
-        self.version = self.version.wrapping_add(1);
-    }
-    pub fn scroll_to_bottom(&mut self) {
-        self.scroll_to(0);
-    }
-    /// Set the viewport's distance from the live bottom, clamped to retained history.
-    pub fn scroll_to(&mut self, offset: usize) {
-        let viewport = self.viewport();
-        let target = offset.min(viewport.history);
-        self.scroll(target as i32 - viewport.offset as i32);
     }
     pub fn modes(&self) -> Modes {
         let m = self.term.mode();
@@ -971,7 +941,7 @@ mod theme;
 pub use theme::{AnsiPalette, Theme};
 mod reading;
 pub use reading::{
-    MAX_QUERY_BYTES as MAX_SEARCH_QUERY_BYTES, SearchMatch, SearchScope, SearchStatus,
+    MAX_QUERY_BYTES as MAX_SEARCH_QUERY_BYTES, SearchMatch, SearchScope, SearchStatus, SearchSteps,
     SelectionKind, SelectionPoint, SelectionSide,
 };
 mod highlight;

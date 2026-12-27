@@ -391,24 +391,22 @@ impl RdpView {
 
     pub(super) fn toolbar_navigation(
         &mut self,
-        event: &gpui::KeyDownEvent,
+        button: ToolbarButton,
+        stroke: &gpui::Keystroke,
+        held: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(button) = self.toolbar_focus.focused(window) else {
-            return false;
-        };
-        let key = event.keystroke.key.as_str();
-        let modifiers = event.keystroke.modifiers;
-        if !event.is_held {
+        let key = stroke.key.as_str();
+        if !held {
             self.toolbar_focus.activation = None;
         }
-        if !ui::popup::accepts_modifiers(&event.keystroke) {
+        if !ui::popup::accepts_modifiers(stroke) {
             return false;
         }
         let next = match key {
             "left" | "right" | "tab" => Some(button.adjacent(
-                key == "left" || modifiers.shift,
+                key == "left" || stroke.modifiers.shift,
                 self.can_switch_desktop(),
                 self.show_toolbar_metrics(window),
                 window.window_controls().minimize,
@@ -422,7 +420,7 @@ impl RdpView {
                     ToolbarButton::Actions => menu::Page::Actions,
                     _ => return false,
                 };
-                if !event.is_held && !self.toolbar_focus.escape_pressed {
+                if !held && !self.toolbar_focus.escape_pressed {
                     self.toggle_menu(page, window, cx);
                     if key == "up" && self.menu_trigger() == Some(page) {
                         self.select_last_menu_row();
@@ -431,14 +429,14 @@ impl RdpView {
                 None
             }
             "enter" | "space" => {
-                if !event.is_held && !self.toolbar_focus.escape_pressed {
+                if !held && !self.toolbar_focus.escape_pressed {
                     self.toolbar_focus.activation = Some((button, key.to_owned()));
                 }
                 None
             }
             "escape" => {
                 // Finish on key-up so a held Escape cannot repeat into the remote application.
-                self.toolbar_focus.escape_pressed |= !event.is_held;
+                self.toolbar_focus.escape_pressed |= !held;
                 None
             }
             _ => return false,

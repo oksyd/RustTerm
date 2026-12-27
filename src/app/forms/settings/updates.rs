@@ -33,34 +33,36 @@ impl SettingsForm {
         column()
             .child(self.update_summary(rendering, cx))
             .child(section_heading(i18n_key::UPDATES_PREFERENCES))
-            .child(
-                toggle(
-                    "auto-check-updates",
-                    i18n_key::UPDATES_AUTO_CHECK,
-                    Some(i18n_key::UPDATES_AUTO_CHECK_HELP),
-                    self.values.check_updates,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+            .child(self.toggle(
+                "auto-check-updates",
+                i18n_key::UPDATES_AUTO_CHECK,
+                Some(i18n_key::UPDATES_AUTO_CHECK_HELP),
+                self.values.check_updates,
+                cx.listener(|this, _, _, cx| {
                     this.values.check_updates = !this.values.check_updates;
                     cx.notify();
-                })),
-            )
+                }),
+            ))
             .when(cfg!(all(windows, target_arch = "x86_64")), |body| {
                 body.child(
-                    ui::toggle_row_enabled(
-                        "auto-download-portable-updates",
-                        tr(i18n_key::UPDATES_AUTO_DOWNLOAD_PORTABLE),
-                        Some(tr(i18n_key::UPDATES_AUTO_DOWNLOAD_PORTABLE_HELP)),
-                        self.values.auto_download_portable_updates,
-                        (!self.values.check_updates).then_some(i18n_key::UPDATES_REQUIRES_CHECKS),
-                    )
-                    .when(self.values.check_updates, |row| {
-                        row.on_click(cx.listener(|this, _, _, cx| {
-                            this.values.auto_download_portable_updates =
-                                !this.values.auto_download_portable_updates;
-                            cx.notify();
-                        }))
-                    }),
+                    self.focus_row(
+                        "portable-download",
+                        ui::toggle_row_enabled(
+                            "auto-download-portable-updates",
+                            tr(i18n_key::UPDATES_AUTO_DOWNLOAD_PORTABLE),
+                            Some(tr(i18n_key::UPDATES_AUTO_DOWNLOAD_PORTABLE_HELP)),
+                            self.values.auto_download_portable_updates,
+                            (!self.values.check_updates)
+                                .then_some(i18n_key::UPDATES_REQUIRES_CHECKS),
+                        )
+                        .when(self.values.check_updates, |row| {
+                            row.on_click(cx.listener(|this, _, _, cx| {
+                                this.values.auto_download_portable_updates =
+                                    !this.values.auto_download_portable_updates;
+                                cx.notify();
+                            }))
+                        }),
+                    ),
                 )
             })
             .child(section_heading(i18n_key::UPDATES_NETWORK))
@@ -107,7 +109,7 @@ impl SettingsForm {
             .pb_3()
             .border_b_1()
             .border_color(rgb(palette.border))
-            .child(summary);
+            .child(self.focus_row("update-summary", summary));
         if let Status::Downloading {
             received,
             total,
@@ -125,7 +127,7 @@ impl SettingsForm {
                     .gap_2()
                     .text_size(px(ui::metrics::CAPTION))
                     .text_color(rgb(palette.muted))
-                    .child(release_history())
+                    .child(self.focus_row("release-history", release_history()))
                     .when_some(
                         updates.last_checked.filter(|_| {
                             matches!(updates.status, Status::Current | Status::Available)
@@ -192,6 +194,10 @@ impl SettingsForm {
         .debug_selector(move || id.into())
         .flex_shrink_0()
         .px_3()
+        .when(
+            matches!(action, Action::Check | Action::Install),
+            |button| button.map(ui::preserve_input_focus),
+        )
         .when(enabled, |button| {
             button.on_click(cx.listener(move |this, _, window, cx| match action {
                 Action::Check | Action::Install => {
@@ -217,8 +223,8 @@ impl SettingsForm {
 
     pub(super) fn update_proxy<'a>(&self, cx: &'a App) -> Result<&'a str, Message> {
         let field = self.fields.field(i18n_key::UPDATES_PROXY).read(cx);
-        if let Some(reason) = field.rejection() {
-            return Err(reason.clone());
+        if let Some(reason) = field.submission_blocker() {
+            return Err(reason.into());
         }
         let proxy = field.value().trim();
         update::validate_proxy(proxy).map_err(|_| Message::new(i18n_key::UPDATES_INVALID_PROXY))?;
@@ -240,15 +246,18 @@ impl SettingsForm {
         let palette = ui::colors();
         let expanded = self.update_proxy_expanded;
         let input = self.fields.field(i18n_key::UPDATES_PROXY);
+        let pending = input.read(cx).has_pending_input();
         let (summary, invalid) = match self.update_proxy(cx) {
             Ok("") => (tr(i18n_key::UPDATES_DIRECT), false),
             Ok(proxy) => (proxy, false),
+            Err(_) if pending => ("", false),
             Err(_) => (tr(i18n_key::UPDATES_PROXY_INVALID_ADDRESS), true),
         };
         let toggle = div()
             .id("update-proxy-toggle")
             .debug_selector(|| "update-proxy-toggle".into())
             .tab_index(0)
+            .when(pending, |row| row.map(ui::preserve_input_focus))
             .cursor_pointer()
             .flex()
             .items_center()
@@ -280,21 +289,28 @@ impl SettingsForm {
             .on_click(cx.listener(|this, _, window, cx| {
                 if !this.update_proxy_expanded {
                     this.expand_update_proxy(window, cx);
-                } else {
+                } else if !this
+                    .fields
+                    .field(i18n_key::UPDATES_PROXY)
+                    .read(cx)
+                    .has_pending_input()
+                {
                     this.update_proxy_expanded = false;
                     cx.notify();
                 }
             }));
-        column().child(toggle).when(expanded, |body| {
-            body.child(input.clone())
-                .when(!input.read(cx).edit_rejected(), |body| {
-                    body.child(if invalid {
-                        hint(i18n_key::UPDATES_INVALID_PROXY).text_color(rgb(palette.danger))
-                    } else {
-                        hint(i18n_key::UPDATES_PROXY_HELP)
+        column()
+            .child(self.focus_row("update-proxy", toggle))
+            .when(expanded, |body| {
+                body.child(input.clone())
+                    .when(!input.read(cx).edit_rejected(), |body| {
+                        body.child(if invalid {
+                            hint(i18n_key::UPDATES_INVALID_PROXY).text_color(rgb(palette.danger))
+                        } else {
+                            hint(i18n_key::UPDATES_PROXY_HELP)
+                        })
                     })
-                })
-        })
+            })
     }
 }
 
@@ -410,7 +426,8 @@ mod tests {
             };
             let updates = cx.new(|cx| Updates::new(&settings, cx));
             settings.check_updates = true;
-            let mut form = SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx);
+            let mut form =
+                SettingsForm::new(&settings, &AppLockConfig::default(), updates, window, cx);
             form.select_section(SettingsSection::Updates, window, cx);
             form
         });
@@ -422,6 +439,66 @@ mod tests {
         let bounds = cx.debug_bounds(selector).expect(selector);
         cx.simulate_click(bounds.center(), Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn update_check_waits_for_the_proxy_paste(app: &mut TestAppContext) {
+        let (form, cx) = updates_page(app);
+        cx.simulate_resize(size(px(900.), px(520.)));
+        cx.run_until_parked();
+        click(cx, "update-proxy-toggle");
+        cx.simulate_input("http://old.example:7890");
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| assert!(form.update_proxy(cx).is_err()));
+        click(cx, "update-proxy-toggle");
+        cx.update(|window, cx| {
+            let form = form.read(cx);
+            assert!(form.update_proxy_expanded);
+            assert!(
+                form.inputs(cx)[0]
+                    .read(cx)
+                    .focus_handle()
+                    .is_focused(window)
+            );
+        });
+        click(cx, "check-updates");
+        form.read_with(cx, |form, cx| {
+            assert!(matches!(form.updates.read(cx).status, Status::Idle))
+        });
+        let proxy = "http://new.example:8080";
+        cx.update(|_, cx| copy.publish(proxy.into(), cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.update_proxy(cx).unwrap(), proxy)
+        });
+    }
+
+    #[gpui::test]
+    fn proxy_actions_preserve_an_uncommitted_ime_edit(app: &mut TestAppContext) {
+        let (form, cx) = updates_page(app);
+        cx.simulate_resize(size(px(900.), px(520.)));
+        cx.run_until_parked();
+        click(cx, "update-proxy-toggle");
+        let input = form.read_with(cx, |form, cx| form.inputs(cx)[0].clone());
+        cx.simulate_input("http://proxy.example:80");
+        input.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "88", None, window, cx);
+        });
+        cx.run_until_parked();
+        for button in ["update-proxy-toggle", "check-updates"] {
+            form.read_with(cx, |form, cx| assert!(form.update_proxy(cx).is_err()));
+            click(cx, button);
+            input.read_with(cx, |input, _| assert!(input.is_composing(), "{button}"));
+        }
+        input.update_in(cx, |input, window, cx| {
+            input.replace_text_in_range(None, "90", window, cx)
+        });
+        form.read_with(cx, |form, cx| {
+            assert!(matches!(form.updates.read(cx).status, Status::Idle));
+            assert_eq!(form.update_proxy(cx).unwrap(), "http://proxy.example:8090");
+        });
     }
 
     #[gpui::test]
@@ -482,6 +559,33 @@ mod tests {
                 });
             });
         }
+    }
+
+    #[gpui::test]
+    fn tab_reveals_update_actions_at_both_ends_of_a_short_page(app: &mut TestAppContext) {
+        let (form, cx) = updates_page(app);
+        cx.simulate_resize(size(px(640.), px(245.)));
+        cx.run_until_parked();
+        let scroll = form.read_with(cx, |form, _| form.scroll_handle());
+        cx.update(|window, _| {
+            scroll.scroll_to_bottom();
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let visible = |cx: &mut gpui::VisualTestContext, id| {
+            ui::fully_visible(cx.debug_bounds(id).unwrap(), scroll.bounds())
+        };
+        assert!(!visible(cx, "check-updates"));
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        assert!(visible(cx, "check-updates"));
+        assert!(!visible(cx, "update-proxy-toggle"));
+        cx.update(|window, cx| {
+            window.focus_prev(cx);
+            window.focus_prev(cx);
+        });
+        cx.run_until_parked();
+        assert!(visible(cx, "update-proxy-toggle"));
     }
 
     #[gpui::test]

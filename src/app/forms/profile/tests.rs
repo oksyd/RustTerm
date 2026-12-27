@@ -1,6 +1,5 @@
 use super::{
-    ConnectionDraft, ProfileForm, ProfileKind, SshAuthentication, display_text, preserve_text,
-    preserved_path,
+    ConnectionDraft, ProfileForm, ProfileKind, SshAuthentication, preserve_text, preserved_path,
 };
 use crate::app::forms::{field_error, parse_value};
 use gpui::{Entity, px, size};
@@ -72,6 +71,38 @@ mod profile_picker {
     }
 
     #[gpui::test]
+    fn opening_a_group_or_route_waits_for_the_field_paste(app: &mut gpui::TestAppContext) {
+        for (routes, label, trigger, value) in [
+            (false, i18n_key::COMMON_NAME, "profile-group", "Office"),
+            (
+                true,
+                i18n_key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
+                "ssh-tunnel",
+                "25",
+            ),
+        ] {
+            let (view, cx, _) = picker(app, routes);
+            let field = view.read_with(cx, |form, _| form.fields.field(label).clone());
+            let copy = cx.update(|window, cx| {
+                field.read(cx).focus_handle().focus(window, cx);
+                crate::app::clipboard::SelectionBuffer::Clipboard.request(cx)
+            });
+            cx.simulate_keystrokes("ctrl-a ctrl-v");
+            assert!(field.read_with(cx, |input, _| input.is_pasting()));
+            let point = cx.debug_bounds(trigger).unwrap().center();
+            cx.simulate_click(point, Default::default());
+            cx.run_until_parked();
+            cx.update(|_, cx| copy.publish(value.into(), cx));
+            cx.run_until_parked();
+            field.read_with(cx, |input, _| assert_eq!(input.value(), value, "{trigger}"));
+            assert!(cx.debug_bounds("profile-picker").is_none());
+            cx.simulate_click(point, Default::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("profile-picker").is_some(), "{trigger}");
+        }
+    }
+
+    #[gpui::test]
     fn profile_chooser_distinguishes_company_initials_in_groups_and_tunnels(
         app: &mut gpui::TestAppContext,
     ) {
@@ -97,13 +128,16 @@ mod profile_picker {
         for routes in [false, true] {
             let (view, cx, expected) = picker(app, routes);
             cx.simulate_keystrokes("enter");
-            cx.simulate_input("south office");
+            cx.simulate_input("office");
             crate::app::text_input::paste_oversized_text(cx);
+            crate::app::repeat_key(cx, "down");
             cx.simulate_keystrokes("enter");
             cx.run_until_parked();
             assert!(cx.debug_bounds("profile-picker").is_some());
             assert!(cx.debug_bounds("input-validation-error").is_some());
-            cx.simulate_keystrokes("down enter");
+            cx.simulate_keystrokes("down");
+            crate::app::repeat_key(cx, "down");
+            cx.simulate_keystrokes("enter");
             view.read_with(cx, |form, _| {
                 assert_eq!(
                     if routes { form.ssh_profile } else { form.group },
@@ -114,15 +148,66 @@ mod profile_picker {
     }
 
     #[gpui::test]
-    fn profile_chooser_prefers_the_exact_name_to_an_earlier_partial_match(
+    fn profile_chooser_prefers_the_exact_group_path_for_groups_and_ssh_routes(
         app: &mut gpui::TestAppContext,
     ) {
-        let (view, cx, expected) =
-            picker_for(app, false, ["Preproduction", "Production", "West", "East"]);
+        for routes in [true, false] {
+            for query in ["production / office", "production office"] {
+                let (view, cx, expected) =
+                    picker_for(app, routes, ["Preproduction", "Production", "West", "East"]);
+                cx.simulate_keystrokes("enter");
+                cx.simulate_input(query);
+                cx.simulate_keystrokes("enter");
+                view.read_with(cx, |form, _| {
+                    assert_eq!(
+                        if routes { form.ssh_profile } else { form.group },
+                        Some(expected),
+                        "{query}, routes={routes}"
+                    );
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn pasting_a_filter_never_selects_the_previous_group_or_tunnel(app: &mut gpui::TestAppContext) {
+        for routes in [false, true] {
+            let (view, cx, expected) = picker(app, routes);
+            let selection = |form: &ProfileForm, _: &gpui::App| {
+                if routes { form.ssh_profile } else { form.group }
+            };
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input("North Office");
+            let copy =
+                cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+            cx.simulate_keystrokes("ctrl-a ctrl-v enter");
+            cx.run_until_parked();
+            assert_eq!(view.read_with(cx, selection), None);
+            let previous = cx.debug_bounds("profile-option-0").unwrap();
+            cx.simulate_click(previous.center(), Default::default());
+            cx.run_until_parked();
+            assert_eq!(view.read_with(cx, selection), None);
+            cx.update(|_, cx| copy.publish("South Office".into(), cx));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            assert_eq!(view.read_with(cx, selection), Some(expected));
+        }
+    }
+
+    #[gpui::test]
+    fn shared_host_route_picker_prefers_the_complete_tunnel_name(app: &mut gpui::TestAppContext) {
+        let (view, cx, expected) = picker(app, true);
+        view.update(cx, |form, _| {
+            form.ssh_profiles[0].name = "relay-backup".into();
+            form.ssh_profiles[1].name = "relay".into();
+        });
         cx.simulate_keystrokes("enter");
-        cx.simulate_input("production / office");
+        cx.simulate_input("user@gateway.example relay");
         cx.simulate_keystrokes("enter");
-        assert_eq!(view.read_with(cx, |form, _| form.group), Some(expected));
+        assert_eq!(
+            view.read_with(cx, |form, _| form.ssh_profile),
+            Some(expected)
+        );
     }
 
     #[gpui::test]
@@ -138,7 +223,7 @@ mod profile_picker {
                 ssh.username = user.into();
             }
         });
-        for query in ["ops gateway.example", "ops@gateway.example"] {
+        for query in ["ops", "ops gateway.example", "ops@gateway.example"] {
             cx.simulate_keystrokes("enter");
             cx.simulate_input(query);
             cx.simulate_keystrokes("enter");
@@ -239,6 +324,34 @@ mod profile_picker {
         });
     }
 
+    fn assert_last_choice(form: &ProfileForm, routes: bool) {
+        if routes {
+            assert_eq!(form.ssh_profile, Some(form.ssh_profiles.last().unwrap().id));
+        } else {
+            assert_eq!(form.group, Some(form.groups.last().unwrap().0));
+        }
+    }
+
+    #[gpui::test]
+    fn shrinking_a_profile_keeps_the_chosen_group_or_tunnel_ready_for_enter(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for routes in [false, true] {
+            let (view, cx, _) = picker(app, routes);
+            cx.simulate_keystrokes("enter end");
+            cx.run_until_parked();
+            cx.simulate_resize(size(px(520.), px(230.)));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("profile-picker").is_none(),
+                "routes={routes}"
+            );
+            view.read_with(cx, |form, _| assert_last_choice(form, routes));
+        }
+    }
+
     #[gpui::test]
     fn profile_chooser_reveals_a_hidden_group_or_tunnel_before_accepting(
         app: &mut gpui::TestAppContext,
@@ -263,13 +376,7 @@ mod profile_picker {
             });
             assert!(cx.debug_bounds("profile-picker").is_some());
             cx.simulate_keystrokes("enter");
-            view.read_with(cx, |form, _| {
-                if routes {
-                    assert_eq!(form.ssh_profile, Some(form.ssh_profiles.last().unwrap().id));
-                } else {
-                    assert_eq!(form.group, Some(form.groups.last().unwrap().0));
-                }
-            });
+            view.read_with(cx, |form, _| assert_last_choice(form, routes));
         }
     }
 
@@ -280,13 +387,7 @@ mod profile_picker {
         for routes in [false, true] {
             let (view, cx, _) = picker(app, routes);
             cx.simulate_keystrokes("enter pagedown pagedown pagedown enter");
-            view.read_with(cx, |form, _| {
-                if routes {
-                    assert_eq!(form.ssh_profile, Some(form.ssh_profiles.last().unwrap().id));
-                } else {
-                    assert_eq!(form.group, Some(form.groups.last().unwrap().0));
-                }
-            });
+            view.read_with(cx, |form, _| assert_last_choice(form, routes));
             cx.simulate_keystrokes("enter pageup pageup pageup enter");
             view.read_with(cx, |form, _| {
                 assert_eq!(form.group, None);
@@ -698,6 +799,43 @@ fn pasted_endpoint_is_one_undoable_edit_for_saving_and_testing(app: &mut gpui::T
 }
 
 #[gpui::test]
+fn automatic_names_use_the_same_destination_for_inline_and_separate_ports(
+    app: &mut gpui::TestAppContext,
+) {
+    use ProfileKind::*;
+    for kind in [Rdp, Ssh, Telnet, Redis, Mysql, Postgres, ClickHouse] {
+        let (view, cx) = database_form(app, kind, None);
+        view.update(cx, |form, cx| {
+            let host = form.fields.field(i18n_key::WORKSPACE_HOST);
+            let port = form.fields.field(i18n_key::WORKSPACE_PORT);
+            let default = port.read(cx).value().to_owned();
+            for (address, expected) in [
+                ("desktop.test", "desktop.test:3390"),
+                ("2001:db8::1", "[2001:db8::1]:3390"),
+            ] {
+                host.update(cx, |input, cx| input.set_value(address, cx));
+                port.update(cx, |input, cx| input.set_value("3390", cx));
+                assert_eq!(form.profile_name(cx), expected, "{kind:?}");
+                port.update(cx, |input, cx| input.set_value(&default, cx));
+                assert_eq!(form.profile_name(cx), address);
+                host.update(cx, |input, cx| input.set_value(expected, cx));
+                assert_eq!(form.profile_name(cx), expected);
+            }
+            host.update(cx, |input, cx| {
+                input.set_value(format!("office.test:{default}"), cx)
+            });
+            assert_eq!(form.profile_name(cx), "office.test");
+            host.update(cx, |input, cx| input.set_value("OFFICE.test.", cx));
+            assert_eq!(form.profile_name(cx), "office.test");
+            form.fields
+                .field(i18n_key::COMMON_NAME)
+                .update(cx, |input, cx| input.set_value("Lab", cx));
+            assert_eq!(form.profile_name(cx), "Lab");
+        });
+    }
+}
+
+#[gpui::test]
 fn inline_addresses_reach_every_host_form_without_guessing_ipv6_ports(
     app: &mut gpui::TestAppContext,
 ) {
@@ -881,6 +1019,37 @@ fn advanced_routes_are_available_only_for_network_destinations(app: &mut gpui::T
 }
 
 #[gpui::test]
+fn database_forms_reveal_rejected_edits_in_display_order(app: &mut gpui::TestAppContext) {
+    use ProfileKind::*;
+    for kind in [Mysql, Postgres, ClickHouse, Redis] {
+        let (view, cx) = database_form(app, kind, None);
+        view.update(cx, |form, cx| {
+            let password = form.credentials.input.clone();
+            let database = form
+                .fields
+                .field(if kind == Redis {
+                    i18n_key::REDIS_DATABASE_INDEX
+                } else {
+                    i18n_key::DATABASE_DATABASE_NAME
+                })
+                .clone();
+            for input in [&password, &database] {
+                input.update(cx, |field, cx| {
+                    field.show_rejection(i18n_key::REDIS_TEXT_IS_LIMITED_TO_64_KIB, cx)
+                });
+            }
+            assert_eq!(
+                form.reveal_rejected_edit(cx),
+                Some(password.clone()),
+                "{kind:?}"
+            );
+            password.update(cx, |field, cx| field.clear(cx));
+            assert_eq!(form.reveal_rejected_edit(cx), Some(database), "{kind:?}");
+        });
+    }
+}
+
+#[gpui::test]
 fn redis_cluster_uses_zero_without_erasing_the_single_node_database(
     app: &mut gpui::TestAppContext,
 ) {
@@ -888,12 +1057,14 @@ fn redis_cluster_uses_zero_without_erasing_the_single_node_database(
         "cache",
         RedisConfig {
             database: 7,
+            credential: Some(rustterm::config::CredentialRef::new()),
             ..Default::default()
         },
     );
     let (form, cx) = database_form(app, ProfileKind::Redis, Some(profile));
     cx.simulate_resize(size(px(960.), px(700.)));
     form.update_in(cx, |form, _, cx| {
+        assert!(!form.inputs(cx).contains(&form.credentials.input));
         form.fields
             .field(i18n_key::REDIS_SENTINEL_SERVICE_NAME)
             .update(cx, |input, cx| input.set_value("primary", cx));
@@ -911,6 +1082,11 @@ fn redis_cluster_uses_zero_without_erasing_the_single_node_database(
             let config = form.redis_config(&[], cx).unwrap();
             assert_eq!(config.topology, topology);
             assert_eq!(config.database, database);
+            assert_eq!(
+                form.inputs(cx)
+                    .contains(form.fields.field(i18n_key::REDIS_DATABASE_INDEX)),
+                topology != RedisTopology::Cluster
+            );
         });
     }
 }
@@ -961,6 +1137,82 @@ fn elasticsearch_http_omits_the_ca_and_https_restores_the_draft(app: &mut gpui::
             );
         });
     }
+}
+
+#[gpui::test]
+fn choosing_a_sqlite_file_preserves_the_previous_path_and_undo_history(
+    app: &mut gpui::TestAppContext,
+) {
+    check_path_history(
+        app,
+        ProfileKind::Sqlite,
+        None,
+        i18n_key::DATABASE_DATABASE_FILE,
+    );
+}
+
+#[gpui::test]
+fn choosing_an_ssh_key_preserves_the_previous_path_and_undo_history(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{AuthMethod, SshConfig};
+    let profile = Profile::ssh(
+        "server",
+        SshConfig {
+            host: "host.example".into(),
+            username: "user".into(),
+            auth: AuthMethod::UnboundPrivateKey,
+            ..Default::default()
+        },
+    );
+    check_path_history(
+        app,
+        ProfileKind::Ssh,
+        Some(profile),
+        i18n_key::CONNECTIONS_PRIVATE_KEY_PATH,
+    );
+}
+
+fn check_path_history(
+    app: &mut gpui::TestAppContext,
+    kind: ProfileKind,
+    profile: Option<Profile>,
+    key: &'static str,
+) {
+    let (form, cx) = database_form(app, kind, profile);
+    let directory = std::env::current_dir().unwrap();
+    let draft = directory.join("draft.db");
+    let picked = directory.join("chosen.db");
+    let field = form.read_with(cx, |form, _| form.fields.field(key).clone());
+    let path =
+        |cx: &gpui::VisualTestContext| field.read_with(cx, |input, _| PathBuf::from(input.value()));
+    cx.update(|window, cx| {
+        window.activate_window();
+        field.read(cx).focus_handle().focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input(&draft.display().to_string());
+    assert_eq!(path(cx), draft);
+    cx.update(|window, cx| window.focus_next(cx));
+    let mut choose = |paths| {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        assert!(cx.cx.did_prompt_for_paths());
+        cx.cx.simulate_path_prompt_response(|_| paths);
+        cx.run_until_parked();
+    };
+    choose(None);
+    choose(Some(vec![picked.clone()]));
+    assert_eq!(path(cx), picked);
+    assert!(cx.update(|window, cx| field.read(cx).focus_handle().is_focused(window)));
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(path(cx), draft);
+    cx.simulate_keystrokes("ctrl-z");
+    assert!(!form.read_with(cx, |form, cx| form.is_dirty(cx)));
+    cx.simulate_keystrokes("ctrl-shift-z ctrl-shift-z");
+    assert_eq!(path(cx), picked);
 }
 
 #[gpui::test]
@@ -1037,14 +1289,40 @@ fn raw_drafts_detect_invalid_text_hidden_fields_and_empty_rows() {
 #[test]
 fn imported_control_characters_are_not_rewritten_by_an_unrelated_edit() {
     let original = "line one\nline two\tvalue\u{1b}";
-    let shown = display_text(original);
-    assert_eq!(preserve_text(&shown, original), original);
+    assert_eq!(preserve_text("line one line two value", original), original);
     assert_eq!(preserve_text("replacement", original), "replacement");
-    let path = PathBuf::from("/tmp/directory\nname");
-    assert_eq!(
-        preserved_path(&display_text(&path.display().to_string()), Some(&path)),
-        path
-    );
+    let path = PathBuf::from("directory\r\nname");
+    assert_eq!(preserved_path("directory name", Some(&path)), path);
+}
+
+#[gpui::test]
+fn renaming_a_local_connection_preserves_multiline_arguments_and_environment(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{Connection, LocalConfig};
+    let mut local = LocalConfig {
+        args: vec!["first\r\nsecond".into(), "one\r\n\r\ntwo".into()],
+        env: [("NOTES".into(), "line 1\r\nline 2".into())].into(),
+        ..Default::default()
+    };
+    let profile = Profile::local("Original", local.clone());
+    let (form, cx) = database_form(app, ProfileKind::Local, Some(profile));
+    form.update(cx, |form, cx| {
+        form.fields
+            .field(i18n_key::COMMON_NAME)
+            .update(cx, |input, cx| input.set_value("Renamed", cx));
+        let saved = form.profile(&[], cx).unwrap();
+        assert_eq!(saved.name, "Renamed");
+        assert_eq!(saved.connection, Connection::Local(local.clone()));
+        form.arguments[0]
+            .value
+            .update(cx, |input, cx| input.set_value("replacement", cx));
+        local.args[0] = "replacement".into();
+        assert_eq!(
+            form.profile(&[], cx).unwrap().connection,
+            Connection::Local(local)
+        );
+    });
 }
 
 #[test]

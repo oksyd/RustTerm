@@ -201,9 +201,12 @@ impl TunnelPanel {
                 return;
             }
         }
-        if selected.is_none() || (entering && self.editor.is_none()) {
-            self.manual_source = false;
+        let reopening = entering && self.editor.is_none();
+        if reopening {
             self.picker = None;
+        }
+        if reopening || selected.is_none() {
+            self.manual_source = false;
         }
         let requested = preferred
             .filter(|_| !self.manual_source && self.picker.is_none())
@@ -229,9 +232,7 @@ impl TunnelPanel {
         self.source_revision = self.source_revision.wrapping_add(1);
         // A highlighted connection is a pending choice. If it disappears,
         // Enter must wait for the user to choose another source.
-        if connections.len() <= 1 {
-            self.picker = None;
-        } else if let Some(picker) = &mut self.picker {
+        if let Some(picker) = &mut self.picker {
             picker.cursor = picker
                 .cursor
                 .and_then(|index| self.connections.get(index))
@@ -277,6 +278,7 @@ impl TunnelPanel {
         self.picker = None;
         if index != self.selected_connection {
             self.switch_connection(index);
+            self.rule_cursor = self.statuses.first().map(|status| status.rule.id);
         }
         self.list_focus.focus(window, cx);
         cx.notify();
@@ -290,9 +292,9 @@ impl TunnelPanel {
         self.controller = source.controller.clone();
         self.settings = self.controller.settings();
         self.discovery = self.controller.discovery();
-        let statuses = self.controller.statuses();
+        self.statuses = self.controller.statuses();
+        // A background switch must not redirect Enter to another connection.
         self.rule_cursor = None;
-        self.set_statuses(statuses);
         self.rules_scroll = gpui::ScrollHandle::new();
         self.expanded = None;
         self.editor = None;
@@ -301,31 +303,52 @@ impl TunnelPanel {
         self.error = None;
     }
 
-    fn set_statuses(&mut self, statuses: Vec<ForwardStatus>) {
-        if !statuses.iter().any(|s| Some(s.rule.id) == self.rule_cursor) {
-            self.rule_cursor = statuses.first().map(|s| s.rule.id);
+    fn rule_index(&self) -> Option<usize> {
+        let id = self.rule_cursor?;
+        self.statuses.iter().position(|s| s.rule.id == id)
+    }
+
+    fn list_position(&self) -> (Option<usize>, usize) {
+        match &self.picker {
+            Some(picker) => (picker.cursor, self.connections.len()),
+            None => (self.rule_index(), self.statuses.len()),
         }
-        if !statuses.iter().any(|s| Some(s.rule.id) == self.expanded) {
+    }
+
+    fn set_statuses(&mut self, statuses: Vec<ForwardStatus>) {
+        let previous = self.rule_index();
+        self.statuses = statuses;
+        if let Some(id) = self.rule_cursor {
+            match self.rule_index() {
+                // A saved rule can reach settings before the controller publishes its row.
+                Some(index) if previous.is_none() => self.rules_scroll.scroll_to_item(index + 1),
+                None if !self.settings.rules.iter().any(|rule| rule.id == id) => {
+                    self.rule_cursor = None;
+                }
+                _ => {}
+            }
+        }
+        if !self
+            .statuses
+            .iter()
+            .any(|s| Some(s.rule.id) == self.expanded)
+        {
             self.expanded = None;
             self.detail = None;
         } else if let Some(RuleDetail::Remove { rule, .. }) = &self.detail
             && (!self.settings.rules.contains(rule)
-                || !statuses
+                || !self
+                    .statuses
                     .iter()
                     .any(|s| s.service.is_none() && s.rule == *rule))
         {
             self.detail = None;
         }
-        self.statuses = statuses;
     }
 
     fn focus_rules(&self, window: &mut Window, cx: &mut App) {
         self.list_focus.focus(window, cx);
-        if let Some(index) = self
-            .statuses
-            .iter()
-            .position(|s| Some(s.rule.id) == self.rule_cursor)
-        {
+        if let Some(index) = self.rule_index() {
             self.rules_scroll.scroll_to_item(index + 1);
         }
     }
@@ -355,16 +378,7 @@ impl TunnelPanel {
             return false;
         }
         let key = event.keystroke.key.as_str();
-        let (current, len) = if let Some(picker) = &self.picker {
-            (picker.cursor, self.connections.len())
-        } else {
-            (
-                self.statuses
-                    .iter()
-                    .position(|s| Some(s.rule.id) == self.rule_cursor),
-                self.statuses.len(),
-            )
-        };
+        let (current, len) = self.list_position();
         let scroll = self.list_scroll();
         if matches!(key, "enter" | "return") {
             if !event.is_held
@@ -383,6 +397,9 @@ impl TunnelPanel {
         let Some(index) = ui::list_destination(key, current, len, page) else {
             return false;
         };
+        if !ui::can_move_selection(event, current) {
+            return true;
+        }
         scroll.scroll_to_item(index + 1);
         if let Some(picker) = &mut self.picker {
             picker.cursor = Some(index);
@@ -398,11 +415,24 @@ impl TunnelPanel {
         true
     }
 
-    pub fn input_composing(&self, cx: &App) -> bool {
+    pub fn has_pending_input(&self, cx: &App) -> bool {
         self.editor
             .as_ref()
-            .is_some_and(|editor| editor.read(cx).input_composing(cx))
+            .is_some_and(|editor| editor.read(cx).has_pending_input(cx))
     }
+
+    pub(super) fn has_unsaved_edits(&self, cx: &App) -> bool {
+        self.editor.as_ref().is_some_and(|editor| {
+            let editor = editor.read(cx);
+            editor.has_pending_input(cx) || editor.is_dirty(cx)
+        })
+    }
+
+    pub(super) fn explain_blocked_move(&mut self, cx: &mut Context<Self>) {
+        self.error = Some(tr(key::PORTS_FINISH_EDIT_BEFORE_MOVE).into());
+        cx.notify();
+    }
+
     fn apply(&mut self, settings: ForwardSettings, cx: &mut Context<Self>) {
         if self.state.is_locked() {
             return;
@@ -474,6 +504,10 @@ impl TunnelPanel {
                             if this.error.is_some() {
                                 cx.notify();
                                 return;
+                            }
+                            if original.is_none() && automatic.is_none() {
+                                this.rule_cursor = Some(rule.id);
+                                this.expanded = None;
                             }
                         }
                         EditorEvent::Cancel | EditorEvent::Changed => this.error = None,

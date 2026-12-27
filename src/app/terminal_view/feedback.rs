@@ -21,6 +21,7 @@ pub(super) struct Warning {
 // until their condition clears, independently of other messages in the header.
 #[derive(Default)]
 pub(super) struct Notices {
+    pub(super) revision: u64,
     error: Option<Message>,
     error_dismissed: bool,
     dismissed_warnings: Vec<Warning>,
@@ -38,13 +39,22 @@ impl Notices {
         self.error.as_ref()
     }
 
+    fn changed(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
     pub(super) fn report(&mut self, error: Message) {
+        self.changed();
         self.error = Some(error);
         self.error_dismissed = false;
     }
 
     pub(super) fn clear_error(&mut self) -> bool {
-        self.error.take().is_some()
+        let cleared = self.error.take().is_some();
+        if cleared {
+            self.changed();
+        }
+        cleared
     }
 
     pub(super) fn dismiss(&mut self, snapshot: Option<&Snapshot>) {
@@ -52,7 +62,16 @@ impl Notices {
         self.dismissed_warnings = warnings(snapshot).collect();
     }
 
-    pub(super) fn retain_warnings(&mut self, snapshot: Option<&Snapshot>) {
+    pub(super) fn update_warnings(
+        &mut self,
+        previous: Option<&Snapshot>,
+        snapshot: Option<&Snapshot>,
+    ) {
+        // An ordinary output frame must not cancel a press on the same warning.
+        if snapshot.is_some() && warnings(previous).eq(warnings(snapshot)) {
+            return;
+        }
+        self.changed();
         self.dismissed_warnings
             .retain(|old| warnings(snapshot).any(|active| &active == old));
     }

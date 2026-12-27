@@ -38,7 +38,7 @@ impl Terminal {
         let mut text = String::new();
         for row in start.0..=end.0 {
             let line = Line(row);
-            let part = self.row_text(line, 0..usize::from(self.size.columns), true);
+            let part = self.row_text(line, 0..usize::from(self.size.columns));
             if text.len() + part.len() > highlight::MAX_LINE_BYTES {
                 return None;
             }
@@ -64,15 +64,7 @@ impl Snapshot {
         if let Some(url) = highlight::web_url_at(&text, hit) {
             return Some(TerminalLink::Url(url.to_owned()));
         }
-        let mut path = token_at(&text, hit)?.trim_start_matches(['(', '[', '{', '<']);
-        for _ in 0..2 {
-            if let Some((prefix, suffix)) = path.rsplit_once(':')
-                && !suffix.is_empty()
-                && suffix.bytes().all(|b| b.is_ascii_digit())
-            {
-                path = prefix;
-            }
-        }
+        let path = path_at(&text, hit)?;
         if !path.contains('/')
             || path.contains("://")
             || path.len() > 4096
@@ -152,7 +144,33 @@ impl Snapshot {
     }
 }
 
-fn token_at(text: &str, hit: usize) -> Option<&str> {
+fn unquoted_path(token: &str) -> &str {
+    fn strip_number(path: &str) -> Option<&str> {
+        let (prefix, number) = path.rsplit_once(':')?;
+        (!number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())).then_some(prefix)
+    }
+
+    // Stack traces wrap locations in brackets. A closing bracket on its own
+    // can be part of the filename, as in /srv/app/f(x).
+    let mut path = token;
+    while let Some((open, rest)) = path.split_at_checked(1) {
+        let close = match open {
+            "(" => ')',
+            "[" => ']',
+            "{" => '}',
+            "<" => '>',
+            _ => break,
+        };
+        path = rest.strip_suffix(close).unwrap_or(rest);
+    }
+    // A diagnostic can end in :line or :line:column, optionally followed by a colon.
+    let Some(base) = strip_number(path.strip_suffix(':').unwrap_or(path)) else {
+        return path;
+    };
+    strip_number(base).unwrap_or(base)
+}
+
+fn path_at(text: &str, hit: usize) -> Option<&str> {
     let mut start = None;
     let mut quote = None;
     for (index, ch) in text.char_indices() {
@@ -170,13 +188,18 @@ fn token_at(text: &str, hit: usize) -> Option<&str> {
         if quote == Some(ch) || (quote.is_none() && ch.is_whitespace()) {
             let begin = start.take()?;
             if begin <= hit && hit < index {
-                return Some(&text[begin..index]);
+                let token = &text[begin..index];
+                return Some(if quote.is_some() {
+                    token
+                } else {
+                    unquoted_path(token)
+                });
             }
             quote = None;
         }
     }
     let start = start?;
-    (quote.is_none() && start <= hit && hit < text.len()).then_some(&text[start..])
+    (quote.is_none() && start <= hit && hit < text.len()).then(|| unquoted_path(&text[start..]))
 }
 
 #[cfg(test)]
@@ -257,6 +280,31 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn diagnostic_locations_are_not_part_of_the_path_but_quoted_numbers_are() {
+        for (line, expected) in [
+            ("/srv/src/main.rs:10:4: error: failed", "/srv/src/main.rs"),
+            ("/srv/log.txt:8: match", "/srv/log.txt"),
+            ("/srv/log.txt:8", "/srv/log.txt"),
+            ("(/srv/app/index.js:42:8)", "/srv/app/index.js"),
+            ("[/srv/app/main.c:45]", "/srv/app/main.c"),
+            ("(/srv/app/f(x):42:8)", "/srv/app/f(x)"),
+            ("/srv/app/f(x)", "/srv/app/f(x)"),
+            ("'/srv/app/index.js:42)'", "/srv/app/index.js:42)"),
+            ("/srv/project:", "/srv/project:"),
+            ("'/srv/app logs:2026'", "/srv/app logs:2026"),
+            (r#""/srv/app:10:4""#, "/srv/app:10:4"),
+        ] {
+            let mut term = Terminal::new(64, 2, 10);
+            term.feed(line.as_bytes());
+            assert_eq!(
+                term.snapshot().link_at(4, 0),
+                Some(TerminalLink::RemotePath(expected.into())),
+                "{line}"
+            );
         }
     }
 

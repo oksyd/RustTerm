@@ -86,11 +86,12 @@ pub(super) struct TransferList {
 }
 
 impl TransferList {
-    fn update(&mut self, ids: impl Iterator<Item = usize> + Clone) {
+    fn update(&mut self, ids: impl ExactSizeIterator<Item = usize> + Clone) {
         let scroll = &self.scroll.0.borrow().base_handle;
-        let viewport = navigation::RowViewport::read(scroll);
-        let visible = viewport.visible(&self.order);
+        let viewport = ui::RowViewport::read(scroll, FILE_ROW_HEIGHT);
+        let visible = &self.order[viewport.anchor_rows(self.order.len())];
         let offset = viewport.restore(
+            ids.len(),
             visible
                 .iter()
                 .map(|&job| ids.clone().position(|id| id == job)),
@@ -111,7 +112,7 @@ pub(super) enum TransferReveal {
 impl TransferPage {
     const ALL: [Self; 3] = [Self::Queue, Self::Failed, Self::History];
 
-    fn of(row: &TransferRow) -> Self {
+    pub(super) fn of(row: &TransferRow) -> Self {
         match row.progress.state {
             SftpTransferState::Running
             | SftpTransferState::Queued
@@ -133,7 +134,7 @@ impl TransferPage {
         }
     }
 
-    fn indices(self, rows: &[TransferRow]) -> Vec<usize> {
+    pub(super) fn indices(self, rows: &[TransferRow]) -> Vec<usize> {
         let mut indices: Vec<_> = rows
             .iter()
             .enumerate()
@@ -142,7 +143,7 @@ impl TransferPage {
         match self {
             Self::Queue => indices
                 .sort_by_key(|&i| !matches!(rows[i].progress.state, SftpTransferState::Running)),
-            Self::History => indices.reverse(),
+            Self::History => indices.sort_by_key(|&i| std::cmp::Reverse(rows[i].history_order)),
             Self::Failed => {}
         }
         indices
@@ -226,7 +227,7 @@ impl TransferRow {
             (self.uploaded_name().is_some()
                 && view.session_unavailable().is_none()
                 && !view.editing_path(cx)
-                && !view.input_composing(cx))
+                && !view.has_pending_input(cx))
             .then_some(ShowUpload),
         ]
         .into_iter()
@@ -515,7 +516,7 @@ impl FileTransferView {
         }
         match action {
             TransferAction::Name => self.edit_download_name(id, window, cx),
-            TransferAction::Skip => self.skip_download(id, cx),
+            TransferAction::Skip => self.skip_download(id, window, cx),
             TransferAction::Cancel => {
                 self.queue.cancel(id);
                 self.sync_conflict_review();
@@ -581,12 +582,12 @@ impl FileTransferView {
             ],
             window,
             cx,
-            move |view, cx| view.submit_retry(retry, cx),
+            move |view, _, cx| view.submit_retry(retry, cx),
         );
     }
 
     fn request_cancel_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.queue_actions_allowed() || self.input_composing(cx) {
+        if !self.queue_actions_allowed() || self.has_pending_input(cx) {
             return;
         }
         let ids = self.queue.cancellable_ids().collect::<BTreeSet<_>>();
@@ -603,14 +604,14 @@ impl FileTransferView {
             ],
             window,
             cx,
-            move |view, cx| {
+            move |view, window, cx| {
                 if let Some(NameEditor {
                     action: NameAction::Download { id, .. },
                     ..
                 }) = &view.editor
                     && ids.contains(id)
                 {
-                    view.editor = None;
+                    view.close_name_editor(window, cx);
                 }
                 view.queue.cancel_selected(&ids);
                 cx.emit(FileTransferEvent::Updated);
@@ -625,7 +626,7 @@ impl FileTransferView {
         buttons: [gpui::PromptButton; 2],
         window: &mut Window,
         cx: &mut Context<Self>,
-        apply: impl FnOnce(&mut Self, &mut Context<Self>) + 'static,
+        apply: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
         let Some(permit) = self.prompts.acquire() else {
             return;
@@ -639,9 +640,9 @@ impl FileTransferView {
             &buttons,
             cx,
         );
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let accepted = result.await == Ok(1);
-            let _ = this.update(cx, |view, cx| {
+            crate::app::interaction::update_origin(&this, cx, |view, window, cx| {
                 if view.generation != generation {
                     return;
                 }
@@ -649,7 +650,7 @@ impl FileTransferView {
                 let valid = permit.is_valid();
                 drop(permit);
                 if accepted && valid && view.queue_actions_allowed() {
-                    apply(view, cx);
+                    apply(view, window, cx);
                 }
                 view.refresh_completed_uploads(cx);
                 cx.notify();
@@ -731,7 +732,8 @@ impl FileTransferView {
         } else {
             (Icon::ChevronDown, i18n_key::SFTP_COLLAPSE_TRANSFERS)
         };
-        let mut header = div()
+        let mut header = self
+            .keep_editor_focus(div(), cx)
             .h(px(FILE_ROW_HEIGHT))
             .flex_shrink_0()
             .px(px(6.))

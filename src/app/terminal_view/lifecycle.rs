@@ -101,7 +101,7 @@ impl NextPoll {
 }
 
 pub(super) struct WindowBindings {
-    _subscriptions: [gpui::Subscription; 4],
+    _subscriptions: [gpui::Subscription; 5],
     _poll: gpui::Task<()>,
 }
 
@@ -145,15 +145,14 @@ impl TerminalView {
             )
         });
         search_input.update(cx, |input, cx| input.set_compact(true, cx));
-        let search_subscription = cx.subscribe(&search_input, |this, _input, event, cx| {
+        let search_subscription = cx.subscribe(&search_input, |this, _, event, cx| {
             match event {
-                InputEvent::Changed if this.search_origin.is_some() => {
+                InputEvent::Submit => this.next_match(false, cx),
+                InputEvent::Changed | InputEvent::Rejected(_) if this.search_origin.is_some() => {
                     this.search_seed = super::search::Seed::Idle;
                     this.sync_search(cx);
                 }
-                InputEvent::Submit => this.next_match(false, cx),
-                InputEvent::Rejected(message) => this.notices.report((*message).into()),
-                InputEvent::Changed => {}
+                _ => {}
             }
             cx.notify();
         });
@@ -195,7 +194,6 @@ impl TerminalView {
             transfer_feedback: Default::default(),
             window_state,
             selection_drag: None,
-            selection_pointer: None,
             search_input,
             search_seed: super::search::Seed::Idle,
             search_origin: None,
@@ -246,15 +244,14 @@ impl TerminalView {
             notices: super::feedback::Notices::new(error),
             visible: true,
             surface_visible: true,
-            preedit: String::new(),
-            preedit_selection: 0..0,
-            hovered_link: None,
+            preedit: Default::default(),
+            link_pointer: None,
             link_press: None,
             paste_preview: None,
             pending_paste: None,
             copy_task: None,
             primary_copy_task: None,
-            mouse_button: None,
+            mouse_buttons: [false; 3],
             last_mouse: (0, 0),
             wheel: Default::default(),
             frame_motion: Default::default(),
@@ -274,9 +271,13 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> WindowBindings {
+        // Search and other child controls select their pane. Only the terminal
+        // surface itself reports focus to the running program.
+        let pane_focus = cx.on_focus_in(focus, window, |this, _, cx| {
+            cx.emit(PaneEvent::Focused(this.index));
+        });
         let on_focus = cx.on_focus(focus, window, |this, window, cx| {
             this.poll_wake.notify_one();
-            cx.emit(PaneEvent::Focused(this.index));
             if this.visible && window.is_window_active() {
                 this.report_focus(true);
             }
@@ -291,6 +292,7 @@ impl TerminalView {
             this.poll_wake.notify_one();
             let active = window.is_window_active();
             if !active {
+                this.local_keys_down.clear();
                 this.primary_copy_task.take();
                 this.release_input();
             }
@@ -354,7 +356,7 @@ impl TerminalView {
         });
         WindowBindings {
             _poll: poll,
-            _subscriptions: [on_focus, on_blur, activation, menu_blur],
+            _subscriptions: [pane_focus, on_focus, on_blur, activation, menu_blur],
         }
     }
 
@@ -715,7 +717,7 @@ impl TerminalView {
         } else {
             // The evicted session is already stopped. Discard its capture before
             // clearing local input, so no release can reach a retained session.
-            self.mouse_button = None;
+            self.mouse_buttons.fill(false);
             self.release_input();
             self.viewed_run = self.runs.len().saturating_sub(1);
             self.paste_preview = None;
@@ -760,7 +762,6 @@ impl TerminalView {
         self.reset_search(cx);
         self.link_press = None;
         self.selection_drag = None;
-        self.selection_pointer = None;
         if self.show_final_alternate {
             self.show_final_alternate = false;
             self.snapshot = self.runs.get(self.viewed_run).map(Session::snapshot);
@@ -844,7 +845,7 @@ impl TerminalView {
         }
         // Zoom belongs to this pane until the configured default size changes.
         if self.settings.font_size != settings.font_size {
-            self.font_size = settings.font_size;
+            self.set_font_size(settings.font_size);
         }
         self.settings = settings.clone();
         self.search_input.update(cx, |_, cx| cx.notify());
@@ -860,6 +861,7 @@ impl TerminalView {
     pub fn reconnect(&mut self, session: Session, cx: &mut Context<Self>) {
         self.poll_wake.notify_one();
         self.manually_disconnected = false;
+        let viewed_id = self.history_run();
         let following_live = self.awaiting_reconnect || self.viewed_run + 1 >= self.runs.len();
         self.release_input();
         self.show_final_alternate = false;
@@ -892,7 +894,9 @@ impl TerminalView {
         self.resize = ResizeScheduler::new((0, 0));
         self.resize_receipt = None;
         self.notices.clear_error();
-        self.resume_search(cx);
+        if self.history_run() != viewed_id || self.search_scope.includes_history() {
+            self.resume_search(cx);
+        }
         self.trust_prompt = None;
         self.apply_history_budget();
         self.watch_snapshot(cx);
@@ -941,10 +945,9 @@ impl TerminalView {
         self.copy_task.take();
         self.primary_copy_task.take();
         self.selection_drag = None;
-        self.selection_pointer = None;
         self.snapshot_task.take();
         self.command_task.take();
-        self.preedit.clear();
+        self.preedit = Default::default();
         for session in &self.runs {
             session.close();
         }
@@ -1072,12 +1075,11 @@ impl TerminalView {
             self.search_seed = super::search::Seed::Idle;
             self.paste_preview = None;
             self.link_press = None;
-            self.hovered_link = None;
+            self.link_pointer = None;
             self.copy_task.take();
             self.primary_copy_task.take();
             self.dismiss_menu();
             self.selection_drag = None;
-            self.selection_pointer = None;
         } else if self.menu.is_some() && !window.is_window_active() {
             self.close_menu_restoring_focus(window, cx);
         }
@@ -1177,16 +1179,8 @@ impl TerminalView {
             .selection_drag
             .as_mut()
             .map_or(0, |drag| drag.scroll.step(distance, Instant::now()));
-        if direction != 0
-            && let Some(pointer) = self.selection_pointer
-        {
-            if let Some(drag) = &mut self.selection_drag {
-                drag.scrolled();
-            }
-            self.send(Command::Scroll(direction), cx);
-            if let Some(point) = self.selection_endpoint(pointer, cx) {
-                self.send(Command::UpdateSelectionAt(point), cx);
-            }
+        if direction != 0 {
+            self.scroll_selection(direction, cx);
         }
         self.flush_resize(window, cx);
         self.next_poll(
@@ -1205,9 +1199,9 @@ impl TerminalView {
         let Some(snapshot) = self.snapshot.as_ref().filter(|s| !s.alternate_screen) else {
             return 0.;
         };
-        let distance = match (&self.selection_drag, self.selection_pointer, self.bounds) {
-            (Some(drag), Some(pointer), Some(bounds)) => {
-                drag.scroll_distance(pointer, bounds, self.line_height)
+        let distance = match (&self.selection_drag, self.bounds) {
+            (Some(drag), Some(bounds)) => {
+                drag.scroll_distance(drag.pointer, bounds, self.line_height)
             }
             _ => 0.,
         };
@@ -1277,37 +1271,31 @@ impl TerminalView {
                 | Command::InsertCommandDraft { .. }
                 | Command::Mouse { .. }
         );
-        let selecting = matches!(
-            command,
-            Command::BeginSelection { .. }
-                | Command::BeginSelectionAt { .. }
-                | Command::UpdateSelectionAt(..)
-                | Command::UpdateSelection { .. }
-                | Command::SelectAll
-                | Command::SelectCommandOutput { .. }
-                | Command::SelectCommandBlock { .. }
-        );
+        let direct_input = remote_input && !matches!(command, Command::Mouse { motion: true, .. });
+        let selecting = command.selects_text();
+        let navigating = command.navigates_commands()
+            || matches!(
+                command,
+                Command::Scroll(_)
+                    | Command::ScrollFractional(_)
+                    | Command::ScrollTo(_)
+                    | Command::ScrollToBottom
+            );
         if remote_input {
             if self.show_final_alternate || self.viewed_run + 1 < self.runs.len() {
                 return false;
             }
-            if !matches!(command, Command::Mouse { motion: true, .. }) {
+            if direct_input {
                 self.pending_paste.take();
             }
         } else if self.show_final_alternate
             && (selecting
+                || navigating
                 || matches!(
                     command,
                     Command::Search { .. }
                         | Command::SearchScoped { .. }
-                        | Command::RevealCommandBlock { .. }
                         | Command::NextMatch { .. }
-                        | Command::Scroll(_)
-                        | Command::ScrollFractional(_)
-                        | Command::ScrollTo(_)
-                        | Command::ScrollToBottom
-                        | Command::NavigateCommand { .. }
-                        | Command::RevealCommand { .. }
                         | Command::ToggleCommandFold { .. }
                 ))
         {
@@ -1325,6 +1313,9 @@ impl TerminalView {
                     self.search_seed = super::search::Seed::Pending;
                 } else if clearing {
                     self.search_seed = super::search::Seed::Idle;
+                }
+                if navigating || selecting || direct_input {
+                    self.search_scope.cancel_navigation();
                 }
             }
             if let Err(error) = result {
@@ -1523,16 +1514,16 @@ mod tests {
         for modifiers in [Modifiers::control(), Modifiers::default()] {
             cx.simulate_modifiers_change(modifiers);
             cx.run_until_parked();
-            pane.read_with(cx, |v, _| {
+            pane.read_with(cx, |v, cx| {
                 let expected = modifiers.control.then(|| TerminalLink::Url(url.into()));
-                assert_eq!(v.hovered_link, expected);
+                assert_eq!(v.hovered_link(cx), expected);
             });
         }
         cx.simulate_modifiers_change(Modifiers::control());
         pane.update(cx, |view, cx| {
-            assert!(view.hovered_link.is_some());
+            assert!(view.hovered_link(cx).is_some());
             view.set_visible(false, cx);
-            assert!(view.hovered_link.is_none());
+            assert!(view.hovered_link(cx).is_none());
         });
     }
 
@@ -1562,12 +1553,13 @@ mod tests {
             view.focus.focus(window, cx);
         });
         cx.run_until_parked();
-        cx.simulate_event(gpui::ScrollEvent {
+        let zoom = |delta| gpui::ScrollEvent {
             position: gpui::point(gpui::px(100.), gpui::px(120.)),
             modifiers: gpui::Modifiers::control(),
-            delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(delta))),
             ..Default::default()
-        });
+        };
+        cx.simulate_event(zoom(70.));
         pane.update_in(cx, |view, _, cx| {
             let enlarged = settings.font_size + 1.;
             assert_eq!(view.font_size, enlarged);
@@ -1578,12 +1570,20 @@ mod tests {
             view.apply_settings(&settings, cx);
             assert_eq!(view.font_size, settings.font_size);
         });
+        cx.simulate_event(zoom(10.));
+        pane.read_with(cx, |view, _| assert_eq!(view.font_size, settings.font_size));
         cx.simulate_keystrokes("ctrl-=");
+        cx.simulate_event(zoom(30.));
         pane.read_with(cx, |view, _| {
             assert_eq!(view.font_size, settings.font_size + 1.)
         });
         cx.simulate_keystrokes("ctrl-0");
+        cx.simulate_event(zoom(10.));
         pane.read_with(cx, |view, _| assert_eq!(view.font_size, settings.font_size));
+        cx.simulate_event(zoom(30.));
+        pane.read_with(cx, |view, _| {
+            assert_eq!(view.font_size, settings.font_size + 1.)
+        });
     }
 
     #[cfg(target_os = "linux")]
@@ -1860,7 +1860,7 @@ mod tests {
         cx.simulate_keystrokes("escape");
         pane.update_in(cx, |view, window, cx| {
             assert!(view.viewing_archive());
-            view.run_connection_action(window, cx);
+            view.run_connection_action(view.connection_command().0, window, cx);
         });
         assert_eq!(wait(cx, None), 0, "the live shell stayed on the old hit");
         pane.update_in(cx, |view, _, cx| view.close(cx));

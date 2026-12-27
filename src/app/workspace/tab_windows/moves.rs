@@ -56,22 +56,36 @@ pub(super) struct Split {
 }
 
 impl Workspace {
+    fn can_move_pane(&self, id: usize, cx: &App) -> bool {
+        self.panes
+            .get(&id)
+            .is_some_and(|pane| !pane.input_composing(cx))
+            && self
+                .session_auth
+                .get(&id)
+                .is_none_or(|auth| !auth.prompt.read(cx).has_pending_input(cx))
+            && self
+                .files
+                .get(&id)
+                .is_none_or(|files| !files.read(cx).has_pending_input(cx))
+    }
+
     fn movable(&self, window: WindowId, cx: &App) -> bool {
         let Some(host) = self.host_by_id(window) else {
             return false;
         };
         !host.state.prompts.is_busy()
             && !host.ui.blocks_session_change()
+            && !host.ui.menu.has_pending_input(cx)
             && host.ui.dragging.is_none()
-            && !host.selected().is_some_and(|t| {
-                t.layout.pane_ids().any(|id| {
-                    self.panes.get(&id).is_none_or(|p| p.input_composing(cx))
-                        || self
-                            .files
-                            .get(&id)
-                            .is_some_and(|files| files.read(cx).input_composing(cx))
-                })
-            })
+            && (window != self.primary.state.handle.window_id() || !self.library_input_pending(cx))
+            && !host
+                .dock
+                .active_ports()
+                .is_some_and(|ports| ports.read(cx).has_pending_input(cx))
+            && host
+                .selected()
+                .is_none_or(|tab| tab.layout.pane_ids().all(|id| self.can_move_pane(id, cx)))
     }
 
     pub(super) fn plan_move(
@@ -96,7 +110,7 @@ impl Workspace {
                 if !tab.layout.is_split() || !tab.layout.contains(pane) {
                     return None;
                 }
-                let remaining = tab.clone().remove_pane(pane)?;
+                let remaining = tab.clone().remove_pane(pane, &self.pane_profiles)?;
                 (
                     Tab::single(
                         self.next_id,
@@ -206,6 +220,10 @@ impl Workspace {
 
 impl MovePlan {
     pub(super) fn remove_source(&mut self, tabs: &mut Vec<Tab>, active: &mut usize, source: usize) {
+        // For an in-place rearrangement install() already has the entire new tree.
+        if self.split.as_ref().is_some_and(|split| split.tab == source) {
+            return;
+        }
         if let Some(remaining) = self.remainder.take() {
             if let Some(tab) = tabs.iter_mut().find(|t| t.id == source) {
                 *tab = remaining;
@@ -333,6 +351,21 @@ mod tests {
             assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, a, b]);
             ws.move_content(single, Some(main), target(b, Edge::Bottom), window, cx);
             assert_eq!(ws.primary.tabs[0].layout.leaves(), [c, b, a]);
+            ws.move_content(
+                Dragged::Pane {
+                    tab: middle,
+                    pane: b,
+                },
+                Some(main),
+                target(a, Edge::Left),
+                window,
+                cx,
+            );
+            assert_eq!(ws.primary.focused(), b);
+            assert_eq!(
+                ws.primary.tabs[0].title, "B",
+                "rearranging a split keeps its title"
+            );
             ws.move_content(single, None, Destination::Strip(None), window, cx);
         });
         cx.run_until_parked();
@@ -364,6 +397,7 @@ mod tests {
                 Some(b)
             );
             assert_eq!(ws.primary.tabs[0].layout.leaves(), [c]);
+            assert_eq!(ws.primary.tabs[0].title, "C");
             assert!(ws.primary.tabs[0].pinned);
             assert_eq!(ws.panes.len(), 3);
             assert_eq!(

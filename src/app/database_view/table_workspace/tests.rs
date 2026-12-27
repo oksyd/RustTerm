@@ -60,6 +60,28 @@ fn edit_first_title(cx: &mut gpui::VisualTestContext) {
 }
 
 #[gpui::test]
+fn rejected_cell_paste_keeps_the_draft_open_until_corrected(app: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (view, cx) = table_pane(app, &directory);
+    cx.simulate_keystrokes("f2");
+    cx.simulate_input("draft");
+    crate::app::text_input::paste_oversized_text(cx);
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |view, cx| {
+        let input = view.inline_cell_input(0, 1).expect("staged an old value");
+        assert_eq!(input.read(cx).value(), "draft");
+        assert!(view.documents[0].error.is_some());
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("corrected");
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |view, _| {
+        assert!(view.inline_cell_input(0, 1).is_none());
+        assert!(view.table_workspace().unwrap().has_local_edit());
+    });
+}
+
+#[gpui::test]
 fn disconnect_while_cancelling_does_not_make_unconfirmed_writes_retryable(
     app: &mut gpui::TestAppContext,
 ) {

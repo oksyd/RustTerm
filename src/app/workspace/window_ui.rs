@@ -5,7 +5,7 @@ use rustterm::i18n::Message;
 
 pub(super) struct MenuState {
     pub open: Option<Menu>,
-    pub search: Option<menus::TabSearch>,
+    pub search: Option<menus::MenuSearch>,
     pub index: usize,
     pub tracked: Option<menus::MenuAction>,
     pub focus: FocusHandle,
@@ -46,16 +46,11 @@ impl MenuState {
 
     pub(super) fn select(&mut self, index: usize, action: menus::MenuAction) {
         self.index = index;
-        self.tracked = match action {
-            menus::MenuAction::ActivateTab { .. }
-            | menus::MenuAction::ShowTransfers(_)
-            | menus::MenuAction::DisconnectDesktop(_)
-            | menus::MenuAction::ReconnectDesktop(_)
-            | menus::MenuAction::ReviewRdpFiles
-            | menus::MenuAction::ShowNotice { .. }
-            | menus::MenuAction::ReopenClosedTab(_) => Some(action),
-            _ => None,
-        };
+        self.tracked = Some(action);
+    }
+
+    pub(super) fn selected(&self, index: usize, action: menus::MenuAction) -> bool {
+        self.index == index && self.tracked.is_none_or(|target| target == action)
     }
 }
 

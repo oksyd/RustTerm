@@ -60,6 +60,15 @@ pub fn preserve_scroll_axes<E: Styled>(mut element: E) -> E {
     element
 }
 
+/// Let the click handler check the active edit before blur can cancel its paste.
+pub(super) fn preserve_input_focus<E: InteractiveElement>(element: E) -> E {
+    element.capture_any_mouse_down(|event, window, _| {
+        if event.button == MouseButton::Left {
+            window.prevent_default();
+        }
+    })
+}
+
 // GPUI resolves font family names literally; CSS's generic "monospace" is not
 // a portable font selection on the Linux text system.
 pub const MONOSPACE_FONT: &str = "DejaVu Sans Mono";
@@ -936,6 +945,24 @@ pub(super) fn fully_visible(
         && item.right() <= viewport.right()
 }
 
+// A persistent list follows a visible selection across resizes, but leaves
+// the viewport alone if the user has scrolled away from that selection.
+pub(super) fn keep_selection_visible<T: 'static>(
+    list: gpui::Div,
+    scroll: &gpui::ScrollHandle,
+    row: usize,
+    cx: &Context<T>,
+) -> gpui::Div {
+    if scroll
+        .bounds_for_item(row)
+        .is_some_and(|item| fully_visible(item + scroll.offset(), scroll.bounds()))
+    {
+        reveal_on_resize(list, scroll, row, cx)
+    } else {
+        list
+    }
+}
+
 // GPUI resolves scroll_to_item against the previous viewport. A newly shown
 // or resized list may need one more reveal after its actual bounds are known.
 pub(super) fn reveal_on_resize<T: 'static>(
@@ -959,6 +986,52 @@ pub(super) fn reveal_on_resize<T: 'static>(
     })
 }
 
+/// At the top, show new arrivals. Elsewhere, keep the first surviving
+/// visible row in place, including its partially scrolled pixels.
+#[derive(Clone, Copy)]
+pub(super) struct RowViewport {
+    pub offset: f32,
+    pub height: f32,
+    pub row_height: f32,
+}
+
+impl RowViewport {
+    pub fn read(scroll: &gpui::ScrollHandle, row_height: f32) -> Self {
+        Self {
+            offset: (-f32::from(scroll.offset().y)).max(0.),
+            height: f32::from(scroll.bounds().size.height),
+            row_height,
+        }
+    }
+
+    pub fn anchor_rows(&self, count: usize) -> std::ops::Range<usize> {
+        if self.offset == 0. {
+            return 0..0;
+        }
+        let first = ((self.offset / self.row_height) as usize).min(count);
+        let end = ((self.offset + self.height) / self.row_height).ceil() as usize;
+        first..end.max(first + 1).min(count)
+    }
+
+    pub fn restore(
+        &self,
+        count: usize,
+        positions: impl ExactSizeIterator<Item = Option<usize>>,
+    ) -> f32 {
+        // Empty lists have no layout pass to clamp a previous scroll offset.
+        if count == 0 || positions.len() == 0 {
+            return 0.;
+        }
+        for (i, position) in positions.enumerate() {
+            if let Some(row) = position {
+                let y = (row as f32 - i as f32) * self.row_height + self.offset % self.row_height;
+                return y.max(0.);
+            }
+        }
+        self.offset
+    }
+}
+
 /// A virtual list only lays out its visible children. Exclude clipped rows
 /// at both edges so keyboard actions have a fully visible target.
 pub(super) fn visible_uniform_rows(
@@ -974,6 +1047,21 @@ pub(super) fn visible_uniform_rows(
     let first = (top / height).ceil() as usize;
     let end = ((top + viewport.size.height) / height).floor() as usize;
     first..end.max(first)
+}
+
+/// GPUI applies Nearest against the incoming viewport. Only carry a row
+/// across layout if it is visible now and no explicit scroll is queued.
+pub(super) fn keep_uniform_selection_visible(
+    scroll: &gpui::UniformListScrollHandle,
+    row: Option<usize>,
+    height: gpui::Pixels,
+) {
+    let Some(row) = row else { return };
+    if scroll.0.borrow().deferred_scroll_to_item.is_none()
+        && visible_uniform_rows(scroll, height).contains(&row)
+    {
+        scroll.scroll_to_item(row, gpui::ScrollStrategy::Nearest);
+    }
 }
 
 pub(super) fn ensure_uniform_selection_visible<T: 'static>(
@@ -993,6 +1081,48 @@ pub(super) fn ensure_uniform_selection_visible<T: 'static>(
 pub(super) fn page_rows(scroll: &gpui::UniformListScrollHandle, row_height: f32) -> usize {
     let height = scroll.0.borrow().base_handle.bounds().size.height;
     (f32::from(height) / row_height).floor().max(1.) as usize
+}
+
+/// Keep a missing anchor on its original side of the selection, even if
+/// the cursor disappeared too. Both iterators follow the displayed order.
+pub(super) fn restore_selection_anchor<T: Eq>(
+    anchor: T,
+    mut previous: impl DoubleEndedIterator<Item = T>,
+    cursor: Option<usize>,
+    mut remaining: impl DoubleEndedIterator<Item = usize>,
+) -> Option<usize> {
+    if let Some(cursor) = cursor {
+        return opposite_selection_edge(cursor, remaining);
+    }
+    if previous.next()? == anchor {
+        remaining.next()
+    } else if previous.next_back()? == anchor {
+        remaining.next_back()
+    } else {
+        None
+    }
+}
+
+/// Never promote an unrelated row to a range endpoint.
+pub(super) fn opposite_selection_edge(
+    known: usize,
+    mut selected: impl DoubleEndedIterator<Item = usize>,
+) -> Option<usize> {
+    let first = selected.next()?;
+    let last = selected.next_back().unwrap_or(first);
+    if known == first {
+        Some(last)
+    } else if known == last {
+        Some(first)
+    } else {
+        None
+    }
+}
+
+/// A held key can continue moving through a list. If the selection was
+/// invalidated, choosing a replacement requires a fresh press.
+pub(super) fn can_move_selection(event: &gpui::KeyDownEvent, current: Option<usize>) -> bool {
+    !event.is_held || current.is_some()
 }
 
 /// Destination in a list of selectable rows. Section headings are excluded by the caller.

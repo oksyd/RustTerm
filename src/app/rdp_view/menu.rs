@@ -322,7 +322,12 @@ impl RdpView {
             // Keep the live details open through a resize or a change of preference.
             menu.trigger = Page::Actions;
             menu.cancel_row_activation();
-            self.scroll_to_menu_selection();
+            // The actions menu adds a Back row above the details being read.
+            let mut offset = self.menu_scroll.offset();
+            if offset.y < px(0.) {
+                offset.y -= px(ui::metrics::ROW);
+                self.menu_scroll.set_offset(offset);
+            }
             cx.notify();
         } else if self.fullscreen
             && self
@@ -948,27 +953,30 @@ impl RdpView {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = event.keystroke.key.as_str();
-        if key == "escape"
-            && !event.is_held
-            && !event.keystroke.modifiers.modified()
-            && self.toolbar_position.is_pressed()
-        {
+        let modifiers = event.keystroke.modifiers;
+        // X11 can repeat KeyDown without marking it as held. Menu and toolbar
+        // presses stay local until release, even after focus returns to the desktop.
+        let menu_key = input::MenuKey::from(key);
+        let started_here = self.menu_keys_down.get(&menu_key).copied();
+        let held = event.is_held || started_here.is_some();
+        if key == "escape" && !held && !modifiers.modified() && self.toolbar_position.is_pressed() {
             self.toolbar_position.cancel_press();
-            self.menu_keys_down
-                .insert(key.to_owned(), event.keystroke.modifiers);
+            self.menu_keys_down.insert(menu_key, modifiers);
             window.prevent_default();
             cx.stop_propagation();
             cx.notify();
             return true;
         }
         let Some(menu) = self.menu.as_mut() else {
-            // A key held across dismissal still belongs to the menu until its
-            // release. A fresh press also clears a release missed during blur.
-            if !event.is_held {
-                self.menu_keys_down.remove(key);
-                return false;
+            if self.fullscreen
+                && started_here.is_none_or(|original| original == modifiers)
+                && let Some(button) = self.toolbar_focus.focused(window)
+            {
+                // Keys without a toolbar action also start locally, even if they bubble.
+                self.menu_keys_down.insert(menu_key, modifiers);
+                return self.toolbar_navigation(button, &event.keystroke, held, window, cx);
             }
-            if !self.menu_keys_down.contains_key(key) {
+            if started_here.is_none() {
                 return false;
             }
             window.prevent_default();
@@ -977,12 +985,13 @@ impl RdpView {
         };
         window.prevent_default();
         cx.stop_propagation();
-        let modifiers = event.keystroke.modifiers;
-        if !event.is_held {
-            self.menu_keys_down.insert(key.to_owned(), modifiers);
-        } else if self.menu_keys_down.get(key) != Some(&modifiers) {
+        if held {
             // Releasing Ctrl+Alt while holding End must not select Disconnect.
-            return true;
+            if started_here != Some(modifiers) {
+                return true;
+            }
+        } else {
+            self.menu_keys_down.insert(menu_key, modifiers);
         }
         if !ui::popup::accepts_modifiers(&event.keystroke) {
             return true;
@@ -999,7 +1008,7 @@ impl RdpView {
                     .get(self.menu_index)
                     .is_some_and(|action| action.submenu().is_some()));
         // Back cancels a pending selection even if its key is still held.
-        if activate && !event.is_held && (back || menu.pressed_key.is_none()) {
+        if activate && !held && (back || menu.pressed_key.is_none()) {
             if (back || self.ensure_menu_selection_visible(cx))
                 && let Some(menu) = &mut self.menu
             {
@@ -1064,15 +1073,26 @@ impl RdpView {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = &event.keystroke.key;
-        let started_in_menu = self.menu_keys_down.remove(key).is_some();
+        let started_in_menu = self
+            .menu_keys_down
+            .remove(&input::MenuKey::from(key.as_str()))
+            .is_some();
         let Some(menu) = self.menu.as_mut() else {
             if started_in_menu {
+                if key == "escape"
+                    && std::mem::take(&mut self.toolbar_focus.escape_pressed)
+                    && self.fullscreen
+                    && self.toolbar_focus.focused(window).is_some()
+                {
+                    self.return_from_toolbar(window, cx);
+                }
                 window.prevent_default();
                 cx.stop_propagation();
             }
             return started_in_menu;
         };
         if menu.pressed_key.take_if(|pressed| pressed == key).is_some()
+            && ui::popup::accepts_modifiers(&event.keystroke)
             && window.is_window_active()
             && self.menu_focus.is_focused(window)
         {
@@ -1109,7 +1129,7 @@ impl RdpView {
                 self.selected_menu_row().filter(|_| {
                     !matches!(self.menu_page, Page::KeyboardHelp | Page::ConnectionInfo)
                 }),
-                |popup, row| ui::reveal_on_resize(popup, &self.menu_scroll, row, cx),
+                |popup, row| ui::keep_selection_visible(popup, &self.menu_scroll, row, cx),
             )
             // GPUI keeps the mouse-down with the element ID until mouse-up.
             // Row positions are only meaningful inside the same menu page.

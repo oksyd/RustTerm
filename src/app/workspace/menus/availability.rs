@@ -18,6 +18,7 @@ impl MenuAction {
                 | Paste
                 | Search
                 | Disconnect
+                | TerminalConnection(_)
                 | DisconnectDesktop(_)
                 | ReconnectDesktop(_)
                 | LineNumbers
@@ -135,6 +136,9 @@ impl Workspace {
             {
                 Some(key::WORKSPACE_TOOL_NEEDS_SSH)
             }
+            TerminalConnection(target) => (!matches!(pane, Pane::Terminal(view)
+                if view.read(cx).connection_command().0 == target))
+            .then_some(key::WORKSPACE_ACTION_NOT_SUPPORTED),
             DisconnectDesktop(target) => (!matches!(pane, Pane::Rdp(view)
                 if DesktopTarget::new(view, cx) == target && view.read(cx).is_running()))
             .then_some(key::WORKSPACE_ACTION_NOT_SUPPORTED),
@@ -142,7 +146,7 @@ impl Workspace {
                 if DesktopTarget::new(view, cx) == target && view.read(cx).can_retry_now()))
             .then_some(key::WORKSPACE_ACTION_NOT_SUPPORTED),
             Disconnect
-                if matches!(pane, Pane::Rdp(_))
+                if matches!(pane, Pane::Rdp(_) | Pane::Terminal(_))
                     || matches!(pane, Pane::Pending(view) if view.read(cx).scheduled()) =>
             {
                 Some(key::WORKSPACE_ACTION_NOT_SUPPORTED)

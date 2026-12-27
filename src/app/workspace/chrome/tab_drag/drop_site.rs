@@ -5,8 +5,15 @@ pub(super) struct Slot {
     pub right: f32,
 }
 
-pub(super) fn insertion(slots: &[Slot], x: f32) -> (Option<usize>, f32) {
-    if let Some(slot) = slots.iter().find(|s| x < s.left.midpoint(s.right)) {
+pub(super) fn insertion(
+    slots: &[Slot],
+    x: f32,
+    pin_count: usize,
+    pinned: bool,
+) -> (Option<usize>, f32) {
+    let hovered = slots.partition_point(|s| x >= s.left.midpoint(s.right));
+    let index = crate::app::workspace::tab_windows::tab_insertion_index(hovered, pin_count, pinned);
+    if let Some(slot) = slots.get(index) {
         (Some(slot.first), slot.left)
     } else {
         (None, slots.last().map_or(0., |s| s.right))
@@ -74,9 +81,9 @@ mod tests {
                 right: 560.,
             },
         ];
-        assert_eq!(insertion(&tabs, 110.), (Some(5), 100.));
-        assert_eq!(insertion(&tabs, 250.), (Some(9), 280.));
-        assert_eq!(insertion(&tabs, 370.), (Some(15), 380.));
-        assert_eq!(insertion(&tabs, 750.), (None, 560.));
+        assert_eq!(insertion(&tabs, 110., 0, false), (Some(5), 100.));
+        assert_eq!(insertion(&tabs, 250., 0, false), (Some(9), 280.));
+        assert_eq!(insertion(&tabs, 370., 0, false), (Some(15), 380.));
+        assert_eq!(insertion(&tabs, 750., 0, false), (None, 560.));
     }
 }

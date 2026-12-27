@@ -11,6 +11,7 @@ use super::Workspace;
 use super::menus::MenuAction;
 use crate::app::forms::SettingsSection;
 use crate::app::pane::{Pane, PaneCommand, PaneEvent, SessionTool};
+use crate::app::route_labels::{ConnectionRank, matches_terms};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
@@ -82,6 +83,7 @@ pub(super) struct Palette {
     name: Entity<TextInput>,
     command: Entity<TextInput>,
     editing: Option<commands::Draft>,
+    editor_scroll: gpui::ScrollHandle,
     selected: Option<usize>,
     pressed: Option<Pressed>,
     scroll: gpui::UniformListScrollHandle,
@@ -207,9 +209,9 @@ impl Action {
 }
 
 impl Palette {
-    fn select_first(&mut self) {
+    fn reset_selection(&mut self, cx: &App) {
         self.pressed = None;
-        self.selected = Some(0);
+        self.selected = self.query.read(cx).accepted_value().map(|_| 0);
         self.scroll
             .scroll_to_item_strict(0, gpui::ScrollStrategy::Top);
     }
@@ -261,12 +263,12 @@ impl Palette {
         self.quick_open.invalidate();
     }
 
-    fn is_composing(&self, cx: &App) -> bool {
+    pub(super) fn has_pending_input(&self, cx: &App) -> bool {
         self.is_open()
             && if self.editing.is_some() {
-                self.name.read(cx).is_composing() || self.command.read(cx).is_composing()
+                self.name.read(cx).has_pending_input() || self.command.read(cx).has_pending_input()
             } else {
-                self.query.read(cx).is_composing()
+                self.query.read(cx).has_pending_input()
             }
     }
 
@@ -278,10 +280,16 @@ impl Palette {
                 cx,
             )
         });
-        let name = cx.new(|cx| TextInput::new(i18n_key::WORKSPACE_COMMAND_NAME, false, cx));
+        let editor_scroll = gpui::ScrollHandle::new();
+        let name = cx.new(|cx| {
+            let mut input = TextInput::new(i18n_key::WORKSPACE_COMMAND_NAME, false, cx);
+            input.set_scroll_container(editor_scroll.clone());
+            input
+        });
         let command = cx.new(|cx| {
             let mut input = TextInput::new(i18n_key::WORKSPACE_COMMAND_TEXT, false, cx);
             input.set_terminal_paste(cx);
+            input.set_scroll_container(editor_scroll.clone());
             input
         });
         let subscriptions = [&query, &name, &command].map(|input| {
@@ -296,6 +304,7 @@ impl Palette {
             name,
             command,
             editing: None,
+            editor_scroll,
             selected: Some(0),
             pressed: None,
             scroll: gpui::UniformListScrollHandle::new(),
@@ -322,10 +331,13 @@ impl Workspace {
         }
         match event {
             InputEvent::Changed if searching => {
-                panel.select_first();
+                panel.reset_selection(cx);
                 cx.notify();
             }
             InputEvent::Submit if searching => self.run_palette_selection(window, cx),
+            InputEvent::Submit if field == &panel.name => {
+                panel.command.read(cx).focus_handle().focus(window, cx);
+            }
             InputEvent::Submit if field == &panel.command => self.save_quick_command(window, cx),
             InputEvent::Rejected(message) => {
                 if searching {
@@ -376,12 +388,11 @@ impl Workspace {
         panel.editing = None;
         panel.query.update(cx, |input, cx| {
             input.set_placeholder(scope.placeholder(), cx);
-            input.clear_validation_error(cx);
             if !switching {
                 input.clear(cx);
             }
         });
-        panel.select_first();
+        panel.reset_selection(cx);
         panel.query.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
@@ -403,6 +414,10 @@ impl Workspace {
         }
     }
     pub(super) fn open_general_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Check the invoking window before settings activates the primary window.
+        if window.window_handle() != self.primary.state.handle && self.input_composing(window, cx) {
+            return;
+        }
         self.in_workspace_window(self.primary.state.handle, window, cx, |ws, window, cx| {
             ws.open_settings(SettingsSection::General, window, cx)
         });
@@ -410,23 +425,21 @@ impl Workspace {
 
     fn navigation_has_focus(&self, window: &Window, cx: &App) -> bool {
         let ui = self.ui_for(window);
+        if ui.dialog.modal.is_some() {
+            return !ui.dialog.has_pending_input(cx);
+        }
         if ui.palette.is_open() {
-            return !ui.palette.editing_command() && !ui.palette.is_composing(cx);
+            return !ui.palette.has_pending_input(cx);
         }
         if ui.menu.open.is_some() {
-            return ui.menu.focus.contains_focused(window, cx)
-                && !ui
-                    .menu
-                    .search
-                    .as_ref()
-                    .is_some_and(|search| search.composing(cx));
+            return ui.menu.focus.contains_focused(window, cx) && !ui.menu.has_pending_input(cx);
         }
         window.window_handle() == self.primary.state.handle
             && [&self.session_filter, &self.library_search.query]
                 .into_iter()
                 .any(|field| {
                     let input = field.read(cx);
-                    input.focus_handle().is_focused(window) && !input.is_composing()
+                    input.focus_handle().is_focused(window) && !input.has_pending_input()
                 })
     }
 
@@ -437,24 +450,29 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let key = &event.keystroke;
-        if matches!(key.key.as_str(), "enter" | "escape")
-            && self.navigation_keys.navigation_repeat(
-                event,
-                self.navigation_has_focus(window, cx),
-                cx,
-            )
-        {
-            window.prevent_default();
-            cx.stop_propagation();
-            return;
+        let lock = Self::is_lock_shortcut(event);
+        let previewing_tabs = self.host(window).history.preview().is_some();
+        if matches!(key.key.as_str(), "enter" | "escape") {
+            // Keep Escape and its repeats out of the field or session underneath a drag.
+            let cancelled_drag = key.key == "escape" && cx.stop_active_drag(window);
+            let navigating =
+                cancelled_drag || previewing_tabs || self.navigation_has_focus(window, cx);
+            let repeat = self
+                .navigation_keys
+                .navigation_repeat(event, navigating, cx);
+            if cancelled_drag || repeat {
+                window.prevent_default();
+                cx.stop_propagation();
+                return;
+            }
         }
         let cycling = key.key == "tab"
             && key.modifiers.control
             && !key.modifiers.alt
             && !key.modifiers.platform;
-        if !cycling && self.host(window).history.preview().is_some() {
+        if !cycling && previewing_tabs {
             // The original pane still owns focus until Ctrl is released.
-            if Self::is_lock_shortcut(event) {
+            if lock {
                 self.cancel_tab_switch(window, cx);
             } else {
                 if key.key == "escape" {
@@ -469,7 +487,7 @@ impl Workspace {
             self.note_activity();
             return;
         }
-        if self.menu_key(event, window, cx) {
+        if !lock && self.menu_key(event, window, cx) {
             self.note_activity();
             return;
         }
@@ -487,7 +505,7 @@ impl Workspace {
         self.lock_key(event, window, cx);
         if !self.lock_screen.locked
             && !self.closing
-            && !Self::is_lock_shortcut(event)
+            && !lock
             && !self.authentication_key(event, window, cx)
             && !self.navigate_session(event, window, cx)
         {
@@ -566,7 +584,6 @@ impl Workspace {
             && self.modal_in(window).is_none()
             && !self.host_state(window).prompts.is_busy()
             && !self.input_composing(window, cx)
-            && !(ui.palette.is_open() && ui.palette.is_composing(cx))
         {
             let command = match action {
                 ShortcutAction::QuickOpen => MenuAction::QuickOpen,
@@ -604,6 +621,7 @@ impl Workspace {
             && self.modal_in(window).is_none()
             && !self.window_dock(window).overlay
             && let Some(pane) = self.panes.get(&self.window_focus(window))
+            && pane.focus_handle(cx).contains_focused(window, cx)
         {
             let ready = window.is_window_active()
                 && !self.closing
@@ -617,11 +635,7 @@ impl Workspace {
                 Pane::Terminal(view) => {
                     ready && view.update(cx, |view, cx| view.reconnect_ended(None, window, cx))
                 }
-                Pane::Rdp(view)
-                    if ready
-                        && view.read(cx).can_retry_now()
-                        && pane.focus_handle(cx).contains_focused(window, cx) =>
-                {
+                Pane::Rdp(view) if ready && view.read(cx).can_retry_now() => {
                     self.pane_event(&PaneEvent::Reconnect(self.window_focus(window)), window, cx);
                     true
                 }
@@ -744,7 +758,7 @@ impl Workspace {
         let query = query.trim().to_lowercase();
         let focused = self.window_focus(window);
         let mut items = self
-            .palette_commands(window, cx)
+            .palette_commands()
             .into_iter()
             .map(|(action, label, shortcut)| Item {
                 label: tr(label).into(),
@@ -802,7 +816,11 @@ impl Workspace {
             _ => None,
         };
         let names = commands::CommandNames::new(&self.config.quick_commands);
-        for command in &self.config.quick_commands {
+        let mut saved = self.config.quick_commands.iter().collect::<Vec<_>>();
+        if !query.is_empty() {
+            saved.sort_by_cached_key(|command| ConnectionRank::name(command.name.trim(), &query));
+        }
+        for command in saved {
             let name = names.label(command);
             if let Some(run) = terminal_run {
                 items.push(Item {
@@ -829,9 +847,11 @@ impl Workspace {
             .into_iter()
             .filter(|item| self.palette_action_available(&item.action, window, cx))
             .filter(|item| {
-                format!("{} {}", item.label, item.detail)
-                    .to_lowercase()
-                    .contains(&query)
+                query.is_empty()
+                    || matches_terms(
+                        &format!("{} {}", item.label, item.detail).to_lowercase(),
+                        &query,
+                    )
             });
         let history = match self.panes.get(&self.window_focus(window)) {
             Some(Pane::Terminal(view))
@@ -893,7 +913,7 @@ impl Workspace {
             || panel.editing.is_some()
             || self.lock_screen.locked
             || self.host_state(window).prompts.is_busy()
-            || panel.query.read(cx).is_composing()
+            || panel.query.read(cx).has_pending_input()
         {
             return None;
         }
@@ -1049,9 +1069,7 @@ impl Workspace {
                 self.focus_pane(self.window_focus(window), window, cx);
                 if let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window)) {
                     terminal.update(cx, |terminal, cx| {
-                        if terminal.can_insert_history_command(run) {
-                            terminal.send_text(&command.command, window, cx);
-                        }
+                        terminal.insert_saved_command(run, command.command, window, cx);
                     });
                 }
             }
@@ -1235,6 +1253,11 @@ impl Workspace {
             .border_color(rgb(ui::colors().border))
             .rounded_lg();
         if let Some(draft) = &panel.editing {
+            // Leave room for the name, validation text and actions in short windows.
+            let height = f32::from(window.viewport_size().height) / 3.;
+            panel.command.update(cx, |input, cx| {
+                input.set_multiline_height(height.min(150.), cx)
+            });
             card = self.command_editor(card, panel, draft, cx);
         } else {
             let items = self.palette_items(window, cx);
@@ -1326,23 +1349,26 @@ impl Workspace {
                 let panel = &mut this.ui_for_mut(window).palette;
                 if event.keystroke.key != "enter" || !event.is_held {
                     panel.pressed = None;
-                } else if !panel.is_composing(cx) {
+                } else if !panel.has_pending_input(cx) {
                     window.prevent_default();
                     cx.stop_propagation();
                 }
             }))
             .on_key_up(cx.listener(Self::release_palette_insert))
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if this.ui_for(window).palette.is_composing(cx) {
+                if this.ui_for(window).palette.has_pending_input(cx) {
                     return;
                 }
-                if event.keystroke.key == "escape" {
+                let Some(key) = ui::popup::command_key(event) else {
+                    return;
+                };
+                if key == "escape" {
                     this.request_palette_close(window, cx);
                     window.prevent_default();
                     cx.stop_propagation();
                     return;
                 }
-                if event.keystroke.key == "tab" {
+                if key == "tab" {
                     if event.keystroke.modifiers.shift {
                         window.focus_prev(cx);
                     } else {
@@ -1360,19 +1386,18 @@ impl Workspace {
                     cx.stop_propagation();
                     return;
                 }
-                let key = event.keystroke.key.as_str();
-                if this.ui_for(window).palette.editing.is_none()
-                    && event.keystroke.modifiers == gpui::Modifiers::default()
-                    && ui::speed_search::navigation_key(key)
-                {
-                    let items = this.palette_navigation_items(window, cx);
-                    let panel = &mut this.ui_for_mut(window).palette;
-                    panel.navigate(&items, key, window);
-                    panel
-                        .query
-                        .update(cx, |input, cx| input.clear_validation_error(cx));
-                    panel.query.read(cx).focus_handle().focus(window, cx);
-                    cx.notify();
+                let panel = &this.ui_for(window).palette;
+                if panel.editing.is_none() && ui::speed_search::navigation_key(key) {
+                    if ui::can_move_selection(event, panel.selected) {
+                        let items = this.palette_navigation_items(window, cx);
+                        let panel = &mut this.ui_for_mut(window).palette;
+                        panel.navigate(&items, key, window);
+                        panel
+                            .query
+                            .update(cx, |input, cx| input.clear_validation_error(cx));
+                        panel.query.read(cx).focus_handle().focus(window, cx);
+                        cx.notify();
+                    }
                     window.prevent_default();
                     cx.stop_propagation();
                 }
@@ -1382,6 +1407,7 @@ impl Workspace {
                     .id("palette-backdrop")
                     .absolute()
                     .inset_0()
+                    .map(ui::preserve_input_focus)
                     .on_click(cx.listener(|this, _, window, cx| {
                         if !this.host_state(window).prompts.is_busy() {
                             this.request_palette_close(window, cx);
@@ -1400,12 +1426,69 @@ mod shortcut_tests {
     use gpui::{Keystroke, Modifiers};
 
     #[gpui::test]
-    fn held_quick_open_keys_never_reach_the_terminal_draft(app: &mut gpui::TestAppContext) {
+    fn reconnect_respects_focus_in_the_connection_filter(app: &mut gpui::TestAppContext) {
+        let mut config = AppConfig::default();
+        config.settings.sidebar_visible = true;
+        config.settings.auto_reconnect = false;
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        cx.simulate_resize(gpui::size(px(1320.), px(820.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(
+                rustterm::config::Profile::ssh("Server", Default::default()),
+                Err(anyhow::anyhow!("offline")),
+                slot,
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+        });
+        cx.simulate_input("dev");
+        cx.simulate_keystrokes("ctrl-shift-r");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.modal_in(window).is_none());
+            let input = ws.session_filter.read(cx);
+            assert!(input.focus_handle().is_focused(window));
+            assert_eq!(input.value(), "dev");
+            ws.panes[&ws.window_focus(window)]
+                .focus_handle(cx)
+                .clone()
+                .focus(window, cx);
+        });
+        cx.simulate_keystrokes("ctrl-shift-r");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, _| {
+            assert!(matches!(
+                ws.modal_in(window),
+                Some(super::super::Modal::Auth { .. })
+            ));
+        });
+    }
+
+    #[gpui::test]
+    fn held_navigation_keys_never_reach_the_terminal_draft(app: &mut gpui::TestAppContext) {
         use std::io::{BufRead, BufReader};
 
-        let profile = rustterm::config::Profile::telnet("Console", Default::default());
+        let profile = rustterm::config::Profile::telnet(
+            "Console",
+            rustterm::config::TelnetConfig {
+                host: "console.example".into(),
+                ..Default::default()
+            },
+        );
+        let command_id = Uuid::new_v4();
         let config = AppConfig {
             profiles: vec![profile.clone()],
+            quick_commands: vec![QuickCommand {
+                id: command_id,
+                name: "List".into(),
+                command: "ls".into(),
+            }],
             ..Default::default()
         };
         let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
@@ -1422,7 +1505,7 @@ mod shortcut_tests {
         let mut bytes = Vec::new();
         reader.read_until(b'!', &mut bytes).unwrap();
         assert!(bytes.ends_with(b"draft!"));
-        let repeat_and_release = |cx: &mut gpui::VisualTestContext, key| {
+        let mut after_repeat = |cx: &mut gpui::VisualTestContext, key| {
             let keystroke = Keystroke::parse(key).unwrap();
             cx.simulate_event(KeyDownEvent {
                 keystroke: keystroke.clone(),
@@ -1430,6 +1513,10 @@ mod shortcut_tests {
                 prefer_character_input: false,
             });
             cx.simulate_event(gpui::KeyUpEvent { keystroke });
+            cx.simulate_input("x!");
+            let mut bytes = Vec::new();
+            reader.read_until(b'!', &mut bytes).unwrap();
+            bytes
         };
         for key in ["enter", "escape"] {
             cx.simulate_keystrokes("ctrl-shift-space");
@@ -1442,19 +1529,68 @@ mod shortcut_tests {
                 assert!(!ws.primary.ui.palette.is_open());
                 assert_eq!(ws.primary.focused(), id);
             });
-            repeat_and_release(cx, key);
-            cx.simulate_input("x!");
-            bytes.clear();
-            reader.read_until(b'!', &mut bytes).unwrap();
-            assert_eq!(bytes, b"x!", "held {key} leaked into the terminal");
+            assert_eq!(
+                after_repeat(cx, key),
+                b"x!",
+                "held {key} escaped quick open"
+            );
         }
-        cx.simulate_keystrokes("enter");
-        repeat_and_release(cx, "enter");
-        cx.simulate_input("!");
-        bytes.clear();
-        reader.read_until(b'!', &mut bytes).unwrap();
+        for (press, repeat) in [("escape", "escape"), ("tab ctrl-enter", "enter")] {
+            owner.update_in(cx, |ws, window, cx| {
+                ws.toggle_palette(PaletteScope::Commands, window, cx);
+                ws.edit_quick_command(Some(command_id), String::new(), window, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(press);
+            cx.run_until_parked();
+            assert!(
+                !owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()),
+                "{press}"
+            );
+            assert_eq!(
+                after_repeat(cx, repeat),
+                b"x!",
+                "held {press} escaped the command editor"
+            );
+        }
+        for key in ["escape", "enter"] {
+            owner.update_in(cx, |ws, window, cx| ws.edit_group(None, None, window, cx));
+            cx.run_until_parked();
+            if key == "enter" {
+                cx.simulate_input("Build");
+            }
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| {
+                assert!(ws.primary.ui.dialog.modal.is_none());
+                assert_eq!(ws.config.groups.len(), usize::from(key == "enter"));
+            });
+            assert_eq!(
+                after_repeat(cx, key),
+                b"x!",
+                "held {key} escaped the group editor"
+            );
+        }
+        cx.simulate_modifiers_change(Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab");
+        assert!(owner.read_with(cx, |ws, _| ws.primary.history.preview().is_some()));
+        cx.simulate_event(KeyDownEvent {
+            keystroke: Keystroke::parse("ctrl-escape").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        assert!(owner.read_with(cx, |ws, _| ws.primary.history.preview().is_none()));
+        cx.simulate_modifiers_change(Default::default());
         assert_eq!(
-            bytes, b"\r\n\r\n!",
+            after_repeat(cx, "escape"),
+            b"x!",
+            "held Escape escaped tab preview"
+        );
+
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            after_repeat(cx, "enter"),
+            b"\r\n\r\nx!",
             "the terminal owns a new press and its repeats"
         );
 
@@ -1471,12 +1607,9 @@ mod shortcut_tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(owner.read_with(cx, |_, cx| cx.active_window() == Some(handle)));
-        repeat_and_release(&mut detached, "enter");
-        detached.simulate_input("x!");
-        bytes.clear();
-        reader.read_until(b'!', &mut bytes).unwrap();
         assert_eq!(
-            bytes, b"x!",
+            after_repeat(&mut detached, "enter"),
+            b"x!",
             "held Enter followed the session across windows"
         );
     }
@@ -1560,6 +1693,48 @@ mod shortcut_tests {
     }
 
     #[test]
+    fn quick_open_matches_the_login_and_authority_of_url_connections() {
+        use rustterm::config::{
+            ElasticsearchAuth, ElasticsearchConfig, Profile, PveAuth, PveConfig,
+        };
+        let mut config = AppConfig {
+            profiles: vec![],
+            ..Default::default()
+        };
+        for user in ["admin", "reader"] {
+            config.profiles.push(Profile::elasticsearch(
+                "Logs",
+                ElasticsearchConfig {
+                    endpoint: "https://search.example:9200/".into(),
+                    auth: ElasticsearchAuth::Basic,
+                    username: user.into(),
+                    ..Default::default()
+                },
+            ));
+            config.profiles.push(Profile::pve(
+                "Lab",
+                PveConfig {
+                    endpoint: "https://node.example:8006".into(),
+                    auth: PveAuth::Password(format!("{user}@pam")),
+                    ..Default::default()
+                },
+            ));
+        }
+        for (query, expected) in [
+            ("Logs reader@search.example:9200", 2),
+            ("reader@pam@node.example:8006", 3),
+            ("PVE reader", 3),
+            ("reader ES", 2),
+        ] {
+            let found = connection_items(&config, &[], query, PaletteScope::Connections);
+            assert_eq!(found.len(), 1, "{query}");
+            assert!(
+                matches!(&found[0].action, Action::Connect { id, .. } if *id == config.profiles[expected].id)
+            );
+        }
+    }
+
+    #[test]
     fn quick_open_identifies_same_named_database_accounts() {
         use rustterm::config::{Profile, RedisConfig, SqlConfig};
         let mut config = AppConfig::default();
@@ -1632,6 +1807,7 @@ mod shortcut_tests {
             cx.notify();
         });
         cx.run_until_parked();
+        crate::app::repeat_key(cx, "down");
         owner.update_in(cx, |ws, window, cx| {
             assert!(ws.palette_selection(window, cx).is_none());
         });
@@ -2026,7 +2202,7 @@ mod shortcut_tests {
         let mut profile = Profile::ssh(
             "node",
             SshConfig {
-                host: "previous.example.org".into(),
+                host: "192.0.2.8".into(),
                 ..Default::default()
             },
         );
@@ -2035,14 +2211,15 @@ mod shortcut_tests {
             ..Default::default()
         };
         let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
-        owner.update_in(cx, |ws, window, cx| {
+        let old = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
             let old = ws.primary.focused();
             ws.pane_profiles
                 .bind(old, profile.clone(), &ws.config.profiles);
             let Connection::Ssh(ssh) = &mut profile.connection else {
                 panic!("expected SSH")
             };
-            ssh.host = "current.example.org".into();
+            ssh.host = "192.0.2.80".into();
             let mut config = ws.config.clone();
             config.profiles[0] = profile.clone();
             ws.adopt_committed_config(config, true, cx);
@@ -2061,15 +2238,31 @@ mod shortcut_tests {
                 2,
                 "different destinations must not fold into one group"
             );
-            let all = ws.session_items(None, "previous.example.org", window, cx);
-            assert_eq!(all.len(), 1);
+            let all = ws.session_items(None, "192.0.2.8", window, cx);
+            assert_eq!(all.len(), 2);
             assert!(matches!(all[0].action, Action::Switch { pane, .. } if pane == old));
+            let by_name = ws.session_items(None, "node", window, cx);
+            assert!(matches!(by_name[0].action, Action::Switch { pane, .. } if pane == current));
             let saved = ws.session_items(Some(profile.id), "", window, cx);
             assert_eq!(saved.len(), 1);
             assert!(matches!(saved[0].action, Action::Switch { pane, .. } if pane == current));
             ws.choose_open_session(profile.id, window, cx);
             assert_eq!(ws.primary.focused(), current);
             assert!(!ws.ui_for(window).palette.is_open());
+            ws.toggle_palette(PaletteScope::Connections, window, cx);
+            old
+        });
+        cx.run_until_parked();
+        cx.simulate_input("192.0.2.8");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.ui_for(window).palette.query.read(cx).value(), "192.0.2.8");
+            assert!(matches!(ws.palette_selection(window, cx), Some(Action::Switch { pane, .. }) if pane == old));
+        });
+        cx.simulate_keystrokes("enter");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.focused(), old);
+            assert!(ws.primary.ui.dialog.modal.is_none());
         });
     }
 
@@ -2594,6 +2787,9 @@ mod shortcut_tests {
         cx.run_until_parked();
         assert!(owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
         assert!(cx.debug_bounds("palette-name-31").is_some());
+        cx.simulate_keystrokes("shift-enter");
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(!owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));

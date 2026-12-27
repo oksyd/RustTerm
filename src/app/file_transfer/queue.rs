@@ -32,7 +32,7 @@ impl TransferRow {
             && matches!(self.local, LocalTarget::Ready(_))
     }
 
-    fn cancel(&mut self) {
+    fn cancel(&mut self, plans: &mut TransferPlans) {
         if finished(&self.progress.state) || self.cancel_requested {
             return;
         }
@@ -40,8 +40,8 @@ impl TransferRow {
         if let Some(transfer) = &self.transfer {
             transfer.cancel();
         } else {
+            self.finish_locally(SftpTransferState::Cancelled, plans);
             self.transfer = self.retry.take();
-            self.progress.state = SftpTransferState::Cancelled;
         }
     }
 
@@ -60,24 +60,24 @@ impl TransferRow {
     }
 
     fn listed(&self) -> bool {
-        !matches!(
-            self.progress.state,
-            SftpTransferState::Cancelled | SftpTransferState::Completed(_)
-        )
+        TransferPage::of(self) != TransferPage::History
     }
 }
 
 impl FileTransferView {
-    pub(in crate::app) fn transfer_jobs(&self) -> impl Iterator<Item = Activity> + '_ {
+    pub(in crate::app) fn transfer_jobs(
+        &self,
+    ) -> impl Iterator<Item = (Activity, [String; 2])> + '_ {
         self.queue
             .rows
             .iter()
             .filter(|row| row.listed())
             .map(|row| {
-                row.activity(
+                let activity = row.activity(
                     1,
                     usize::from(matches!(row.progress.state, SftpTransferState::Failed(_))),
-                )
+                );
+                (activity, row.path_labels())
             })
     }
 
@@ -116,10 +116,16 @@ struct DeferredDownload {
 #[derive(Default)]
 pub(super) struct TransferPlans {
     next: usize,
+    history_order: usize,
     deferred: VecDeque<DeferredDownload>,
 }
 
 impl TransferPlans {
+    pub(super) fn next_history_order(&mut self) -> usize {
+        self.history_order += 1;
+        self.history_order
+    }
+
     fn allocate(&mut self) -> usize {
         let id = self.next;
         self.next = id.wrapping_add(1);
@@ -153,15 +159,21 @@ impl TransferQueue {
     fn make_room(&mut self, count: usize) {
         // Reclaim the oldest history entries only. Failed rows own the plan
         // for a safe resume and must survive until the user resolves them.
-        let mut evict = (self.rows.len() + count).saturating_sub(MAX_TRANSFER_ROWS);
+        let evict = (self.rows.len() + count).saturating_sub(MAX_TRANSFER_ROWS);
         if evict == 0 {
             return;
         }
+        let oldest: BTreeSet<_> = TransferPage::History
+            .indices(&self.rows)
+            .into_iter()
+            .rev()
+            .take(evict)
+            .map(|index| self.rows[index].id)
+            .collect();
         self.rows.retain(|row| {
-            if evict == 0 || row.listed() {
+            if !oldest.contains(&row.id) {
                 return true;
             }
-            evict -= 1;
             if Some(row.batch) == self.summary_batch {
                 self.summary_batch = None;
             }
@@ -375,7 +387,7 @@ impl TransferQueue {
 
     pub(super) fn cancel(&mut self, id: usize) {
         if let Some(row) = self.rows.iter_mut().find(|row| row.id == id) {
-            row.cancel();
+            row.cancel(&mut self.plans);
             self.publish_deferred_downloads();
         }
     }
@@ -386,7 +398,7 @@ impl TransferQueue {
             .retain(|pending| !ids.contains(&pending.id));
         for row in &mut self.rows {
             if ids.contains(&row.id) {
-                row.cancel();
+                row.cancel(&mut self.plans);
             }
         }
         self.publish_deferred_downloads();
@@ -395,7 +407,7 @@ impl TransferQueue {
     pub(super) fn cancel_all(&mut self) {
         self.plans.deferred.clear();
         for row in &mut self.rows {
-            row.cancel();
+            row.cancel(&mut self.plans);
         }
     }
 }
@@ -477,6 +489,47 @@ mod tests {
         let active = queue.cancellable_ids().collect::<Vec<_>>();
         let remaining = queue.rows.iter().find(|r| r.name == "new").unwrap();
         assert_eq!(active, [remaining.id]);
+    }
+
+    #[test]
+    fn history_uses_the_latest_completion_of_a_retried_job_without_reordering_the_queue() {
+        let mut queue = TransferQueue::default();
+        assert!(queue.enqueue(
+            ["large", "second", "third", "last"].map(upload).into(),
+            SftpConflictPolicy::Rename
+        ));
+        queue.cancel(0);
+        assert!(queue.retry(0, false));
+        queue.cancel(2);
+        queue.rows[0].update_progress(
+            SftpTransferProgress {
+                state: SftpTransferState::Completed(SftpTransferOutcome::Transferred {
+                    name: "large".into(),
+                    files: 1,
+                    skipped: 0,
+                    needs_names: Default::default(),
+                }),
+                bytes_done: 32,
+                total_bytes: Some(32),
+            },
+            &mut queue.plans,
+        );
+        assert_eq!(TransferPage::History.indices(&queue.rows), [0, 2]);
+        assert_eq!(TransferPage::Queue.indices(&queue.rows), [1, 3]);
+    }
+
+    #[test]
+    fn a_full_queue_reclaims_the_oldest_completion_even_if_it_was_queued_last() {
+        let mut queue = TransferQueue::default();
+        let jobs = (0..MAX_TRANSFER_ROWS)
+            .map(|i| upload(&i.to_string()))
+            .collect();
+        assert!(queue.enqueue(jobs, SftpConflictPolicy::Rename));
+        queue.cancel(MAX_TRANSFER_ROWS - 1);
+        queue.cancel(0);
+        assert!(queue.enqueue(vec![upload("new")], SftpConflictPolicy::Rename));
+        assert!(queue.rows.iter().any(|row| row.id == 0));
+        assert!(!queue.rows.iter().any(|row| row.id == MAX_TRANSFER_ROWS - 1));
     }
 
     #[test]
@@ -766,6 +819,43 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn a_transfer_badge_press_cannot_follow_a_replacement_job(app: &mut gpui::TestAppContext) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            view.queue
+                .enqueue(vec![upload("first")], SftpConflictPolicy::Rename);
+            cx.emit(FileTransferEvent::Updated);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let point = cx.debug_bounds("background-transfers").unwrap().center();
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        files.update_in(cx, |view, _, cx| {
+            view.queue.rows[0].progress.state =
+                SftpTransferState::Completed(SftpTransferOutcome::Skipped);
+            view.queue
+                .enqueue(vec![upload("second")], SftpConflictPolicy::Rename);
+            cx.emit(FileTransferEvent::Updated);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("background-transfers")
+                .unwrap()
+                .contains(&point)
+        );
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(files.read_with(cx, |view, _| view.revealed_transfer.is_none()));
+        cx.simulate_click(point, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("revealed-file-transfer-1").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn finishing_another_job_keeps_the_last_remaining_menu_selection(
         app: &mut gpui::TestAppContext,
     ) {
@@ -799,6 +889,43 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn transfer_menu_finds_the_right_copy_of_a_failed_upload_by_directory(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            let mut second = upload("report.txt");
+            second.remote = "/staging/report.txt".into();
+            assert!(view.queue.enqueue(
+                vec![upload("report.txt"), second],
+                SftpConflictPolicy::Rename
+            ));
+            view.queue.poll(None);
+            cx.emit(FileTransferEvent::Updated);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let badge = cx.debug_bounds("background-transfers").unwrap().center();
+        cx.simulate_click(badge, Default::default());
+        cx.run_until_parked();
+        cx.simulate_input("missing");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(files.read_with(cx, |view, _| view.revealed_transfer.is_none()));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("staging");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("revealed-file-transfer-1").is_some());
+        assert!(cx.debug_bounds("revealed-file-transfer-0").is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn transfer_summary_and_reveal_agree_when_a_later_upload_fails(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
         let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
@@ -823,7 +950,7 @@ mod tests {
                 panic!("expected SFTP")
             };
             assert_eq!(id, view.queue.rows[6].id);
-            let jobs = view.transfer_jobs().collect::<Vec<_>>();
+            let jobs = view.transfer_jobs().map(|(job, _)| job).collect::<Vec<_>>();
             assert_eq!(jobs.len(), 7);
             assert!(jobs[0].metric.is_some());
             assert!(jobs[1].detail.contains(tr(i18n_key::TERMINAL_QUEUED)));

@@ -1,7 +1,7 @@
 //! The group and route fields share one transient picker. Filtering never
 //! changes the profile draft. Only accepting a row applies its original index.
 use super::{ProfileForm, TextInput, Uuid, input, ui};
-use crate::app::route_labels::{ConnectionRank, matches_terms};
+use crate::app::route_labels::{ConnectionRank, DestinationRank, matches_terms};
 use crate::app::text_input::InputEvent;
 use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Pixels, ScrollStrategy,
@@ -29,6 +29,7 @@ pub(super) struct Choice {
     pub title: String,
     pub detail: Option<String>,
     pub address: Option<String>,
+    pub group: Option<String>,
 }
 
 impl Choice {
@@ -37,6 +38,7 @@ impl Choice {
             title: title.into(),
             detail: None,
             address: None,
+            group: None,
         }
     }
 
@@ -47,11 +49,12 @@ impl Choice {
         }
     }
 
-    fn rank(&self, query: &str) -> ConnectionRank {
+    fn rank(&self, query: &str) -> DestinationRank {
         let rank = ConnectionRank::name(&self.title, query);
         self.address
             .as_deref()
             .map_or(rank, |address| rank.with_address(address, query))
+            .with_group(self.group.as_deref(), query)
     }
 }
 
@@ -170,6 +173,9 @@ impl ProfileForm {
     }
 
     fn open_picker(&mut self, field: Field, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page_navigation_blocked(cx) {
+            return;
+        }
         let (placeholder, options, selected) = match field {
             Field::Group => {
                 let choices = std::iter::once(Choice::label(tr(key::WORKSPACE_UNGROUPED)))
@@ -224,7 +230,12 @@ impl ProfileForm {
     }
 
     fn finish_picker(&mut self, index: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(picker) = self.picker.open.take() else {
+        // Until the filter commits, visible rows still represent the previous query.
+        let Some(picker) = self
+            .picker
+            .open
+            .take_if(|picker| index.is_none() || !picker.query.read(cx).has_pending_input())
+        else {
             return;
         };
         if let Some(index) = index {
@@ -246,7 +257,9 @@ impl ProfileForm {
         let Some(picker) = &mut self.picker.open else {
             return;
         };
-        if picker.query.read(cx).is_composing() {
+        if picker.query.read(cx).has_pending_input()
+            || !ui::popup::accepts_modifiers(&event.keystroke)
+        {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -255,14 +268,15 @@ impl ProfileForm {
                 self.finish_picker(None, window, cx);
                 return; // Continue modal traversal from the trigger.
             }
-            _ if event.keystroke.modifiers.modified() => return,
             "home" | "end" if !picker.query.read(cx).value().is_empty() => return,
             "up" | "down" | "home" | "end" | "pageup" | "page-up" | "pagedown" | "page-down" => {
-                picker
-                    .query
-                    .update(cx, |input, cx| input.clear_validation_error(cx));
-                picker.navigate(key);
-                cx.notify();
+                if ui::can_move_selection(event, picker.cursor) {
+                    picker
+                        .query
+                        .update(cx, |input, cx| input.clear_validation_error(cx));
+                    picker.navigate(key);
+                    cx.notify();
+                }
             }
             "escape" => self.finish_picker(None, window, cx),
             "enter" | "return" => {
@@ -298,6 +312,7 @@ impl ProfileForm {
             .tooltip(ui::hint(label.clone()))
             .track_focus(self.trigger_focus(field))
             .tab_index(0)
+            .map(ui::preserve_input_focus)
             .relative()
             .flex()
             .items_center()
@@ -419,6 +434,7 @@ impl ProfileForm {
                 .text_color(rgb(ui::colors().muted))
                 .child(tr(key::CONNECTIONS_PICKER_NO_MATCHES));
         }
+        ui::keep_uniform_selection_visible(&picker.scroll, picker.cursor, px(picker.row_height()));
         let scroll = picker.scroll.0.borrow().base_handle.clone();
         list.pr(px(ui::SCROLLBAR_WIDTH))
             .child(

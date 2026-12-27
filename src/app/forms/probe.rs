@@ -2,7 +2,7 @@ use crate::app::{
     connection_progress::{Attempt, Note},
     ui,
 };
-use gpui::Task;
+use gpui::{InteractiveElement, Task};
 use rustterm::{
     connection_probe::{ProbeKind, ProbeOutcome},
     i18n::{Message, messages as i18n_key, tr},
@@ -14,6 +14,35 @@ use tokio_util::sync::CancellationToken;
 pub(crate) enum ProbeScope {
     Destination,
     Gateway,
+}
+
+impl ProbeScope {
+    pub(crate) fn button(
+        self,
+        test: Option<&ProfileTest>,
+        label: &'static str,
+    ) -> gpui::Stateful<gpui::Div> {
+        let name = match self {
+            Self::Destination => "test-profile",
+            Self::Gateway => "test-vpn-gateway",
+        };
+        // A press on Cancel belongs to that attempt, even if it finishes before release.
+        let (id, label, unavailable) = match test.filter(|test| test.is_running()) {
+            Some(test) if test.scope == self => (
+                gpui::ElementId::from((name, test.id)),
+                i18n_key::CONNECTIONS_CANCEL_TEST,
+                None,
+            ),
+            Some(_) => (
+                name.into(),
+                label,
+                Some(i18n_key::CONNECTIONS_WAIT_FOR_TEST),
+            ),
+            None => (name.into(), label, None),
+        };
+        ui::text_button_with_reason(id, label, ui::ButtonStyle::Neutral, unavailable)
+            .debug_selector(move || name.into())
+    }
 }
 
 pub(crate) struct ProfileTest {

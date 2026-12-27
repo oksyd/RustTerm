@@ -36,7 +36,10 @@ pub(crate) fn blocks_activation(
         return false;
     }
     let key = event.keystroke.key.as_str();
-    if !event.is_held && !event.keystroke.modifiers.modified() && navigation_key(key) {
+    if !event.keystroke.modifiers.modified() && navigation_key(key) {
+        if event.is_held {
+            return true;
+        }
         query.update(cx, |field, cx| field.clear_validation_error(cx));
     }
     matches!(key, "enter" | "return" | "menu" | "f10")

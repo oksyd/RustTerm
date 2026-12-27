@@ -105,12 +105,8 @@ impl TextInput {
         key: &str,
         command: bool,
         shift: bool,
-        alt: bool,
         cx: &mut Context<Self>,
     ) -> bool {
-        if alt {
-            return false;
-        }
         let Some(editor) = &mut self.sql else {
             return false;
         };

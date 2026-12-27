@@ -45,7 +45,11 @@ fn failed_pair(
     (reserved, ids)
 }
 
-fn wait_for_failures(owner: &Entity<Workspace>, cx: &mut gpui::VisualTestContext, ids: &[usize]) {
+pub(super) fn wait_for_failures(
+    owner: &Entity<Workspace>,
+    cx: &mut gpui::VisualTestContext,
+    ids: &[usize],
+) {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         cx.run_until_parked();

@@ -41,7 +41,9 @@ impl PastePreview {
 
     fn can_confirm(&self, cx: &gpui::App) -> bool {
         let input = self.input.read(cx);
-        !input.is_composing() && input.validation_message().is_none() && !input.value().is_empty()
+        !input.has_pending_input()
+            && input.validation_message().is_none()
+            && !input.value().is_empty()
     }
 
     fn trim_at(&self, cx: &gpui::App) -> Option<usize> {
@@ -100,21 +102,28 @@ impl TerminalView {
             return;
         };
         let key = &event.keystroke;
-        let composing = preview.input.read(cx).is_composing();
+        let input = preview.input.read(cx);
         if key.key == "tab"
             && (key.modifiers == gpui::Modifiers::default()
                 || key.modifiers == gpui::Modifiers::shift())
         {
             preview.confirm_pressed = false;
             // An unhandled Tab can replace the IME preedit with a literal tab.
-            if !composing {
+            if !input.has_pending_input() {
                 preview.cycle_focus(key.modifiers.shift, window, cx);
             }
-        } else if composing {
+        } else if input.is_composing() || (key.key == "escape" && input.is_pasting()) {
             preview.confirm_pressed = false;
             return;
+        } else if TextInput::is_paste_shortcut(key) {
+            // The terminal may have handled the initial press before focus moved here.
+            preview.confirm_pressed = false;
+            if self.window_state.shortcuts.press(event, cx) {
+                return;
+            }
         } else if key.key == "escape" {
-            if !event.is_held {
+            preview.confirm_pressed = false;
+            if ui::popup::command_key(event).is_some() {
                 self.finish_paste(false, window, cx);
             }
         } else if matches!(key.key.as_str(), "enter" | "return")
@@ -185,6 +194,7 @@ impl TerminalView {
             .flex()
             .flex_shrink_0()
             .flex_wrap()
+            .map(ui::preserve_input_focus)
             .items_center()
             .gap(px(ui::metrics::GAP))
             .child(
@@ -201,9 +211,6 @@ impl TerminalView {
                 .debug_selector(|| "paste-trim-newline".into())
                 .when(compact, |button| {
                     button.tooltip(ui::hint(tr(key::TERMINAL_REMOVE_TRAILING_NEWLINES)))
-                })
-                .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                    window.prevent_default()
                 })
                 .on_click(cx.listener(|this, _, window, cx| {
                     if let Some(preview) = &this.paste_preview
@@ -474,7 +481,7 @@ mod tests {
             editor.replace_and_mark_text_in_range(None, "ni", None, window, cx);
         });
         assert!(pane.read_with(cx, |view, cx| view.input_composing(cx)));
-        cx.simulate_keystrokes("tab");
+        cx.simulate_keystrokes("tab shift-escape");
         cx.update(|window, cx| {
             assert!(editor.read(cx).focus_handle().is_focused(window));
             assert!(editor.read(cx).is_composing());
@@ -485,6 +492,56 @@ mod tests {
             assert!(view.paste_preview.is_some());
             assert_eq!(editor.read(cx).value(), "first\nsecond\n");
         });
+    }
+
+    #[gpui::test]
+    fn only_plain_escape_discards_an_edited_paste(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("edited");
+        for shortcut in ["shift-escape", "ctrl-escape", "alt-escape"] {
+            cx.simulate_keystrokes(shortcut);
+            cx.update(|window, cx| {
+                let preview = pane.read(cx).paste_preview.as_ref().expect(shortcut);
+                assert!(preview.input.read(cx).focus_handle().is_focused(window));
+                assert_eq!(preview.input.read(cx).value(), "edited");
+            });
+        }
+        cx.simulate_keystrokes("escape");
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
+    }
+
+    #[gpui::test]
+    fn escape_cancels_a_pending_replacement_before_dismissing_paste_review(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v shift-escape");
+        cx.run_until_parked();
+        pane.read_with(cx, |view, cx| {
+            assert!(
+                view.input_composing(cx),
+                "the workspace must wait for the replacement"
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| copy.publish("late".into(), cx));
+        cx.run_until_parked();
+        pane.read_with(cx, |view, cx| {
+            assert!(!view.input_composing(cx));
+            let preview = view
+                .paste_preview
+                .as_ref()
+                .expect("review should stay open");
+            assert_eq!(
+                preview.input.read(cx).selected_text(),
+                Some("first\nsecond\n")
+            );
+            assert!(preview.can_confirm(cx));
+        });
+        cx.simulate_keystrokes("escape");
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
     }
 
     #[gpui::test]
@@ -518,6 +575,38 @@ mod tests {
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("ctrl-enter").unwrap(),
         });
+    }
+
+    #[gpui::test]
+    fn paste_review_never_sends_the_previous_command_while_a_replacement_is_pending(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            pane.update_in(cx, |view, window, cx| {
+                view.paste_text("first\nsecond\n".into(), window, cx);
+            });
+            cx.run_until_parked();
+            let copy =
+                cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+            cx.simulate_keystrokes("ctrl-a ctrl-v");
+            cx.run_until_parked();
+            confirm(cx);
+            assert!(pane.read_with(cx, |view, _| view.paste_preview.is_some()));
+            for button in ["paste-trim-newline", "paste-confirm"] {
+                let bounds = cx.debug_bounds(button).unwrap();
+                cx.simulate_click(bounds.center(), Default::default());
+            }
+            cx.simulate_keystrokes("tab");
+            cx.update(|_, cx| copy.publish("replacement".into(), cx));
+            cx.run_until_parked();
+            pane.read_with(cx, |view, cx| {
+                let preview = view.paste_preview.as_ref().expect("review must stay open");
+                assert_eq!(preview.input.read(cx).value(), "replacement");
+            });
+            confirm(cx);
+            assert!(pane.read_with(cx, |view, _| view.paste_preview.is_none()));
+        });
+        assert_eq!(sent, b"replacement");
     }
 
     #[gpui::test]

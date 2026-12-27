@@ -432,6 +432,16 @@ fn test_window<V: gpui::Render + 'static>(
 }
 
 #[cfg(test)]
+fn repeat_key(cx: &mut gpui::VisualTestContext, key: &'static str) {
+    cx.simulate_event(gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse(key).unwrap(),
+        is_held: true,
+        prefer_character_input: false,
+    });
+    cx.run_until_parked();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

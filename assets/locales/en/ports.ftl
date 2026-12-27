@@ -22,6 +22,7 @@ ports-remote-port = Remote port
 ports-local-target = Local target
 ports-name = Service name
 ports-rule-unsaved = This forwarding rule has unsaved changes.
+ports-finish-edit-before-move = Save or cancel the forwarding rule edit before moving this tab.
 ports-rule-changed = This forwarding rule changed or was removed. No changes were applied. Check the latest rules.
 ports-source-unavailable = The original SSH connection is unavailable. Copy any details you need before cancelling. Saving is disabled.
 ports-save = Save rule

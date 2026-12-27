@@ -145,8 +145,7 @@ impl Workspace {
         };
         if current
             .read(cx)
-            .desktop_rows()
-            .eq(desktops().map(|(view, status)| (view.entity_id(), status)))
+            .desktop_rows_match(desktops().map(|(view, status)| (view.entity_id(), status)))
         {
             return;
         }
@@ -218,6 +217,13 @@ impl Workspace {
             labels.push(display_name(display_authority(gateway)));
         }
         labels.push(display_name(&host(&rdp.host, rdp.port)));
+        if !rdp.username.is_empty() {
+            labels.push(display_name(&rdp.username));
+            let account = crate::app::route_labels::rdp_account(rdp);
+            if account != rdp.username {
+                labels.push(display_name(&account));
+            }
+        }
         labels
     }
 
@@ -263,11 +269,18 @@ impl Workspace {
         self.focus_pane(destination, window, cx);
     }
 
-    pub(super) fn session_directory(&self, id: usize, cx: &App) -> Option<String> {
-        let Pane::Terminal(view) = self.panes.get(&id)? else {
-            return None;
-        };
-        let path = view.read(cx).live_ssh_directory()?;
+    pub(super) fn session_directory(
+        &self,
+        id: usize,
+        connection: &Connection,
+        cx: &App,
+    ) -> Option<String> {
+        let path = match (connection, self.panes.get(&id)?) {
+            (Connection::Local(_), Pane::Pending(view)) => view.read(cx).position.directory.clone(),
+            (Connection::Local(_), Pane::Terminal(view)) => view.read(cx).reconnect_directory(),
+            (Connection::Ssh(_), Pane::Terminal(view)) => view.read(cx).live_ssh_directory(),
+            _ => None,
+        }?;
         Some(crate::app::ui::escaped_name(&path).into_owned())
     }
 
@@ -664,9 +677,9 @@ impl Workspace {
                 }
             };
             if let Some(Pane::Terminal(pane)) = self.panes.get(&id) {
-                let same_target = self.pane_profiles.get(&id).is_some_and(|previous| {
-                    same_ssh_target(&previous.connection, &profile.connection)
-                });
+                let same_target =
+                    self.pane_profiles
+                        .same_terminal_target(id, &profile, &self.config.profiles);
                 // The same terminal and its search field and browser stay mounted.
                 // Re-focusing their parent would redirect the next keystroke to the shell.
                 let refocus = if same_target {
@@ -674,7 +687,7 @@ impl Workspace {
                 } else {
                     self.reconnect_focus(id, window, cx)
                 };
-                let directory = same_target
+                let directory = (same_target && matches!(profile.connection, Connection::Ssh(_)))
                     .then(|| pane.read(cx).reconnect_directory())
                     .flatten();
                 // Keep the disconnected browser until the new SSH transport can provide SFTP.
@@ -1161,10 +1174,10 @@ impl Workspace {
                 }
             }
             PaneEvent::Focused(id) => {
-                let host = window.window_handle().window_id();
-                if let Some((tabs, active)) = self.window_tabs_mut(host)
-                    && let Some(tab) = tabs.get_mut(*active)
-                    && tab.layout.contains(*id)
+                // A focus event from the previous frame can arrive after a split was hidden.
+                if let Some(host) = self.host_by_id_mut(window.window_handle().window_id())
+                    && host.visible_ids().any(|visible| visible == *id)
+                    && let Some(tab) = host.tabs.get_mut(host.active)
                 {
                     if tab.focused != *id {
                         tab.focused = *id;
@@ -1193,6 +1206,7 @@ impl Workspace {
                 if let Some(tab) = tabs.get(active) {
                     let ids = tab.layout.leaves();
                     if let Some(current) = ids.iter().position(|id| *id == tab.focused) {
+                        self.dismiss_menu(window, cx);
                         self.focus_pane(ids[(current + 1) % ids.len()], window, cx);
                     }
                 }
@@ -1668,6 +1682,12 @@ mod tests {
         });
         assert!(cx.debug_bounds("rdp-session-list").is_some());
         cx.simulate_keystrokes("up");
+        // A save in another window can refresh labels during keyboard navigation.
+        Workspace::in_test_window(&workspace, cx, |ws, _, cx| {
+            ws.adopt_committed_config(ws.config.clone(), true, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
         first.update(cx, |view, cx| view.disconnect_if_running(cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("rdp-session-common-disconnected").is_some());
@@ -2096,6 +2116,30 @@ mod tests {
         let (dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let (_server, config, [first, second]) = crate::app::test_ssh::sessions(dir.path());
         let profile = Profile::ssh("Build", config);
+        check_reconnect_search(ws, cx, profile, first, second);
+    }
+
+    #[gpui::test]
+    fn local_and_telnet_recovery_keep_typing_in_the_search_field(app: &mut gpui::TestAppContext) {
+        for profile in [
+            Profile::telnet("Console", Default::default()),
+            Profile::local("Local", Default::default()),
+        ] {
+            let (_dir, ws, ref mut cx) =
+                super::super::test_support::workspace(app, Default::default());
+            let (first, _peer) = crate::app::terminal_view::ready_terminal_pair();
+            let (second, _second_peer) = crate::app::terminal_view::ready_terminal_pair();
+            check_reconnect_search(ws, cx, profile, first, second);
+        }
+    }
+
+    fn check_reconnect_search(
+        ws: Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+        mut profile: Profile,
+        first: Session,
+        second: Session,
+    ) {
         let pane = ws.update_in(cx, |ws, window, cx| {
             window.activate_window();
             let slot = ws.reserve_pane(None, None);
@@ -2110,10 +2154,49 @@ mod tests {
         ws.update_in(cx, |ws, window, cx| {
             assert!(!ws.panes[&pane].focus_handle(cx).is_focused(window));
             let slot = ws.reserve_pane(Some(pane), None);
-            ws.add_session(profile, Ok(second), slot, window, cx);
+            ws.add_session(profile.clone(), Ok(second), slot, window, cx);
         });
         cx.run_until_parked();
         assert!(cx.update(|window, _| input.is_focused(window)));
+        cx.simulate_input(" now");
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        cx.run_until_parked();
+        let text = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(text.as_deref(), Some("Ready now"));
+
+        if let Connection::Telnet(config) = &mut profile.connection {
+            config.port = 2323;
+            let (other, _peer) = crate::app::terminal_view::ready_terminal_pair();
+            ws.update_in(cx, |ws, window, cx| {
+                let slot = ws.reserve_pane(Some(pane), None);
+                ws.add_session(profile, Ok(other), slot, window, cx);
+            });
+            cx.run_until_parked();
+            assert!(!cx.update(|window, _| input.is_focused(window)));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn resizing_the_file_panel_keeps_the_path_edit_and_caret(app: &mut gpui::TestAppContext) {
+        let (dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
+        let (_server, _files) = super::super::test_support::open_files(&ws, dir.path(), cx);
+        cx.simulate_keystrokes("ctrl-l");
+        let path = cx.update(|window, cx| window.focused(cx).unwrap());
+        cx.simulate_input("/srv/log");
+        cx.simulate_keystrokes("left");
+        for (width, overlay) in [(480., true), (1480., false)] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(620.)));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(ws.read(cx).window_dock(window).overlay, overlay);
+                assert!(path.is_focused(window), "lost the path field at {width}");
+            });
+        }
+        cx.simulate_input("n");
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("/srv/long"));
     }
 
     #[cfg(target_os = "linux")]

@@ -21,6 +21,7 @@ pub(super) fn reference() -> Div {
         (
             key::RDP_SHORTCUTS_CLIPBOARD,
             &[
+                (key::COMMON_COPY, "Ctrl+C"),
                 (key::COMMON_PASTE, "Ctrl+V"),
                 (key::RDP_SHORTCUTS_LINUX_COPY, "Ctrl+Shift+C"),
                 (key::RDP_SHORTCUTS_LINUX_PASTE, "Ctrl+Shift+V"),

@@ -346,6 +346,8 @@ connections-ssh-import-credentials = The destination or authentication will chan
 connections-ssh-import-jump-auth = Jump host authentication will change.
 connections-ssh-import-retry = The connection changed. Read the SSH configuration again.
 
+connections-remove = Remove
+
 connections-remove-argument = Remove argument
 
 connections-remove-environment-variable = Remove environment variable

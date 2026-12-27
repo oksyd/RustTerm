@@ -111,7 +111,7 @@ impl TerminalView {
         let id = heading.id;
         Some(
             div()
-                .id(("sticky-command", self.index))
+                .id(("sticky-command", id))
                 .absolute()
                 .occlude()
                 .top_0()
@@ -145,6 +145,14 @@ impl TerminalView {
                     window.prevent_default();
                     cx.stop_propagation();
                 })
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+                        this.show_context_menu(event.position, Some(id), None, window, cx);
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }),
+                )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.send(Command::RevealCommandBlock { id }, cx);
                     cx.stop_propagation();
@@ -417,6 +425,45 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn a_pinned_command_click_cannot_jump_to_a_replacement_heading(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        let rows = pane.read_with(cx, |view, _| view.resize.requested_size().1);
+        let mut output = |name: &str, cx: &mut gpui::VisualTestContext| {
+            let data = format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07{name}\r\n\x1b]133;C\x07{}\x1b]133;D;0\x07",
+                "ok\r\n".repeat(usize::from(rows) + 2)
+            );
+            peer.write_all(data.as_bytes()).unwrap();
+            let title = format!("$ {name}");
+            wait_for_terminal(&pane, cx, name, |view, _| {
+                view.pinned_command().is_some_and(|(h, _)| h.text == title)
+            });
+        };
+        output("build", cx);
+        let hit = pane.read_with(cx, |view, _| {
+            view.bounds.unwrap().origin + gpui::point(px(18.), px(10.))
+        });
+        cx.simulate_mouse_down(hit, MouseButton::Left, Default::default());
+        output("test", cx);
+        cx.simulate_mouse_up(hit, MouseButton::Left, Default::default());
+        // The selection must appear after any reveal requested on release.
+        pane.update_in(cx, |view, _, cx| view.send(Command::SelectAll, cx));
+        wait_for_terminal(&pane, cx, "selection", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.has_selection)
+        });
+        pane.read_with(cx, |view, _| {
+            assert_eq!(view.snapshot.as_ref().unwrap().display_offset, 0)
+        });
+        cx.simulate_click(hit, Default::default());
+        wait_for_terminal(&pane, cx, "command revealed", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.display_offset > 0)
+        });
+    }
     use rustterm::terminal::{SelectionKind, Terminal};
 
     #[test]

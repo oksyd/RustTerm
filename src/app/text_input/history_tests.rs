@@ -16,6 +16,98 @@ fn focused_input(
 }
 
 #[gpui::test]
+fn single_line_paste_treats_each_windows_line_break_as_one_space(app: &mut gpui::TestAppContext) {
+    let (input, ref mut cx) = focused_input(app, "draft", false);
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string(
+            "first\r\nsecond\r\n\r\nthird  word\nlast\rtab\tend".into(),
+        ))
+    });
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), "first second  third  word last tab end")
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some("draft"))
+    });
+}
+
+#[gpui::test]
+fn paste_waits_for_the_latest_terminal_copy_and_undo_restores_the_selection(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, ref mut cx) = focused_input(app, "draft", false);
+    let mut events = cx.cx.events(&input);
+    let copy = cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem::new_string("old clipboard".into()));
+        crate::app::clipboard::SelectionBuffer::Clipboard.request(cx)
+    });
+    cx.simulate_keystrokes("ctrl-a ctrl-v enter");
+    assert!(
+        events.try_recv().is_err(),
+        "a pending paste must not edit or submit the old value"
+    );
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some("draft"))
+    });
+    cx.update(|_, cx| copy.publish("new selection".into(), cx));
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| assert_eq!(field.value(), "new selection"));
+    assert!(matches!(events.try_recv(), Ok(InputEvent::Changed)));
+    assert!(events.try_recv().is_err());
+    cx.simulate_keystrokes("ctrl-z");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some("draft"))
+    });
+}
+
+#[gpui::test]
+fn unhandled_keys_leave_the_pending_paste_on_its_original_selection(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, ref mut cx) = focused_input(app, "draft", false);
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-a ctrl-v f3 ctrl-shift-space");
+    cx.update(|_, cx| copy.publish("replacement".into(), cx));
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| assert_eq!(field.value(), "replacement"));
+}
+
+#[gpui::test]
+fn a_delayed_paste_cannot_follow_a_changed_selection_or_refocused_field(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, ref mut cx) = focused_input(app, "draft", false);
+    for action in ["left", "type", "refocus"] {
+        input.update(cx, |field, cx| field.set_value("draft", cx));
+        let copy = cx.update(|_, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string("old clipboard".into()));
+            crate::app::clipboard::SelectionBuffer::Clipboard.request(cx)
+        });
+        cx.simulate_keystrokes("shift-insert");
+        match action {
+            "left" => cx.simulate_keystrokes("left"),
+            "type" => cx.simulate_input("x"),
+            _ => {
+                cx.update(|window, cx| window.blur(cx));
+                input.update_in(cx, |field, window, cx| {
+                    field.focus_handle().focus(window, cx)
+                });
+            }
+        }
+        cx.update(|_, cx| copy.publish("late".into(), cx));
+        cx.run_until_parked();
+        input.read_with(cx, |field, _| {
+            assert_eq!(
+                field.value(),
+                if action == "type" { "draftx" } else { "draft" }
+            );
+        });
+    }
+}
+
+#[gpui::test]
 fn retyping_the_same_value_resolves_a_rejected_edit(app: &mut gpui::TestAppContext) {
     let (input, ref mut cx) = focused_input(app, "server.example", false);
     input.update(cx, |field, cx| {
@@ -29,6 +121,39 @@ fn retyping_the_same_value_resolves_a_rejected_edit(app: &mut gpui::TestAppConte
         assert_eq!(field.value(), "server.example");
         assert!(field.validation_message().is_none());
     });
+}
+
+#[gpui::test]
+fn keyboard_edit_menu_reveals_paste_on_open_and_keeps_it_visible_on_resize(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, ref mut cx) = focused_input(app, "host", false);
+    cx.cx
+        .write_to_clipboard(ClipboardItem::new_string(".example".into()));
+    let compact = size(px(310.), px(120.));
+    for resize in [false, true] {
+        cx.simulate_resize(if resize {
+            size(px(420.), px(360.))
+        } else {
+            compact
+        });
+        cx.simulate_keystrokes("end shift-f10");
+        cx.run_until_parked();
+        if resize {
+            cx.simulate_resize(compact);
+            cx.run_until_parked();
+        }
+        let paste = cx.debug_bounds("input-edit-paste").unwrap();
+        let viewport = gpui::Bounds::new(point(px(0.), px(0.)), compact);
+        assert!(
+            ui::fully_visible(paste, viewport),
+            "resize={resize}: {paste:?} outside {viewport:?}"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        input.read_with(cx, |field, _| assert_eq!(field.value(), "host.example"));
+        input.update(cx, |field, cx| field.set_value("host", cx));
+    }
 }
 
 #[gpui::test]
@@ -163,6 +288,89 @@ fn edit_menu_holding_enter_after_paste_never_submits_a_form(app: &mut gpui::Test
     });
     cx.simulate_keystrokes("enter");
     assert!(matches!(events.try_recv(), Ok(InputEvent::Submit)));
+}
+
+#[gpui::test]
+fn alt_shortcuts_preserve_the_selection_and_allow_altgr_text(app: &mut gpui::TestAppContext) {
+    let (input, ref mut cx) = focused_input(app, "/srv/release", false);
+    cx.simulate_keystrokes("ctrl-a");
+    for key in [
+        "alt-backspace",
+        "alt-delete",
+        "alt-left",
+        "alt-right",
+        "alt-home",
+        "alt-end",
+    ] {
+        cx.simulate_keystrokes(key);
+        input.read_with(cx, |field, _| {
+            assert_eq!(field.selected_text(), Some("/srv/release"), "{key}");
+        });
+    }
+    let mut keystroke = gpui::Keystroke::parse("ctrl-alt-q").unwrap();
+    keystroke.key_char = Some("@".into());
+    cx.simulate_event(KeyDownEvent {
+        keystroke,
+        is_held: false,
+        prefer_character_input: false,
+    });
+    input.read_with(cx, |field, _| assert_eq!(field.value(), "@"));
+}
+
+#[gpui::test]
+fn modified_enter_preserves_single_line_fields_and_sql_shortcuts(app: &mut gpui::TestAppContext) {
+    let (input, ref mut cx) = focused_input(app, "SELECT 1", false);
+    let mut events = cx.cx.events(&input);
+    cx.simulate_keystrokes("ctrl-a alt-enter shift-enter");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some("SELECT 1"))
+    });
+    assert!(events.try_recv().is_err());
+    cx.simulate_keystrokes("enter");
+    assert!(matches!(events.try_recv(), Ok(InputEvent::Submit)));
+
+    input.update(cx, |field, cx| {
+        field.set_sql_dialect(rustterm::config::SqlEngine::Postgres, cx);
+    });
+    cx.simulate_keystrokes("ctrl-a alt-enter");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some("SELECT 1"))
+    });
+    assert!(events.try_recv().is_err());
+    cx.simulate_keystrokes("ctrl-enter");
+    assert!(matches!(events.try_recv(), Ok(InputEvent::Submit)));
+    cx.simulate_keystrokes("end enter shift-enter");
+    input.read_with(cx, |field, _| assert_eq!(field.value(), "SELECT 1\n\n"));
+}
+
+#[gpui::test]
+fn paste_shortcuts_insert_once_per_press(app: &mut gpui::TestAppContext) {
+    let (input, ref mut cx) = focused_input(app, "", false);
+    cx.cx
+        .write_to_clipboard(ClipboardItem::new_string("x".into()));
+    for shortcut in [
+        "ctrl-v",
+        "ctrl-shift-v",
+        "cmd-v",
+        "cmd-shift-v",
+        "shift-insert",
+    ] {
+        input.update(cx, |field, cx| field.clear(cx));
+        let keystroke = gpui::Keystroke::parse(shortcut).unwrap();
+        for is_held in [false, true, true] {
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held,
+                prefer_character_input: false,
+            });
+        }
+        input.read_with(cx, |field, _| assert_eq!(field.value(), "x", "{shortcut}"));
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+        cx.simulate_keystrokes(shortcut);
+        input.read_with(cx, |field, _| assert_eq!(field.value(), "xx", "{shortcut}"));
+        cx.simulate_keystrokes("ctrl-z");
+        input.read_with(cx, |field, _| assert_eq!(field.value(), "x", "{shortcut}"));
+    }
 }
 
 #[gpui::test]

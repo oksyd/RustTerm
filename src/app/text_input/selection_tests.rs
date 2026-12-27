@@ -1,6 +1,45 @@
 use super::*;
 
 #[gpui::test]
+fn resizing_an_editor_keeps_a_visible_caret_without_interrupting_reading(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_terminal_paste(cx);
+        field.set_multiline_height(190., cx);
+        field.set_value("example line\n".repeat(100), cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.simulate_keystrokes("ctrl-home down down down down down down");
+    input.update(cx, |field, cx| field.set_multiline_height(110., cx));
+    cx.run_until_parked();
+    let position = input.read_with(cx, |field, _| {
+        let bounds = field.bounds.unwrap();
+        assert_eq!(field.cursor, "example line\n".len() * 6);
+        assert!(field.scroll_y + bounds.size.height >= px(140.));
+        bounds.center()
+    });
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-350.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let offset = input.read_with(cx, |field, _| field.scroll_y);
+    assert!(offset > px(140.));
+    for height in [190., 110.] {
+        input.update(cx, |field, cx| field.set_multiline_height(height, cx));
+        cx.run_until_parked();
+        input.read_with(cx, |field, _| assert_eq!(field.scroll_y, offset));
+    }
+    cx.simulate_keystrokes("right");
+    input.read_with(cx, |field, _| assert!(field.scroll_y <= px(120.)));
+}
+
+#[gpui::test]
 fn sql_page_keys_navigate_completions_without_moving_the_query_caret(
     app: &mut gpui::TestAppContext,
 ) {
@@ -148,6 +187,68 @@ fn vertical_selection_recovers_its_column_after_empty_and_short_lines(
     input.read_with(cx, |field, _| {
         assert!(field.value().starts_with("a中e\u{301}!"))
     });
+}
+
+#[gpui::test]
+fn narrowing_an_editor_keeps_the_active_end_of_a_selection_visible(app: &mut gpui::TestAppContext) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_value(format!("{}report.pdf", "/project/data".repeat(12)), cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.simulate_resize(size(px(845.), px(200.)));
+    cx.simulate_keystrokes("ctrl-shift-left");
+    cx.run_until_parked();
+    let selected = input.read_with(cx, |field, _| field.selected_text().unwrap().to_owned());
+    cx.simulate_resize(size(px(255.), px(200.)));
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| {
+        let bounds = field.bounds.unwrap();
+        let x = field.line_x(&field.layout[0], field.cursor) - field.scroll_x;
+        assert!(
+            x >= px(0.) && x < bounds.size.width,
+            "caret at {x:?} outside {bounds:?}"
+        );
+        assert_eq!(field.selected_text(), Some(selected.as_str()));
+    });
+    // Scrolling back to inspect the path prefix takes precedence over caret tracking.
+    let position = input.read_with(cx, |field, _| field.bounds.unwrap().center());
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(3000.), px(0.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    cx.simulate_resize(size(px(213.), px(200.)));
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| assert_eq!(field.scroll_x, px(0.)));
+}
+
+#[gpui::test]
+fn single_line_document_keys_select_and_replace_either_end_of_a_path(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut input = TextInput::new("", false, cx);
+        input.set_value("/旧目录/logs", cx);
+        window.activate_window();
+        input.focus_handle().focus(window, cx);
+        input
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-home right right right right ctrl-shift-home");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some("/旧目录"))
+    });
+    cx.simulate_input("/srv");
+    cx.simulate_keystrokes("ctrl-end ctrl-left ctrl-shift-end");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some("logs"))
+    });
+    cx.simulate_input("releases");
+    input.read_with(cx, |field, _| assert_eq!(field.value(), "/srv/releases"));
 }
 
 #[gpui::test]

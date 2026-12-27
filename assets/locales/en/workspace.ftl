@@ -463,8 +463,6 @@ workspace-restoring-workspace-done-total = Restoring workspace: { $done }/{ $tot
 workspace-save-and-retry = Save and retry
 workspace-retry-saving = Retry saving
 
-workspace-running = Running
-
 workspace-running-sessions = Running sessions
 
 workspace-running-sessions-are-unaffected-you-can-also-remove-credentials-that = Running sessions stay open. You can also delete saved login credentials used only by this profile.

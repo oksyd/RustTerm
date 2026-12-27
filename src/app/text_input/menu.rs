@@ -91,10 +91,17 @@ fn opens_menu(stroke: &gpui::Keystroke) -> bool {
 }
 
 impl TextInput {
-    fn perform(&mut self, action: Action, cx: &mut Context<Self>) {
+    fn edit_actions(&self) -> impl Iterator<Item = Action> + '_ {
+        Action::ALL
+            .into_iter()
+            .filter(|action| action.available(self))
+    }
+
+    fn perform(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         if !action.enabled(self) || self.is_composing() {
             return;
         }
+        self.interaction = selection::Interaction::Idle;
         match action {
             Action::Undo | Action::Redo => self.restore_edit(action == Action::Redo, cx),
             Action::SelectAll => self.select_all(cx),
@@ -110,16 +117,46 @@ impl TextInput {
                 }
             }
             Action::Paste => {
-                // Read on activation only. Opening a menu must not request the clipboard.
-                if let Some(text) = crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx)
-                    && !text.is_empty()
-                    && self.replace(self.selection(), &text, cx)
-                {
-                    cx.emit(InputEvent::Changed);
-                    cx.notify();
-                }
+                self.paste(window, cx);
             }
         }
+    }
+
+    /// Return whether a text paste started so callers can focus the destination.
+    pub(in crate::app) fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.read_only || self.is_composing() {
+            return false;
+        }
+        let clipboard = crate::app::clipboard::SelectionBuffer::Clipboard;
+        if let Some(copy) = clipboard.pending_paste(cx) {
+            let task = cx.spawn_in(window, async move |this, cx| {
+                let result = copy.await;
+                crate::app::interaction::update_origin(&this, cx, |field, window, cx| {
+                    field.interaction = selection::Interaction::Idle;
+                    cx.notify();
+                    if field.accepts_text(window)
+                        && let Ok(selection) = result
+                        && let Some(text) = selection.current(cx)
+                        && !text.is_empty()
+                    {
+                        field.insert_text(&text, cx);
+                    }
+                });
+            });
+            self.interaction = selection::Interaction::Pasting { _task: task };
+            cx.notify();
+        } else if let Some(text) = clipboard.read_text(cx)
+            && !text.is_empty()
+        {
+            self.insert_text(&text, cx);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    pub(in crate::app) fn is_paste_shortcut(stroke: &gpui::Keystroke) -> bool {
+        Action::shortcut(stroke) == Some(Action::Paste)
     }
 
     pub(super) fn edit_shortcut(
@@ -129,7 +166,7 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) -> bool {
         if let Some(action) = Action::shortcut(stroke) {
-            self.perform(action, cx);
+            self.perform(action, window, cx);
             return true;
         }
         if opens_menu(stroke) {
@@ -183,7 +220,7 @@ impl TextInput {
         if let Some(editor) = &mut self.sql {
             editor.completion = None;
         }
-        self.motion = selection::Motion::Idle;
+        self.interaction = selection::Interaction::Idle;
         self.history.boundary();
         let owner = cx.weak_entity();
         let host = window.window_handle();
@@ -194,12 +231,13 @@ impl TextInput {
                 let _ = owner.update(cx, |field, cx| field.menu_key(&event.keystroke, window, cx));
             }
         });
+        let selected = self
+            .edit_actions()
+            .find(|action| keyboard && action.enabled(self));
         self.menu = Some(Box::new(Menu {
             position,
             in_prompt: window.has_active_prompt(),
-            selected: Action::ALL
-                .into_iter()
-                .find(|a| keyboard && a.enabled(self)),
+            selected,
             scroll: ScrollHandle::new(),
             _keys: keys,
         }));
@@ -210,10 +248,7 @@ impl TextInput {
         if !self.focus.is_focused(window) || self.menu.is_none() {
             return;
         }
-        let rows: Vec<_> = Action::ALL
-            .into_iter()
-            .filter(|a| a.available(self))
-            .collect();
+        let rows: Vec<_> = self.edit_actions().collect();
         let enabled: Vec<_> = rows.iter().map(|a| a.enabled(self)).collect();
         let Some(menu) = &mut self.menu else { return };
         let current = rows.iter().position(|a| Some(*a) == menu.selected);
@@ -230,7 +265,7 @@ impl TextInput {
                 && popup::ensure_selection_visible(&menu.scroll, index, cx)
             {
                 self.dismiss_menu(cx);
-                self.perform(rows[index], cx);
+                self.perform(rows[index], window, cx);
             }
         } else if !opens_menu(stroke) {
             self.dismiss_menu(cx);
@@ -246,6 +281,17 @@ impl TextInput {
         if self.menu.take().is_some() {
             cx.notify();
         }
+    }
+
+    fn dismiss_on_click(
+        &mut self,
+        _: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_menu(cx);
+        window.prevent_default();
+        cx.stop_propagation();
     }
 
     pub(super) fn edit_menu(
@@ -276,11 +322,7 @@ impl TextInput {
                     .absolute()
                     .inset_0()
                     .occlude()
-                    .on_any_mouse_down(cx.listener(|field, _, window, cx| {
-                        field.dismiss_menu(cx);
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }))
+                    .on_any_mouse_down(cx.listener(Self::dismiss_on_click))
                     .child(field.menu_surface(menu, window, cx))
                     .into_any_element(),
             )
@@ -288,57 +330,58 @@ impl TextInput {
     }
 
     fn menu_surface(&self, menu: &Menu, window: &Window, cx: &Context<Self>) -> gpui::AnyElement {
-        let rows = Action::ALL
-            .into_iter()
-            .filter(|action| action.available(self))
-            .map(|action| {
-                let (label, shortcut) = action.label();
-                let enabled = action.enabled(self);
-                popup::row(label, enabled, menu.selected == Some(action))
-                    .debug_selector(move || {
-                        format!("input-edit-{}", label.trim_start_matches("common-"))
-                    })
-                    .child(div().min_w_0().flex_1().truncate().child(tr(label)))
-                    .child(
-                        div()
-                            .text_size(px(11.))
-                            .text_color(rgb(if enabled {
-                                ui::colors().muted
-                            } else {
-                                ui::colors().faint
-                            }))
-                            .child(shortcut),
-                    )
-                    .when(enabled, |row| {
-                        row.on_mouse_move(cx.listener(move |field, _, _, cx| {
-                            if let Some(menu) = &mut field.menu
-                                && menu.selected != Some(action)
-                            {
-                                menu.selected = Some(action);
-                                cx.notify();
-                            }
+        let selected = self
+            .edit_actions()
+            .position(|action| Some(action) == menu.selected);
+        let rows = self.edit_actions().map(|action| {
+            let (label, shortcut) = action.label();
+            let enabled = action.enabled(self);
+            popup::row(label, enabled, menu.selected == Some(action))
+                .debug_selector(move || {
+                    format!("input-edit-{}", label.trim_start_matches("common-"))
+                })
+                .child(div().min_w_0().flex_1().truncate().child(tr(label)))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(if enabled {
+                            ui::colors().muted
+                        } else {
+                            ui::colors().faint
                         }))
-                        .on_click(cx.listener(
-                            move |field, _, window, cx| {
-                                cx.stop_propagation();
-                                if field.menu.is_some()
-                                    && field.focus.is_focused(window)
-                                    && window.is_window_active()
-                                {
-                                    field.dismiss_menu(cx);
-                                    field.perform(action, cx);
-                                }
-                            },
-                        ))
-                    })
-            });
+                        .child(shortcut),
+                )
+                .when(enabled, |row| {
+                    row.on_mouse_move(cx.listener(move |field, _, _, cx| {
+                        if let Some(menu) = &mut field.menu
+                            && menu.selected != Some(action)
+                        {
+                            menu.selected = Some(action);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(move |field, _, window, cx| {
+                        cx.stop_propagation();
+                        if field.menu.is_some()
+                            && field.focus.is_focused(window)
+                            && window.is_window_active()
+                        {
+                            field.dismiss_menu(cx);
+                            field.perform(action, window, cx);
+                        }
+                    }))
+                })
+        });
         let viewport = window.viewport_size();
         let surface = popup::surface(ui::RenderPolicy::for_window(window, cx), "input-edit")
             .w(px(196.).min((viewport.width - px(8.)).max(px(0.))))
             .max_h((viewport.height - px(8.)).max(px(0.)))
-            .on_mouse_down_out(cx.listener(|field, _, _, cx| field.dismiss_menu(cx)))
+            .on_mouse_down_out(cx.listener(Self::dismiss_on_click))
             .child(
                 div()
+                    .when_some(selected, |list, index| {
+                        ui::reveal_on_resize(list, &menu.scroll, index, cx)
+                    })
                     .id("input-edit-rows")
                     .min_h_0()
                     .overflow_y_scroll()

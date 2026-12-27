@@ -71,7 +71,7 @@ impl ProfileForm {
         let get = |key| {
             let field = self.fields.field(key).read(cx);
             if let Some(reason) = field.rejection() {
-                return Err(field_error(key, reason.clone()));
+                return Err(field_error(key, reason));
             }
             Ok(field.value())
         };

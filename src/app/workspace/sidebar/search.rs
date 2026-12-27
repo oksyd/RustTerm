@@ -51,7 +51,7 @@ impl Workspace {
         let input = self.library_search.query.read(cx);
         let active = ui::speed_search::active(&self.library_search.query, window, cx);
         let rows = if active {
-            self.library_rows(cx)
+            self.library_rows()
         } else {
             Vec::new()
         };
@@ -70,12 +70,11 @@ impl Workspace {
         )
     }
 
-    pub(super) fn library_rows(&self, cx: &App) -> Vec<LibraryRow> {
-        let query = self.session_filter.read(cx).value().trim().to_lowercase();
+    pub(super) fn library_rows(&self) -> Vec<LibraryRow> {
         visible_rows(
             &self.config,
             &self.library_folds,
-            &query,
+            &self.connection_query,
             self.connection_type,
         )
     }
@@ -118,7 +117,7 @@ impl Workspace {
 
     pub(super) fn cancel_library_search(&mut self, cx: &mut Context<Self>) {
         if let Some(origin) = self.library_search.origin.take() {
-            self.restore_library_position(origin, cx);
+            self.restore_library_position(origin);
         }
         self.clear_library_search(cx);
     }
@@ -158,7 +157,7 @@ impl Workspace {
             self.cancel_library_search(cx);
             return;
         }
-        let rows = self.library_rows(cx);
+        let rows = self.library_rows();
         let origin = self.library_search.origin.get_or_insert_with(|| {
             LibraryPosition::capture(&rows, self.library_selection, &self.sidebar_scroll)
         });

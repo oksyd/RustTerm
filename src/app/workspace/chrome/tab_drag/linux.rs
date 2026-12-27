@@ -181,7 +181,7 @@ pub(super) fn finish_after_release(active: Active, fallback: Option<Marker>, cx:
                                 .values()
                                 .find(|s| s.native == surface && s.live.strong_count() != 0)
                                 .map(|s| s.handle.window_id());
-                            let marker = target.and_then(|id| targets.hit(active.drag, id, local));
+                            let marker = target.and_then(|id| targets.hit(&active, id, local));
                             finish(active, marker, cx);
                         }
                         Some(None) => finish(active, Some(Marker::Detach), cx),

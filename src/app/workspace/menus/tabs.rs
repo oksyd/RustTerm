@@ -122,6 +122,7 @@ impl Workspace {
         let tabs = self.window_tabs(window.window_handle().window_id()).0;
         if self.closing
             || self.lock_screen.locked
+            || self.input_composing(window, cx)
             || self.modal_in(window).is_some()
             || self.ui_for(window).palette.is_open()
             || self.host_state(window).prompts.is_busy()

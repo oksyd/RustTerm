@@ -39,7 +39,7 @@ mod window_ui;
 
 use crate::app::command_view::CommandHistoryView;
 use crate::app::file_transfer::FileTransferView;
-use crate::app::forms::{Fields, ProfileForm, SettingsForm};
+use crate::app::forms::{ProfileForm, SettingsForm};
 use crate::app::interaction::{ShortcutKeys, WindowState};
 use crate::app::layout::{Axis, DockPanel, PaneNode};
 use crate::app::pane::{Pane, SessionTool};
@@ -100,9 +100,9 @@ enum Modal {
     Settings(Entity<SettingsForm>),
     Group {
         id: Uuid,
-        creating: bool,
         parent: Option<Uuid>,
-        fields: Fields,
+        original_name: Option<String>,
+        input: Entity<TextInput>,
     },
     Auth {
         profile: Box<Profile>,
@@ -190,6 +190,7 @@ pub struct Workspace {
     files: HashMap<usize, Entity<FileTransferView>>,
     files_subscriptions: HashMap<usize, Subscription>,
     connection_type: Option<connection_kind::ConnectionKind>,
+    connection_query: String,
     command_views: HashMap<usize, Entity<CommandHistoryView>>,
     command_subscriptions: HashMap<usize, Subscription>,
     resources: resources::Resources,
@@ -239,7 +240,7 @@ impl Workspace {
         });
         let filter_subscription =
             cx.subscribe(&session_filter, |this, field, event, cx| match event {
-                InputEvent::Changed => this.connection_filter_changed(cx),
+                InputEvent::Changed => this.apply_connection_filter(this.connection_type, cx),
                 InputEvent::Rejected(message) => {
                     this.library_selection = None;
                     field.update(cx, |input, cx| input.show_rejection(message, cx));
@@ -334,6 +335,7 @@ impl Workspace {
             files: HashMap::new(),
             files_subscriptions: HashMap::new(),
             connection_type: None,
+            connection_query: String::new(),
             command_views: HashMap::new(),
             command_subscriptions: HashMap::new(),
             resources: resources::Resources::default(),
@@ -377,7 +379,7 @@ impl Workspace {
         if self.lock_screen.locked {
             return self.close_locked(window, cx);
         }
-        if self.modal_saving || self.primary.ui.dialog.composing(cx) {
+        if self.modal_saving || self.primary.ui.dialog.has_pending_input(cx) {
             return false;
         }
         if self.modal_dirty(cx) {

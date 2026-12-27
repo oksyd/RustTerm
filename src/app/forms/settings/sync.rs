@@ -242,7 +242,7 @@ impl SettingsForm {
 
     fn sync_input_required(&self, cx: &App) -> Option<Message> {
         if let Some(input) = crate::app::forms::rejected_input(self.sync_inputs(cx), cx) {
-            return input.read(cx).rejection().cloned();
+            return input.read(cx).rejection().map(Message::new);
         }
         if self.sync.repository.read(cx).value().trim().is_empty() {
             Some(i18n_key::SYNC_ENTER_REPOSITORY.into())
@@ -265,6 +265,9 @@ impl SettingsForm {
         if !self.git_sync_selected() {
             return Some(i18n_key::SYNC_BUSY.into());
         }
+        if self.has_pending_input(cx) {
+            return Some(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST.into());
+        }
         match (action, self.sync_state(cx)) {
             (SyncAction::Run(None), SyncPage::Connect) => self.sync_input_required(cx),
             (SyncAction::Run(None), SyncPage::Connected)
@@ -277,7 +280,7 @@ impl SettingsForm {
                 if matches!(self.sync.recovery, Recovery::Verify) =>
             {
                 let password = self.sync.password.read(cx);
-                password.rejection().cloned().or_else(|| {
+                password.rejection().map(Message::new).or_else(|| {
                     password
                         .value()
                         .is_empty()
@@ -311,7 +314,7 @@ mod tests {
                 ..Default::default()
             };
             let updates = cx.new(|cx| Updates::new(&settings, cx));
-            let mut form = SettingsForm::new(&settings, &lock, updates, cx);
+            let mut form = SettingsForm::new(&settings, &lock, updates, window, cx);
             form.select_section(SettingsSection::Sync, window, cx);
             if linked {
                 form.sync.set_binding(
@@ -362,6 +365,41 @@ mod tests {
             form.sync.repository.update(cx, |field, cx| {
                 field.set_value("git@example.invalid:personal.git", cx)
             });
+            assert!(form.allows_sync(SyncAction::Run(None), cx));
+        });
+    }
+
+    #[gpui::test]
+    fn sync_waits_for_a_replacement_repository_before_accepting_actions(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = sync_page(app, false);
+        cx.simulate_resize(gpui::size(px(920.), px(1100.)));
+        form.update_in(cx, |form, window, cx| {
+            window.activate_window();
+            form.sync.repository.update(cx, |field, cx| {
+                field.set_value("https://example.invalid/old.git", cx);
+                field.focus_handle().focus(window, cx);
+            });
+            form.sync
+                .password
+                .update(cx, |field, cx| field.set_value("example", cx));
+            assert!(form.allows_sync(SyncAction::Run(None), cx));
+        });
+        cx.run_until_parked();
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        form.read_with(cx, |form, cx| {
+            assert!(form.sync.repository.read(cx).is_pasting());
+            assert!(!form.allows_sync(SyncAction::Run(None), cx));
+        });
+        let button = cx.debug_bounds("run-sync").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        let new = "https://example.invalid/new.git";
+        cx.update(|_, cx| copy.publish(new.into(), cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.sync.repository.read(cx).value(), new);
             assert!(form.allows_sync(SyncAction::Run(None), cx));
         });
     }
@@ -466,8 +504,11 @@ mod tests {
             cx.notify();
         });
         let copy = cx.debug_bounds("copy-sync-recovery").unwrap();
+        let earlier =
+            cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
         cx.simulate_click(copy.center(), Default::default());
         cx.update(|_, cx| {
+            earlier.publish("previous terminal selection".into(), cx);
             let form = form.read(cx);
             assert!(matches!(form.sync.recovery, Recovery::Copied));
             assert_eq!(
@@ -524,14 +565,14 @@ mod tests {
     fn restoring_on_a_new_device_keeps_local_and_remote_passwords_separate(
         app: &mut gpui::TestAppContext,
     ) {
-        let (form, cx) = app.add_window_view(|_, cx| {
+        let (form, cx) = app.add_window_view(|window, cx| {
             let settings = Settings::default();
             let lock = AppLockConfig {
                 password_hash: Some("configured".into()),
                 ..Default::default()
             };
             let updates = cx.new(|cx| Updates::new(&settings, cx));
-            SettingsForm::new(&settings, &lock, updates, cx)
+            SettingsForm::new(&settings, &lock, updates, window, cx)
         });
         cx.update(|window, cx| {
             form.update(cx, |form, cx| {

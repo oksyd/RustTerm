@@ -296,8 +296,9 @@ fn holding_ctrl_c_keeps_the_original_remote_copy_pending(app: &mut gpui::TestApp
     press(cx, "ctrl-c", false);
     let first = revision(cx);
     assert_ne!(first, before);
-    for _ in 0..2 {
-        press(cx, "ctrl-c", true);
+    // X11 coalesces auto-repeat releases but leaves is_held false on each press.
+    for held in [true, false] {
+        press(cx, "ctrl-c", held);
         assert_eq!(revision(cx), first);
         view.read_with(cx, |v, _| {
             assert!(v.clipboard.awaiting_copy_offer());
@@ -309,6 +310,22 @@ fn holding_ctrl_c_keeps_the_original_remote_copy_pending(app: &mut gpui::TestApp
     press(cx, "ctrl-c", false);
     assert_ne!(revision(cx), first);
     release(cx, "c");
+}
+
+#[gpui::test]
+fn print_screen_releases_when_alt_changes_the_xkb_name(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    take_control(&view, cx);
+    for (down, up) in [("print", "sys_req"), ("alt-sys_req", "print")] {
+        press(cx, down, false);
+        view.read_with(cx, |v, _| {
+            assert!(v.pressed_keys.contains(&0xe037), "{down}")
+        });
+        release(cx, up);
+        view.read_with(cx, |v, _| {
+            assert!(!v.pressed_keys.contains(&0xe037), "{up}")
+        });
+    }
 }
 
 #[gpui::test]
@@ -392,6 +409,9 @@ fn windowed_actions_keep_the_highlight_visible_on_resize(app: &mut gpui::TestApp
     view.update(&mut cx.cx, |_, cx| cx.notify());
     cx.run_until_parked();
     assert_eq!(scroll.offset().y, px(0.), "repaint undid manual scrolling");
+    cx.simulate_resize(size(px(540.), px(160.)));
+    cx.run_until_parked();
+    assert_eq!(scroll.offset().y, px(0.), "resize undid manual scrolling");
 
     // The selected disconnect action is now outside the viewport.
     press(cx, "enter", false);
@@ -515,6 +535,9 @@ fn keyboard_help_stays_readable_and_esc_returns_to_the_menu(app: &mut gpui::Test
         "rdp-shortcut-Ctrl+Alt+Home",
         "rdp-shortcut-Ctrl+Alt+End",
         "rdp-shortcut-↓ / ↑",
+        "rdp-shortcut-Ctrl+C",
+        "rdp-shortcut-Ctrl+V",
+        "rdp-shortcut-Ctrl+Shift+C",
         "rdp-shortcut-Ctrl+Shift+V",
     ] {
         assert!(cx.debug_bounds(key).is_some(), "{key}");
@@ -1277,7 +1300,11 @@ fn rdp_menu_shortcuts_never_activate_a_highlighted_disconnect(app: &mut gpui::Te
         press(cx, shortcut, false);
         // Releasing the modifier first must not turn the remainder into a click.
         press(cx, released, true);
+        press(cx, released, false); // X11 repeats without a key-up or repeat flag.
         release(cx, released);
+        // The modifier can also arrive while the activation key is already down.
+        press(cx, released, false);
+        release(cx, shortcut);
         view.read_with(cx, |v, _| {
             assert!(v.is_running(), "{shortcut} disconnected the desktop");
             assert!(v.menu.is_some() && visible_action(v).1 == Action::Disconnect);
@@ -1291,6 +1318,7 @@ fn rdp_menu_shortcuts_never_activate_a_highlighted_disconnect(app: &mut gpui::Te
     });
     press(cx, "ctrl-alt-end", false);
     press(cx, "end", true);
+    press(cx, "end", false);
     release(cx, "end");
     view.read_with(cx, |v, _| {
         assert!(
@@ -1966,6 +1994,7 @@ fn held_menu_activation_cannot_move_to_a_different_action(app: &mut gpui::TestAp
                 .any(|(index, action)| index == view.menu_index && action == Action::KeyboardHelp)
         );
     });
+    press(cx, "enter", false);
     release(cx, "enter");
     cx.update(|window, cx| {
         let view = view.read(cx);
@@ -2148,6 +2177,9 @@ fn fullscreen_switcher_preserves_manual_scroll_when_a_background_desktop_reconne
         reading,
         "a reconnect pulled the list back to the active desktop"
     );
+    cx.simulate_resize(size(px(640.), px(160.)));
+    cx.run_until_parked();
+    assert_eq!(scroll.offset(), reading, "resize undid manual scrolling");
 
     // The first Enter reveals the offscreen selection. It must not activate it.
     press(cx, "enter", false);
@@ -2159,7 +2191,7 @@ fn fullscreen_switcher_preserves_manual_scroll_when_a_background_desktop_reconne
 }
 
 #[gpui::test]
-fn mouse_release_never_switches_to_a_replacement_desktop(app: &mut gpui::TestAppContext) {
+fn releasing_a_press_never_switches_to_a_replacement_desktop(app: &mut gpui::TestAppContext) {
     let (other, _, _other_session) = connected_desktop(app);
     let (replacement, _, _replacement_session) = connected_desktop(app);
     let (view, cx, _session) = connected_desktop(app);
@@ -2178,9 +2210,14 @@ fn mouse_release_never_switches_to_a_replacement_desktop(app: &mut gpui::TestApp
         })
     };
     assert_eq!(switched(), None, "mouse down belonged to the old desktop");
+    cx.simulate_keystrokes("end");
+    press(cx, "enter", false);
+    set_fullscreen_desktops(&view, &other, cx);
+    release(cx, "enter");
+    assert_eq!(switched(), None, "Enter belonged to the replaced desktop");
     cx.update(|window, cx| assert!(view.read(cx).menu_focus.is_focused(window)));
     cx.simulate_click(second, Modifiers::default());
-    assert_eq!(switched(), Some(replacement.entity_id()));
+    assert_eq!(switched(), Some(other.entity_id()));
 }
 
 #[gpui::test]
@@ -2230,6 +2267,59 @@ fn losing_the_last_switch_target_keeps_toolbar_navigation_out_of_the_desktop(
         assert_eq!(v.pressed_keys, BTreeSet::from([0x1e]))
     });
     release(cx, "a");
+}
+
+#[gpui::test]
+fn fullscreen_switcher_keeps_enter_when_a_preceding_desktop_closes(app: &mut gpui::TestAppContext) {
+    let (other, _, _other_session) = connected_desktop(app);
+    let (target, _, _target_session) = connected_desktop(app);
+    let (view, cx, _session) = connected_desktop(app);
+    let mut events = cx.cx.events(&view);
+    set_fullscreen_list(&view, &[other, target.clone()], cx);
+    open_menu(&view, cx, Page::Sessions);
+    press(cx, "end", false);
+    release(cx, "end");
+    press(cx, "enter", false);
+    view.update_in(cx, |view, window, cx| {
+        let desktop = target.read(cx);
+        let rows = vec![
+            view.desktop_session(cx.entity_id(), view.desktop_status(false, None)),
+            desktop.desktop_session(target.entity_id(), desktop.desktop_status(true, None)),
+        ];
+        view.set_desktop_sessions(rows, |_| Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    release(cx, "enter");
+    cx.run_until_parked();
+    let switched = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+        PaneEvent::SwitchDesktop { to, .. } => Some(to),
+        _ => None,
+    });
+    assert_eq!(switched, Some(target.entity_id()));
+}
+
+#[gpui::test]
+fn fullscreen_switcher_keeps_enter_when_an_unrelated_desktop_reconnects(
+    app: &mut gpui::TestAppContext,
+) {
+    let (target, _, _target_session) = connected_desktop(app);
+    let (other, _, _other_session) = connected_desktop(app);
+    let (replacement, _, _replacement_session) = connected_desktop(app);
+    let (view, cx, _session) = connected_desktop(app);
+    let mut events = cx.cx.events(&view);
+    set_fullscreen_list(&view, &[target.clone(), other], cx);
+    open_menu(&view, cx, Page::Sessions);
+    press(cx, "down", false);
+    release(cx, "down");
+    press(cx, "enter", false);
+    set_fullscreen_list(&view, &[target.clone(), replacement], cx);
+    release(cx, "enter");
+    cx.run_until_parked();
+    let switched = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+        PaneEvent::SwitchDesktop { to, .. } => Some(to),
+        _ => None,
+    });
+    assert_eq!(switched, Some(target.entity_id()));
 }
 
 #[gpui::test]
@@ -2405,12 +2495,20 @@ fn clicking_the_performance_readout_opens_and_dismisses_its_own_information_page
     press(cx, "enter", false);
     release(cx, "enter");
     cx.update(|_, cx| assert!(view.read(cx).menu_trigger() == Some(Page::ConnectionInfo)));
-    cx.simulate_resize(gpui::size(gpui::px(260.), gpui::px(480.)));
+    cx.update(|_, cx| cx.set_global(PaintedMetrics::default()));
+    cx.simulate_resize(size(px(900.), px(204.)));
+    cx.run_until_parked();
+    press(cx, "end", false);
+    release(cx, "end");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert!(!cx.global::<PaintedMetrics>().clipboard.is_empty()));
+    cx.simulate_resize(size(px(360.), px(204.)));
     cx.run_until_parked();
     cx.update(|window, cx| {
         let view = view.read(cx);
         assert!(view.menu_page == Page::ConnectionInfo && view.menu_focus.is_focused(window));
         assert!(view.menu_trigger() == Some(Page::Actions));
+        assert!(!cx.global::<PaintedMetrics>().clipboard.is_empty());
     });
     press(cx, "escape", false);
     release(cx, "escape");
@@ -2537,13 +2635,26 @@ fn fullscreen_toolbar_held_keys_do_not_repeat_into_the_remote_desktop(
         view.update(cx, |_, cx| cx.notify());
     });
     take_control(&view, cx);
-    for key in ["enter", "space", "tab"] {
+    for key in [
+        "enter",
+        "space",
+        "tab",
+        "left",
+        "right",
+        "home",
+        "end",
+        "backspace",
+        "delete",
+        "a",
+    ] {
         press(cx, "ctrl-alt-home", false);
         release(cx, "home");
         press(cx, key, false);
         press(cx, "escape", false);
         release(cx, "escape");
         press(cx, key, true);
+        // X11 can deliver a repeat without the held flag or an intervening release.
+        press(cx, key, false);
         cx.update(|window, cx| {
             let v = view.read(cx);
             assert!(v.focus.is_focused(window) && v.remote_input_enabled());
@@ -2650,8 +2761,19 @@ fn fullscreen_toolbar_arrow_keys_follow_the_visible_buttons(app: &mut gpui::Test
             assert!(v.menu.is_none() && v.pressed_keys.is_empty());
         });
     };
-    go(cx, "right", ToolbarButton::Metrics);
-    go(cx, "left", ToolbarButton::Session);
+    for held in [false, true] {
+        press(cx, "right", false);
+        press(cx, "right", held);
+        release(cx, "right");
+        cx.update(|window, cx| {
+            assert_eq!(
+                view.read(cx).toolbar_focus.focused(window),
+                Some(ToolbarButton::Actions)
+            );
+        });
+        go(cx, "left", ToolbarButton::Metrics);
+        go(cx, "left", ToolbarButton::Session);
+    }
     go(cx, "end", ToolbarButton::Exit);
     go(cx, "home", ToolbarButton::Pin);
     cx.simulate_resize(size(px(360.), px(400.)));
@@ -2882,12 +3004,16 @@ fn held_menu_key_cannot_repeat_into_the_remote_desktop(app: &mut gpui::TestAppCo
             release(cx, "escape");
         }
         press(cx, "enter", true);
+        press(cx, "enter", false);
         cx.update(|_, cx| {
             assert!(
                 view.read(cx).pressed_keys.is_empty(),
                 "a repeated local Enter reached the remote desktop"
             );
         });
+        release(cx, "enter");
+        press(cx, "enter", false);
+        assert!(view.read_with(cx, |v, _| v.pressed_keys.contains(&0x1c)));
         release(cx, "enter");
     }
     take_control(&view, cx);
@@ -2896,6 +3022,7 @@ fn held_menu_key_cannot_repeat_into_the_remote_desktop(app: &mut gpui::TestAppCo
     press(cx, "enter", false);
     release(cx, "enter");
     press(cx, "down", true);
+    press(cx, "down", false);
     cx.update(|_, cx| {
         assert!(view.read(cx).remote_input_enabled());
         assert!(
@@ -2904,6 +3031,40 @@ fn held_menu_key_cannot_repeat_into_the_remote_desktop(app: &mut gpui::TestAppCo
         );
     });
     release(cx, "down");
+}
+
+#[gpui::test]
+fn releasing_a_menu_key_with_shift_does_not_swallow_the_next_digit(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    take_control(&view, cx);
+    open_menu(&view, cx, Page::Actions);
+    press(cx, "1->1", false);
+    // XKB reports the current symbol if Shift goes down before the digit comes up.
+    release(cx, "!");
+    press(cx, "escape", false);
+    release(cx, "escape");
+    assert!(view.read_with(cx, |v, _| v.remote_input_enabled()));
+    press(cx, "1->1", false);
+    assert!(view.read_with(cx, |v, _| v.pressed_keys.contains(&0x02)));
+    release(cx, "1");
+}
+
+#[gpui::test]
+fn a_menu_key_released_in_another_window_does_not_swallow_the_next_press(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    open_menu(&view, cx, Page::Display);
+    press(cx, "enter", false);
+    cx.deactivate_window();
+    cx.run_until_parked();
+    // The other window receives Enter's release.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    open_menu(&view, cx, Page::Display);
+    press(cx, "enter", false);
+    release(cx, "enter");
+    assert!(view.read_with(cx, |v, _| v.menu.is_none()));
 }
 
 #[gpui::test]

@@ -1,4 +1,4 @@
-use super::{CommandHistoryEvent, CommandHistoryView, CommandMenu, Execution};
+use super::{CommandHistoryEvent, CommandHistoryView, CommandMenu, Execution, Selection};
 use crate::app::ui::{self, Icon};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, KeyDownEvent, KeyUpEvent, Pixels, Point, Window,
@@ -63,7 +63,13 @@ impl CommandHistoryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.select(run, command, cx);
+        // Opening a menu on the output being read must not resume following new commands.
+        if self.run == Some(run) && self.selection == Selection::Reading(command) {
+            self.sync(cx);
+            self.pressed = None;
+        } else {
+            self.select(run, command, cx);
+        }
         let target = Execution { run, command };
         let mut menu = CommandMenu {
             target,
@@ -183,13 +189,17 @@ impl CommandHistoryView {
         }
         if matches!(key, "up" | "down" | "tab" | "home" | "end") {
             self.navigate_menu(event, cx);
-        } else if !event.is_held && key == "escape" {
+        } else if ui::popup::command_key(event) == Some("escape") {
             self.pressed = Some(Pressed::Close);
         } else if !event.is_held
             && copy
             && let Some(target) = self.selection_target()
         {
             self.pressed = None;
+            if self.menu.is_none() {
+                // Reveal the source without making a second copy keystroke necessary.
+                self.ensure_command_visible(cx);
+            }
             self.run_action(target, Action::CopyCommand, window, cx);
         } else if !event.is_held && (enter || space) && self.pressed.is_none() {
             self.pressed = self.pending_activation(space, cx);
@@ -285,6 +295,7 @@ impl CommandHistoryView {
             row.on_mouse_move(cx.listener(move |this, _, _, cx| {
                 if let Some(menu) = &mut this.menu
                     && menu.index != index
+                    && !matches!(this.pressed, Some(Pressed::Close))
                 {
                     this.pressed = None;
                     menu.index = index;
@@ -306,9 +317,10 @@ impl CommandHistoryView {
             )
         })
         .on_click(cx.listener(move |this, _, window, cx| {
-            if this
-                .menu
-                .is_some_and(|current| current.target == menu.target)
+            if !matches!(this.pressed, Some(Pressed::Close))
+                && this
+                    .menu
+                    .is_some_and(|current| current.target == menu.target)
             {
                 this.run_action(menu.target, action, window, cx);
             }
@@ -323,21 +335,26 @@ impl CommandHistoryView {
         let height = (bounds.size.height - px(8.)).clamp(px(1.), px(130.));
         let position = ui::popup::fit(menu.position, gpui::size(width, height), bounds).origin;
         let rendering = ui::RenderPolicy::for_window(window, cx);
+        let items = ui::keep_selection_visible(div(), &self.menu_scroll, menu.index, cx)
+            .id("command-context-actions")
+            .flex()
+            .flex_col()
+            .min_h_0()
+            .overflow_y_scroll()
+            .map(ui::preserve_scroll_axes)
+            .children((0..ACTIONS.len()).map(|index| self.menu_row(menu, index, cx)));
         let popup = ui::popup::surface(rendering, "command-context-menu")
             .w(width)
             .max_h(height)
-            .overflow_y_scroll()
-            .map(ui::preserve_scroll_axes)
-            .track_scroll(&self.menu_scroll)
             .track_focus(&self.menu_focus)
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 this.close_menu(window, cx);
             }))
-            .children((0..ACTIONS.len()).map(|index| self.menu_row(menu, index, cx)));
+            .child(ui::scrollable(items, Some(self.menu_scroll.clone())));
         Some(
             anchored()
                 .position(position)
-                .child(ui::scrollable(popup, Some(self.menu_scroll.clone())))
+                .child(popup)
                 .into_any_element(),
         )
     }

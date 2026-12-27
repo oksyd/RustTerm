@@ -121,6 +121,7 @@ impl SettingsForm {
             && !self.lock.current.read(cx).value().is_empty()
         {
             self.lock.current.update(cx, |input, cx| input.clear(cx));
+            cx.notify();
         }
     }
 
@@ -132,38 +133,36 @@ impl SettingsForm {
         if self.lock.enabled && self.lock.automatic {
             inputs.push(self.lock.idle.clone());
         }
-        if self.current_lock_password_required(cx) {
+        if self.current_lock_password_visible(cx) {
             inputs.push(self.lock.current.clone());
         }
         inputs
+    }
+
+    fn current_lock_password_visible(&self, cx: &App) -> bool {
+        self.current_lock_password_required(cx) || !self.lock.current.read(cx).value().is_empty()
     }
 
     pub(super) fn security(&self, cx: &Context<Self>) -> Div {
         let password_visible = self.lock_password_fields_visible();
         let mut body = column()
             .child(section_heading(i18n_key::CONNECTIONS_APPLICATION_LOCK))
-            .child(
-                toggle(
-                    "enable-app-lock",
-                    i18n_key::CONNECTIONS_ENABLE_APPLICATION_LOCK,
-                    Some(match (self.lock.configured, self.lock.enabled) {
-                        (true, true) => {
-                            i18n_key::SETTINGS_PASSWORD_PROTECTED_ACTIVE_CONNECTIONS_KEEP_RUNNING
-                        }
-                        (true, false) => i18n_key::SETTINGS_LOCKING_WILL_BE_DISABLED_AFTER_SAVING,
-                        (false, true) => i18n_key::SETTINGS_SET_A_PASSWORD_TO_ENABLE_LOCKING,
-                        (false, false) => {
-                            i18n_key::SETTINGS_HIDE_THE_WORKSPACE_WITHOUT_CLOSING_CONNECTIONS
-                        }
-                    }),
-                    self.lock.enabled,
-                )
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if this
-                        .inputs(cx)
-                        .iter()
-                        .any(|input| input.read(cx).is_composing())
-                    {
+            .child(self.toggle(
+                "enable-app-lock",
+                i18n_key::CONNECTIONS_ENABLE_APPLICATION_LOCK,
+                Some(match (self.lock.configured, self.lock.enabled) {
+                    (true, true) => {
+                        i18n_key::SETTINGS_PASSWORD_PROTECTED_ACTIVE_CONNECTIONS_KEEP_RUNNING
+                    }
+                    (true, false) => i18n_key::SETTINGS_LOCKING_WILL_BE_DISABLED_AFTER_SAVING,
+                    (false, true) => i18n_key::SETTINGS_SET_A_PASSWORD_TO_ENABLE_LOCKING,
+                    (false, false) => {
+                        i18n_key::SETTINGS_HIDE_THE_WORKSPACE_WITHOUT_CLOSING_CONNECTIONS
+                    }
+                }),
+                self.lock.enabled,
+                cx.listener(|this, _, window, cx| {
+                    if this.has_pending_input(cx) {
                         return;
                     }
                     this.lock.enabled = !this.lock.enabled;
@@ -175,8 +174,8 @@ impl SettingsForm {
                     this.refresh_lock_inputs(cx);
                     this.focus_handle(cx).focus(window, cx);
                     cx.notify();
-                })),
-            );
+                }),
+            ));
         if self.lock.enabled {
             if password_visible {
                 body = body
@@ -198,7 +197,7 @@ impl SettingsForm {
                             ui::text_button("cancel-lock-password", i18n_key::SETTINGS_CANCEL_PASSWORD_CHANGE, ui::ButtonStyle::Neutral)
                                 .tab_index(0)
                                 .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.security_inputs(cx).iter().any(|input| input.read(cx).is_composing()) { return; }
+                                    if this.has_pending_input(cx) { return; }
                                     this.lock.password_editing = false;
                                     this.lock.password_pending = false;
                                     for input in [&this.lock.password, &this.lock.confirm] {
@@ -221,11 +220,7 @@ impl SettingsForm {
                     )
                     .tab_index(0)
                     .on_click(cx.listener(|this, _, window, cx| {
-                        if this
-                            .security_inputs(cx)
-                            .iter()
-                            .any(|input| input.read(cx).is_composing())
-                        {
+                        if this.has_pending_input(cx) {
                             return;
                         }
                         this.lock.password_editing = true;
@@ -235,15 +230,13 @@ impl SettingsForm {
                 ));
             }
             body = body
-                .child(
-                    toggle(
-                        "automatic-app-lock",
-                        i18n_key::CONNECTIONS_LOCK_AUTOMATICALLY_AFTER_INACTIVITY,
-                        Some(i18n_key::SETTINGS_BACKGROUND_OUTPUT_DOES_NOT_RESET_THE_IDLE_TIMER),
-                        self.lock.automatic,
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.lock.idle.read(cx).is_composing() {
+                .child(self.toggle(
+                    "automatic-app-lock",
+                    i18n_key::CONNECTIONS_LOCK_AUTOMATICALLY_AFTER_INACTIVITY,
+                    Some(i18n_key::SETTINGS_BACKGROUND_OUTPUT_DOES_NOT_RESET_THE_IDLE_TIMER),
+                    self.lock.automatic,
+                    cx.listener(|this, _, window, cx| {
+                        if this.has_pending_input(cx) {
                             return;
                         }
                         this.lock.automatic = !this.lock.automatic;
@@ -257,8 +250,8 @@ impl SettingsForm {
                         }
                         this.refresh_lock_inputs(cx);
                         cx.notify();
-                    })),
-                )
+                    }),
+                ))
                 .when(self.lock.automatic, |body| {
                     body.child(setting_row(
                         i18n_key::CONNECTIONS_IDLE_MINUTES,
@@ -267,7 +260,7 @@ impl SettingsForm {
                     ))
                 });
         }
-        if self.current_lock_password_required(cx) {
+        if self.current_lock_password_visible(cx) {
             body = body.child(setting_row(
                 i18n_key::SETTINGS_CURRENT_LOCK_PASSWORD,
                 Some(i18n_key::SETTINGS_REQUIRED_TO_SAVE_SECURITY_CHANGES),
@@ -288,18 +281,16 @@ impl SettingsForm {
             i18n_key::CONNECTIONS_APPLICATION_LOCK_CHANGES_TAKE_EFFECT_AFTER_SAVING,
         ))
         .child(section_heading(i18n_key::CONNECTIONS_CLIPBOARD))
-        .child(
-            toggle(
-                "paste-toggle",
-                i18n_key::CONNECTIONS_CONFIRM_MULTILINE_PASTE,
-                Some(i18n_key::SETTINGS_ASK_BEFORE_PASTING_MULTIPLE_LINES_INTO_A_TERMINAL),
-                self.values.confirm_multiline_paste,
-            )
-            .on_click(cx.listener(|this, _, _, cx| {
+        .child(self.toggle(
+            "paste-toggle",
+            i18n_key::CONNECTIONS_CONFIRM_MULTILINE_PASTE,
+            Some(i18n_key::SETTINGS_ASK_BEFORE_PASTING_MULTIPLE_LINES_INTO_A_TERMINAL),
+            self.values.confirm_multiline_paste,
+            cx.listener(|this, _, _, cx| {
                 this.values.confirm_multiline_paste = !this.values.confirm_multiline_paste;
                 cx.notify();
-            })),
-        )
+            }),
+        ))
     }
 }
 
@@ -317,7 +308,89 @@ fn lock_idle_minutes(enabled: bool, automatic: bool, input: &str) -> Option<u32>
 
 #[cfg(test)]
 mod tests {
-    use super::lock_idle_minutes;
+    use super::*;
+
+    fn editing_idle_timeout(
+        app: &mut gpui::TestAppContext,
+    ) -> (Entity<SettingsForm>, &mut gpui::VisualTestContext) {
+        let (form, cx) = app.add_window_view(|window, cx| {
+            let settings = Settings {
+                check_updates: false,
+                ..Settings::default()
+            };
+            let lock = AppLockConfig {
+                password_hash: Some("configured".into()),
+                idle_minutes: 10,
+            };
+            let updates = cx.new(|cx| Updates::new(&settings, cx));
+            let mut form = SettingsForm::new(&settings, &lock, updates, window, cx);
+            form.select_section(SettingsSection::Security, window, cx);
+            form
+        });
+        let (idle, current) = form.read_with(cx, |form, _| {
+            (form.lock.idle.clone(), form.lock.current.clone())
+        });
+        cx.update(|window, cx| {
+            window.activate_window();
+            idle.read(cx).focus_handle().focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("20");
+        cx.update(|window, cx| current.read(cx).focus_handle().focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("example-password");
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.lock_change(cx).unwrap().unwrap().idle_minutes, 20);
+        });
+        cx.update(|window, cx| idle.read(cx).focus_handle().focus(window, cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("1");
+        cx.simulate_input("0");
+        (form, cx)
+    }
+
+    #[gpui::test]
+    fn lock_controls_keep_the_timeout_being_pasted(app: &mut gpui::TestAppContext) {
+        let (form, cx) = editing_idle_timeout(app);
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        let toggle = cx.debug_bounds("automatic-app-lock").unwrap();
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.update(|_, cx| copy.publish("25".into(), cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            assert!(form.lock.automatic);
+            assert_eq!(form.lock.idle.read(cx).value(), "25");
+        });
+        cx.simulate_click(toggle.center(), Default::default());
+        assert!(!form.read_with(cx, |form, _| form.lock.automatic));
+    }
+
+    #[gpui::test]
+    fn typing_through_the_saved_timeout_keeps_the_current_password(app: &mut gpui::TestAppContext) {
+        let (form, cx) = editing_idle_timeout(app);
+        cx.simulate_input("0");
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            let change = form.lock_change(cx).unwrap().unwrap();
+            assert_eq!(change.idle_minutes, 100);
+            assert_eq!(change.current.expose(), "example-password");
+        });
+    }
+
+    #[gpui::test]
+    fn leaving_the_restored_timeout_clears_the_current_password(app: &mut gpui::TestAppContext) {
+        let (form, cx) = editing_idle_timeout(app);
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            assert!(form.lock_change(cx).unwrap().is_none());
+            assert!(form.lock.current.read(cx).value().is_empty());
+        });
+    }
 
     #[test]
     fn idle_policy_ignores_hidden_drafts_and_validates_active_timeouts() {

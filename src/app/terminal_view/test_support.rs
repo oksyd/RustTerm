@@ -35,6 +35,50 @@ pub(in crate::app) fn ready_terminal_pair() -> (Session, std::net::TcpStream) {
     (session, peer)
 }
 
+pub(super) fn wait_for_terminal(
+    view: &gpui::Entity<TerminalView>,
+    cx: &mut gpui::VisualTestContext,
+    state: &str,
+    ready: impl Fn(&TerminalView, &gpui::App) -> bool,
+) {
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        cx.run_until_parked();
+        if view.read_with(cx, &ready) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {state}");
+        std::thread::sleep(Duration::from_millis(5));
+        cx.background_executor
+            .advance_clock(Duration::from_millis(30));
+    }
+}
+
+pub(super) fn focused_terminal(
+    app: &mut gpui::TestAppContext,
+    dir: &tempfile::TempDir,
+) -> (
+    gpui::Entity<TerminalView>,
+    gpui::VisualTestContext,
+    std::net::TcpStream,
+) {
+    let (session, peer) = ready_terminal_pair();
+    let (pane, mut cx) = terminal(app, session, dir);
+    cx.update(|window, cx| {
+        window.activate_window();
+        pane.read(cx).focus.clone().focus(window, cx);
+    });
+    wait_for_terminal(&pane, &mut cx, "initial terminal size", |view, _| {
+        !view.resize.is_pending()
+            && view
+                .snapshot
+                .as_ref()
+                .is_some_and(|s| (s.columns, s.rows) == view.resize.requested_size())
+    });
+    (pane, cx, peer)
+}
+
 pub(super) fn terminal(
     app: &mut gpui::TestAppContext,
     session: Session,

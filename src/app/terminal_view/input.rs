@@ -4,16 +4,13 @@ use crate::app::{
     text_input::alt_gr_text,
 };
 use gpui::{
-    Bounds, Context, DispatchPhase, EntityInputHandler, KeyDownEvent, Modifiers, MouseButton,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, UTF16Selection, Window,
-    px,
+    Bounds, Context, DispatchPhase, KeyDownEvent, Modifiers, MouseButton, MouseMoveEvent,
+    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, Window, px,
 };
-use rustterm::i18n::messages as i18n_key;
 use rustterm::{
     session::{Command, SessionState},
     terminal::{SelectionKind, SelectionPoint, SelectionSide},
 };
-use std::ops::Range;
 
 pub(super) fn local_selection_kind(
     clicks: usize,
@@ -48,6 +45,10 @@ pub(super) struct FrameMotion {
 }
 
 impl FrameMotion {
+    pub(super) fn has_pending_scroll(&self) -> bool {
+        matches!(self.pending, Some(Motion::Scroll(_)))
+    }
+
     pub(super) fn discard(&mut self) {
         self.pending = None;
     }
@@ -72,9 +73,9 @@ impl FrameMotion {
 pub(super) struct SelectionDrag {
     origin: SelectionPoint,
     pointer_origin: Point<Pixels>,
-    publish: bool,
+    pub(super) pointer: Point<Pixels>,
+    click: SelectionFinish,
     last_update: Option<(SelectionPoint, u64)>,
-    deferred: bool,
     pub(super) scroll: DragScroll,
 }
 
@@ -88,16 +89,15 @@ impl SelectionDrag {
         Self {
             origin,
             pointer_origin: position,
-            publish: kind != SelectionKind::Character || intent == SelectionIntent::Extend,
-            deferred: intent == SelectionIntent::Preserve,
+            pointer: position,
+            click: match (intent, kind) {
+                (SelectionIntent::Preserve, _) => SelectionFinish::Keep,
+                (SelectionIntent::New, SelectionKind::Character) => SelectionFinish::Anchor,
+                _ => SelectionFinish::Copy,
+            },
             last_update: None,
             scroll: DragScroll::default(),
         }
-    }
-
-    pub(super) fn scrolled(&mut self) {
-        self.publish = true;
-        self.last_update = None;
     }
 
     pub(super) fn scroll_distance(
@@ -122,13 +122,20 @@ impl SelectionDrag {
         }
     }
 
-    fn update(&mut self, position: Point<Pixels>, point: SelectionPoint, version: u64) -> bool {
-        // Match GPUI's two logical pixel drag threshold. Crossing a cell edge
-        // with a tiny click jitter must not turn a focus click into a selection.
-        self.publish |= (self.deferred || point != self.origin)
-            && (position - self.pointer_origin).magnitude() > 2.;
+    fn update(&mut self, motion: SelectionMotion, point: SelectionPoint, version: u64) -> bool {
+        // A word or line is already selected on press. Only a real drag or
+        // explicit scroll may extend it, even if output moves under the pointer.
+        if self.last_update.is_none()
+            && motion != SelectionMotion::Scroll
+            && ((point == self.origin && self.click != SelectionFinish::Keep)
+                || (self.pointer - self.pointer_origin).magnitude() <= 2.)
+        {
+            return false;
+        }
         let update = (point, version);
-        if !self.publish || self.last_update == Some(update) {
+        // Scroll needs the same cell in the new viewport. Release retries
+        // the final extent even when the previous move hit a full queue.
+        if motion == SelectionMotion::Move && self.last_update == Some(update) {
             return false;
         }
         self.last_update = Some(update);
@@ -136,20 +143,25 @@ impl SelectionDrag {
     }
 
     fn finish(&self) -> SelectionFinish {
-        if self.deferred {
-            SelectionFinish::Keep
-        } else if self.publish {
+        if self.last_update.is_some() {
             SelectionFinish::Copy
         } else {
-            SelectionFinish::Clear
+            self.click
         }
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SelectionMotion {
+    Move,
+    Release,
+    Scroll,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectionFinish {
     Keep,
-    Clear,
+    Anchor,
     Copy,
 }
 
@@ -264,6 +276,7 @@ impl DragScroll {
 enum WheelTarget {
     #[default]
     History,
+    Selection,
     Mouse,
     Alternate,
     Font,
@@ -328,6 +341,12 @@ impl WheelState {
 }
 
 impl TerminalView {
+    pub(super) fn set_font_size(&mut self, size: f32) {
+        // An explicit zoom starts a new gesture, even if the size is already at its limit.
+        self.wheel = WheelState::default();
+        self.font_size = size;
+    }
+
     fn handle_search_shortcut(
         &mut self,
         event: &KeyDownEvent,
@@ -367,6 +386,10 @@ impl TerminalView {
         if self.handle_search_shortcut(event, window, cx) {
             return;
         }
+        if let Some(command @ PaneCommand::NewTab) = PaneCommand::from_key(&event.keystroke) {
+            self.dispatch_pane_command(command, event, window, cx);
+            return;
+        }
         let key = &event.keystroke;
         let modifiers = key.modifiers;
         if modifiers.control || modifiers.alt || modifiers.platform {
@@ -386,13 +409,6 @@ impl TerminalView {
         }
         window.prevent_default();
         cx.stop_propagation();
-    }
-
-    pub fn send_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chrome_blocked(cx) {
-            return;
-        }
-        self.paste_text(text.to_owned(), window, cx);
     }
 
     fn deliver_motion(&mut self, motion: Motion, cx: &mut Context<Self>) -> bool {
@@ -437,15 +453,18 @@ impl TerminalView {
         self.pending_paste.take();
         self.frame_motion.discard();
         self.link_press = None;
-        self.hovered_link = None;
+        self.link_pointer = None;
         self.wheel = WheelState::default();
-        self.preedit.clear();
-        self.preedit_selection = 0..0;
+        self.preedit = Default::default();
         self.selection_drag = None;
-        self.selection_pointer = None;
-        if let Some(button) = self.mouse_button.take()
-            && let Some(run) = self.runs.get(self.viewed_run)
-        {
+        let buttons = std::mem::take(&mut self.mouse_buttons);
+        let Some(run) = self.runs.get(self.viewed_run) else {
+            return;
+        };
+        for (button, pressed) in (0..).zip(buttons) {
+            if !pressed {
+                continue;
+            }
             let _ = run.send(Command::Mouse {
                 button,
                 column: self.last_mouse.0,
@@ -457,6 +476,20 @@ impl TerminalView {
                 ctrl: false,
             });
         }
+    }
+
+    fn dispatch_pane_command(
+        &self,
+        command: PaneCommand,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(action) = command.key_event(event, self.index, &self.window_state, cx) {
+            cx.emit(action);
+        }
+        window.prevent_default();
+        cx.stop_propagation();
     }
 
     pub(super) fn key_down(
@@ -473,7 +506,7 @@ impl TerminalView {
         {
             return;
         }
-        if !self.preedit.is_empty() || self.paste_preview.is_some() {
+        if self.composing() || self.paste_preview.is_some() {
             return;
         }
         if self.handle_search_shortcut(event, window, cx) {
@@ -559,11 +592,7 @@ impl TerminalView {
             }
         }
         if let Some(command) = PaneCommand::from_key(key) {
-            if let Some(action) = command.key_event(event, self.index, &self.window_state, cx) {
-                cx.emit(action);
-            }
-            window.prevent_default();
-            cx.stop_propagation();
+            self.dispatch_pane_command(command, event, window, cx);
             return;
         }
         if mods.control && mods.shift && !mods.alt {
@@ -604,11 +633,11 @@ impl TerminalView {
             return;
         }
         if mods.control && !mods.alt && matches!(key.key.as_str(), "+" | "=" | "-" | "0") {
-            self.font_size = match key.key.as_str() {
+            self.set_font_size(match key.key.as_str() {
                 "-" => (self.font_size - 1.).max(8.),
                 "0" => self.settings.font_size,
                 _ => (self.font_size + 1.).min(40.),
-            };
+            });
             cx.stop_propagation();
             cx.notify();
             return;
@@ -671,7 +700,7 @@ impl TerminalView {
                 .is_some_and(|run| run.state() == SessionState::Connected && !run.is_read_only())
     }
 
-    fn commit_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn commit_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.accepts_text_input(window) && !text.is_empty() {
             if self.production_protected() && text.contains(['\r', '\n']) {
                 self.paste_text(text.to_owned(), window, cx);
@@ -679,15 +708,6 @@ impl TerminalView {
                 self.send(Command::Input(text.as_bytes().to_vec()), cx);
             }
         }
-    }
-
-    pub(super) fn begin_selection(
-        &mut self,
-        position: Point<Pixels>,
-        kind: SelectionKind,
-        cx: &mut Context<Self>,
-    ) {
-        self.begin_selection_with_intent(position, kind, SelectionIntent::New, cx);
     }
 
     pub(super) fn begin_selection_with_intent(
@@ -706,17 +726,15 @@ impl TerminalView {
         let Some(point) = self.selection_position(position) else {
             return;
         };
-        self.primary_copy_task.take();
-        self.hovered_link = None;
+        self.link_pointer = None;
         if intent != SelectionIntent::Preserve
             && !self.start_selection_at(point, kind, intent == SelectionIntent::Extend, cx)
         {
             self.selection_drag = None;
-            self.selection_pointer = None;
             return;
         }
+        self.wheel = WheelState::default();
         self.selection_drag = Some(SelectionDrag::new(point, position, kind, intent));
-        self.selection_pointer = Some(position);
     }
 
     fn start_selection_at(
@@ -726,6 +744,7 @@ impl TerminalView {
         extend: bool,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.primary_copy_task.take();
         self.flush_motion(cx);
         self.send_input(
             Command::BeginSelectionAt {
@@ -749,11 +768,7 @@ impl TerminalView {
         let Some(drag) = &mut self.selection_drag else {
             return;
         };
-        if released {
-            // Retry the final extent even if an earlier move hit a full queue.
-            drag.last_update = None;
-        }
-        self.selection_pointer = Some(position);
+        drag.pointer = position;
         let scrolling = !released && self.selection_scroll_distance() != 0.;
         if !scrolling && let Some(drag) = &mut self.selection_drag {
             drag.scroll = DragScroll::default();
@@ -761,7 +776,12 @@ impl TerminalView {
         if scrolling != was_scrolling {
             self.poll_wake.notify_one();
         }
-        if let Some(point) = self.selection_endpoint(position, cx) {
+        let motion = if released {
+            SelectionMotion::Release
+        } else {
+            SelectionMotion::Move
+        };
+        if let Some(point) = self.selection_endpoint(motion, cx) {
             self.stage_motion(Motion::Selection(point), cx);
             if !released {
                 self.schedule_motion(window, cx);
@@ -769,13 +789,14 @@ impl TerminalView {
         }
         if released && let Some(drag) = self.selection_drag.take() {
             let delivered = self.flush_motion(cx);
-            self.selection_pointer = None;
             match drag.finish() {
                 SelectionFinish::Copy if delivered => {
                     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
                     self.copy_primary(cx);
                 }
-                SelectionFinish::Clear => self.send(Command::ClearSelection, cx),
+                // BeginSelectionAt cleared the old range. Keep the invisible
+                // press boundary so a later Shift+click can extend from it.
+                SelectionFinish::Anchor => self.search_seed = super::search::Seed::Idle,
                 SelectionFinish::Copy | SelectionFinish::Keep => {}
             }
         }
@@ -838,23 +859,39 @@ impl TerminalView {
         });
     }
 
-    pub(super) fn selection_endpoint(
+    pub(super) fn scroll_selection(&mut self, lines: i32, cx: &mut Context<Self>) {
+        if self.selection_drag.is_none() {
+            return;
+        }
+        // Resolve a deferred press in the old viewport, then extend at the
+        // same screen position in the scrolled viewport.
+        let endpoint = self.selection_endpoint(SelectionMotion::Scroll, cx);
+        self.flush_motion(cx);
+        // Keep any partial row that was already visible when the drag began.
+        if self.send_input(Command::ScrollFractional(f64::from(lines)), false, cx)
+            && let Some(point) = endpoint
+        {
+            self.send_input(Command::UpdateSelectionAt(point), false, cx);
+        }
+    }
+
+    fn selection_endpoint(
         &mut self,
-        position: Point<Pixels>,
+        motion: SelectionMotion,
         cx: &mut Context<Self>,
     ) -> Option<SelectionPoint> {
+        let position = self.selection_drag.as_ref()?.pointer;
         let point = self.selection_position(position)?;
         let snapshot = self.snapshot.as_ref()?;
         let drag = self.selection_drag.as_mut()?;
-        if !drag.update(position, point, snapshot.version) {
+        let begin = (drag.finish() == SelectionFinish::Keep).then_some(drag.origin);
+        if !drag.update(motion, point, snapshot.version) {
             return None;
         }
-        let begin = std::mem::take(&mut drag.deferred).then_some(drag.origin);
         if let Some(position) = begin
             && !self.start_selection_at(position, SelectionKind::Character, false, cx)
         {
             self.selection_drag = None;
-            self.selection_pointer = None;
             return None;
         }
         Some(point)
@@ -915,11 +952,15 @@ impl TerminalView {
     ) {
         // GPUI reports a held button even when the drag began in another pane.
         let releasing_capture = !pressed && !motion;
-        if (releasing_capture || (motion && pressed)) && self.mouse_button != Some(button) {
-            return;
-        }
-        if releasing_capture {
-            self.mouse_button = None;
+        let index = usize::from(button);
+        if releasing_capture || (motion && pressed) {
+            let Some(held) = self.mouse_buttons.get_mut(index) else {
+                return;
+            };
+            if !*held {
+                return;
+            }
+            *held = pressed;
         }
         if (modifiers.shift && !releasing_capture)
             || !self.snapshot.as_ref().is_some_and(|s| s.mouse_reporting)
@@ -951,8 +992,11 @@ impl TerminalView {
             cx,
         ) {
             self.last_mouse = (column, row);
-            if pressed && !motion && button < 3 {
-                self.mouse_button = Some(button);
+            if pressed
+                && !motion
+                && let Some(held) = self.mouse_buttons.get_mut(index)
+            {
+                *held = true;
             }
         }
     }
@@ -977,18 +1021,27 @@ impl TerminalView {
             // has enabled mouse reporting or alternate-screen scrolling.
             return;
         }
-        let reporting =
-            !event.modifiers.shift && self.snapshot.as_ref().is_some_and(|s| s.mouse_reporting);
-        let target = if reporting {
+        let selecting = self.selection_drag.is_some();
+        let target = if !selecting
+            && !event.modifiers.shift
+            && self.snapshot.as_ref().is_some_and(|s| s.mouse_reporting)
+        {
             WheelTarget::Mouse
         } else if let Some(snapshot) = &self.snapshot
             && snapshot.alternate_screen
         {
-            if event.modifiers.shift || !snapshot.modes.alternate_scroll || snapshot.is_read_only {
+            if selecting
+                || event.modifiers.shift
+                || !snapshot.modes.alternate_scroll
+                || snapshot.is_read_only
+            {
                 self.wheel = WheelState::default();
                 return;
             }
             WheelTarget::Alternate
+        } else if selecting {
+            // Accumulate touchpad pixels into text rows during selection.
+            WheelTarget::Selection
         } else {
             WheelTarget::History
         };
@@ -1011,7 +1064,7 @@ impl TerminalView {
             },
             target,
         );
-        if reporting {
+        if target == WheelTarget::Mouse {
             for (steps, positive, negative) in [(steps.y, 64, 65), (steps.x, 66, 67)] {
                 for _ in 0..steps.unsigned_abs() {
                     self.mouse(
@@ -1025,116 +1078,12 @@ impl TerminalView {
                 }
             }
         } else if steps.y != 0 {
-            self.send(
-                match target {
-                    WheelTarget::Alternate => Command::AlternateScroll(steps.y),
-                    _ => Command::Scroll(steps.y),
-                },
-                cx,
-            );
+            match target {
+                WheelTarget::Alternate => self.send(Command::AlternateScroll(steps.y), cx),
+                WheelTarget::Selection => self.scroll_selection(steps.y, cx),
+                _ => self.send(Command::Scroll(steps.y), cx),
+            }
         }
-    }
-}
-
-impl EntityInputHandler for TerminalView {
-    fn text_for_range(
-        &mut self,
-        range: Range<usize>,
-        actual: &mut Option<Range<usize>>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<String> {
-        let bytes = utf16_range(&self.preedit, range);
-        *actual = Some(
-            self.preedit[..bytes.start].encode_utf16().count()
-                ..self.preedit[..bytes.end].encode_utf16().count(),
-        );
-        Some(self.preedit[bytes].into())
-    }
-    fn selected_text_range(
-        &mut self,
-        _: bool,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<UTF16Selection> {
-        Some(UTF16Selection {
-            range: self.preedit_selection.clone(),
-            reversed: false,
-        })
-    }
-    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
-        (!self.preedit.is_empty()).then(|| 0..self.preedit.encode_utf16().count())
-    }
-    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.preedit.clear();
-        self.preedit_selection = 0..0;
-        cx.notify();
-    }
-    fn replace_text_in_range(
-        &mut self,
-        _: Option<Range<usize>>,
-        text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.preedit.clear();
-        self.preedit_selection = 0..0;
-        self.commit_text(text, window, cx);
-        cx.notify();
-    }
-    fn replace_and_mark_text_in_range(
-        &mut self,
-        range: Option<Range<usize>>,
-        text: &str,
-        selection: Option<Range<usize>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.accepts_text_input(window) {
-            return;
-        }
-        if self.snapshot.as_ref().is_some_and(|s| s.display_offset > 0) {
-            self.send(Command::ScrollToBottom, cx);
-        }
-        let bytes = range
-            .map(|r| utf16_range(&self.preedit, r))
-            .unwrap_or(0..self.preedit.len());
-        if self.preedit.len() - bytes.len() + text.len() > 8192
-            || text.chars().any(char::is_control)
-        {
-            self.notices.report(
-                i18n_key::TERMINAL_IME_COMPOSITION_WAS_NOT_SENT_TOO_LONG_OR_CONTAINS_CONTROL.into(),
-            );
-            cx.notify();
-            return;
-        }
-        let start = self.preedit[..bytes.start].encode_utf16().count();
-        self.preedit.replace_range(bytes, text);
-        let inserted = text.encode_utf16().count();
-        self.preedit_selection = selection
-            .map(|r| {
-                start + r.start.min(inserted)
-                    ..start + r.end.min(inserted).max(r.start.min(inserted))
-            })
-            .unwrap_or(start + inserted..start + inserted);
-        cx.notify(); // Preedit is visual-only; no session command is sent.
-    }
-    fn bounds_for_range(
-        &mut self,
-        _: Range<usize>,
-        _: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<Bounds<Pixels>> {
-        self.cursor_bounds()
-    }
-    fn character_index_for_point(
-        &mut self,
-        _: Point<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) -> Option<usize> {
-        Some(self.preedit_selection.end)
     }
 }
 
@@ -1153,69 +1102,53 @@ fn meta_input(key: &gpui::Keystroke) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn utf16_range(text: &str, range: Range<usize>) -> Range<usize> {
-    fn offset(text: &str, target: usize) -> usize {
-        let mut count = 0;
-        for (byte, ch) in text.char_indices() {
-            if count >= target {
-                return byte;
-            }
-            count += ch.len_utf16();
-        }
-        text.len()
-    }
-    let start = offset(text, range.start);
-    start..offset(text, range.end).max(start)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{captured_input, connected_pair, terminal};
+    use super::super::test_support::{captured_input, connected_pair, terminal, wait_for_terminal};
     use super::*;
+    use gpui::EntityInputHandler;
+
+    fn set_mouse_mode(
+        view: &gpui::Entity<TerminalView>,
+        cx: &mut gpui::VisualTestContext,
+        mut peer: &std::net::TcpStream,
+        data: &[u8],
+        ready: fn(&rustterm::terminal::Modes) -> bool,
+    ) {
+        use std::io::Write;
+        peer.write_all(data).unwrap();
+        wait_for_terminal(view, cx, "mouse mode", |view, _| {
+            !view.resize.is_pending() && view.snapshot.as_ref().is_some_and(|s| ready(&s.modes))
+        });
+    }
+
+    fn enable_mouse_drag(
+        view: &gpui::Entity<TerminalView>,
+        cx: &mut gpui::VisualTestContext,
+        peer: &std::net::TcpStream,
+    ) -> [Point<Pixels>; 3] {
+        set_mouse_mode(view, cx, peer, b"\x1b[?1002h\x1b[?1006h", |m| {
+            m.mouse_drag && m.sgr_mouse
+        });
+        view.read_with(cx, |view, _| {
+            let bounds = view.bounds.unwrap();
+            let cell = view.cell_origin(bounds, 1, 2);
+            let y = cell.y + view.line_height * 0.5;
+            [
+                gpui::point(bounds.left() + px(2.), y),
+                gpui::point(cell.x + view.cell_width * 0.5, y),
+                gpui::point(cell.x + view.cell_width * 3.5, y),
+            ]
+        })
+    }
 
     #[gpui::test]
     fn mouse_reporting_only_drags_when_the_press_reached_the_application(
         app: &mut gpui::TestAppContext,
     ) {
-        use std::{
-            io::{Read, Write},
-            time::{Duration, Instant},
-        };
+        use std::io::Read;
         let sent = super::super::test_support::capture_terminal_input(app, |view, cx, mut peer| {
-            let mut writer = peer;
-            let mut set_mode =
-                |cx: &mut gpui::VisualTestContext,
-                 data: &[u8],
-                 ready: fn(&rustterm::terminal::Modes) -> bool| {
-                    writer.write_all(data).unwrap();
-                    let deadline = Instant::now() + Duration::from_secs(5);
-                    loop {
-                        cx.run_until_parked();
-                        if view.read_with(cx, |view, _| {
-                            !view.resize.is_pending()
-                                && view.snapshot.as_ref().is_some_and(|s| ready(&s.modes))
-                        }) {
-                            break;
-                        }
-                        assert!(Instant::now() < deadline, "mouse mode did not update");
-                        std::thread::sleep(Duration::from_millis(5));
-                        cx.background_executor
-                            .advance_clock(Duration::from_millis(30));
-                    }
-                };
-            set_mode(cx, b"\x1b[?1002h\x1b[?1006h", |m| {
-                m.mouse_drag && m.sgr_mouse
-            });
-            let (gutter, start, end) = view.read_with(cx, |view, _| {
-                let bounds = view.bounds.unwrap();
-                let cell = view.cell_origin(bounds, 1, 2);
-                let y = cell.y + view.line_height * 0.5;
-                (
-                    gpui::point(bounds.left() + px(2.), y),
-                    gpui::point(cell.x + view.cell_width * 0.5, y),
-                    gpui::point(cell.x + view.cell_width * 3.5, y),
-                )
-            });
+            let [gutter, start, end] = enable_mouse_drag(view, cx, peer);
             for origin in [gutter, start] {
                 cx.simulate_mouse_down(origin, MouseButton::Left, Modifiers::default());
                 cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
@@ -1228,13 +1161,208 @@ mod tests {
             let mut received = [0; EXPECTED.len()];
             peer.read_exact(&mut received).unwrap();
             assert_eq!(&received, EXPECTED);
-            set_mode(cx, b"\x1b[?1002l", |m| !m.mouse_drag);
-            set_mode(cx, b"\x1b[?1003h", |m| m.mouse_motion);
+            set_mouse_mode(view, cx, peer, b"\x1b[?1002l", |m| !m.mouse_drag);
+            set_mouse_mode(view, cx, peer, b"\x1b[?1003h", |m| m.mouse_motion);
             cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
             cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
             cx.simulate_mouse_move(end, None, Modifiers::default());
         });
         assert_eq!(sent, b"\x1b[<35;6;2M");
+    }
+
+    #[gpui::test]
+    fn mouse_reporting_keeps_the_first_drag_after_a_second_click(app: &mut gpui::TestAppContext) {
+        let sent = super::super::test_support::capture_terminal_input(app, |view, cx, peer| {
+            let [_, start, end] = enable_mouse_drag(view, cx, peer);
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_down(start, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_up(start, MouseButton::Right, Modifiers::default());
+            cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        });
+        assert_eq!(
+            sent,
+            b"\x1b[<0;3;2M\x1b[<2;3;2M\x1b[<2;3;2m\x1b[<32;6;2M\x1b[<0;6;2m"
+        );
+    }
+
+    #[gpui::test]
+    fn mouse_reporting_releases_all_held_buttons_on_blur(app: &mut gpui::TestAppContext) {
+        let sent = super::super::test_support::capture_terminal_input(app, |view, cx, peer| {
+            let [_, start, _] = enable_mouse_drag(view, cx, peer);
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+            cx.simulate_mouse_down(start, MouseButton::Middle, Modifiers::default());
+            cx.update(|window, cx| window.blur(cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| view.read(cx).focus.clone().focus(window, cx));
+        });
+        let releases = sent.strip_prefix(b"\x1b[<0;3;2M\x1b[<1;3;2M").unwrap();
+        assert!(
+            releases == b"\x1b[<0;3;2m\x1b[<1;3;2m" || releases == b"\x1b[<1;3;2m\x1b[<0;3;2m",
+            "unexpected releases: {releases:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn a_local_selection_owns_the_wheel_until_mouse_up(app: &mut gpui::TestAppContext) {
+        let sent = super::super::test_support::capture_terminal_input(app, |view, cx, peer| {
+            enable_mouse_drag(view, cx, peer);
+            let drag = |cx: &mut gpui::VisualTestContext| {
+                let position = view.read_with(cx, |view, _| {
+                    view.cell_origin(view.bounds.unwrap(), 1, 2)
+                        + gpui::point(view.cell_width * 0.25, view.line_height * 0.5)
+                });
+                cx.simulate_mouse_down(
+                    position,
+                    MouseButton::Left,
+                    Modifiers {
+                        shift: true,
+                        ..Default::default()
+                    },
+                );
+                view.read_with(cx, |view, _| {
+                    assert!(
+                        view.selection_drag.is_some(),
+                        "local press at {:?}, hit {:?}, alternate={}",
+                        position,
+                        view.selection_position(position),
+                        view.snapshot.as_ref().unwrap().alternate_screen
+                    );
+                });
+                cx.simulate_event(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Lines(gpui::point(0., 1.)),
+                    ..Default::default()
+                });
+                cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+            };
+            drag(cx);
+            set_mouse_mode(
+                view,
+                cx,
+                peer,
+                b"\x1b[?1002l\x1b[?1049h\x1b[?1007h\x1b[2;1Heditor",
+                |m| !m.mouse_drag && m.alternate_scroll,
+            );
+            drag(cx);
+        });
+        assert!(sent.is_empty(), "remote input during local drag: {sent:?}");
+    }
+
+    #[gpui::test]
+    fn shift_click_extends_a_plain_click_without_selecting_on_press(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (view, ref mut cx, mut peer) = super::super::test_support::focused_terminal(app, &dir);
+        peer.write_all(b"alpha beta").unwrap();
+        wait_for_terminal(&view, cx, "output", |view, _| {
+            view.snapshot.as_ref().unwrap().lines[0].cells[9].text == "a"
+        });
+        let [start, end, middle] = view.read_with(cx, |view, _| {
+            let origin = view.cell_origin(view.bounds.unwrap(), 0, 0);
+            [0.2, 4.8, 2.8]
+                .map(|x| origin + gpui::point(view.cell_width * x, view.line_height * 0.5))
+        });
+        cx.simulate_click(start, Modifiers::none());
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(!view.snapshot.as_ref().unwrap().has_selection)
+        });
+        for (point, expected) in [(end, "alpha"), (middle, "alp")] {
+            cx.simulate_click(point, Modifiers::shift());
+            cx.simulate_keystrokes("ctrl-shift-c");
+            wait_for_terminal(&view, cx, expected, |_, cx| {
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref()
+                    == Some(expected)
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn wheel_extends_a_stationary_selection_before_release_and_copy(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use std::io::Write;
+        let sent = super::super::test_support::capture_terminal_input(app, |view, cx, mut peer| {
+            wait_for_terminal(view, cx, "resize", |view, _| !view.resize.is_pending());
+            write!(
+                peer,
+                "{}Aone\r\nBtwo\r\nCthree\r\nDfour\r\nx\r\nx\r\nx\r\nx",
+                "line\r\n".repeat(90)
+            )
+            .unwrap();
+            wait_for_terminal(view, cx, "scrollback", |view, _| {
+                let frame = view.snapshot.as_ref().unwrap();
+                frame.history_size >= 3
+                    && frame.lines[usize::from(frame.rows) - 5].cells[0].text == "D"
+            });
+            let position = view.read_with(cx, |view, _| {
+                let row = usize::from(view.snapshot.as_ref().unwrap().rows) - 5;
+                let cell = view.cell_origin(view.bounds.unwrap(), row, 1);
+                cell + gpui::point(view.cell_width * 0.25, view.line_height * 0.5)
+            });
+            enable_mouse_drag(view, cx, peer);
+            cx.simulate_mouse_down(
+                position,
+                MouseButton::Left,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            cx.simulate_event(ScrollEvent {
+                position,
+                delta: ScrollDelta::Lines(gpui::point(0., 3.)),
+                ..Default::default()
+            });
+            wait_for_terminal(view, cx, "selection before release", |view, _| {
+                let frame = view.snapshot.as_ref().unwrap();
+                frame.display_offset == 3 && frame.has_selection
+            });
+            cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+            cx.simulate_keystrokes("ctrl-shift-c");
+            wait_for_terminal(view, cx, "copy", |_, cx| cx.read_from_clipboard().is_some());
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().unwrap().text())
+                    .as_deref(),
+                Some("one\nBtwo\nCthree\nD")
+            );
+            set_mouse_mode(view, cx, peer, b"\x1b[?1002l", |m| !m.mouse_drag);
+            let line = view.read_with(cx, |view, _| view.line_height);
+            view.update(cx, |view, cx| {
+                view.send(Command::ScrollFractional(0.25), cx)
+            });
+            wait_for_terminal(view, cx, "partial scroll", |view, _| {
+                view.snapshot.as_ref().unwrap().display_offset == 4
+            });
+            cx.simulate_mouse_down(position, MouseButton::Left, Modifiers::default());
+            for _ in 0..4 {
+                cx.simulate_event(ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Pixels(gpui::point(px(0.), line * -0.5)),
+                    ..Default::default()
+                });
+            }
+            cx.simulate_mouse_up(position, MouseButton::Left, Modifiers::default());
+            wait_for_terminal(view, cx, "touchpad scroll", |view, _| {
+                view.snapshot.as_ref().unwrap().display_offset == 2
+            });
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.snapshot.as_ref().unwrap().scroll_fraction, 0.75)
+            });
+            cx.simulate_keystrokes("ctrl-shift-c");
+            wait_for_terminal(view, cx, "copy after touchpad release", |_, cx| {
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref()
+                    == Some("one\nBtwo\nC")
+            });
+        });
+        assert!(sent.is_empty());
     }
 
     #[gpui::test]
@@ -1262,44 +1390,85 @@ mod tests {
     }
 
     #[gpui::test]
-    fn closing_find_or_paste_review_keeps_escape_repeats_out_of_the_shell(
+    fn held_paste_shortcuts_do_not_duplicate_commands_after_review_takes_focus(
         app: &mut gpui::TestAppContext,
     ) {
         let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
-            let escape = gpui::Keystroke::parse("escape").unwrap();
-            for review in [false, true] {
-                pane.update_in(cx, |view, window, cx| {
-                    if review {
-                        view.paste_text("first\nsecond\n".into(), window, cx);
-                        assert!(view.paste_preview.is_some());
-                    } else {
-                        view.open_search(window, cx);
-                        assert!(view.search_origin.is_some());
-                    }
+            for shortcut in ["shift-insert", "ctrl-shift-v"] {
+                let script = "first\nsecond\n";
+                cx.update(|_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(script.into()))
                 });
-                cx.run_until_parked();
+                let keystroke = gpui::Keystroke::parse(shortcut).unwrap();
                 for is_held in [false, true, true] {
                     cx.simulate_event(KeyDownEvent {
-                        keystroke: escape.clone(),
+                        keystroke: keystroke.clone(),
                         is_held,
                         prefer_character_input: false,
                     });
                     cx.run_until_parked();
                 }
-                cx.simulate_event(gpui::KeyUpEvent {
-                    keystroke: escape.clone(),
+                cx.simulate_event(gpui::KeyUpEvent { keystroke });
+                pane.read_with(cx, |view, cx| {
+                    let review = view.paste_preview.as_ref().unwrap();
+                    assert_eq!(review.input.read(cx).value(), script, "{shortcut}");
                 });
-                cx.update(|window, cx| assert!(pane.read(cx).focus.is_focused(window)));
+                cx.update(|_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string("edited".into()))
+                });
+                cx.simulate_keystrokes("ctrl-a");
+                cx.simulate_keystrokes(shortcut);
+                pane.read_with(cx, |view, cx| {
+                    let review = view.paste_preview.as_ref().unwrap();
+                    assert_eq!(review.input.read(cx).value(), "edited", "{shortcut}");
+                });
+                cx.simulate_keystrokes("escape");
+                cx.run_until_parked();
             }
-            cx.simulate_keystrokes("escape");
         });
-        assert_eq!(sent, b"\x1b");
+        assert!(sent.is_empty());
     }
 
     #[gpui::test]
-    fn search_escape_first_cancels_ime_and_preserves_the_query_selection(
+    fn closing_find_or_paste_review_keeps_held_keys_out_of_the_shell(
         app: &mut gpui::TestAppContext,
     ) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            for review in [false, true] {
+                for key in ["escape", "enter", "backspace"] {
+                    pane.update_in(cx, |view, window, cx| {
+                        if review {
+                            view.paste_text("first\nsecond\n".into(), window, cx);
+                            assert!(view.paste_preview.is_some());
+                        } else {
+                            view.open_search(window, cx);
+                            assert!(view.search_origin.is_some());
+                        }
+                    });
+                    cx.run_until_parked();
+                    let keystroke = gpui::Keystroke::parse(key).unwrap();
+                    for is_held in [false, true, true] {
+                        cx.simulate_event(KeyDownEvent {
+                            keystroke: keystroke.clone(),
+                            is_held,
+                            prefer_character_input: false,
+                        });
+                        if !is_held && key != "escape" {
+                            cx.simulate_keystrokes("escape");
+                        }
+                        cx.run_until_parked();
+                        cx.update(|window, cx| assert!(pane.read(cx).focus.is_focused(window)));
+                    }
+                    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+                }
+            }
+            cx.simulate_keystrokes("escape enter");
+        });
+        assert_eq!(sent, b"\x1b\r\n");
+    }
+
+    #[gpui::test]
+    fn search_escape_cancels_unfinished_edits_before_closing_find(app: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
         let (pane, ref mut cx) = terminal(app, session, &dir);
@@ -1329,6 +1498,24 @@ mod tests {
             let input = query.read(cx);
             assert!(input.focus_handle().is_focused(window));
             assert!(!input.is_composing());
+            assert_eq!(input.value(), "error X");
+            assert_eq!(input.selected_text(), Some("X"));
+        });
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-v");
+        cx.run_until_parked();
+        assert!(query.read_with(cx, |input, _| input.is_pasting()));
+        cx.simulate_keystrokes("escape");
+        cx.update(|_, cx| copy.publish("late".into(), cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                pane.read(cx).search_origin.is_some(),
+                "Escape closed Find during paste"
+            );
+            let input = query.read(cx);
+            assert!(input.focus_handle().is_focused(window));
+            assert!(!input.is_pasting());
             assert_eq!(input.value(), "error X");
             assert_eq!(input.selected_text(), Some("X"));
         });
@@ -1381,10 +1568,11 @@ mod tests {
     }
 
     #[gpui::test]
-    fn search_buttons_preserve_the_query_selection(app: &mut gpui::TestAppContext) {
+    fn search_bar_preserves_the_query_selection(app: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
         let (view, ref mut cx) = terminal(app, session, &dir);
+        cx.simulate_resize(gpui::size(px(920.), px(460.)));
         view.update_in(cx, |v, window, cx| {
             window.activate_window();
             v.open_search(window, cx);
@@ -1393,6 +1581,7 @@ mod tests {
         cx.simulate_input("errorX");
         cx.simulate_keystrokes("shift-left");
         for button in [
+            "terminal-search-icon",
             "terminal-search-case",
             "terminal-search-prev",
             "terminal-search-next",
@@ -1419,6 +1608,17 @@ mod tests {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });
         assert!(!view.read_with(cx, |v, _| v.search_case));
+        let shell = view.read_with(cx, |v, _| v.bounds.unwrap().center());
+        cx.simulate_click(shell, Default::default());
+        cx.run_until_parked();
+        assert!(cx.update(|window, cx| view.read(cx).focus.is_focused(window)));
+        let icon = cx.debug_bounds("terminal-search-icon").unwrap().center();
+        cx.simulate_click(icon, Default::default());
+        cx.simulate_input("!");
+        assert_eq!(
+            view.read_with(cx, |v, cx| v.search_input.read(cx).value().to_owned()),
+            "error500!"
+        );
     }
 
     #[test]
@@ -1498,16 +1698,16 @@ mod tests {
             SelectionKind::Character,
             SelectionIntent::Preserve,
         );
-        assert!(!drag.update(origin, cell, 1));
-        assert!(!drag.update(origin + gpui::point(px(1.), px(0.)), cell, 2));
+        assert!(!drag.update(SelectionMotion::Move, cell, 1));
+        drag.pointer = origin + gpui::point(px(1.), px(0.));
+        assert!(!drag.update(SelectionMotion::Move, cell, 2));
         assert_eq!(drag.finish(), SelectionFinish::Keep);
-        assert!(drag.update(origin + gpui::point(px(0.), px(10.)), cell, 2));
-        // Starting a drag is decided before scrolling moves the viewport.
-        assert!(std::mem::take(&mut drag.deferred));
+        drag.pointer = origin + gpui::point(px(0.), px(10.));
+        assert!(drag.update(SelectionMotion::Move, cell, 2));
         assert_eq!(drag.finish(), SelectionFinish::Copy);
         let click =
             SelectionDrag::new(cell, origin, SelectionKind::Character, SelectionIntent::New);
-        assert_eq!(click.finish(), SelectionFinish::Clear);
+        assert_eq!(click.finish(), SelectionFinish::Anchor);
         let shift_click = SelectionDrag::new(
             cell,
             origin,
@@ -1722,6 +1922,34 @@ mod tests {
     }
 
     #[test]
+    fn multi_click_release_at_a_row_boundary_copies_only_the_pressed_text() {
+        let mut terminal = rustterm::terminal::Terminal::new(20, 3, 16);
+        terminal.feed(b"alpha\r\nbeta");
+        let press = gpui::point(px(10.), px(19.5));
+        for kind in [SelectionKind::Word, SelectionKind::Line] {
+            let mut drag = SelectionDrag::new(
+                SelectionPoint::new(1, 0, SelectionSide::Left),
+                press,
+                kind,
+                SelectionIntent::New,
+            );
+            terminal.begin_selection(1, 0, kind);
+            for (y, expected) in [(20.5, "alpha"), (28., "alpha\nbeta")] {
+                drag.pointer = gpui::point(press.x, px(y));
+                if drag.update(
+                    SelectionMotion::Release,
+                    SelectionPoint::new(1, 1, SelectionSide::Left),
+                    terminal.snapshot().version,
+                ) {
+                    terminal.update_selection(1, 1);
+                }
+                assert_eq!(drag.finish(), SelectionFinish::Copy);
+                assert_eq!(terminal.selected_text().as_deref(), Some(expected));
+            }
+        }
+    }
+
+    #[test]
     fn a_stationary_press_stays_empty_when_output_scrolls_under_the_pointer() {
         let mut terminal = rustterm::terminal::Terminal::new(20, 2, 16);
         terminal.feed(b"alpha\r\nlive");
@@ -1735,7 +1963,7 @@ mod tests {
         );
         terminal.feed(b"\r\nnext");
         if drag.update(
-            position,
+            SelectionMotion::Release,
             SelectionPoint::new(1, 0, SelectionSide::Left),
             terminal.snapshot().version,
         ) {
@@ -1743,7 +1971,7 @@ mod tests {
         }
         assert!(!terminal.snapshot().has_selection);
         assert_eq!(terminal.selected_text(), None);
-        assert!(!drag.publish);
+        assert_eq!(drag.finish(), SelectionFinish::Anchor);
     }
 
     #[test]
@@ -1756,16 +1984,44 @@ mod tests {
             SelectionKind::Character,
             SelectionIntent::New,
         );
-        assert!(!drag.update(origin, SelectionPoint::new(2, 3, SelectionSide::Left), 1));
-        assert!(!drag.update(origin, SelectionPoint::new(2, 3, SelectionSide::Left), 2));
-        assert!(!drag.publish);
-        assert!(drag.update(moved, SelectionPoint::new(4, 3, SelectionSide::Left), 2));
-        assert!(drag.publish);
-        assert!(!drag.update(moved, SelectionPoint::new(4, 3, SelectionSide::Left), 2));
-        assert!(drag.update(moved, SelectionPoint::new(4, 3, SelectionSide::Left), 3));
-        drag.scrolled();
-        assert!(drag.update(moved, SelectionPoint::new(4, 3, SelectionSide::Left), 3));
-        assert!(!drag.update(moved, SelectionPoint::new(4, 3, SelectionSide::Left), 3));
+        assert!(!drag.update(
+            SelectionMotion::Move,
+            SelectionPoint::new(2, 3, SelectionSide::Left),
+            1
+        ));
+        assert!(!drag.update(
+            SelectionMotion::Move,
+            SelectionPoint::new(2, 3, SelectionSide::Left),
+            2
+        ));
+        assert_eq!(drag.finish(), SelectionFinish::Anchor);
+        drag.pointer = moved;
+        assert!(drag.update(
+            SelectionMotion::Move,
+            SelectionPoint::new(4, 3, SelectionSide::Left),
+            2
+        ));
+        assert_eq!(drag.finish(), SelectionFinish::Copy);
+        assert!(!drag.update(
+            SelectionMotion::Move,
+            SelectionPoint::new(4, 3, SelectionSide::Left),
+            2
+        ));
+        assert!(drag.update(
+            SelectionMotion::Move,
+            SelectionPoint::new(4, 3, SelectionSide::Left),
+            3
+        ));
+        assert!(drag.update(
+            SelectionMotion::Scroll,
+            SelectionPoint::new(4, 3, SelectionSide::Left),
+            3
+        ));
+        assert!(!drag.update(
+            SelectionMotion::Move,
+            SelectionPoint::new(4, 3, SelectionSide::Left),
+            3
+        ));
     }
 
     #[test]
@@ -1778,16 +2034,27 @@ mod tests {
             SelectionIntent::New,
         );
         let jitter = gpui::point(px(30.5), px(40.5));
-        assert!(!drag.update(jitter, SelectionPoint::new(3, 4, SelectionSide::Left), 1));
-        assert!(!drag.publish);
+        drag.pointer = jitter;
+        assert!(!drag.update(
+            SelectionMotion::Move,
+            SelectionPoint::new(3, 4, SelectionSide::Left),
+            1
+        ));
+        assert_eq!(drag.finish(), SelectionFinish::Anchor);
+        drag.pointer = gpui::point(px(33.), px(39.5));
         assert!(drag.update(
-            gpui::point(px(33.), px(39.5)),
+            SelectionMotion::Move,
             SelectionPoint::new(3, 3, SelectionSide::Left),
             1
         ));
-        assert!(drag.publish);
+        assert_eq!(drag.finish(), SelectionFinish::Copy);
         // Once dragging, returning to the starting cell is an intentional selection.
-        assert!(drag.update(origin, SelectionPoint::new(2, 3, SelectionSide::Left), 1));
+        drag.pointer = origin;
+        assert!(drag.update(
+            SelectionMotion::Move,
+            SelectionPoint::new(2, 3, SelectionSide::Left),
+            1
+        ));
         for kind in [
             SelectionKind::Word,
             SelectionKind::Enclosed,
@@ -1799,8 +2066,12 @@ mod tests {
                 kind,
                 SelectionIntent::New,
             );
-            assert!(drag.update(origin, SelectionPoint::new(2, 3, SelectionSide::Left), 1));
-            assert!(drag.publish);
+            assert!(!drag.update(
+                SelectionMotion::Release,
+                SelectionPoint::new(2, 3, SelectionSide::Left),
+                1
+            ));
+            assert_eq!(drag.finish(), SelectionFinish::Copy);
         }
     }
 
@@ -1997,14 +2268,5 @@ mod tests {
         key.modifiers.alt = true;
         key.modifiers.platform = true;
         assert_eq!(alt_gr_text(&key), None); // Desktop shortcuts remain local.
-    }
-
-    #[test]
-    fn ime_utf16_ranges_never_split_utf8_or_surrogates() {
-        let text = "中😀e\u{301}";
-        assert_eq!(&text[utf16_range(text, 1..3)], "😀");
-        assert_eq!(&text[utf16_range(text, 2..3)], "");
-        assert_eq!(&text[utf16_range(text, 0..99)], text);
-        assert_eq!(&text[utf16_range(text, Range { start: 5, end: 2 })], "");
     }
 }

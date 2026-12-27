@@ -418,9 +418,7 @@ impl ElasticsearchView {
         {
             return;
         }
-        if let Some(text) = crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx) {
-            self.query
-                .update(cx, |input, cx| input.insert_text(&text, cx));
+        if self.query.update(cx, |input, cx| input.paste(window, cx)) {
             self.focus_query(window, cx);
         }
     }
@@ -486,9 +484,15 @@ impl ElasticsearchView {
         self.history_scroll = Default::default();
     }
 
+    fn search_blocker(&self, cx: &App) -> Option<&'static str> {
+        self.request_blocker()
+            .or_else(|| self.query.read(cx).submission_blocker())
+    }
+
     fn format_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.window_state.is_locked()
             || self.window_state.prompts.is_blocked()
+            || self.query.read(cx).submission_blocker().is_some()
             || self.input_composing(cx)
         {
             return;
@@ -513,7 +517,11 @@ impl ElasticsearchView {
 
     fn run(&mut self, target: Target, cx: &mut Context<Self>) {
         self.sidebar.show_document();
-        if !self.available() || self.input_composing(cx) {
+        let blocker = match target {
+            Target::Search => self.search_blocker(cx),
+            Target::Mapping => self.request_blocker(),
+        };
+        if blocker.is_some() || self.input_composing(cx) {
             return;
         }
         let Some(client) = self.client.clone() else {

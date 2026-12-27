@@ -10,9 +10,16 @@ use rustterm::{i18n::tr, session::Command, terminal::TerminalLink};
 pub(super) struct ContextTarget {
     position: Point<Pixels>,
     run: Option<rustterm::config::Uuid>,
-    block: Option<u64>,
-    // Output can scroll underneath the popup. Resolve the target only once.
+    // Keep the original target as output scrolls. The session reads the
+    // actual text by ID at copy time, subject to its history and size limits.
+    block: Option<CommandTarget>,
     link: Option<TerminalLink>,
+}
+
+struct CommandTarget {
+    id: u64,
+    has_command: bool,
+    has_output: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -71,7 +78,7 @@ impl TerminalView {
         );
     }
 
-    fn show_context_menu(
+    pub(super) fn show_context_menu(
         &mut self,
         position: Point<Pixels>,
         block: Option<u64>,
@@ -86,6 +93,13 @@ impl TerminalView {
         {
             return;
         }
+        let block = block
+            .and_then(|id| self.visible_block(id))
+            .map(|block| CommandTarget {
+                id: block.marker.id,
+                has_command: !block.details.command.is_empty(),
+                has_output: block.marker.output_rows > 0,
+            });
         self.begin_menu(
             Some(ContextTarget {
                 position,
@@ -162,13 +176,20 @@ impl TerminalView {
             .filter(|target| !self.show_final_alternate && target.run == Some(run))
     }
 
-    fn selected_menu_block(&self) -> Option<&rustterm::terminal::CommandBlock> {
-        let id = self.current_target()?.block?;
+    fn visible_block(&self, id: u64) -> Option<&rustterm::terminal::CommandBlock> {
         self.snapshot
             .as_ref()?
             .command_blocks
             .iter()
             .find(|block| block.marker.id == id)
+    }
+
+    fn command_target(&self) -> Option<&CommandTarget> {
+        self.current_target()?.block.as_ref()
+    }
+
+    fn selected_menu_block(&self) -> Option<&rustterm::terminal::CommandBlock> {
+        self.visible_block(self.command_target()?.id)
     }
 
     pub(in crate::app) fn action_disabled_reason(
@@ -192,7 +213,7 @@ impl TerminalView {
                 i18n_key::TERMINAL_NEEDS_LIVE_INPUT
             }
             Action::SelectAll | Action::Find => i18n_key::TERMINAL_NO_CONTENT,
-            Action::CopyOutput if self.selected_menu_block().is_some() => {
+            Action::CopyOutput if self.command_target().is_some() => {
                 i18n_key::TERMINAL_BLOCK_NO_OUTPUT
             }
             Action::SelectBlock | Action::CopyCommand | Action::CopyOutput => {
@@ -219,10 +240,12 @@ impl TerminalView {
             Action::SelectAll => {
                 !self.show_final_alternate && self.snapshot.as_ref().is_some_and(|s| s.has_content)
             }
-            Action::SelectBlock | Action::CopyCommand => self.selected_menu_block().is_some(),
-            Action::CopyOutput => self
-                .selected_menu_block()
-                .is_some_and(|block| block.marker.output_rows > 0),
+            Action::SelectBlock => self.selected_menu_block().is_some(),
+            Action::CopyCommand => self.command_target().is_some_and(|block| block.has_command),
+            Action::CopyOutput => self.command_target().is_some_and(|target| {
+                self.visible_block(target.id)
+                    .map_or(target.has_output, |block| block.marker.output_rows > 0)
+            }),
             Action::Find => self.snapshot.is_some(),
             Action::Bottom => {
                 !self.show_final_alternate
@@ -253,11 +276,12 @@ impl TerminalView {
         ))
         .chain(link_actions.into_iter().flatten())
         .chain(ACTIONS.into_iter().filter(move |(action, _, _)| {
-            target.is_some_and(|target| target.block.is_some())
-                || !matches!(
-                    action,
-                    Action::SelectBlock | Action::CopyCommand | Action::CopyOutput
-                )
+            let block = target.and_then(|target| target.block.as_ref());
+            match action {
+                Action::CopyCommand => block.is_some_and(|block| block.has_command),
+                Action::SelectBlock | Action::CopyOutput => block.is_some(),
+                _ => true,
+            }
         }))
     }
 
@@ -287,6 +311,7 @@ impl TerminalView {
                 | Action::CopyCommand
                 | Action::CopyOutput
                 | Action::OpenLink
+                | Action::Bottom
         ) {
             self.close_menu_restoring_focus(window, cx);
         } else {
@@ -308,9 +333,9 @@ impl TerminalView {
             Action::Paste => self.paste(window, cx),
             Action::SelectAll => self.select(Command::SelectAll, cx),
             Action::CopyCommand | Action::CopyOutput => {
-                if let Some(id) = target.block {
+                if let Some(block) = target.block {
                     self.copy_block(
-                        id,
+                        block.id,
                         if matches!(action, Action::CopyCommand) {
                             rustterm::terminal::BlockCopy::Command
                         } else {
@@ -321,8 +346,8 @@ impl TerminalView {
                 }
             }
             Action::SelectBlock => {
-                if let Some(id) = target.block {
-                    self.select_block(id, cx);
+                if let Some(block) = target.block {
+                    self.select_block(block.id, cx);
                 }
             }
             Action::Find => self.open_search(window, cx),
@@ -516,6 +541,104 @@ mod tests {
     }
 
     #[gpui::test]
+    fn context_scroll_to_bottom_keeps_the_terminal_search_selection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(&b"output\r\n".repeat(100)).unwrap();
+        wait_for_terminal(&pane, cx, "scrollback", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.history_size > 0)
+        });
+        pane.update_in(cx, |view, window, cx| {
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        cx.run_until_parked();
+        pane.update_in(cx, |view, _, cx| view.send(Command::Scroll(3), cx));
+        wait_for_terminal(&pane, cx, "history", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.display_offset > 0)
+        });
+        let hit = pane.read_with(cx, |view, _| view.bounds.unwrap().center());
+        right_click(cx, hit);
+        let bottom = cx
+            .debug_bounds("terminal-context-terminal-scroll-to-bottom")
+            .unwrap();
+        cx.simulate_click(bottom.center(), Default::default());
+        wait_for_terminal(&pane, cx, "bottom", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.display_offset == 0)
+        });
+        cx.simulate_input("42");
+        pane.read_with(cx, |view, cx| {
+            assert!(view.menu.is_none());
+            assert_eq!(view.search_input.read(cx).value(), "error 42");
+        });
+    }
+
+    #[gpui::test]
+    fn command_menu_copies_the_original_output_after_it_scrolls_off_screen(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07original\r\n\x1b]133;D;0\x07",
+        )
+        .unwrap();
+        wait_for_terminal(&pane, cx, "first command", |view, _| {
+            view.snapshot
+                .as_ref()
+                .unwrap()
+                .command_blocks
+                .iter()
+                .any(|b| b.marker.output_rows == 1)
+        });
+        let (hit, rows) = pane.read_with(cx, |view, _| {
+            let cell = view.cell_origin(view.bounds.unwrap(), 1, 0);
+            (
+                cell + gpui::point(px(1.), px(1.)),
+                view.snapshot.as_ref().unwrap().rows,
+            )
+        });
+        right_click(cx, hit);
+        let copy = cx
+            .debug_bounds("terminal-context-terminal-copy-command-output")
+            .unwrap()
+            .center();
+        write!(
+            peer,
+            "\x1b]133;A\x07$ \x1b]133;B\x07watch\r\n\x1b]133;C\x07{}",
+            "next\r\n".repeat(usize::from(rows))
+        )
+        .unwrap();
+        wait_for_terminal(&pane, cx, "command in scrollback", |view, _| {
+            let frame = view.snapshot.as_ref().unwrap();
+            frame.history_size > 1
+                && frame
+                    .command_blocks
+                    .iter()
+                    .all(|b| b.details.command != "build")
+        });
+        cx.simulate_click(copy, Default::default());
+        cx.run_until_parked();
+        pane.read_with(cx, |view, _| {
+            assert!(view.menu.is_none(), "copy output became unavailable")
+        });
+        wait_for_terminal(&pane, cx, "original command output", |_, cx| {
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref() == Some("original\n")
+        });
+    }
+
+    #[gpui::test]
     fn link_menu_copies_the_original_url_after_output_moves(app: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let (session, _peer) = connected_pair();
@@ -578,7 +701,7 @@ mod tests {
         let (_server, config, [session, next]) = crate::app::test_ssh::with_session_outputs(
             dir.path(),
             [
-                ("/srv", "/srv/项目/src/main.rs:10:4\r\n"),
+                ("/srv", "(/srv/项目/src/main.rs:10:4)\r\n"),
                 ("/opt", "new session\r\n"),
             ],
             |_| {},
@@ -697,6 +820,18 @@ mod tests {
             assert_eq!(view.search_command(), Some(build.marker.id));
             view.open_keyboard_context_menu(window, cx);
             assert_eq!(view.selected_menu_block().unwrap().details.command, "build");
+            assert!(view.context_action_enabled(Action::CopyCommand));
+            view.close_menu(window, cx);
+
+            view.show_context_menu(
+                view.bounds.unwrap().origin,
+                Some(snapshot.command_blocks[0].marker.id),
+                None,
+                window,
+                cx,
+            );
+            assert!(!view.context_action_enabled(Action::CopyCommand));
+            assert!(view.context_action_enabled(Action::CopyOutput));
             view.close_menu(window, cx);
 
             grid.begin_selection(3, 4, SelectionKind::Word);
@@ -714,6 +849,63 @@ mod tests {
             );
             view.close(cx);
         });
+    }
+
+    #[gpui::test]
+    fn pinned_command_covers_links_under_the_whole_heading(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        let rows = pane.read_with(cx, |view, _| view.resize.requested_size().1);
+        write!(
+            peer,
+            "\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07{}\x1b]133;D;0\x07",
+            "https://example.org/log\r\n".repeat(usize::from(rows) + 2)
+        )
+        .unwrap();
+        wait_for_terminal(&pane, cx, "pinned command", |view, _| {
+            view.pinned_command().is_some()
+        });
+        pane.read_with(cx, |view, _| {
+            assert_eq!(view.pinned_command().unwrap().0.text, "$ build");
+            assert!(view.snapshot.as_ref().unwrap().link_at(3, 0).is_some());
+        });
+        let (covered, margin, visible) = pane.read_with(cx, |view, _| {
+            let bounds = view.bounds.unwrap();
+            let offset = gpui::point(px(2.), px(2.));
+            (
+                view.cell_origin(bounds, 0, 3) + offset,
+                bounds.origin + offset,
+                view.cell_origin(bounds, 1, 3) + offset,
+            )
+        });
+        cx.run_until_parked();
+        cx.simulate_mouse_move(covered, None, Default::default());
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        pane.read_with(cx, |view, cx| {
+            assert!(view.hovered_link(cx).is_none(), "hovered through heading")
+        });
+        cx.simulate_modifiers_change(Default::default());
+        for hit in [covered, margin] {
+            right_click(cx, hit);
+            pane.update_in(cx, |view, window, cx| {
+                let target = view.context_target().unwrap();
+                assert!(
+                    target.link.is_none(),
+                    "URL behind the heading became the target"
+                );
+                assert_eq!(view.selected_menu_block().unwrap().details.command, "build");
+                view.close_menu(window, cx);
+            });
+            cx.run_until_parked();
+        }
+        right_click(cx, visible);
+        assert!(
+            cx.debug_bounds("terminal-context-terminal-copy-link-address")
+                .is_some()
+        );
     }
 
     #[gpui::test]

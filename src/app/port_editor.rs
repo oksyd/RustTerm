@@ -171,39 +171,56 @@ impl PortEditor {
         editor
     }
 
-    pub fn inputs(&self) -> Vec<Entity<TextInput>> {
-        let mut keys = vec![key::PORTS_BIND, key::PORTS_LOCAL_PORT];
-        if self.automatic.is_none() {
-            keys.insert(0, key::PORTS_NAME);
-            if self.kind != ForwardKind::Dynamic {
-                keys.extend([key::PORTS_TARGET, key::PORTS_TARGET_PORT]);
+    fn editable(&self, field: &str) -> bool {
+        match field {
+            key::PORTS_NAME => self.automatic.is_none(),
+            key::PORTS_TARGET | key::PORTS_TARGET_PORT => {
+                self.automatic.is_none() && self.kind != ForwardKind::Dynamic
             }
+            _ => true,
         }
-        keys.into_iter()
-            .map(|key| self.fields.field(key).clone())
-            .collect()
     }
-    fn is_dirty(&self, cx: &App) -> bool {
-        self.fields.is_dirty(cx) || self.initial != (self.kind, self.protocol, self.enabled)
+
+    fn editable_inputs(&self) -> impl Iterator<Item = &Entity<TextInput>> {
+        self.fields
+            .0
+            .iter()
+            .filter(|(key, _)| self.editable(key))
+            .map(|(_, input)| input)
+    }
+
+    pub fn inputs(&self) -> Vec<Entity<TextInput>> {
+        self.editable_inputs().cloned().collect()
+    }
+
+    fn effective_protocol(&self) -> ForwardProtocol {
+        if self.kind == ForwardKind::Dynamic {
+            ForwardProtocol::Tcp
+        } else {
+            self.protocol
+        }
+    }
+
+    pub(super) fn is_dirty(&self, cx: &App) -> bool {
+        self.initial != (self.kind, self.effective_protocol(), self.enabled)
+            || self.fields.any_changed(cx, |key| self.editable(key))
     }
 
     pub(super) fn draft(&self, cx: &App) -> Option<PortDraft> {
         self.is_dirty(cx).then(|| PortDraft {
             fields: self
-                .fields
-                .0
-                .iter()
-                .map(|(_, field)| field.read(cx).value().to_owned())
+                .editable_inputs()
+                .map(|field| field.read(cx).value().to_owned())
                 .collect(),
             kind: self.kind,
-            protocol: self.protocol,
+            protocol: self.effective_protocol(),
             enabled: self.enabled,
         })
     }
 
     pub fn initial_focus(&self, cx: &App) -> Option<gpui::FocusHandle> {
-        self.inputs()
-            .first()
+        self.editable_inputs()
+            .next()
             .map(|input| input.read(cx).focus_handle())
     }
 
@@ -212,16 +229,35 @@ impl PortEditor {
             target.focus(window, cx);
         }
     }
-    pub fn input_composing(&self, cx: &App) -> bool {
-        self.inputs()
-            .iter()
-            .any(|input| input.read(cx).is_composing())
+    pub fn has_pending_input(&self, cx: &App) -> bool {
+        self.editable_inputs()
+            .any(|input| input.read(cx).has_pending_input())
     }
 
     fn changed(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         cx.emit(EditorEvent::Changed);
         cx.notify();
+    }
+
+    fn option_row(cx: &Context<Self>) -> gpui::Div {
+        div().flex().gap_1().capture_any_mouse_down(cx.listener(
+            |this, event: &gpui::MouseDownEvent, window, cx| {
+                // Changing the mode can remove the field receiving a paste or IME edit.
+                if event.button == gpui::MouseButton::Left && this.has_pending_input(cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            },
+        ))
+    }
+
+    fn choose_bind_address(&self, address: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.fields.field(key::PORTS_BIND).update(cx, |field, cx| {
+            if !field.is_composing() {
+                field.choose_value(address, window, cx);
+            }
+        });
     }
 
     pub(super) fn dock(mut self, cx: &mut Context<Self>) -> Self {
@@ -252,7 +288,7 @@ impl PortEditor {
         if self.source_missing()
             || self.prompts.is_blocked()
             || self.prompts.is_busy()
-            || self.input_composing(cx)
+            || self.has_pending_input(cx)
         {
             return;
         }
@@ -280,7 +316,7 @@ impl PortEditor {
     }
 
     pub(super) fn cancel(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input_composing(cx) {
+        if self.has_pending_input(cx) {
             return;
         }
         let Some(permit) = self.prompts.acquire() else {
@@ -342,23 +378,20 @@ impl PortEditor {
         } else {
             port(key::PORTS_LOCAL_PORT)?
         };
+        let (destination_host, destination_port) = if self.kind == ForwardKind::Dynamic {
+            (String::new(), 0)
+        } else {
+            (get(key::PORTS_TARGET), port(key::PORTS_TARGET_PORT)?)
+        };
         let rule = PortForward {
             id: self.id,
             name: get(key::PORTS_NAME),
-            protocol: if self.kind == ForwardKind::Dynamic {
-                ForwardProtocol::Tcp
-            } else {
-                self.protocol
-            },
+            protocol: self.effective_protocol(),
             kind: self.kind,
             bind_host: get(key::PORTS_BIND),
             bind_port,
-            destination_host: get(key::PORTS_TARGET),
-            destination_port: if self.kind == ForwardKind::Dynamic {
-                0
-            } else {
-                port(key::PORTS_TARGET_PORT)?
-            },
+            destination_host,
+            destination_port,
             enabled: self.enabled,
         };
         rule.validate()?;
@@ -390,13 +423,13 @@ impl PortEditor {
 }
 
 impl Render for PortEditor {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut body = div()
             .flex()
             .flex_col()
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "escape" && !this.input_composing(cx) {
-                    if !event.is_held {
+                if event.keystroke.key == "escape" {
+                    if ui::popup::command_key(event).is_some() {
                         this.cancel(window, cx);
                     }
                     window.prevent_default();
@@ -409,6 +442,16 @@ impl Render for PortEditor {
             .rounded_md()
             .border_color(rgb(ui::colors().border));
         if self.automatic.is_none() {
+            let target_focused =
+                [key::PORTS_TARGET, key::PORTS_TARGET_PORT]
+                    .into_iter()
+                    .any(|field| {
+                        self.fields
+                            .field(field)
+                            .read(cx)
+                            .focus_handle()
+                            .is_focused(window)
+                    });
             body = body.child(
                 ui::text_button(
                     "port-enabled",
@@ -419,13 +462,15 @@ impl Render for PortEditor {
                         ui::ButtonStyle::Neutral
                     },
                 )
+                .debug_selector(|| "port-enabled".into())
+                .map(ui::preserve_input_focus)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.enabled = !this.enabled;
                     this.changed(cx);
                 })),
             );
             body = body.child(
-                div().flex().flex_wrap().gap_1().children(
+                Self::option_row(cx).flex_wrap().children(
                     [
                         (ForwardKind::Local, key::PORTS_LOCAL),
                         (ForwardKind::Remote, key::PORTS_REMOTE),
@@ -443,6 +488,11 @@ impl Render for PortEditor {
                                 ui::ButtonStyle::Neutral
                             },
                         )
+                        .debug_selector(move || label.into())
+                        .when(
+                            kind != ForwardKind::Dynamic || !target_focused,
+                            ui::preserve_input_focus,
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.kind = kind;
                             this.changed(cx);
@@ -451,7 +501,7 @@ impl Render for PortEditor {
                 ),
             );
         }
-        if self.automatic.is_none() {
+        if self.editable(key::PORTS_NAME) {
             body = body.child(ui::form_row(
                 tr(key::PORTS_NAME),
                 self.fields.field(key::PORTS_NAME).clone(),
@@ -466,20 +516,17 @@ impl Render for PortEditor {
         }
         if self.kind != ForwardKind::Remote {
             body = body.child(
-                div()
-                    .flex()
+                Self::option_row(cx)
                     .flex_wrap()
-                    .gap_1()
                     .child(
                         ui::text_button(
                             "port-loopback",
                             key::PORTS_LOOPBACK,
                             ui::ButtonStyle::Neutral,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.fields
-                                .field(key::PORTS_BIND)
-                                .update(cx, |input, cx| input.set_value("127.0.0.1", cx))
+                        .debug_selector(|| "port-loopback".into())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.choose_bind_address("127.0.0.1", window, cx);
                         })),
                     )
                     .children(
@@ -499,10 +546,8 @@ impl Render for PortEditor {
                                     .cursor_pointer()
                                     .tab_index(0)
                                     .child(format!("{name} · {ip}"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.fields
-                                            .field(key::PORTS_BIND)
-                                            .update(cx, |input, cx| input.set_value(&address, cx))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.choose_bind_address(&address, window, cx);
                                     }))
                             }),
                     ),
@@ -529,7 +574,7 @@ impl Render for PortEditor {
                     .child(tr(key::PORTS_AUTO_PORT)),
             );
         }
-        if self.kind != ForwardKind::Dynamic && self.automatic.is_none() {
+        if self.editable(key::PORTS_TARGET) {
             body = body
                 .child(ui::form_row(
                     tr(if self.kind == ForwardKind::Remote {
@@ -546,7 +591,7 @@ impl Render for PortEditor {
         }
         if self.kind != ForwardKind::Dynamic {
             body = body.child(
-                div().flex().gap_1().children(
+                Self::option_row(cx).map(ui::preserve_input_focus).children(
                     [
                         (ForwardProtocol::Tcp, "TCP"),
                         (ForwardProtocol::Http, "HTTP"),
@@ -557,6 +602,7 @@ impl Render for PortEditor {
                     .map(|(index, (protocol, label))| {
                         div()
                             .id(("port-protocol", index))
+                            .debug_selector(move || label.into())
                             .px_2()
                             .py_1()
                             .cursor_pointer()
@@ -584,6 +630,7 @@ impl Render for PortEditor {
         let actions = div()
             .flex()
             .gap_2()
+            .map(ui::preserve_input_focus)
             .child(
                 ui::text_button_with_reason(
                     "port-editor-save",
@@ -624,4 +671,154 @@ impl Render for PortEditor {
             ))
             .child(actions.flex_shrink_0().p_2().justify_end())
     }
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn dynamic_rules_keep_a_temporary_destination_only_while_editing(app: &mut gpui::TestAppContext) {
+    let original = rustterm::config::ssh::parse_forwards("D 1080")
+        .unwrap()
+        .remove(0);
+    let (editor, ref mut cx) = crate::app::test_window(app, |window, cx| {
+        window.activate_window();
+        let mut editor = PortEditor::new(Some(original.clone()), PromptGate::default(), cx);
+        editor.interfaces.clear();
+        editor
+    });
+    cx.simulate_resize(gpui::size(px(640.), px(640.)));
+    cx.run_until_parked();
+    let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+        let button = cx.debug_bounds(id).expect(id);
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+    };
+    click(cx, key::PORTS_LOCAL);
+    editor.update_in(cx, |editor, window, cx| {
+        editor
+            .fields
+            .field(key::PORTS_TARGET)
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
+    });
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    click(cx, key::PORTS_DYNAMIC);
+    cx.update(|_, cx| copy.publish("api.example".into(), cx));
+    cx.run_until_parked();
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.kind, ForwardKind::Local);
+        assert_eq!(editor.fields.get(key::PORTS_TARGET, cx), "api.example");
+    });
+    click(cx, "HTTPS");
+    click(cx, key::PORTS_DYNAMIC);
+    cx.simulate_input("x");
+    click(cx, key::PORTS_LOCAL);
+    editor.read_with(cx, |editor, cx| {
+        assert_eq!(editor.fields.get(key::PORTS_TARGET, cx), "api.example");
+        assert_eq!(editor.protocol, ForwardProtocol::Https);
+    });
+    click(cx, key::PORTS_DYNAMIC);
+    let mut events = cx.cx.events(&editor);
+    click(cx, "port-editor-cancel");
+    assert!(
+        matches!(events.try_recv(), Ok(EditorEvent::Cancel)),
+        "hidden edits triggered a discard prompt"
+    );
+    click(cx, "port-editor-save");
+    let Ok(EditorEvent::Save { rule, .. }) = events.try_recv() else {
+        panic!("the dynamic rule should be valid");
+    };
+    assert_eq!(*rule, original);
+}
+
+#[cfg(test)]
+fn replace_port_after_click(
+    app: &mut gpui::TestAppContext,
+    field: &'static str,
+    option: &'static str,
+) -> PortForward {
+    let (editor, ref mut cx) = crate::app::test_window(app, |window, cx| {
+        window.activate_window();
+        let mut editor = PortEditor::new(None, PromptGate::default(), cx);
+        editor.interfaces.clear();
+        editor
+            .fields
+            .field(field)
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
+        editor
+    });
+    cx.simulate_resize(gpui::size(px(640.), px(640.)));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-a");
+    let button = cx.debug_bounds(option).unwrap().center();
+    cx.simulate_click(button, Default::default());
+    cx.run_until_parked();
+    cx.simulate_input("8443");
+    cx.run_until_parked();
+    let mut events = cx.cx.events(&editor);
+    let save = cx.debug_bounds("port-editor-save").unwrap().center();
+    cx.simulate_click(save, Default::default());
+    cx.run_until_parked();
+    let Ok(EditorEvent::Save { rule, .. }) = events.try_recv() else {
+        panic!("expected a valid port rule");
+    };
+    *rule
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn protocol_click_keeps_the_target_port_ready_for_replacement(app: &mut gpui::TestAppContext) {
+    let rule = replace_port_after_click(app, key::PORTS_TARGET_PORT, "HTTPS");
+    assert_eq!(rule.protocol, ForwardProtocol::Https);
+    assert_eq!(rule.destination_port, 8443);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn switching_to_remote_keeps_the_selected_target_port_editable(app: &mut gpui::TestAppContext) {
+    let rule = replace_port_after_click(app, key::PORTS_TARGET_PORT, key::PORTS_REMOTE);
+    assert_eq!(rule.kind, ForwardKind::Remote);
+    assert_eq!(rule.destination_port, 8443);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn switching_to_dynamic_keeps_the_selected_bind_port_editable(app: &mut gpui::TestAppContext) {
+    let rule = replace_port_after_click(app, key::PORTS_LOCAL_PORT, key::PORTS_DYNAMIC);
+    assert_eq!(rule.kind, ForwardKind::Dynamic);
+    assert_eq!(rule.bind_port, 8443);
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn choosing_a_bind_address_is_one_undoable_edit(app: &mut gpui::TestAppContext) {
+    let (editor, ref mut cx) = crate::app::test_window(app, |window, cx| {
+        window.activate_window();
+        let mut editor = PortEditor::new(None, PromptGate::default(), cx);
+        editor.interfaces.clear();
+        editor
+            .fields
+            .field(key::PORTS_BIND)
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
+        editor
+    });
+    let bind = editor.read_with(cx, |editor, _| editor.fields.field(key::PORTS_BIND).clone());
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("127.0.0.2");
+    cx.run_until_parked();
+    let mut events = cx.cx.events(&editor);
+    let button = cx.debug_bounds("port-loopback").unwrap();
+    cx.simulate_click(button.center(), Default::default());
+    cx.run_until_parked();
+    bind.read_with(cx, |input, _| assert_eq!(input.value(), "127.0.0.1"));
+    assert!(matches!(events.try_recv(), Ok(EditorEvent::Changed)));
+    cx.simulate_keystrokes("ctrl-z");
+    bind.read_with(cx, |input, _| assert_eq!(input.value(), "127.0.0.2"));
+    cx.simulate_keystrokes("ctrl-shift-z");
+    bind.read_with(cx, |input, _| assert_eq!(input.value(), "127.0.0.1"));
 }

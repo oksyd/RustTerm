@@ -274,6 +274,31 @@ pub enum Command {
         accept: bool,
     },
 }
+
+impl Command {
+    pub fn navigates_commands(&self) -> bool {
+        matches!(
+            self,
+            Self::NavigateCommand { .. }
+                | Self::RevealCommand { .. }
+                | Self::RevealCommandBlock { .. }
+        )
+    }
+
+    pub fn selects_text(&self) -> bool {
+        matches!(
+            self,
+            Self::BeginSelection { .. }
+                | Self::BeginSelectionAt { .. }
+                | Self::UpdateSelectionAt(..)
+                | Self::UpdateSelection { .. }
+                | Self::SelectAll
+                | Self::SelectCommandOutput { .. }
+                | Self::SelectCommandBlock { .. }
+        )
+    }
+}
+
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum SendError {
     #[error("{}", crate::i18n::tr(i18n_key::CONNECTIONS_PRODUCTION_BLOCKED))]

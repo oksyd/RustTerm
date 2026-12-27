@@ -590,6 +590,29 @@ mod draft_tests {
     }
 
     #[gpui::test]
+    fn changing_remote_scaling_keeps_the_custom_width_ready_to_replace(app: &mut TestAppContext) {
+        let (form, cx) = open_display(
+            app,
+            RdpConfig {
+                username: "user".into(),
+                dynamic_resolution: false,
+                ..Default::default()
+            },
+        );
+        click(cx, "rdp-resolution-3");
+        cx.simulate_keystrokes("ctrl-a");
+        click(cx, "rdp-desktop-scale-2");
+        click(cx, "rdp-quality-1");
+        cx.simulate_input("1600");
+        form.read_with(cx, |form, cx| {
+            let active = form.rdp_config(&[], cx).unwrap();
+            assert_eq!(active.desktop_scale, Some(125));
+            assert_eq!(active.quality(), RdpQuality::Smooth);
+            assert_eq!(active.width, 1600);
+        });
+    }
+
+    #[gpui::test]
     fn resolution_presets_keep_unfinished_custom_dimensions_out_of_the_active_profile(
         app: &mut TestAppContext,
     ) {

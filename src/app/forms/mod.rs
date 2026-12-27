@@ -7,9 +7,15 @@ pub use profile::{CredentialChange, ProfileForm, ProfileKind};
 pub use settings::{LockChange, SettingsAction, SettingsForm, SettingsSection, SyncAction};
 
 use crate::app::{text_input::TextInput, ui};
-use gpui::{AnyElement, App, Context, Div, Entity, Window, div, prelude::*, px, rgb};
+use gpui::{AnyElement, App, Context, Div, Entity, div, prelude::*, px, rgb};
 use rustterm::i18n::{Message, tr};
 use std::str::FromStr;
+
+pub(super) fn has_pending_input(inputs: &[Entity<TextInput>], cx: &App) -> bool {
+    inputs
+        .iter()
+        .any(|input| input.read(cx).has_pending_input())
+}
 
 pub(super) fn rejected_input(
     inputs: Vec<Entity<TextInput>>,
@@ -20,8 +26,7 @@ pub(super) fn rejected_input(
         .find(|input| input.read(cx).edit_rejected())
 }
 
-/// Plain named fields remain useful for the small group editor. Keep the raw
-/// initial text, so invalid drafts are still recognized as unsaved changes.
+/// Keep raw initial values so invalid drafts still count as unsaved changes.
 pub struct Fields(pub Vec<(&'static str, Entity<TextInput>)>, Vec<String>);
 impl Fields {
     pub fn new<T: 'static>(values: Vec<(&'static str, String)>, cx: &mut Context<T>) -> Self {
@@ -50,16 +55,13 @@ impl Fields {
             .map(|(_, field)| field.read(cx).value().to_owned())
             .collect()
     }
-    pub fn is_dirty(&self, cx: &App) -> bool {
-        self.any_changed(cx, |_| true)
-    }
     pub(super) fn mark_saved(&mut self, cx: &App) {
         self.1 = self.values(cx);
     }
     fn changed_in(&self, keys: &[&str], cx: &App) -> bool {
         self.any_changed(cx, |key| keys.contains(&key))
     }
-    fn any_changed(&self, cx: &App, includes: impl Fn(&str) -> bool) -> bool {
+    pub(super) fn any_changed(&self, cx: &App, includes: impl Fn(&str) -> bool) -> bool {
         self.0
             .iter()
             .zip(&self.1)
@@ -71,15 +73,6 @@ impl Fields {
     fn selected_inputs(&self, keys: &[&str]) -> Vec<Entity<TextInput>> {
         keys.iter().map(|key| self.field(key).clone()).collect()
     }
-    pub fn rows(&self) -> AnyElement {
-        column()
-            .children(
-                self.0
-                    .iter()
-                    .map(|(label, input)| row(label, input.clone())),
-            )
-            .into_any_element()
-    }
     fn selected_rows(&self, keys: &[&str]) -> AnyElement {
         column()
             .children(keys.iter().map(|key| {
@@ -87,11 +80,6 @@ impl Fields {
                 row(label, input.clone())
             }))
             .into_any_element()
-    }
-    pub fn focus(&self, window: &mut Window, cx: &mut App) {
-        if let Some((_, input)) = self.0.first() {
-            input.read(cx).focus_handle().focus(window, cx);
-        }
     }
 }
 

@@ -194,6 +194,29 @@ impl Workspace {
             self.notices.dismiss(id);
         }
     }
+
+    pub(super) fn dismiss_status_button(
+        id: &'static str,
+        cx: &Context<Self>,
+        dismiss: impl Fn(&mut Self, &Window) + 'static,
+    ) -> gpui::Stateful<Div> {
+        ui::icon_button(id, Icon::Close, i18n_key::TERMINAL_DISMISS_NOTIFICATION)
+            .size(px(24.))
+            .debug_selector(move || id.into())
+            .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                window.prevent_default()
+            })
+            .on_click(
+                cx.listener(move |ws, event: &gpui::ClickEvent, window, cx| {
+                    dismiss(ws, window);
+                    // Only keyboard activation needs a new focus target when the button disappears.
+                    if event.is_keyboard() {
+                        ws.restore_focus(window, cx);
+                    }
+                    cx.notify();
+                }),
+            )
+    }
 }
 
 impl Workspace {
@@ -256,7 +279,7 @@ impl Workspace {
         width: f32,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> impl IntoElement {
         let id = displayed.id;
         let text = self.notice_caption(displayed);
         let tooltip = text.clone();
@@ -265,6 +288,7 @@ impl Workspace {
             .size(px(13.))
             .text_color(rgb(ui::colors().danger));
         div()
+            .id(("status-notice", id))
             .debug_selector(|| "workspace-error".into())
             .h_full()
             .flex()
@@ -340,19 +364,11 @@ impl Workspace {
                     }),
             )
             .child(ui::copy_error_button(text))
-            .child(
-                ui::icon_button(
-                    "dismiss-workspace-error",
-                    Icon::Close,
-                    i18n_key::TERMINAL_DISMISS_NOTIFICATION,
-                )
-                .size(px(24.))
-                .debug_selector(|| "dismiss-workspace-error".into())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.dismiss_notice(window, id);
-                    cx.notify();
-                })),
-            )
+            .child(Self::dismiss_status_button(
+                "dismiss-workspace-error",
+                cx,
+                move |ws, window| ws.dismiss_notice(window, id),
+            ))
     }
 
     fn connection_status(
@@ -924,6 +940,83 @@ mod tests {
         let tools = cx.debug_bounds("panel-buttons").unwrap();
         assert!(status.right() <= notice.left() && notice.right() <= tools.left());
         assert!(cx.update(|window, cx| window.focused(cx)) == focus);
+    }
+
+    #[gpui::test]
+    fn dismissing_a_command_result_keeps_typing_in_the_connection_filter(
+        app: &mut gpui::TestAppContext,
+    ) {
+        check_notice_focus(app, "dismiss-command-notice");
+    }
+
+    #[gpui::test]
+    fn dismissing_an_error_keeps_typing_in_the_connection_filter(app: &mut gpui::TestAppContext) {
+        check_notice_focus(app, "dismiss-workspace-error");
+    }
+
+    fn check_notice_focus(app: &mut gpui::TestAppContext, selector: &'static str) {
+        use crate::app::pane::{CommandCompletion, PaneEvent};
+        use rustterm::config::{AppConfig, LocalConfig, Profile, Uuid};
+        let mut config = AppConfig::default();
+        config.settings.sidebar_visible = true;
+        let (_dir, owner, ref mut cx) = workspace(app, config);
+        cx.simulate_resize(gpui::size(px(1480.), px(780.)));
+        let first = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let pane = ws.primary.focused();
+            let local = LocalConfig {
+                shell: "/bin/true".into(),
+                ..Default::default()
+            };
+            ws.open_profile(Profile::local("second", local), None, window, cx);
+            let first = CommandCompletion {
+                pane,
+                run: Uuid::new_v4(),
+                command: 1,
+                seconds: 42,
+                exit_status: Some(0),
+            };
+            ws.pane_event(&PaneEvent::CommandFinished(first), window, cx);
+            ws.notices.report(
+                NoticeSource::Sync,
+                rustterm::i18n::Message::from_error("sync failed"),
+            );
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+            cx.notify();
+            first
+        });
+        cx.run_until_parked();
+        cx.simulate_input("bu");
+        let point = cx.debug_bounds(selector).unwrap().center();
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            ws.pane_event(
+                &PaneEvent::CommandFinished(CommandCompletion {
+                    command: 2,
+                    ..first
+                }),
+                window,
+                cx,
+            );
+            ws.notices
+                .report(NoticeSource::Sync, "sync failed again".to_string().into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(selector).unwrap().contains(&point));
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds(selector).is_some(),
+            "dismissed a new notice"
+        );
+        cx.simulate_click(point, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(selector).is_none());
+        cx.simulate_input("ild");
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.session_filter.read(cx).value(), "build");
+        });
     }
 
     #[gpui::test]

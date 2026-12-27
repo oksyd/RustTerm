@@ -28,10 +28,16 @@ impl TerminalView {
                     .px(px(2.))
             })
         };
-        let search_button = |button| self.search_button(button, cx);
+        let query = self.search_input.read(cx).focus_handle();
         let text = self.search_status_label(cx);
         div()
             .capture_key_down(cx.listener(Self::search_key))
+            // The whole bar belongs to the query, including the icon, count and gaps.
+            // Tab can still focus each action independently.
+            .capture_any_mouse_down(move |_, window, cx| {
+                window.prevent_default();
+                query.focus(window, cx);
+            })
             .h(px(ui::SEARCH_HEIGHT))
             .flex_shrink_0()
             .flex()
@@ -44,6 +50,7 @@ impl TerminalView {
             .when(!compact, |bar| {
                 bar.child(
                     ui::icon(Icon::Search)
+                        .debug_selector(|| "terminal-search-icon".into())
                         .size(px(14.))
                         .text_color(rgb(ui::colors().muted)),
                 )
@@ -81,14 +88,14 @@ impl TerminalView {
                 pane_button("prev", self.index, Icon::ChevronUp)
                     .map(action)
                     .debug_selector(|| "terminal-search-prev".into())
-                    .map(search_button)
+                    .tab_index(0)
                     .on_click(cx.listener(|this, _, _, cx| this.next_match(true, cx))),
             )
             .child(
                 pane_button("next", self.index, Icon::ChevronDown)
                     .map(action)
                     .debug_selector(|| "terminal-search-next".into())
-                    .map(search_button)
+                    .tab_index(0)
                     .on_click(cx.listener(|this, _, _, cx| this.next_match(false, cx))),
             )
             .child(
@@ -108,7 +115,7 @@ impl TerminalView {
         div()
             .id(("case", self.index))
             .debug_selector(|| "terminal-search-case".into())
-            .map(|button| self.search_button(button, cx))
+            .tab_index(0)
             .h(px(24.))
             .min_w(px(28.))
             .flex_shrink_0()
@@ -136,58 +143,46 @@ impl TerminalView {
             }))
     }
 
-    /// A pointer click keeps the edit and IME composition. Tab can still focus
-    /// any control independently for keyboard activation.
-    fn search_button(
-        &self,
-        button: gpui::Stateful<gpui::Div>,
-        cx: &Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
-        let query = self.search_input.read(cx).focus_handle();
-        button
-            .tab_index(0)
-            .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
-                window.prevent_default();
-                query.focus(window, cx);
-            })
-    }
-
     fn render_search_scope(&self, compact: bool, cx: &Context<Self>) -> gpui::Div {
         let selected = match self.search_scope {
             Scope::Command(id) => Some(id),
             _ => None,
         };
         let retained = self.search_scope.includes_history();
-        let choice = |id, icon, label, hint, active| {
+        let choice = |id: gpui::ElementId, icon, label, hint, active| {
             let button = if compact {
-                ui::icon_button((id, self.index), icon, hint)
+                ui::icon_button(id, icon, hint)
                     .size(px(24.))
                     .when(active, |d| {
                         d.bg(rgb(ui::colors().selected))
                             .border_color(rgb(ui::colors().accent))
                     })
             } else {
-                ui::choice_button((id, self.index), label, active, true)
+                ui::choice_button(id, label, active, true)
                     .tooltip(ui::hint(tr(hint)))
                     .h(px(24.))
                     .px(px(6.))
                     .text_size(px(11.))
             };
-            self.search_button(button, cx)
+            button.tab_index(0)
         };
+        let command = selected
+            .or_else(|| self.search_command())
+            .zip(self.history_run());
         div()
             .flex()
             .gap(px(4.))
-            .when_some(selected.or_else(|| self.search_command()), |row, id| {
+            .when_some(command, |row, (id, run)| {
                 let active = selected.is_some();
                 row.child(
                     choice(
-                        "search-scope",
+                        gpui::ElementId::NamedInteger(run.to_string().into(), id),
                         Icon::Terminal,
                         i18n_key::TERMINAL_SEARCH_COMMAND,
                         i18n_key::TERMINAL_SEARCH_SCOPE_HELP,
                         active,
                     )
+                    .debug_selector(|| "terminal-search-command".into())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let scope = if active {
                             Scope::Session
@@ -201,7 +196,7 @@ impl TerminalView {
             .when(self.runs.len() > 1, |row| {
                 row.child(
                     choice(
-                        "search-history",
+                        ("search-history", self.index).into(),
                         Icon::History,
                         i18n_key::TERMINAL_SEARCH_RETAINED,
                         i18n_key::TERMINAL_SEARCH_RETAINED_HELP,

@@ -45,7 +45,6 @@ impl TerminalView {
         };
         if self.flush_motion(cx) && self.send_input(command, false, cx) {
             self.selection_drag = None;
-            self.selection_pointer = None;
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             self.copy_to(SelectionBuffer::Primary, source, cx);
         }

@@ -6,8 +6,8 @@ use crate::app::window_frame::WindowFrame;
 use gpui::Focusable;
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Context, CursorStyle, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Window, canvas, div, px, relative, rgb,
+    AnyElement, App, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, Window, canvas, div, px, relative, rgb,
 };
 use rustterm::config::Profile;
 use rustterm::i18n::messages as key;
@@ -316,27 +316,24 @@ impl Workspace {
     }
 
     pub(super) fn input_composing(&self, window: &Window, cx: &App) -> bool {
-        self.ui_for(window)
-            .menu
-            .search
-            .as_ref()
-            .is_some_and(|search| search.composing(cx))
+        let ui = self.ui_for(window);
+        ui.menu.has_pending_input(cx)
+            || ui.palette.has_pending_input(cx)
             || self
                 .active_authentication(window, cx)
-                .is_some_and(|prompt| prompt.read(cx).is_composing(cx))
+                .is_some_and(|prompt| prompt.read(cx).has_pending_input(cx))
             || self
                 .active_ports(window)
-                .is_some_and(|ports| ports.read(cx).input_composing(cx))
-            || (self.modal_in(window).is_some() && self.ui_for(window).dialog.composing(cx))
+                .is_some_and(|ports| ports.read(cx).has_pending_input(cx))
+            || (self.modal_in(window).is_some() && ui.dialog.has_pending_input(cx))
             || (window.window_handle() == self.primary.state.handle
-                && (self.session_filter.read(cx).is_composing()
-                    || self.library_search.query.read(cx).is_composing()))
+                && self.library_input_pending(cx))
             || self
                 .panes
                 .get(&self.window_focus(window))
                 .is_some_and(|pane| pane.input_composing(cx))
             || self.active_files(window).is_some_and(|files| {
-                files.read(cx).owns_focus(window, cx) && files.read(cx).input_composing(cx)
+                files.read(cx).owns_focus(window, cx) && files.read(cx).has_pending_input(cx)
             })
     }
     pub(super) fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -353,25 +350,29 @@ impl Workspace {
         self.sync_resources(window, cx);
         self.sync_visibility(cx);
         let layout = self.panel_layout(window, self.utility_is_open(), cx);
-        if !layout.sidebar_fits {
-            self.sidebar_overlay_requested = had_tool || !self.sidebar_overlay_requested;
-            if self.sidebar_overlay_requested {
-                self.focus_library(window, cx);
-            } else {
-                self.restore_focus(window, cx);
-            }
-        } else {
-            self.primary.ui.panels.sidebar_visible =
-                had_tool || !self.primary.ui.panels.sidebar_visible;
-            if self.primary.ui.panels.sidebar_visible {
-                self.focus_library(window, cx);
-            } else {
-                self.restore_focus(window, cx);
-            }
+        let show = had_tool || !layout.sidebar_visible;
+        if layout.sidebar_fits {
+            self.primary.ui.panels.sidebar_visible = show;
             self.mark_workspace_dirty(cx);
+        } else {
+            self.sidebar_overlay_requested = show;
+        }
+        if show {
+            self.remember_pane_input(window, cx);
+            self.focus_library(window, cx);
+        } else {
+            self.leave_library(window, cx);
         }
         cx.notify();
     }
+
+    pub(super) fn leave_library(&mut self, window: &mut Window, cx: &mut App) {
+        if window.window_handle() == self.primary.state.handle {
+            self.sidebar_overlay_requested = false;
+        }
+        self.activate_pane(window, cx);
+    }
+
     pub(super) fn toggle_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.lock_screen.locked
             || self.modal_in(window).is_some()
@@ -636,8 +637,13 @@ impl Workspace {
                 .pane_ids()
                 .filter_map(|id| self.pane_profiles.get(&id).map(|profile| (id, profile)));
             for (position, (id, profile)) in panes.enumerate() {
-                if id == tab.focused {
-                    target = Some((id, position));
+                let focus = window.use_keyed_state(("compact-pane-focus", id), cx, |_, cx| {
+                    cx.focus_handle().tab_stop(true)
+                });
+                // Tab previews a button. Keep its pane inactive until GPUI delivers a click.
+                let focused = focus.read(cx).is_focused(window);
+                if focused || (target.is_none() && id == tab.focused) {
+                    target = Some((id, position, focused));
                 }
                 let glyph = ui::Icon::for_connection(&profile.connection);
                 strip = strip.child(
@@ -645,7 +651,7 @@ impl Workspace {
                         .id(("compact-pane", id))
                         .debug_selector(move || format!("compact-pane-{position}"))
                         .tooltip(ui::hint(self.pane_display_name(id).unwrap_or_default()))
-                        .tab_index(0)
+                        .track_focus(focus.read(cx))
                         .h_full()
                         .max_w(px(200.))
                         .flex_shrink_0()
@@ -667,13 +673,6 @@ impl Workspace {
                         .map(|d| super::chrome::tab_drag::draggable_pane(d, id))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.focus_pane(id, window, cx);
-                        }))
-                        .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                this.focus_pane(id, window, cx);
-                                window.prevent_default();
-                                cx.stop_propagation();
-                            }
                         })),
                 );
             }
@@ -683,7 +682,7 @@ impl Workspace {
         let state = window.use_state(cx, |_, _| (gpui::ScrollHandle::new(), None));
         let scroll = state.update(cx, |(scroll, previous), _| {
             if target != *previous
-                && let Some((_, position)) = target
+                && let Some((_, position, _)) = target
             {
                 scroll.scroll_to_item(position);
             }
@@ -691,7 +690,7 @@ impl Workspace {
             scroll.clone()
         });
         let strip = strip
-            .when_some(target, |strip, (_, position)| {
+            .when_some(target, |strip, (_, position, _)| {
                 ui::reveal_on_resize(strip, &scroll, position, cx)
             })
             .id("compact-pane-switcher")
@@ -713,6 +712,9 @@ impl Workspace {
                 .size_full()
                 .min_w_0()
                 .min_h_0()
+                .when(matches!(self.panes[id], Pane::Redis(_)), |pane| {
+                    pane.flex().flex_col()
+                })
                 .child(self.panes[id].element(size, cx))
                 .when(
                     self.host(window)
@@ -884,11 +886,16 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn compact_panes_are_reachable_with_a_vertical_mouse_wheel(app: &mut gpui::TestAppContext) {
-        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    fn compact_panes(
+        app: &mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        gpui::Entity<Workspace>,
+        gpui::VisualTestContext,
+    ) {
+        let (dir, owner, mut cx) = workspace(app, Default::default());
         cx.simulate_resize(size(px(1960.), px(900.)));
-        owner.update_in(cx, |ws, window, cx| {
+        owner.update_in(&mut cx, |ws, window, cx| {
             window.activate_window();
             let first = ws.primary.focused();
             ws.split(Axis::Horizontal, window, cx);
@@ -902,6 +909,64 @@ mod tests {
         });
         cx.simulate_resize(size(px(390.), px(300.)));
         cx.run_until_parked();
+        (dir, owner, cx)
+    }
+
+    fn focus_first_button(owner: &gpui::Entity<Workspace>, cx: &mut gpui::VisualTestContext) {
+        owner.update_in(cx, |ws, window, cx| {
+            let strip = &ws.ui_for(window).switcher;
+            strip.focus(window, cx);
+            window.focus_next(cx);
+            assert!(strip.contains_focused(window, cx) && !strip.is_focused(window));
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn compact_pane_focus_reveals_buttons_without_selecting_the_session(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = compact_panes(app);
+        let first = owner.read_with(cx, |ws, _| ws.primary.focused());
+        let strip = cx.debug_bounds("compact-pane-switcher").unwrap();
+        assert!(cx.debug_bounds("compact-pane-2").unwrap().right() > strip.right());
+        focus_first_button(&owner, cx);
+        cx.simulate_keystrokes("tab tab");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), first);
+        assert!(cx.debug_bounds("compact-pane-2").unwrap().right() <= strip.right());
+    }
+
+    #[gpui::test]
+    fn compact_pane_activation_requires_an_unmodified_key_release(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = compact_panes(app);
+        let panes = owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().layout.leaves());
+        focus_first_button(&owner, cx);
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        for (chord, expected) in [("shift-enter", panes[0]), ("enter", panes[1])] {
+            cx.simulate_keystrokes(chord);
+            cx.run_until_parked();
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.focused()),
+                panes[0],
+                "{chord} down"
+            );
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse(chord).unwrap(),
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.focused()),
+                expected,
+                "{chord} up"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn compact_panes_are_reachable_with_a_vertical_mouse_wheel(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = compact_panes(app);
         let strip = cx.debug_bounds("compact-pane-switcher").unwrap();
         let first = owner.read_with(cx, |ws, _| ws.primary.focused());
         assert!(cx.debug_bounds("compact-pane-2").unwrap().right() > strip.right());

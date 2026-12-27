@@ -1,5 +1,6 @@
 use super::{LeaveAction, Modal, Workspace};
 use crate::app::forms::{ProbeScope, ProfileKind};
+use crate::app::text_input::TextInput;
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
 use gpui::prelude::*;
@@ -194,7 +195,7 @@ impl Workspace {
                     })
                 },
             ),
-            Modal::Group { fields, parent, .. } => {
+            Modal::Group { input, parent, .. } => {
                 let path = rustterm::config::Group::tree(&self.config.groups)
                     .into_iter()
                     .find(|node| Some(node.group.id) == *parent)
@@ -211,7 +212,10 @@ impl Workspace {
                                 .text_color(rgb(ui::colors().muted))
                                 .child(format!("{}: {path}", tr(i18n_key::WORKSPACE_GROUP_PARENT))),
                         )
-                        .child(fields.rows())
+                        .child(ui::form_row(
+                            tr(i18n_key::WORKSPACE_GROUP_NAME),
+                            input.clone(),
+                        ))
                         .into_any_element(),
                     Some(tr(i18n_key::COMMON_SAVE)),
                 )
@@ -460,7 +464,6 @@ impl Workspace {
             );
         }
         let test = profile_form.and_then(|form| form.test.as_ref());
-        let running = test.filter(|test| test.is_running()).map(|t| t.scope);
         if let Some(test) = test {
             let note = test.note(cx);
             let text = match &note {
@@ -524,6 +527,7 @@ impl Workspace {
                 .flex()
                 .justify_end()
                 .gap_3()
+                .map(ui::preserve_input_focus)
                 .when(preferences, |footer| {
                     footer
                         .items_center()
@@ -539,15 +543,13 @@ impl Workspace {
                                 .when(sync_pending && !settings_dirty, |status| status.child(tr(i18n_key::SYNC_PENDING))),
                         ))
                 })
-                .when(!vpn_editor && matches!(modal, Modal::Profile { form, .. } if form.read(cx).kind != ProfileKind::Local), |footer| {
-                    footer
-                        .child(ui::text_button_with_reason("test-profile", if running == Some(ProbeScope::Destination) {
-                            tr(i18n_key::CONNECTIONS_CANCEL_TEST)
-                        } else if matches!(modal, Modal::Profile { form, .. } if form.read(cx).kind == ProfileKind::Sqlite) {
-                            tr(i18n_key::DATABASE_CHECK_DATABASE_ACCESS)
-                        } else {
-                            tr(i18n_key::CONNECTIONS_TEST_CONNECTION)
-                        }, ui::ButtonStyle::Neutral, (running == Some(ProbeScope::Gateway)).then_some(i18n_key::CONNECTIONS_WAIT_FOR_TEST))
+                .when_some(profile_form.filter(|form| !vpn_editor && form.kind != ProfileKind::Local), |footer, form| {
+                    let label = if form.kind == ProfileKind::Sqlite {
+                        i18n_key::DATABASE_CHECK_DATABASE_ACCESS
+                    } else {
+                        i18n_key::CONNECTIONS_TEST_CONNECTION
+                    };
+                    footer.child(ProbeScope::Destination.button(test, label)
                         .on_click(cx.listener(|this, _, window, cx| this.test_profile(ProbeScope::Destination, window, cx))))
                 })
                 .when(profile, |footer| footer.child(
@@ -581,7 +583,6 @@ impl Workspace {
                         (settings && self.modal_saving).then_some(i18n_key::WORKSPACE_SAVING),
                     )
                     .when(settings, |button| button.debug_selector(|| "settings-cancel".into()))
-                    .when(preferences, |button| button.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()))
                     .track_focus(&self.ui_for(window).dialog.cancel.clone().tab_stop(!settings || !self.modal_saving))
                     .focus(|style| style.bg(rgb(ui::colors().selected)).border_color(rgb(ui::colors().accent)))
                     .on_click(cx.listener(|this, _, window, cx| {
@@ -597,7 +598,7 @@ impl Workspace {
                             else {i18n_key::SETTINGS_NO_CHANGES}
                         ))
                             .when(auth, |button| button.debug_selector(|| "connection-auth-submit".into()))
-                            .when(preferences, |button| button.on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default()))
+                            .when(settings, |button| button.debug_selector(|| "settings-save".into()))
                             .track_focus(&self.ui_for(window).dialog.save.clone().tab_stop(save_enabled))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if matches!(this.ui_for(window).dialog.modal, Some(Modal::Auth { .. })) {
@@ -620,6 +621,10 @@ impl Workspace {
                 .map(|backdrop| WindowFrame::new(window).rounded(backdrop))
                 .occlude()
                 .track_focus(&self.ui_for(window).dialog.focus)
+                .capture_any_mouse_down(cx.listener(|this, event, window, cx| {
+                    let inputs = this.ui_for(window).dialog.inputs(cx);
+                    TextInput::preserve_paste(&inputs, event, window, cx);
+                }))
                 .tab_group()
                 .tab_index(0)
                 .tab_stop(false)

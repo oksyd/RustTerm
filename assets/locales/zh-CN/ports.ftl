@@ -22,6 +22,7 @@ ports-remote-port = 远端端口
 ports-local-target = 本地目标
 ports-name = 服务名称
 ports-rule-unsaved = 端口转发规则有未保存的修改。
+ports-finish-edit-before-move = 请先保存或取消编辑转发规则，再移动标签。
 ports-rule-changed = 转发规则已修改或删除。本次操作未生效，请核对最新规则。
 ports-source-unavailable = 原 SSH 连接已不可用，无法保存规则。可先复制需要的内容，再取消编辑。
 ports-save = 保存规则

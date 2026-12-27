@@ -5,7 +5,7 @@ use alacritty_terminal::{
     index::Side,
     index::{Column, Direction, Line, Point},
     selection::{Selection, SelectionType},
-    term::cell::{Flags, LineLength},
+    term::cell::{Cell, Flags, LineLength},
 };
 use regex::{Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
@@ -311,10 +311,41 @@ impl From<&SelectionAnchor> for SelectionOrigin {
 
 /// Only the first key chooses an edge of the viewport. Later keys move
 /// relative to that match, even if the scanner has not reached it yet.
-#[derive(Clone, Copy)]
-struct PendingNavigation {
-    first_backwards: bool,
+#[derive(Clone, Copy, Default)]
+pub struct SearchSteps {
+    first_backwards: Option<bool>,
     steps: i32,
+}
+
+impl SearchSteps {
+    pub fn push(&mut self, backwards: bool) {
+        self.first_backwards.get_or_insert(backwards);
+        self.steps = self.steps.saturating_add(if backwards { -1 } else { 1 });
+    }
+
+    /// Without a current match, enter from the first or past-the-last index
+    /// of the viewed region. Only completed scans may wrap around.
+    pub fn destination(
+        self,
+        current: Option<usize>,
+        count: usize,
+        complete: bool,
+        boundary: impl FnOnce(bool) -> Option<usize>,
+    ) -> Option<usize> {
+        let backwards = self.first_backwards?;
+        if count == 0 {
+            return None;
+        }
+        let origin = match current {
+            Some(index) => index as i64,
+            None => boundary(backwards)? as i64 - i64::from(!backwards),
+        };
+        let destination = origin + i64::from(self.steps);
+        if !complete && !(0..count as i64).contains(&destination) {
+            return None;
+        }
+        Some(destination.rem_euclid(count as i64) as usize)
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -342,7 +373,7 @@ pub(super) struct SearchState {
     result_bytes: usize,
     row_limit_reached: bool,
     coverage: ResultCoverage,
-    pending_navigation: Option<PendingNavigation>,
+    pending_navigation: SearchSteps,
 }
 impl SearchState {
     pub fn new(id: u64, mut query: String, case_sensitive: bool, rows: Vec<u64>) -> Self {
@@ -396,7 +427,7 @@ impl SearchState {
             result_bytes: 0,
             row_limit_reached,
             coverage: ResultCoverage::Prefix,
-            pending_navigation: None,
+            pending_navigation: SearchSteps::default(),
         };
         state.watermark.truncate(MAX_SEARCH_ROWS);
         state.status.total_rows = state.watermark.len();
@@ -498,6 +529,23 @@ pub(super) struct SearchPosition {
     new_output: bool,
 }
 
+// Search and copy must agree about which characters occupy each column.
+fn append_visible_cell(text: &mut String, cell: &Cell) {
+    if cell
+        .flags
+        .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+    {
+        return;
+    }
+    if cell.flags.contains(Flags::HIDDEN) {
+        text.push(' ');
+        return;
+    }
+    // Alacritty stores a marker in the first tab cell and spaces in the rest.
+    text.push(if cell.c == '\t' { ' ' } else { cell.c });
+    text.extend(cell.zerowidth().unwrap_or_default());
+}
+
 impl Terminal {
     pub(super) fn note_output(&mut self) {
         if self.term.grid().display_offset() > 0 {
@@ -535,6 +583,22 @@ impl Terminal {
                 self.restore_viewport();
             }
         }
+    }
+
+    pub(crate) fn cancel_search_navigation(&mut self) {
+        // Keep the query, selected match and scan progress. Only discard the jump.
+        if let Some(search) = &mut self.search {
+            search.pending_navigation = SearchSteps::default();
+        }
+    }
+
+    pub(super) fn finish_history_scroll(&mut self) {
+        self.cancel_search_navigation();
+        self.shell.snapshot.focused_command = None;
+        self.shell.snapshot.command_unavailable = None;
+        self.viewport_evicted = false;
+        self.anchor_viewport();
+        self.version = self.version.wrapping_add(1);
     }
 
     pub(super) fn anchor_viewport(&mut self) {
@@ -1068,16 +1132,11 @@ impl Terminal {
             .checked_mul(usize::from(self.size.columns))?
             .checked_add(last.column.0 + 1)?
             .checked_sub(first.column.0)?;
-        if cells > MAX_BYTES
-            || self
-                .selected_command_output(anchor)
-                .is_some_and(|text| text.len() > MAX_BYTES)
-        {
+        if cells > MAX_BYTES {
             return None;
         }
-        let text = self.selected_text()?;
-        (text.len() <= MAX_BYTES
-            && text.chars().count() <= MAX_CHARACTERS
+        let text = self.selected_text_bounded(MAX_BYTES)?;
+        (text.chars().count() <= MAX_CHARACTERS
             && !text.trim().is_empty()
             && !text.chars().any(char::is_control))
         .then_some(text)
@@ -1092,9 +1151,6 @@ impl Terminal {
             return None;
         }
         let a = self.selection_anchor.as_ref()?;
-        if let Some(output) = self.selected_command_output(a) {
-            return (output.len() <= limit).then(|| output.to_owned());
-        }
         let first = self.point_for(a.start.0, a.start.1)?;
         let last = self.point_for(a.end.0, a.end.1)?;
         let mut text = String::new();
@@ -1129,7 +1185,7 @@ impl Terminal {
             } else {
                 end + 1
             };
-            let row = self.row_text(Line(line), start..end, false);
+            let row = self.row_text(Line(line), start..end);
             if row.len() > limit - text.len() {
                 return None;
             }
@@ -1147,35 +1203,14 @@ impl Terminal {
         }
         Some(text)
     }
-    pub(super) fn row_text(
-        &self,
-        line: Line,
-        columns: std::ops::Range<usize>,
-        conceal_hidden: bool,
-    ) -> String {
+    pub(super) fn row_text(&self, line: Line, columns: std::ops::Range<usize>) -> String {
         let mut text = String::new();
         for col in columns {
-            let cell = &self.term.grid()[Point::new(line, Column(col))];
-            if cell
-                .flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
-                continue;
-            }
-            if conceal_hidden && cell.flags.contains(Flags::HIDDEN) {
-                text.push(' ');
-                continue;
-            }
-            // Alacritty stores a tab marker in its first cell and leaves the
-            // rest of its span as spaces. Copy visual columns, including when
-            // a selection covers only part of a tab or tab stops have changed.
-            text.push(if cell.c == '\t' { ' ' } else { cell.c });
-            for &c in cell.zerowidth().unwrap_or_default() {
-                text.push(c);
-            }
+            append_visible_cell(&mut text, &self.term.grid()[Point::new(line, Column(col))]);
         }
         text
     }
+
     pub(super) fn refresh_selection(&mut self, unchanged_prefix: usize) {
         if self.selection_anchor.is_some() && !self.selection_valid(unchanged_prefix) {
             self.clear_selection();
@@ -1562,33 +1597,16 @@ impl Terminal {
     fn row_search_text(&self, index: usize) -> (String, Vec<(u64, usize, usize)>) {
         let id = self.main_tracker.id_at(index).unwrap_or_default();
         let line = Line(index as i32 - self.term.grid().history_size() as i32);
-        let mut text = String::new();
-        let mut map = Vec::new();
-        for col in 0..self.size.columns as usize {
-            let c = &self.term.grid()[Point::new(line, Column(col))];
-            if c.flags
-                .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
-            {
-                continue;
-            }
-            for ch in std::iter::once(c.c).chain(c.zerowidth().unwrap_or_default().iter().copied())
-            {
-                text.push(ch);
-                map.extend(std::iter::repeat_n(
-                    (
-                        id,
-                        col,
-                        (col + usize::from(c.flags.contains(Flags::WIDE_CHAR)))
-                            .min(self.size.columns as usize - 1),
-                    ),
-                    ch.len_utf8(),
-                ));
-            }
-        }
-        if !self.row_wrapped(index) {
-            let len = text.trim_end_matches(' ').len();
-            text.truncate(len);
-            map.truncate(len);
+        let columns = self.content_columns(line);
+        let mut text = String::with_capacity(columns);
+        let mut map = Vec::with_capacity(columns);
+        for col in 0..columns {
+            let cell = &self.term.grid()[Point::new(line, Column(col))];
+            append_visible_cell(&mut text, cell);
+            let end = (col + usize::from(cell.flags.contains(Flags::WIDE_CHAR)))
+                .min(self.size.columns as usize - 1);
+            // Every UTF-8 byte, including combining marks, belongs to this cell.
+            map.resize(text.len(), (id, col, end));
         }
         (text, map)
     }
@@ -1629,56 +1647,63 @@ impl Terminal {
         let Some(mut state) = self.navigation_state() else {
             return false;
         };
-        let pending = state.pending_navigation.get_or_insert(PendingNavigation {
-            first_backwards: backwards,
-            steps: 0,
-        });
-        pending.steps = pending.steps.saturating_add(if backwards { -1 } else { 1 });
+        state.pending_navigation.push(backwards);
         let moved = self.resume_navigation(&mut state);
         self.search = Some(state);
         moved
     }
 
     fn resume_navigation(&mut self, state: &mut SearchState) -> bool {
-        let Some(pending) = state.pending_navigation else {
+        if state.coverage == ResultCoverage::Restoring {
             return false;
-        };
-        if let Some(index) = self.search_destination(state, pending) {
+        }
+        if let Some(index) = state.pending_navigation.destination(
+            state.status.current,
+            state.results.len(),
+            state.coverage == ResultCoverage::Complete,
+            |backwards| self.search_boundary(state, backwards),
+        ) {
             return self.reveal_search_match(state, index);
         }
         if state.status.complete {
-            state.pending_navigation = None;
+            state.pending_navigation = SearchSteps::default();
         }
         false
     }
 
-    fn search_destination(&self, state: &SearchState, pending: PendingNavigation) -> Option<usize> {
-        let count = state.results.len() as i64;
-        if count == 0 || state.coverage == ResultCoverage::Restoring {
-            return None;
-        }
-        let complete = state.coverage == ResultCoverage::Complete;
-        let origin = match state.status.current {
-            Some(current) => current as i64,
-            None => self.search_origin(state, pending.first_backwards)?,
-        };
-        let destination = origin + i64::from(pending.steps);
-        if !complete && !(0..count).contains(&destination) {
-            return None;
-        }
-        Some(destination.rem_euclid(count) as usize)
-    }
-
-    fn search_origin(&self, state: &SearchState, backwards: bool) -> Option<i64> {
+    fn search_boundary(&self, state: &SearchState, backwards: bool) -> Option<usize> {
         let complete = state.coverage == ResultCoverage::Complete;
         if backwards && !complete {
             // A later match may still start inside the viewport.
             return None;
         }
-        let extent = self.viewport().physical_extent();
+        let boundary = self.match_boundary(state, &self.viewport(), backwards);
+        if boundary == state.results.len() && !complete {
+            return None;
+        }
+        Some(boundary)
+    }
+
+    pub(super) fn viewport_matches(
+        &self,
+        viewport: &super::folding::Viewport,
+    ) -> std::ops::Range<usize> {
+        let Some(state) = self.search.as_ref().filter(|_| !self.is_alternate()) else {
+            return 0..0;
+        };
+        self.match_boundary(state, viewport, false)..self.match_boundary(state, viewport, true)
+    }
+
+    fn match_boundary(
+        &self,
+        state: &SearchState,
+        viewport: &super::folding::Viewport,
+        backwards: bool,
+    ) -> usize {
+        let extent = viewport.physical_extent();
         // Matches are in buffer order. Include soft-wrapped hits that overlap
         // the viewport without walking the whole prefix on each scan slice.
-        let boundary = state.results.partition_point(|item| {
+        state.results.partition_point(|item| {
             let (row, edge) = if backwards {
                 (item.rows.first(), extent.end)
             } else {
@@ -1686,15 +1711,6 @@ impl Terminal {
             };
             row.and_then(|row| self.main_tracker.positions.get(&row.id))
                 .is_some_and(|index| index < edge)
-        });
-        if boundary == state.results.len() && !complete {
-            return None;
-        }
-        // The first step enters the result set from outside the eligible hit.
-        Some(if backwards {
-            boundary as i64
-        } else {
-            boundary as i64 - 1
         })
     }
 
@@ -1706,7 +1722,7 @@ impl Terminal {
         let Some(point) = point else {
             return false;
         };
-        state.pending_navigation = None;
+        state.pending_navigation = SearchSteps::default();
         state.status.current = Some(index);
         state.status.current_unavailable = false;
         self.reveal_search_point(point);
@@ -1715,12 +1731,6 @@ impl Terminal {
         true
     }
 
-    fn reveal_search_point(&mut self, point: Point) {
-        self.scroll_fraction = 0.;
-        self.expand_at(point.line);
-        self.term.scroll_to_point(point);
-        self.anchor_viewport();
-    }
     fn order_results(&self, state: &mut SearchState, current: Option<SearchKey>) {
         // Appending/replacing text can discover an earlier match after later ones.
         // Navigation follows buffer order and retains its selected match identity.

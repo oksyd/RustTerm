@@ -13,7 +13,7 @@ impl FileTransferView {
         self.listing_unavailable().is_none()
             && self.menu.is_none()
             && !self.editing_path(cx)
-            && !self.input_composing(cx)
+            && !self.has_pending_input(cx)
     }
 
     fn target_for_row(&self, row: Option<usize>) -> Option<Target> {

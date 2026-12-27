@@ -63,13 +63,16 @@ fn select_context_target(
     index: Option<usize>,
     selected: &mut BTreeSet<usize>,
     anchor: &mut Option<usize>,
+    cursor: &mut Option<usize>,
 ) {
+    // A visible member can position the menu without moving either end of a range.
     if index.is_some_and(|i| selected.contains(&i)) {
         return;
     }
     selected.clear();
     selected.extend(index);
     *anchor = index;
+    *cursor = index;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,8 +177,7 @@ impl FileTransferView {
         FileAction::HISTORY.map(|direction| {
             let action = FileAction::Travel(direction);
             let (icon, label) = action.item();
-            let enabled =
-                action.unavailable(self).is_none() && self.history.destination(direction).is_some();
+            let enabled = self.history_destination(direction, cx).is_some();
             ui::icon_button_enabled(label, icon, label, enabled)
                 .on_click(cx.listener(move |this, _, _, cx| this.travel(direction, cx)))
         })
@@ -201,10 +203,14 @@ impl FileTransferView {
         if let Some(row) = index
             && !self.search.query.read(cx).value().is_empty()
         {
-            self.select_one(row);
+            self.select_only(Some(row));
         } else {
-            select_context_target(index, &mut self.selected, &mut self.anchor);
-            self.cursor = index;
+            select_context_target(
+                index,
+                &mut self.selected,
+                &mut self.anchor,
+                &mut self.cursor,
+            );
         }
         self.finish_file_search(cx);
         self.open_menu(menu, window, cx);
@@ -388,7 +394,7 @@ impl FileTransferView {
         let index = menu.selected_index(&actions);
         let items = div()
             .when_some(index, |list, index| {
-                ui::reveal_on_resize(list, &menu.scroll, index, cx)
+                ui::keep_selection_visible(list, &menu.scroll, index, cx)
             })
             .id("file-action-rows")
             .flex()
@@ -469,11 +475,14 @@ mod tests {
         let height = files.read_with(cx, |view, _| {
             view.scroll.0.borrow().base_handle.bounds().size.height
         });
-        cx.simulate_resize(gpui::size(
-            px(1480.),
-            px(780.) - height + px(ui::metrics::ROW * 2.5),
-        ));
-        cx.run_until_parked();
+        let resize = |cx: &mut gpui::VisualTestContext, rows: f32| {
+            cx.simulate_resize(gpui::size(
+                px(1480.),
+                px(780.) - height + px(ui::metrics::ROW * rows),
+            ));
+            cx.run_until_parked();
+        };
+        resize(cx, 2.5);
         cx.simulate_keystrokes("shift-f10 end up");
         cx.run_until_parked();
         let scroll = files.read_with(cx, |view, _| {
@@ -500,6 +509,12 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(scroll.offset().y, px(0.));
             if !during_press {
+                let previous = scroll.bounds().size.height;
+                // The popup uses the listing bounds from the preceding frame.
+                resize(cx, 2.25);
+                resize(cx, 2.);
+                assert!(scroll.bounds().size.height < previous);
+                assert_eq!(scroll.offset().y, px(0.), "resize undid manual scrolling");
                 cx.simulate_keystrokes("enter");
             }
             release(cx);
@@ -519,15 +534,16 @@ mod tests {
     fn right_click_preserves_a_selected_group_or_targets_only_the_clicked_row() {
         let mut selected = BTreeSet::from([2, 4, 5]);
         let mut anchor = Some(2);
-        select_context_target(Some(4), &mut selected, &mut anchor);
+        let mut cursor = Some(5);
+        select_context_target(Some(4), &mut selected, &mut anchor, &mut cursor);
         assert_eq!(selected, BTreeSet::from([2, 4, 5]));
-        assert_eq!(anchor, Some(2));
-        select_context_target(Some(3), &mut selected, &mut anchor);
+        assert_eq!((anchor, cursor), (Some(2), Some(5)));
+        select_context_target(Some(3), &mut selected, &mut anchor, &mut cursor);
         assert_eq!(selected, BTreeSet::from([3]));
-        assert_eq!(anchor, Some(3));
-        select_context_target(None, &mut selected, &mut anchor);
+        assert_eq!((anchor, cursor), (Some(3), Some(3)));
+        select_context_target(None, &mut selected, &mut anchor, &mut cursor);
         assert!(selected.is_empty());
-        assert_eq!(anchor, None);
+        assert_eq!((anchor, cursor), (None, None));
     }
 
     #[test]

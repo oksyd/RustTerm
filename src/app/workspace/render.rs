@@ -251,7 +251,7 @@ impl gpui::Render for Workspace {
         }
         let workspace = self.render_session_area(&surface, window, cx);
         if sidebar_loses_focus {
-            self.restore_focus(window, cx);
+            self.leave_library(window, cx);
         }
         let toolbar = (!immersive).then(|| self.render_titlebar(window, cx));
         let footer = self.window_footer(immersive, surface.dock_width(), window, cx);
@@ -275,8 +275,7 @@ impl gpui::Render for Workspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
-                            this.sidebar_overlay_requested = false;
-                            this.restore_focus(window, cx);
+                            this.leave_library(window, cx);
                             cx.stop_propagation();
                             cx.notify();
                         }),
@@ -495,6 +494,7 @@ impl Workspace {
         let modifiers = event.keystroke.modifiers;
         if main
             && event.keystroke.key == "escape"
+            && !modifiers.modified()
             && self
                 .session_filter
                 .read(cx)
@@ -557,6 +557,7 @@ impl Workspace {
             self.window_dock_mut(window).overlay = utility_overlay;
             self.sync_visibility(cx);
             if (utility_overlay
+                && !self.window_dock(window).focus.contains_focused(window, cx)
                 && self.modal_in(window).is_none()
                 && !self.ui_for(window).palette.is_open()
                 && self.active_authentication(window, cx).is_none()

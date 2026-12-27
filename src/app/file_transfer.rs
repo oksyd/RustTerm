@@ -34,7 +34,7 @@ use rustterm::i18n::tr;
 use rustterm::session::{
     DownloadLocation, SftpClient, SftpConflict, SftpConflictKind, SftpConflictPolicy, SftpDecision,
     SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome, SftpTransferProgress,
-    SftpTransferState, local_transfer_path, sftp_filename_parts,
+    SftpTransferState, local_transfer_path,
 };
 use std::{
     collections::{BTreeSet, HashMap, VecDeque},
@@ -65,6 +65,7 @@ struct TransferRow {
     direction: Direction,
     transfer: Option<SftpTransfer>,
     progress: SftpTransferProgress,
+    history_order: usize,
     cancel_requested: bool,
     policy: SftpConflictPolicy,
     retry: Option<SftpTransfer>,
@@ -159,6 +160,7 @@ impl TransferRow {
                 total_bytes: None,
                 state: SftpTransferState::Queued,
             },
+            history_order: 0,
             cancel_requested: false,
             policy,
             retry: None,
@@ -168,6 +170,16 @@ impl TransferRow {
     fn waiting_for_name(&self) -> bool {
         matches!(self.local, LocalTarget::NeedsName { .. })
             && matches!(self.progress.state, SftpTransferState::Queued)
+    }
+
+    fn finish_locally(&mut self, state: SftpTransferState, plans: &mut queue::TransferPlans) {
+        self.update_progress(
+            SftpTransferProgress {
+                state,
+                ..self.progress
+            },
+            plans,
+        );
     }
 
     fn update_progress(
@@ -209,6 +221,9 @@ impl TransferRow {
             }
         }
         self.progress = progress;
+        if TransferPage::of(self) == TransferPage::History {
+            self.history_order = plans.next_history_order();
+        }
         self.uploaded_path().map(std::borrow::Cow::into_owned)
     }
 
@@ -232,7 +247,7 @@ impl TransferRow {
         })
     }
 
-    fn path_hint(&self) -> String {
+    fn path_labels(&self) -> [String; 2] {
         let local = self.download_location.as_ref().map_or(
             match &self.local {
                 LocalTarget::Ready(path)
@@ -255,9 +270,13 @@ impl TransferRow {
             escaped_name(remote)
         );
         match self.direction {
-            Direction::Upload => format!("{local}\n{remote}"),
-            Direction::Download => format!("{remote}\n{local}"),
+            Direction::Upload => [local, remote],
+            Direction::Download => [remote, local],
         }
+    }
+
+    fn path_hint(&self) -> String {
+        self.path_labels().join("\n")
     }
 
     fn displayed_name(&self) -> &str {
@@ -283,9 +302,19 @@ enum NameAction {
     },
 }
 
+fn file_input_error(reason: &'static str) -> &'static str {
+    match reason {
+        i18n_key::REDIS_THIS_TEXT_CONTAINS_CONTROL_CHARACTERS_USE_ESCAPED_TEXT_TO_PRESERVE => {
+            i18n_key::SFTP_INVALID_INPUT
+        }
+        _ => reason,
+    }
+}
+
 impl NameAction {
     fn input(&self, cx: &mut Context<TextInput>) -> TextInput {
         let mut input = TextInput::new(i18n_key::TERMINAL_ENTER_A_NAME, false, cx);
+        input.set_literal(false, cx);
         input.set_compact(true, cx);
         let initial = match self {
             Self::CreateDirectory { .. } => None,
@@ -293,9 +322,7 @@ impl NameAction {
             Self::Download { name, is_dir, .. } => Some((name, *is_dir)),
         };
         if let Some((name, is_dir)) = initial {
-            input.set_value(name, cx);
-            let end = sftp_filename_parts(input.value(), is_dir).0.len();
-            input.select_prefix(end, cx);
+            input.set_filename(Some(name), is_dir, i18n_key::SFTP_INVALID_INPUT, cx);
         }
         input
     }
@@ -515,7 +542,7 @@ impl FileTransferView {
                     }
                 }
                 InputEvent::Rejected(message) => {
-                    this.path_error = Some((*message).into());
+                    this.path_error = Some(file_input_error(message).into());
                     cx.notify();
                 }
             },
@@ -553,7 +580,7 @@ impl FileTransferView {
                 InputEvent::Submit => return this.submit_name(window, cx),
                 InputEvent::Rejected(message) => {
                     input.update(cx, |input, cx| {
-                        input.set_validation_error((*message).into(), cx)
+                        input.show_rejection(file_input_error(message), cx)
                     });
                 }
                 InputEvent::Changed => {}
@@ -649,13 +676,21 @@ impl FileTransferView {
         self.focus.contains_focused(window, cx)
     }
 
-    pub fn input_composing(&self, cx: &App) -> bool {
-        self.search.query.read(cx).is_composing()
-            || self.path_input.read(cx).is_composing()
+    pub fn has_pending_input(&self, cx: &App) -> bool {
+        self.search.query.read(cx).has_pending_input()
+            || self.path_input.read(cx).has_pending_input()
             || self
                 .editor
                 .as_ref()
-                .is_some_and(|editor| editor.input.read(cx).is_composing())
+                .is_some_and(|editor| editor.input.read(cx).has_pending_input())
+    }
+
+    fn keep_editor_focus(&self, header: gpui::Div, cx: &App) -> gpui::Div {
+        header.when(self.editing_path(cx) || self.editor.is_some(), |header| {
+            header
+                .map(ui::preserve_input_focus)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        })
     }
 
     pub fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -682,7 +717,7 @@ impl FileTransferView {
         {
             return;
         }
-        if self.mutating || self.input_composing(cx) {
+        if self.mutating || self.has_pending_input(cx) {
             self.error = Some(
                 i18n_key::TERMINAL_A_FILE_OPERATION_IS_FINISHING_PLEASE_WAIT_BEFORE_CLOSING.into(),
             );
@@ -752,10 +787,10 @@ impl FileTransferView {
         self.selected.extend(anchor.min(index)..=anchor.max(index));
     }
 
-    fn select_one(&mut self, index: usize) {
-        self.selected = BTreeSet::from([index]);
-        self.cursor = Some(index);
-        self.anchor = Some(index);
+    fn select_only(&mut self, index: Option<usize>) {
+        self.selected = index.into_iter().collect();
+        self.cursor = index;
+        self.anchor = index;
     }
 
     fn row_mouse_down(
@@ -778,7 +813,10 @@ impl FileTransferView {
         let toggle = event.modifiers.control || event.modifiers.platform;
         if event.click_count == 2 && !extend && !toggle {
             // The pointer can stay still while a refresh or a scroll moves the rows.
-            if first.is_some_and(|saved| saved.matches(entry)) && self.selected.contains(&index) {
+            if self.selected.len() == 1
+                && self.selected.contains(&index)
+                && first.is_some_and(|saved| saved.matches(entry))
+            {
                 self.open_entry(index, window, cx);
             }
             return;
@@ -797,46 +835,19 @@ impl FileTransferView {
             }
             self.anchor = Some(index);
         } else {
-            self.select_one(index);
+            self.select_only(Some(index));
         }
         cx.notify();
     }
 
-    fn await_listing<T: 'static>(
-        &mut self,
-        task: Task<T>,
-        cx: &mut Context<Self>,
-        ready: impl FnOnce(&mut Self, T, &mut Window, &mut Context<Self>) + 'static,
-    ) {
-        let generation = self.generation;
-        let view = cx.weak_entity();
-        self.loading = true;
-        self.error = None;
-        self.notice = None;
-        self.listing_task = Some(TerminalView::complete_in_current_window(
-            &self.terminal,
-            task,
-            cx,
-            move |result, window, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    if this.closed || generation != this.generation {
-                        return;
-                    }
-                    this.loading = false;
-                    this.listing_task = None;
-                    ready(this, result, window, cx);
-                    cx.notify();
-                });
-            },
-        ));
-        cx.notify();
+    fn primary_selection(&self) -> Option<usize> {
+        self.cursor
+            .filter(|i| self.selected.contains(i))
+            .or_else(|| self.selected.first().copied())
     }
 
     fn selected_row(&self) -> Option<usize> {
-        let current = self
-            .cursor
-            .filter(|i| self.selected.contains(i))
-            .or_else(|| self.selected.first().copied())?;
+        let current = self.primary_selection()?;
         // A batch can span many pages. Keep a visible member in view even
         // when the active end of the selection has scrolled offscreen.
         let visible = ui::visible_uniform_rows(&self.scroll, px(FILE_ROW_HEIGHT));
@@ -878,7 +889,7 @@ impl FileTransferView {
         } else if let Some(row) = index {
             if searching {
                 self.finish_file_search(cx);
-                self.select_one(row);
+                self.select_only(Some(row));
             }
             if self.selected.len() > 1 {
                 self.download_selection(window, cx);
@@ -892,37 +903,16 @@ impl FileTransferView {
         if self.listing_unavailable().is_some() {
             return;
         }
-        let Some(entry) = self.entries.get(index).cloned() else {
+        let Some(entry) = self.entries.get(index) else {
             return;
         };
         self.focus_handle(cx).focus(window, cx);
         if entry.is_symlink {
-            self.generation = self.generation.wrapping_add(1);
-            let client = self.client.clone();
-            let task = cx.background_executor().spawn(async move {
-                client
-                    .is_dir(&entry.path)
-                    .await
-                    .map(|is_dir| (entry, is_dir))
-            });
-            self.await_listing(task, cx, |this, result, window, cx| {
-                match result {
-                    Ok((entry, true)) => this.enter_directory(entry.path, cx),
-                    Ok((entry, false)) => this.download_entries(vec![entry], window, cx),
-                    Err(error) => {
-                        this.error = Some(rustterm::i18n::Message::with_arg(
-                            i18n_key::TERMINAL_COULD_NOT_OPEN_ITEM_ERROR,
-                            "error",
-                            rustterm::i18n::Message::from_error(error),
-                        ));
-                    }
-                }
-                this.refresh_completed_uploads(cx);
-            });
+            self.open_symlink(entry.path.clone(), cx);
         } else if entry.is_dir {
-            self.enter_directory(entry.path, cx);
+            self.enter_directory(entry.path.clone(), cx);
         } else {
-            self.download_entries(vec![entry], window, cx);
+            self.download_selection(window, cx);
         }
     }
 
@@ -981,7 +971,7 @@ impl FileTransferView {
             return;
         };
         let input = editor.input.read(cx);
-        if input.is_composing() || input.validation_message().is_some() {
+        if input.has_pending_input() || input.validation_message().is_some() {
             return;
         }
         let name = input.value().to_owned();
@@ -1020,11 +1010,15 @@ impl FileTransferView {
         if self.mutating {
             return;
         }
+        self.close_name_editor(window, cx);
+        self.refresh_completed_uploads(cx);
+        cx.notify();
+    }
+
+    fn close_name_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editor = None;
         self.error = None;
         self.focus_handle(cx).focus(window, cx);
-        self.refresh_completed_uploads(cx);
-        cx.notify();
     }
 
     fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1285,7 +1279,7 @@ impl FileTransferView {
                 if count != self.selected.len() || self.loading {
                     return None;
                 }
-                super::local_picker::capacity_error(count, self.queue.available())
+                self.download_error()
             })
     }
 
@@ -1335,7 +1329,7 @@ impl FileTransferView {
         if self.prompt_pending
             || self.prompts.is_busy()
             || self.prompts.is_blocked()
-            || self.input_composing(cx)
+            || self.has_pending_input(cx)
         {
             return;
         }
@@ -1347,10 +1341,14 @@ impl FileTransferView {
         }
         let list_focused = self.search.query.read(cx).focus_handle().is_focused(window);
         let searching = ui::speed_search::active(&self.search.query, window, cx);
+        let command =
+            (modifiers.control || modifiers.platform) && !modifiers.alt && !modifiers.shift;
         if crate::app::text_input::alt_gr_text(&event.keystroke).is_some() {
             return;
         }
-        if searching && ui::speed_search::blocks_activation(&self.search.query, event, cx) {
+        if (key == "escape" && ui::popup::command_key(event).is_none())
+            || (searching && ui::speed_search::blocks_activation(&self.search.query, event, cx))
+        {
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -1365,11 +1363,15 @@ impl FileTransferView {
                 self.cancel_path_edit(cx);
                 self.focus_handle(cx).focus(window, cx);
             } else if list_focused && self.history.origin().is_some() {
-                if !event.is_held && !self.loading {
+                if !self.loading {
                     self.travel(NavigationDirection::Back, cx);
                 }
-            } else if !event.is_held {
+            } else {
                 cx.emit(FileTransferEvent::Hide);
+            }
+        } else if list_focused && opens_parent_folder(&event.keystroke) {
+            if !event.is_held && !self.loading && !self.mutating {
+                self.navigate(remote_parent(&self.directory), cx);
             }
         } else if list_focused
             && modifiers == gpui::Modifiers::alt()
@@ -1385,7 +1387,7 @@ impl FileTransferView {
                     cx,
                 );
             }
-        } else if (modifiers.control || modifiers.platform) && key == "l" {
+        } else if command && key == "l" {
             self.begin_path_edit(window, cx);
         } else if list_focused
             && ((key == "menu" && !modifiers.modified())
@@ -1402,56 +1404,45 @@ impl FileTransferView {
             if !event.is_held && !modifiers.modified() {
                 self.activate_listing(false, window, cx);
             }
+        } else if !list_focused || self.loading || self.mutating {
+            return;
         } else if searching {
-            if modifiers.modified()
-                || self.loading
-                || self.mutating
-                || !ui::speed_search::navigation_key(key)
-            {
+            if modifiers.modified() || !ui::speed_search::navigation_key(key) {
                 return;
             }
-            let index = ui::speed_search::destination(
-                key,
-                &self.search.matches,
-                self.search.current(),
-                ui::page_rows(&self.scroll, FILE_ROW_HEIGHT),
-            );
-            self.preview_match(index);
+            let current = self.search.current();
+            if ui::can_move_selection(event, current) {
+                let index = ui::speed_search::destination(
+                    key,
+                    &self.search.matches,
+                    current,
+                    ui::page_rows(&self.scroll, FILE_ROW_HEIGHT),
+                );
+                self.preview_match(index);
+                cx.notify();
+            }
+        } else if key == "a" && command {
+            self.selected.extend(0..self.entries.len());
+            self.anchor = Some(0);
+            self.cursor = self.entries.len().checked_sub(1);
             cx.notify();
-        } else if list_focused && !self.loading && !self.mutating {
-            match key {
-                _ if opens_parent_folder(&event.keystroke) => {
-                    if !event.is_held {
-                        self.navigate(remote_parent(&self.directory), cx);
-                    }
+        } else if !modifiers.modified() || (modifiers.shift && !modifiers.alt) {
+            let cursor = self.cursor.or_else(|| {
+                ui::opposite_selection_edge(self.anchor?, self.selected.iter().copied())
+            });
+            let page = ui::page_rows(&self.scroll, FILE_ROW_HEIGHT);
+            let Some(index) = ui::list_destination(key, cursor, self.entries.len(), page) else {
+                return;
+            };
+            if ui::can_move_selection(event, self.cursor) {
+                if modifiers.shift {
+                    self.select_range(cursor.unwrap_or(0), index, modifiers);
+                    self.cursor = Some(index);
+                } else {
+                    self.select_only(Some(index));
                 }
-                "a" if modifiers.control || modifiers.platform => {
-                    self.selected.extend(0..self.entries.len());
-                    self.anchor = Some(0);
-                    self.cursor = self.entries.len().checked_sub(1);
-                    cx.notify();
-                }
-                "up" | "down" | "home" | "end" | "pageup" | "page-up" | "pagedown"
-                | "page-down"
-                    if !self.entries.is_empty() =>
-                {
-                    let current = self.cursor.unwrap_or(0);
-                    let page = ui::page_rows(&self.scroll, FILE_ROW_HEIGHT);
-                    let Some(index) =
-                        ui::list_destination(key, self.cursor, self.entries.len(), page)
-                    else {
-                        return;
-                    };
-                    if modifiers.shift {
-                        self.select_range(current, index, modifiers);
-                        self.cursor = Some(index);
-                    } else {
-                        self.select_one(index);
-                    }
-                    self.scroll.scroll_to_item(index, ScrollStrategy::Center);
-                    cx.notify();
-                }
-                _ => return,
+                self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+                cx.notify();
             }
         } else {
             return;
@@ -1567,6 +1558,7 @@ impl FileTransferView {
                             }),
                             navigation_unavailable.is_none(),
                         )
+                        .map(ui::preserve_input_focus)
                         .on_click(cx.listener(|this, _, window, cx| {
                             if this.editing_path(cx) {
                                 this.submit_path(window, cx);
@@ -1618,6 +1610,8 @@ impl FileTransferView {
             .track_scroll(&self.scroll.0.borrow().base_handle)
             .flex_1()
         } else {
+            let current = self.search.current().or_else(|| self.selected_row());
+            ui::keep_uniform_selection_visible(&self.scroll, current, px(FILE_ROW_HEIGHT));
             div()
                 .id("sftp-directory-entries")
                 .relative()
@@ -1637,6 +1631,18 @@ impl FileTransferView {
                     )
                     .map(ui::preserve_scroll_axes)
                     .track_scroll(&self.scroll)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                            // Rows consume their own presses. The scrollbar is a sibling.
+                            if !event.modifiers.modified() && this.listing_unavailable().is_none() {
+                                this.first_click = None;
+                                this.finish_file_search(cx);
+                                this.select_only(None);
+                                cx.notify();
+                            }
+                        }),
+                    )
                     .w_full()
                     .h_full()
                     .min_w_0()
@@ -1798,6 +1804,8 @@ impl Render for FileTransferView {
                             ButtonStyle::Primary,
                             !self.mutating && editor.input.read(cx).validation_message().is_none(),
                         )
+                        .debug_selector(|| "sftp-commit-name".into())
+                        .map(ui::preserve_input_focus)
                         .on_click(cx.listener(|this, _, window, cx| this.submit_name(window, cx))),
                     )
                     .child(

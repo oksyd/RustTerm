@@ -39,6 +39,18 @@ impl SessionDock {
             .map(|(_, tool)| tool)
     }
 
+    pub fn active_ports(&self) -> Option<&Entity<TunnelPanel>> {
+        self.ports
+            .as_ref()
+            .filter(|_| self.tool() == Some(SessionTool::Ports))
+    }
+
+    pub fn edited_ports(&self, cx: &gpui::App) -> Option<&Entity<TunnelPanel>> {
+        self.ports
+            .as_ref()
+            .filter(|panel| panel.read(cx).has_unsaved_edits(cx))
+    }
+
     pub fn close(&mut self) {
         self.bound = None;
         self.overlay = false;
@@ -50,12 +62,22 @@ impl Workspace {
         let pane = self.window_focus(window);
         let tool = self.pane_ui.get(&pane).and_then(|ui| ui.tool);
         let target = tool.map(|tool| (pane, tool));
-        if self.window_dock(window).bound == target {
+        let dock = self.window_dock(window);
+        // Keep an open overlay or a tool in use. When the session has focus,
+        // shrinking the window must not turn a docked tool into an overlay.
+        let mounted = target.filter(|_| {
+            if self.panel_layout(window, true, cx).files_docked {
+                return true;
+            }
+            let using_session = self
+                .panes
+                .get(&pane)
+                .is_some_and(|view| view.focus_handle(cx).contains_focused(window, cx));
+            dock.bound == target && (dock.overlay || !using_session)
+        });
+        if dock.bound == mounted {
             return;
         }
-        // A restored panel must not cover the session. Only an explicit
-        // request may open an overlay in a narrow window.
-        let mounted = target.filter(|_| self.panel_layout(window, true, cx).files_docked);
         let dock = self.window_dock_mut(window);
         dock.bound = mounted;
         // Cross-window activation can run after the tab selection was applied.
@@ -278,7 +300,7 @@ impl Workspace {
                                             .reveal_completed_command(*run, *command, window, cx);
                                     }
                                     CommandHistoryEvent::Insert { .. } => {
-                                        terminal.insert_history_command(*run, *command, cx);
+                                        terminal.insert_history_command(*run, *command, window, cx);
                                     }
                                     CommandHistoryEvent::Close => {}
                                 });

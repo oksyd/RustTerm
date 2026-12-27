@@ -92,6 +92,10 @@ impl Workspace {
         let (glyph, color) = result_icon(notice.exit_status);
         Some(
             div()
+                .id(gpui::ElementId::NamedInteger(
+                    notice.run.to_string().into(),
+                    notice.command,
+                ))
                 .h_full()
                 .flex()
                 .flex_shrink_0()
@@ -122,23 +126,17 @@ impl Workspace {
                             this.view_command(notice, window, cx)
                         })),
                 )
-                .child(
-                    ui::icon_button(
-                        "dismiss-command-notice",
-                        Icon::Close,
-                        key::TERMINAL_DISMISS_NOTIFICATION,
-                    )
-                    .size(px(24.))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.host(window).contains(notice.pane)
-                            && this.command_notices.contains(&notice)
+                .child(Self::dismiss_status_button(
+                    "dismiss-command-notice",
+                    cx,
+                    move |ws, window| {
+                        if ws.host(window).contains(notice.pane)
+                            && ws.command_notices.contains(&notice)
                         {
-                            this.acknowledge_command(notice.pane);
-                            this.restore_focus(window, cx);
-                            cx.notify();
+                            ws.acknowledge_command(notice.pane);
                         }
-                    })),
-                )
+                    },
+                ))
                 .into_any_element(),
         )
     }

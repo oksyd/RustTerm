@@ -22,10 +22,19 @@ impl Tab {
         }
     }
 
-    fn remove_pane(mut self, pane: usize) -> Option<Self> {
+    fn remove_pane(mut self, pane: usize, profiles: &targets::PaneProfiles) -> Option<Self> {
+        if !self.layout.contains(pane) {
+            return Some(self);
+        }
         let was_focused = self.focused == pane;
         self.layout = self.layout.remove(pane, &mut self.focused)?;
         self.zoomed &= !was_focused && self.layout.is_split();
+        // Only a title inherited from the removed pane follows the new focus.
+        if profiles.get(&pane).is_some_and(|p| self.title == p.name)
+            && let Some(next) = profiles.get(&self.focused)
+        {
+            self.title.clone_from(&next.name);
+        }
         Some(self)
     }
 }
@@ -97,11 +106,30 @@ impl SessionWindow {
         }
     }
 
-    fn remove_panes(&mut self, ids: &[usize], order: rustterm::config::TabSwitchOrder) {
+    fn regroup_after_removal(
+        &mut self,
+        profiles: &targets::PaneProfiles,
+        previous_focus: usize,
+    ) -> bool {
+        // Removing a background tab can change the index without changing the pane.
+        let changed = self.focused() != previous_focus;
+        self.regroup(profiles, changed);
+        changed
+    }
+
+    fn remove_panes(
+        &mut self,
+        ids: &[usize],
+        order: rustterm::config::TabSwitchOrder,
+        profiles: &targets::PaneProfiles,
+    ) {
         let previous: Vec<_> = self.tabs.iter().map(|tab| tab.id).collect();
         self.tabs = std::mem::take(&mut self.tabs)
             .into_iter()
-            .filter_map(|tab| ids.iter().try_fold(tab, |tab, id| tab.remove_pane(*id)))
+            .filter_map(|tab| {
+                ids.iter()
+                    .try_fold(tab, |tab, id| tab.remove_pane(*id, profiles))
+            })
             .collect();
         self.restore_selection(order, &previous, self.active);
     }
@@ -148,13 +176,17 @@ fn insert_tab(tabs: &mut Vec<Tab>, tab: Tab, before: Option<usize>) -> usize {
 
 fn insert_at(tabs: &mut Vec<Tab>, tab: Tab, index: usize) -> usize {
     let prefix = tabs.iter().take_while(|t| t.pinned).count();
-    let index = if tab.pinned {
-        index.min(prefix)
-    } else {
-        index.clamp(prefix, tabs.len())
-    };
+    let index = tab_insertion_index(index.min(tabs.len()), prefix, tab.pinned);
     tabs.insert(index, tab);
     index
+}
+
+pub(super) fn tab_insertion_index(index: usize, pin_count: usize, pinned: bool) -> usize {
+    if pinned {
+        index.min(pin_count)
+    } else {
+        index.max(pin_count)
+    }
 }
 
 // GPUI leases the dispatching window until the event returns.
@@ -399,11 +431,6 @@ impl Workspace {
             .map_or((&[], 0), |host| (&host.tabs, host.active))
     }
 
-    pub(super) fn window_tabs_mut(&mut self, id: WindowId) -> Option<(&mut Vec<Tab>, &mut usize)> {
-        self.host_by_id_mut(id)
-            .map(|host| (&mut host.tabs, &mut host.active))
-    }
-
     fn transfer_panes(
         &mut self,
         ids: impl Iterator<Item = usize>,
@@ -556,6 +583,17 @@ impl Workspace {
         let Some(source) = self.host_of_tab(drag.tab()) else {
             return;
         };
+        // Moving the last tab destroys a detached window and its local editor.
+        if matches!(drag, Dragged::Tab(_))
+            && target != Some(source.window_id())
+            && let Some(host) = self.detached.get(&source.window_id())
+            && host.tabs.len() == 1
+            && let Some(panel) = host.dock.edited_ports(cx)
+        {
+            panel.update(cx, |panel, cx| panel.explain_blocked_move(cx));
+            self.in_workspace_window(source, window, cx, Self::open_all_ports);
+            return;
+        }
         let Some(destination) = target else {
             let options = Self::detached_window_options(window, cx);
             self.open_tab_window(source, options, None, cx, move |ws, result, window, cx| {
@@ -624,12 +662,13 @@ impl Workspace {
         let previous = (source_id != destination)
             .then(|| origin.tabs.iter().map(|t| t.id).collect::<Vec<_>>());
         plan.remove_source(&mut origin.tabs, &mut origin.active, drag.tab());
-        if let Some(previous) = previous {
+        let activate_source = if let Some(previous) = previous {
             origin.restore_selection(order, &previous, old_index);
-            origin.regroup(profiles, false);
-        }
-        let activate_source =
-            origin.focused() != old_focus && (source_id == main || origin.selected().is_some());
+            origin.regroup_after_removal(profiles, old_focus)
+                && (source_id == main || origin.selected().is_some())
+        } else {
+            false
+        };
         let Some((target, profiles)) = self.host_and_profiles(destination) else {
             return;
         };
@@ -662,7 +701,7 @@ impl Workspace {
         if select {
             let _ = with_window(target_handle, window, cx, |w, cx| {
                 w.activate_window();
-                self.activate_pane(w, cx);
+                self.leave_library(w, cx);
             });
         }
         self.ui_for_mut(window).menu.close();
@@ -723,12 +762,9 @@ impl Workspace {
         let Some((host, profiles)) = self.host_and_profiles(host_id) else {
             return;
         };
-        // A background close can change the selected tab's index without changing
-        // its pane. Only a replacement pane should take focus from the current input.
         let previous = host.focused();
-        host.remove_panes(ids, order);
-        let changed = host.focused() != previous;
-        host.regroup(profiles, changed);
+        host.remove_panes(ids, order, profiles);
+        let changed = host.regroup_after_removal(profiles, previous);
         let empty = host.tabs.is_empty();
         self.delete_pane_resources(ids, cx);
         if empty && window.window_handle() != self.primary.state.handle {

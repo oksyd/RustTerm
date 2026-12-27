@@ -2,7 +2,7 @@ use super::super::{column, hint, parse_value, row};
 use super::{ProfileForm, ProfileKind, preserved_path};
 use crate::app::ui::{self, ButtonStyle};
 use futures_util::future::Either;
-use gpui::{AnyElement, App, Context, PathPromptOptions, div, prelude::*, rgb};
+use gpui::{AnyElement, App, Context, PathPromptOptions, Window, div, prelude::*, rgb};
 use rustterm::i18n::Message;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{
@@ -37,7 +37,7 @@ impl ProfileForm {
         Ok(config)
     }
 
-    fn choose_sqlite(&mut self, create: bool, cx: &mut Context<Self>) {
+    fn choose_sqlite(&mut self, create: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.kind != ProfileKind::Sqlite || self.native_pending {
             return;
         }
@@ -76,17 +76,18 @@ impl ProfileForm {
         self.native_pending = true;
         self.sqlite_error = None;
         self.sqlite_notice = None;
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let response = response.await;
-            let request = this.update(cx, |this, cx| {
+            let mut request = None;
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
                 this.native_pending = false;
                 cx.notify();
                 if !permit.is_valid() {
-                    return None;
+                    return;
                 }
                 let path = match response {
                     Ok(Some(path)) => path,
-                    Ok(None) => return None,
+                    Ok(None) => return,
                     Err(()) => {
                         this.sqlite_error = Some(
                             Message::new(if create {
@@ -95,25 +96,25 @@ impl ProfileForm {
                                 i18n_key::COMMON_COULD_NOT_OPEN_THE_FILE_PICKER_PLEASE_TRY_AGAIN
                             }),
                         );
-                        return None;
+                        return;
                     }
                 };
                 if this.draft(cx) != previous {
                     this.sqlite_error = Some(Message::new(i18n_key::DATABASE_THE_CONNECTION_SETTINGS_CHANGED_WHILE_THE_PICKER_WAS_OPEN_SELECT));
-                    return None;
+                    return;
                 }
                 let Some(text) = path
                     .to_str()
                     .filter(|text| !text.chars().any(char::is_control))
                 else {
                     this.sqlite_error = Some(Message::new(i18n_key::CONNECTIONS_THE_SELECTED_PATH_CANNOT_BE_ENTERED_AS_TEXT_CHOOSE_A));
-                    return None;
+                    return;
                 };
                 if !create {
                     this.fields
                         .field(i18n_key::DATABASE_DATABASE_FILE)
-                        .update(cx, |input, cx| input.set_value(text, cx));
-                    return None;
+                        .update(cx, |input, cx| input.choose_value(text, window, cx));
+                    return;
                 }
                 let config = parse_value(
                     i18n_key::DATABASE_QUERY_TIMEOUT_SECONDS,
@@ -132,14 +133,13 @@ impl ProfileForm {
                     Ok(config) => {
                         this.native_pending = true;
                         this.sqlite_creating = true;
-                        Some(config)
+                        request = Some(config);
                     }
                     Err(error) => {
                         this.sqlite_error = Some(Message::from_error(error));
-                        None
                     }
                 }
-            }).ok().flatten();
+            });
             let Some(config) = request else {
                 return;
             };
@@ -211,7 +211,9 @@ impl ProfileForm {
                     self.native_pending
                         .then_some(i18n_key::COMMON_FINISH_THE_CURRENT_DIALOG_FIRST),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| this.choose_sqlite(create, cx)))
+                .on_click(
+                    cx.listener(move |this, _, window, cx| this.choose_sqlite(create, window, cx)),
+                )
             }),
         );
         let access = div().flex().flex_wrap().gap_2().children(

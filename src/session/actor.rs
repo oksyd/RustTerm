@@ -448,6 +448,11 @@ fn command_effect(
     shared: &Shared,
     connected: bool,
 ) -> Option<WriteCommand> {
+    if let ActorCommand::User(command) = &command
+        && (command.selects_text() || command.navigates_commands())
+    {
+        terminal.cancel_search_navigation();
+    }
     let follows_input = matches!(&command, ActorCommand::User(command) if is_user_input(command));
     let mut write = match command {
         ActorCommand::User(Command::Input(bytes)) if connected => {
@@ -1174,6 +1179,52 @@ mod tests {
             commands.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
+    }
+
+    fn find_then_act(action: impl FnOnce(&mut Terminal) -> Command) -> Terminal {
+        let (session, mut terminal, mut commands) = Session::create(24, 4, 40).unwrap();
+        terminal.feed(b"hit\r\n\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07");
+        terminal.feed("line\r\n".repeat(12).as_bytes());
+        terminal.feed(b"\x1b]133;D;0\x07");
+        let action = action(&mut terminal);
+        terminal.start_search("hit".into(), true);
+        assert_eq!(terminal.search_step(1).matches, 1);
+        session
+            .send(Command::NextMatch { backwards: false })
+            .unwrap();
+        session.send(action).unwrap();
+        while let Ok(command) = commands.try_recv() {
+            command_effect(command, &mut terminal, &session.shared, true);
+        }
+        terminal
+    }
+
+    #[test]
+    fn selecting_text_supersedes_a_queued_find_without_clearing_the_matches() {
+        let mut terminal = find_then_act(|_| Command::BeginSelection {
+            column: 0,
+            row: 0,
+            kind: SelectionKind::Word,
+        });
+        let search = terminal.search_step(100);
+        assert!(search.complete);
+        assert_eq!(terminal.snapshot().display_offset, 0);
+        assert_eq!(terminal.selected_text().as_deref(), Some("line"));
+        assert!(terminal.search_next(false));
+        assert_eq!(terminal.search_status().current, Some(0));
+    }
+
+    #[test]
+    fn returning_to_a_command_takes_priority_over_an_unfinished_find() {
+        let mut terminal = find_then_act(|terminal| Command::RevealCommandBlock {
+            id: terminal.snapshot().sticky_command.unwrap().id,
+        });
+        let offset = terminal.snapshot().display_offset;
+        assert!(offset > 0);
+        assert!(terminal.search_step(100).complete);
+        assert_eq!(terminal.snapshot().display_offset, offset);
+        assert!(terminal.search_next(false));
+        assert!(terminal.snapshot().display_offset > offset);
     }
 
     #[test]

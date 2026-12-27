@@ -117,8 +117,16 @@ impl Console {
 }
 
 impl RedisView {
+    fn console_blocker(&self, cx: &gpui::App) -> Option<&'static str> {
+        self.request_blocker()
+            .or_else(|| self.console.input.read(cx).submission_blocker())
+    }
+
     pub(super) fn execute(&mut self, cx: &mut Context<Self>) {
-        if !self.can_browse() || self.workspace.selected() != operations::Section::Console {
+        if self.console_blocker(cx).is_some()
+            || self.window_state.is_locked()
+            || self.workspace.selected() != operations::Section::Console
+        {
             return;
         }
         let command = self.console.input.read(cx).value().to_owned();
@@ -217,8 +225,9 @@ impl RedisView {
                             "redis-run-command",
                             i18n_key::REDIS_RUN,
                             ButtonStyle::Primary,
-                            self.request_blocker(),
+                            self.console_blocker(cx),
                         )
+                        .map(ui::preserve_input_focus)
                         .on_click(cx.listener(|this, _, _, cx| this.execute(cx))),
                     ),
             )
@@ -489,6 +498,21 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
             cx.run_until_parked();
         }
+    }
+
+    #[gpui::test]
+    fn rejected_console_paste_does_not_run_the_previous_command(app: &mut gpui::TestAppContext) {
+        let (view, cx, mut wire) = docked_key(app);
+        cx.simulate_input("GET previous");
+        crate::app::text_input::paste_oversized_text(cx);
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.console.input.read(cx).value(), "GET previous");
+            assert!(!view.console.output.contains("GET previous"));
+            assert!(view.error.is_some());
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        run_console(&view, cx, &mut wire, "GET demo", b"$7\r\ncurrent\r\n");
     }
 
     #[gpui::test]

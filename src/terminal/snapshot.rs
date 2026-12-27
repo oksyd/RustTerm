@@ -209,6 +209,7 @@ impl Terminal {
             new_output: self.new_output && viewport.offset > 0 && !alternate,
             shell: self.shell_snapshot(viewport.physical_extent().start),
             search: self.search_status(),
+            search_viewport: self.viewport_matches(&viewport),
             search_markers: self.search_markers(&viewport),
             has_selection: self.selection_anchor.is_some(),
             has_content: self.content_end().is_some(),

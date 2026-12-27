@@ -81,13 +81,7 @@ pub(super) fn identity(connection: &Connection) -> String {
     };
     let details = match connection {
         Connection::Ssh(ssh) => format!("{}@{address}", ssh.username),
-        Connection::Rdp(rdp) => {
-            let user = &rdp.username;
-            match &rdp.domain {
-                Some(domain) => format!("{domain}\\{user}@{address}"),
-                None => format!("{user}@{address}"),
-            }
-        }
+        Connection::Rdp(rdp) => crate::app::route_labels::rdp_login(rdp, address),
         Connection::ClickHouse(sql) | Connection::Mysql(sql) | Connection::Postgres(sql) => {
             let account = format!("{}@{address}", sql.username);
             if sql.database.is_empty() {
@@ -233,6 +227,13 @@ mod tests {
             identity(&desktop),
             r"RDP · EXAMPLE\reader@[2001:db8::1]:3389"
         );
+        let prompt = Connection::Rdp(Box::new(RdpConfig {
+            host: "desktop.example".into(),
+            domain: Some("EXAMPLE".into()),
+            username: String::new(),
+            ..Default::default()
+        }));
+        assert_eq!(identity(&prompt), "RDP · desktop.example:3389");
         let database = Connection::Postgres(SqlConfig {
             host: "db.example".into(),
             username: "reader".into(),

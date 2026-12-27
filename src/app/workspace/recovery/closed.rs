@@ -12,7 +12,7 @@ const CLOSED_TAB_LIMIT: usize = 12;
 pub(super) struct ClosedTab {
     id: usize,
     window: gpui::WindowId,
-    kind: Option<ConnectionKind>,
+    kind: ConnectionKind,
     // The live SSH label belongs to history. Keep the saved title for reopening.
     display_title: String,
     details: Vec<String>,
@@ -78,12 +78,19 @@ impl Workspace {
         }
         let (positions, panes) =
             self.snapshot_positions(tab.layout.pane_ids(), &self.config.profiles, cx);
-        let profile = self.pane_profiles.get(&tab.focused);
-        let display_title = match profile {
-            Some(p) if self.session_names.contains(tab.focused) => {
-                self.session_names.name(tab.focused, &p.name)
-            }
-            _ => tab.title.clone(),
+        let saved = tab.saved(&positions)?;
+        // Use the same pane that reopening will focus, even if the original one is gone.
+        let focused = positions
+            .iter()
+            .find_map(|(&id, &position)| (position == saved.focused).then_some(id))?;
+        let profile = self.pane_profiles.get(&focused)?;
+        let display_title = if tab.layout.is_split()
+            && !self.session_names.contains(focused)
+            && positions.len() == tab.layout.pane_ids().count()
+        {
+            tab.title.clone()
+        } else {
+            self.session_names.name(focused, &profile.name)
         };
         // Reopening targets a whole tab. Both search surfaces must find it
         // through any restorable pane without indexing a removed target.
@@ -113,11 +120,11 @@ impl Workspace {
         Some(ClosedTab {
             id: tab.id,
             window,
-            kind: profile.map(|p| ConnectionKind::of(&p.connection)),
+            kind: ConnectionKind::of(&profile.connection),
             display_title,
             details,
             neighbours: TabNeighbours::capture(order, tab.id)?,
-            tab: tab.saved(&positions)?,
+            tab: saved,
             panes,
             skipped,
         })
@@ -189,10 +196,8 @@ impl Workspace {
             let caption = if count > 1 {
                 let split = rustterm::trf!(i18n_key::WORKSPACE_CLOSED_SPLIT, count = count);
                 format!("{title} · {split}")
-            } else if let Some(kind) = entry.kind
-                && (details.is_empty() || kind == ConnectionKind::Local)
-            {
-                format!("{title} · {}", kind.label())
+            } else if details.is_empty() || entry.kind == ConnectionKind::Local {
+                format!("{title} · {}", entry.kind.label())
             } else {
                 title.clone()
             };

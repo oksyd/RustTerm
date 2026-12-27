@@ -19,10 +19,12 @@ pub(in crate::app) struct DesktopSession {
 }
 
 fn distinguish_desktops(sessions: &mut [DesktopSession], context: impl Fn(usize) -> Vec<String>) {
-    let mut names = std::collections::HashMap::<_, Vec<_>>::new();
+    let mut names = BTreeMap::<_, Vec<_>>::new();
     for (index, session) in sessions.iter().enumerate() {
         names.entry(session.title.clone()).or_default().push(index);
     }
+    // Reserve the original names before adding group or tunnel prefixes.
+    let mut used: BTreeSet<_> = names.keys().cloned().collect();
     for (title, rows) in names.into_iter().filter(|(_, rows)| rows.len() > 1) {
         let labels: Vec<_> = rows
             .iter()
@@ -37,14 +39,12 @@ fn distinguish_desktops(sessions: &mut [DesktopSession], context: impl Fn(usize)
         }
         for (row, options) in rows.into_iter().zip(&labels) {
             let session = &mut sessions[row];
-            session.title = match options
+            session.title = options
                 .iter()
-                .find(|label| !label.is_empty() && counts.get(label.as_str()) == Some(&1))
-            {
-                Some(label) => format!("{label} · {title}"),
-                None => format!("#{} · {title}", session.pane),
-            }
-            .into();
+                .filter(|label| !label.is_empty() && counts.get(label.as_str()) == Some(&1))
+                .map(|label| SharedString::from(format!("{label} · {title}")))
+                .find(|candidate| used.insert(candidate.clone()))
+                .unwrap_or_else(|| format!("#{} · {title}", session.pane).into());
         }
     }
 }
@@ -112,12 +112,16 @@ impl RdpView {
         }
     }
 
-    pub(in crate::app) fn desktop_rows(
+    pub(in crate::app) fn desktop_rows_match(
         &self,
-    ) -> impl Iterator<Item = (EntityId, DesktopStatus)> + '_ {
-        self.desktop_sessions
-            .iter()
-            .map(|session| (session.instance, session.status))
+        rows: impl Iterator<Item = (EntityId, DesktopStatus)>,
+    ) -> bool {
+        !self.desktop_labels_dirty
+            && self
+                .desktop_sessions
+                .iter()
+                .map(|session| (session.instance, session.status))
+                .eq(rows)
     }
 
     pub(in crate::app) fn desktop_instances(&self) -> impl Iterator<Item = EntityId> + '_ {
@@ -131,35 +135,48 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self
+        let same_sessions = self
             .desktop_instances()
-            .eq(sessions.iter().map(|row| row.instance))
-        {
+            .eq(sessions.iter().map(|row| row.instance));
+        if same_sessions && !self.desktop_labels_dirty {
             for (row, updated) in self.desktop_sessions.iter_mut().zip(sessions) {
                 row.status = updated.status;
             }
-            cx.notify();
-            return;
+        } else {
+            distinguish_desktops(&mut sessions, context);
+            self.desktop_labels_dirty = false;
+            let previous = std::mem::replace(&mut self.desktop_sessions, sessions);
+            if !same_sessions {
+                self.reconcile_desktop_switcher(&previous, window, cx);
+            }
         }
-        distinguish_desktops(&mut sessions, context);
-        let selected = self
-            .desktop_sessions
-            .get(self.menu_index)
-            .map(|session| session.pane);
-        self.desktop_sessions = sessions;
+        cx.notify();
+    }
+
+    fn reconcile_desktop_switcher(
+        &mut self,
+        previous: &[DesktopSession],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.menu_page == menu::Page::Sessions && self.menu.is_some() {
             if self.can_switch_desktop() {
+                let selected = previous.get(self.menu_index);
                 let index = self
                     .desktop_sessions
                     .iter()
-                    .position(|session| Some(session.pane) == selected)
+                    .position(|session| selected.is_some_and(|old| old.pane == session.pane))
                     .unwrap_or_else(|| self.current_session_row());
-                // Replacing a connection invalidates a held Enter, but is not
-                // keyboard navigation. Keep a wheel-scrolled list in place.
-                if index == self.menu_index {
-                    self.set_menu_highlight(menu::Page::Sessions, index);
+                let moved = index != self.menu_index;
+                if selected.is_some_and(|old| old.instance == self.desktop_sessions[index].instance)
+                {
+                    // The same desktop moved. Keep the activation pending until key-up.
+                    self.menu_index = index;
                 } else {
-                    self.select_menu_item(menu::Page::Sessions, index);
+                    self.set_menu_highlight(menu::Page::Sessions, index);
+                }
+                if moved {
+                    self.menu_scroll.scroll_to_item(index);
                 }
             } else {
                 // A background window closing must not redirect the next key to the desktop.
@@ -176,7 +193,6 @@ impl RdpView {
                 .handle(fullscreen::ToolbarButton::Actions)
                 .focus(window, cx);
         }
-        cx.notify();
     }
 
     pub(super) fn can_switch_desktop(&self) -> bool {
@@ -363,12 +379,24 @@ fn fullscreen_desktop_labels_distinguish_same_named_groups_and_tunnels(
         profile.group = group;
         profile
     };
+    let account = |user: &str, domain: &str| {
+        let mut profile = desktop("Shared", None, None);
+        let rustterm::config::Connection::Rdp(rdp) = &mut profile.connection else {
+            panic!("expected desktop");
+        };
+        rdp.username = user.into();
+        rdp.domain = Some(domain.into());
+        profile
+    };
     let profiles = [
         desktop("Desktop", Some(prod.id), None),
         desktop("Desktop", Some(other.id), None),
         desktop("Desktop", Some(test.id), None),
         desktop("Lab", None, Some(blue.id)),
         desktop("Office", Some(east.id), None),
+        account("support", "East"),
+        account("support", "West"),
+        account("operator", "West"),
         desktop("Lab", None, Some(green.id)),
     ];
     let config = AppConfig {
@@ -399,10 +427,31 @@ fn fullscreen_desktop_labels_distinguish_same_named_groups_and_tunnels(
                 "Test · Desktop",
                 "Blue · Lab",
                 "Office",
+                r"East\support · Shared",
+                r"West\support · Shared",
+                "operator · Shared",
                 "Green · Lab",
             ]
         );
         assert_eq!(view.fullscreen_title().as_ref(), "Green · Lab");
+    });
+    // A saved name may already include the group or tunnel prefix.
+    let added = ws.update_in(cx, |ws, window, cx| {
+        let view = ws.open_test_desktop(&desktop("Blue · Lab", None, None), None, window, cx);
+        view.update(cx, |view, _| view.simulate_desktop())(1, 255);
+        cx.notify();
+        view
+    });
+    cx.run_until_parked();
+    added.read_with(cx, |view, _| {
+        let (_, titles) = view.desktop_titles();
+        assert_eq!(titles.len(), profiles.len() + 1);
+        assert_eq!(view.fullscreen_title().as_ref(), "Blue · Lab");
+        assert_eq!(
+            titles.iter().collect::<BTreeSet<_>>().len(),
+            titles.len(),
+            "{titles:?}"
+        );
     });
 }
 

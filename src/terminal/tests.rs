@@ -949,6 +949,8 @@ fn selection_copies_tab_spans_as_visual_spaces() {
     t.begin_selection(0, 0, SelectionKind::Character);
     t.update_selection(8, 0);
     assert_eq!(t.selected_text().as_deref(), Some("a       b"));
+    t.start_search(t.selection_search_query().unwrap(), true);
+    assert_eq!(finish_search(&mut t).matches, 1);
 
     // Starting at the tab marker or inside its span copies only selected cells.
     t.begin_selection(1, 0, SelectionKind::Character);
@@ -1310,6 +1312,32 @@ fn search_navigation_waits_for_the_scan_to_reach_the_viewport() {
 }
 
 #[test]
+fn manual_scroll_supersedes_pending_search_navigation() {
+    for fractional in [false, true] {
+        let mut t = Terminal::new(12, 3, 40);
+        t.feed(b"hit\r\n");
+        t.feed("line\r\n".repeat(12).as_bytes());
+        t.start_search("hit".into(), true);
+        assert_eq!(t.search_step(1).matches, 1);
+        assert!(!t.search_next(false));
+
+        if fractional {
+            t.scroll_fractional(2.25);
+        } else {
+            t.scroll_to(3);
+        }
+        let status = finish_search(&mut t);
+        let frame = t.snapshot();
+        assert_eq!(frame.display_offset, 3);
+        assert_eq!(frame.scroll_fraction, if fractional { 0.75 } else { 0. });
+        assert_eq!(status.current, None);
+        assert!(t.search_next(false));
+        assert_eq!(t.search_status().current, Some(0));
+        assert!(text(&t)[0].starts_with("hit"));
+    }
+}
+
+#[test]
 fn search_keeps_results_while_output_continues_and_rejects_stale_matches() {
     let mut t = Terminal::new(20, 3, 100);
     t.feed(b"needle\r\n");
@@ -1540,6 +1568,32 @@ fn highlight_matches_soft_wrap_and_theme_changes_clear_cache() {
     assert_eq!(alternate.lines[0].cells[0].foreground, 0x123456);
     assert_eq!(alternate.lines[1].cells[0].foreground, 0x123456);
 }
+#[test]
+fn disconnection_keeps_the_main_selection_copyable_and_extendable() {
+    let mut t = Terminal::new(16, 3, 100);
+    t.feed(b"one two three");
+    t.begin_selection(4, 0, SelectionKind::Word);
+    assert_eq!(t.selected_text().as_deref(), Some("two"));
+    t.freeze();
+    assert!(t.snapshot().is_read_only);
+    assert!(t.snapshot().has_selection);
+    assert_eq!(t.selected_text().as_deref(), Some("two"));
+    t.update_selection(10, 0);
+    assert_eq!(t.selected_text().as_deref(), Some("two three"));
+}
+
+#[test]
+fn disconnection_never_maps_an_alternate_selection_onto_the_shell() {
+    let mut t = Terminal::new(16, 3, 100);
+    t.feed(b"main\x1b[?1049h\ralt");
+    t.begin_selection(1, 0, SelectionKind::Word);
+    assert_eq!(t.selected_text().as_deref(), Some("alt"));
+    t.freeze();
+    assert!(t.final_alt_snapshot().unwrap().has_selection);
+    assert!(!t.snapshot().has_selection);
+    assert_eq!(t.selected_text(), None);
+}
+
 #[test]
 fn frozen_session_retains_main_history_and_final_alternate_without_protocol_execution() {
     let mut t = Terminal::new(12, 3, 100);
@@ -2140,6 +2194,22 @@ fn selectable_content_includes_offscreen_history_and_emitted_whitespace_only() {
 }
 
 #[test]
+fn search_uses_visible_text_and_maps_combining_characters_back_to_the_right_columns() {
+    let mut t = Terminal::new(32, 3, 100);
+    t.feed("中\x1b[8mxyz\u{301}\x1b[28me\u{301}".as_bytes());
+    t.begin_selection(0, 0, SelectionKind::Character);
+    t.update_selection(5, 0);
+    let query = t.selection_search_query().unwrap();
+    assert_eq!(query, "中   e\u{301}");
+    t.start_search(query, true);
+    assert_eq!(finish_search(&mut t).matches, 1);
+    let result = &t.search_results()[0];
+    assert_eq!((result.start_column, result.end_column), (0, 5));
+    t.start_search("xyz".into(), true);
+    assert_eq!(finish_search(&mut t).matches, 0);
+}
+
+#[test]
 fn search_seed_uses_a_short_logical_line_and_preserves_literal_selection() {
     let mut terminal = Terminal::new(8, 4, 100);
     assert_eq!(terminal.selection_search_query(), None);
@@ -2149,6 +2219,10 @@ fn search_seed_uses_a_short_logical_line_and_preserves_literal_selection() {
         terminal.selection_search_query().as_deref(),
         Some("  中hello world ")
     );
+    terminal.start_search(terminal.selection_search_query().unwrap(), true);
+    assert_eq!(finish_search(&mut terminal).matches, 1);
+    terminal.start_search("world  ".into(), true);
+    assert_eq!(finish_search(&mut terminal).matches, 0);
     terminal.feed(b"\r\nnext");
     terminal.select_all();
     assert_eq!(terminal.selection_search_query(), None);

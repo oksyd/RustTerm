@@ -658,7 +658,7 @@ impl RedisView {
         }
     }
 
-    fn disconnect(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.clear_success();
         self.manual_disconnect = true;
         self.ops.disconnect();

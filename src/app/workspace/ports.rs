@@ -136,10 +136,7 @@ impl Workspace {
     }
 
     pub(super) fn active_ports(&self, window: &Window) -> Option<Entity<TunnelPanel>> {
-        let dock = self.window_dock(window);
-        (dock.tool() == Some(SessionTool::Ports))
-            .then(|| dock.ports.clone())
-            .flatten()
+        self.window_dock(window).active_ports().cloned()
     }
 
     pub(super) fn background_port_count(&self) -> usize {
@@ -445,6 +442,142 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn detach_selected(owner: &Entity<Workspace>, cx: &mut gpui::VisualTestContext) {
+        owner.update_in(cx, |ws, window, cx| {
+            let tab = ws.primary.selected().unwrap().id;
+            ws.move_dragged_tab(tab, None, None, window, cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn detaching_waits_for_an_incoming_port_rule_paste(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, owner, controller, ref mut cx) = open_saved_rule(app);
+        click(cx, "port-edit");
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        assert!(cx.update(|window, cx| owner.read(cx).input_composing(window, cx)));
+        detach_selected(&owner, cx);
+        assert!(owner.read_with(cx, |ws, _| ws.detached.is_empty()));
+        cx.update(|_, cx| copy.publish("Web".into(), cx));
+        cx.run_until_parked();
+        click(cx, "port-editor-save");
+        assert_eq!(controller.settings().rules[0].name, "Web");
+        detach_selected(&owner, cx);
+        assert_eq!(owner.read_with(cx, |ws, _| ws.detached.len()), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    fn cancel_close(cx: &mut gpui::VisualTestContext, expect_draft: bool) {
+        use rustterm::i18n::{messages as key, tr};
+        cx.run_until_parked();
+        let (_, message) = cx.cx.pending_prompt().expect("closing a live SSH session");
+        assert_eq!(
+            message.contains(tr(key::PORTS_RULE_UNSAVED)),
+            expect_draft,
+            "{message}"
+        );
+        cx.cx.simulate_prompt_answer(tr(key::COMMON_CANCEL));
+        cx.run_until_parked();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn quitting_reports_a_hidden_port_draft_only_until_saved(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, owner, controller, ref mut cx) = open_saved_rule(app);
+        click(cx, "port-edit");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("Web");
+        owner.update_in(cx, |ws, window, cx| ws.close_utility_panel(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-editor-panel").is_none());
+        owner.update_in(cx, |ws, window, cx| ws.request_exit(window, cx));
+        cancel_close(cx, true);
+        owner.update_in(cx, |ws, window, cx| ws.open_all_ports(window, cx));
+        cx.run_until_parked();
+        click(cx, "port-editor-save");
+        assert_eq!(controller.settings().rules[0].name, "Web");
+        owner.update_in(cx, |ws, window, cx| ws.request_exit(window, cx));
+        cancel_close(cx, false);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn closing_or_merging_a_detached_window_protects_its_port_draft(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _server, owner, controller, ref mut main) = open_saved_rule(app);
+        detach_selected(&owner, main);
+        let handle = owner.read_with(main, |ws, _| {
+            ws.detached.values().next().unwrap().state.handle
+        });
+        let mut cx = gpui::VisualTestContext::from_window(handle, main);
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(780.)));
+        Workspace::in_test_window(&owner, &mut cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_all_ports(window, cx);
+        });
+        cx.run_until_parked();
+        click(&mut cx, "port-rule-row-0");
+        click(&mut cx, "port-edit");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("Web");
+        Workspace::in_test_window(&owner, &mut cx, |ws, window, cx| {
+            ws.request_window_close(window, cx);
+        });
+        cancel_close(&mut cx, true);
+        Workspace::in_test_window(&owner, &mut cx, |ws, window, cx| {
+            ws.confirm_close(vec![ws.window_focus(window)], window, cx);
+        });
+        cancel_close(&mut cx, true);
+        Workspace::in_test_window(&owner, &mut cx, |ws, window, cx| {
+            ws.close_utility_panel(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-editor-panel").is_none());
+        let merge = |cx: &mut gpui::VisualTestContext| {
+            Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+                let tab = ws.host(window).selected().unwrap().id;
+                let main = ws.primary.state.handle.window_id();
+                ws.move_dragged_tab(tab, Some(main), None, window, cx);
+            });
+            cx.run_until_parked();
+        };
+        merge(&mut cx);
+        assert_eq!(owner.read_with(main, |ws, _| ws.detached.len()), 1);
+        assert!(cx.debug_bounds("port-editor-panel").is_some());
+        assert!(cx.debug_bounds("port-error").is_some());
+        click(&mut cx, "port-editor-save");
+        assert_eq!(controller.settings().rules[0].name, "Web");
+        merge(&mut cx);
+        assert!(owner.read_with(main, |ws, _| ws.detached.is_empty()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_wait_for_a_pending_edit_before_saving_or_closing(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, _ws, controller, ref mut cx) = open_saved_rule(app);
+        let original = controller.settings();
+        click(cx, "port-edit");
+        cx.simulate_keystrokes("shift-escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-editor-panel").is_some());
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        for button in ["port-editor-save", "port-editor-cancel"] {
+            click(cx, button);
+            assert!(cx.debug_bounds("port-editor-panel").is_some(), "{button}");
+            assert_eq!(controller.settings(), original);
+            assert!(!cx.has_pending_prompt());
+        }
+        cx.update(|_, cx| copy.publish("Web".into(), cx));
+        cx.run_until_parked();
+        click(cx, "port-editor-save");
+        assert_eq!(controller.settings().rules[0].name, "Web");
+    }
+
+    #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ports_saving_preserves_other_rules_from_another_window(app: &mut gpui::TestAppContext) {
         let (_dir, _server, _ws, controller, ref mut cx) = open_saved_rule(app);
@@ -576,8 +709,8 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    fn long_rule_list() -> Vec<rustterm::config::PortForward> {
-        (0..24)
+    fn rule_list(count: u16) -> Vec<rustterm::config::PortForward> {
+        (0..count)
             .map(|index| {
                 let mut rule = saved_rules().remove(0);
                 rule.bind_port += index;
@@ -600,11 +733,70 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn wait_for_rule(cx: &mut gpui::VisualTestContext, row: &'static str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while cx.debug_bounds(row).is_none() {
+            assert!(std::time::Instant::now() < deadline, "{row} did not appear");
+            std::thread::sleep(Duration::from_millis(5));
+            cx.background_executor
+                .advance_clock(Duration::from_millis(500));
+            cx.run_until_parked();
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_reveal_the_newly_saved_rule_when_the_controller_reports_it(
+        app: &mut gpui::TestAppContext,
+    ) {
+        // Reserve the default port for the new, disabled rule.
+        let (_dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &rule_list(25)[1..]);
+        click(cx, "ports-add");
+        cx.simulate_input("Reports");
+        click(cx, "port-enabled");
+        click(cx, "port-editor-save");
+        let controller = ws.read_with(cx, |ws, _| ws.ports.registry.get(ids[2]).unwrap());
+        let settings = controller.settings();
+        let added = settings.rules.last().unwrap();
+        assert_eq!(added.name, "Reports");
+        assert!(!added.enabled);
+        wait_for_rule(cx, "port-rule-row-24");
+        let row = cx.debug_bounds("port-rule-row-24").unwrap();
+        assert!(
+            row.bottom() <= cx.debug_bounds("ports-panel").unwrap().bottom(),
+            "saved rule below viewport"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let row = cx.debug_bounds("port-rule-row-24").unwrap();
+        assert!(cx.debug_bounds("port-edit").unwrap().top() >= row.bottom());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_keep_the_selected_rule_visible_when_the_panel_shrinks(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, _ws, _ids, ref mut cx) = open_port_sources(app, &rule_list(24));
+        click(cx, "ports-source");
+        cx.simulate_keystrokes("escape end");
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(gpui::px(1440.), gpui::px(445.)));
+        cx.run_until_parked();
+        let row = cx.debug_bounds("port-rule-row-23").unwrap();
+        assert!(
+            row.bottom() <= cx.debug_bounds("ports-panel").unwrap().bottom(),
+            "selection below viewport"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-edit").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ports_chooser_preserves_the_rule_view_until_the_source_changes(
         app: &mut gpui::TestAppContext,
     ) {
-        let (_dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &long_rule_list());
+        let (_dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &rule_list(24));
         let selected = |cx: &mut gpui::VisualTestContext| {
             cx.update(|window, cx| {
                 ws.read(cx)
@@ -652,7 +844,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[gpui::test]
     fn ports_enter_reveals_an_offscreen_rule_before_expanding_it(app: &mut gpui::TestAppContext) {
-        let (_dir, _server, _ws, _ids, ref mut cx) = open_port_sources(app, &long_rule_list());
+        let (_dir, _server, _ws, _ids, ref mut cx) = open_port_sources(app, &rule_list(24));
         click(cx, "ports-source");
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
@@ -668,6 +860,68 @@ mod tests {
                 >= cx.debug_bounds("ports-source").unwrap().bottom()
         );
         cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-edit").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_rule_press_does_not_follow_a_disconnected_source(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &saved_rules());
+        click(cx, "ports-source");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        let row = cx.debug_bounds("port-rule-row-0").unwrap().center();
+        cx.simulate_mouse_down(row, gpui::MouseButton::Left, Default::default());
+        ws.update_in(cx, |ws, window, cx| {
+            ws.ports.registry.remove(ids[2]);
+            ws.sync_port_panel(None, cx);
+            let panel = ws.active_ports(window).unwrap();
+            assert_eq!(panel.read(cx).selected_source().unwrap().id, ids[0]);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-rule-row-0").unwrap().contains(&row));
+        cx.simulate_mouse_up(row, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("port-edit").is_none(),
+            "a press on Zulu expanded Alpha's forwarding rule"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("port-edit").is_none(),
+            "Enter expanded a rule on the newly active connection"
+        );
+        click(cx, "port-rule-row-0");
+        assert!(cx.debug_bounds("port-edit").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn ports_rule_press_expires_when_another_rule_takes_its_place(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, _ws, controller, ref mut cx) = open_saved_rule(app);
+        click(cx, "port-rule-row-0");
+        let row = cx.debug_bounds("port-rule-row-0").unwrap().center();
+        cx.simulate_mouse_down(row, gpui::MouseButton::Left, Default::default());
+        let mut settings = controller.settings();
+        settings.rules = rule_list(2);
+        controller.configure(settings).unwrap();
+        wait_for_rule(cx, "port-rule-row-1");
+        assert!(cx.debug_bounds("port-rule-row-0").unwrap().contains(&row));
+        cx.simulate_mouse_up(row, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("port-edit").is_none(),
+            "expanded a replacement rule"
+        );
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("port-edit").is_none(),
+            "Enter inherited a replacement rule without selecting it"
+        );
+        cx.simulate_keystrokes("home enter");
         cx.run_until_parked();
         assert!(cx.debug_bounds("port-edit").is_some());
     }
@@ -732,6 +986,43 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn ports_chooser_keeps_the_highlight_when_the_active_connection_closes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _server, ws, ids, ref mut cx) = open_port_sources(app, &saved_rules());
+        click(cx, "ports-source");
+        cx.simulate_keystrokes("home down");
+        ws.update_in(cx, |ws, _, cx| {
+            ws.ports.registry.remove(ids[2]);
+            ws.sync_port_panel(None, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let panel = ws.read(cx).active_ports(window).unwrap();
+            assert_eq!(panel.read(cx).selected_source().unwrap().name, "Beta");
+        });
+        assert!(cx.debug_bounds("port-edit").is_none());
+
+        click(cx, "ports-source");
+        cx.simulate_keystrokes("home");
+        ws.update_in(cx, |ws, _, cx| {
+            ws.ports.registry.remove(ids[0]);
+            ws.sync_port_panel(None, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-source-row-0").is_some());
+        assert!(cx.debug_bounds("port-edit").is_none());
+        cx.simulate_keystrokes("home enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-rule-row-0").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn ports_enter_needs_a_new_selection_when_the_highlighted_source_is_gone(
         app: &mut gpui::TestAppContext,
     ) {
@@ -743,6 +1034,7 @@ mod tests {
             ws.sync_port_panel(None, cx);
         });
         cx.run_until_parked();
+        crate::app::repeat_key(cx, "down");
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(

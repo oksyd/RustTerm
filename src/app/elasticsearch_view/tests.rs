@@ -62,6 +62,26 @@ fn default_query() -> Query {
 }
 
 #[gpui::test]
+fn menu_paste_into_search_waits_for_the_terminal_selection(app: &mut TestAppContext) {
+    let (view, cx) = pane(app);
+    let (query, copy) = view.update_in(cx, |view, window, cx| {
+        window.activate_window();
+        view.query.update(cx, |input, cx| {
+            input.set_value("draft", cx);
+            input.select_all(cx);
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string("{}".into()));
+        let copy = crate::app::clipboard::SelectionBuffer::Clipboard.request(cx);
+        view.paste_query(window, cx);
+        (view.query.clone(), copy)
+    });
+    query.read_with(cx, |field, _| assert_eq!(field.value(), "draft"));
+    cx.update(|_, cx| copy.publish(DEFAULT_QUERY.into(), cx));
+    cx.run_until_parked();
+    query.read_with(cx, |field, _| assert_eq!(field.value(), DEFAULT_QUERY));
+}
+
+#[gpui::test]
 fn editing_during_a_mapping_request_does_not_label_search_results_as_running(
     app: &mut TestAppContext,
 ) {
@@ -80,6 +100,36 @@ fn editing_during_a_mapping_request_does_not_label_search_results_as_running(
         "the mapping request is not a new search"
     );
     assert!(cx.debug_bounds("es-previous").is_some());
+}
+
+#[gpui::test]
+fn rejected_dsl_paste_does_not_format_the_previous_query(app: &mut TestAppContext) {
+    let (view, cx) = pane(app);
+    let draft = r#"{"size":1}"#;
+    view.update_in(cx, |view, window, cx| {
+        window.activate_window();
+        view.query
+            .update(cx, |input, cx| input.set_value(draft, cx));
+        view.focus_query(window, cx);
+    });
+    cx.run_until_parked();
+    crate::app::text_input::paste_oversized_text(cx);
+    view.read_with(cx, |view, _| {
+        assert!(view.results.error().is_some(), "paste was not rejected")
+    });
+    click(cx, "es-format");
+    view.update_in(cx, |view, window, cx| {
+        assert_eq!(view.query.read(cx).value(), draft);
+        assert!(view.results.error().is_some());
+        view.focus_query(window, cx);
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input(r#"{"size":2}"#);
+    click(cx, "es-format");
+    view.read_with(cx, |view, cx| {
+        assert!(view.query.read(cx).value().contains("\"size\": 2"));
+        assert!(view.results.error().is_none());
+    });
 }
 
 #[gpui::test]

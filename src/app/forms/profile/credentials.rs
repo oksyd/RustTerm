@@ -291,7 +291,7 @@ impl ProfileForm {
                         .child(
                             ui::text_button(
                                 "remove-profile-credential",
-                                "Remove",
+                                i18n_key::CONNECTIONS_REMOVE,
                                 ButtonStyle::Neutral,
                             )
                             .tab_index(0)

@@ -1474,6 +1474,14 @@ mod tests {
     fn a_late_clipboard_response_cannot_claim_the_next_copy_after_switching_to_explorer(
         app: &mut gpui::TestAppContext,
     ) {
+        // GPUI's simulate_keystrokes sends only key-down. These are separate
+        // copies, so release C between them even if Ctrl stays pressed.
+        let copy = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_keystrokes("ctrl-c");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("ctrl-c").unwrap(),
+            });
+        };
         for previous_was_text in [true, false] {
             let (view, cx, _session) = super::super::test_support::connected_desktop(app);
             view.update(&mut cx.cx, |view, _| {
@@ -1481,7 +1489,8 @@ mod tests {
                     i18n_key::RDP_THE_DESKTOP_DID_NOT_GRANT_EXCLUSIVE_KEYBOARD_CONTROL,
                 ));
             });
-            cx.simulate_keystrokes("ctrl-c");
+            copy(cx);
+            let first = view.read_with(cx, |view, _| view.clipboard.revision());
             cx.update(|window, cx| {
                 view.update(cx, |view, cx| {
                     view.handle_event(
@@ -1494,11 +1503,12 @@ mod tests {
                     );
                 })
             });
-            cx.simulate_keystrokes("ctrl-c");
+            copy(cx);
             cx.deactivate_window();
             cx.update(|window, cx| {
                 view.update(cx, |view, cx| {
                     let revision = view.clipboard.revision();
+                    assert_ne!(revision, first);
                     assert!(view.clipboard.awaiting_copy_offer());
                     // A response to the previous copy can arrive after the worker saw
                     // the next keypress, carrying the new local revision.

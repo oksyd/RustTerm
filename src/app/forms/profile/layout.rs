@@ -4,7 +4,7 @@ use super::{ProfileForm, ProfileKind, SshAuthentication, ssh::SSH_ADVANCED};
 use crate::app::{text_input::TextInput, ui};
 use gpui::{AnyElement, App, Context, Entity, Window, div, prelude::*, px, rgb};
 use rustterm::{
-    config::{ElasticsearchAuth, RedisTopology},
+    config::{ElasticsearchAuth, RedisTopology, known_hosts::normalize_host},
     i18n::{messages as key, tr},
 };
 
@@ -79,7 +79,7 @@ impl ProfileForm {
             }
             _ => self.address_fields(cx),
         };
-        match self.kind {
+        let database = match self.kind {
             ProfileKind::Ssh => {
                 keys.push(key::WORKSPACE_USERNAME);
                 match self.ssh_auth {
@@ -91,9 +91,11 @@ impl ProfileForm {
                     }
                     _ => {}
                 }
+                None
             }
             ProfileKind::Mysql | ProfileKind::Postgres | ProfileKind::ClickHouse => {
-                keys.extend([key::DATABASE_DATABASE_USERNAME, key::DATABASE_DATABASE_NAME])
+                keys.push(key::DATABASE_DATABASE_USERNAME);
+                Some(key::DATABASE_DATABASE_NAME)
             }
             ProfileKind::Redis => {
                 if self.redis_topology != RedisTopology::Standalone {
@@ -106,18 +108,19 @@ impl ProfileForm {
                     ]);
                 }
                 keys.push(key::REDIS_ACL_USERNAME_OPTIONAL);
-                if self.redis_topology != RedisTopology::Cluster {
-                    keys.push(key::REDIS_DATABASE_INDEX);
-                }
+                (self.redis_topology != RedisTopology::Cluster).then_some(key::REDIS_DATABASE_INDEX)
             }
-            _ => {}
-        }
+            _ => None,
+        };
         let mut inputs = self.fields.selected_inputs(&keys);
         if self.kind == ProfileKind::Ssh && self.ssh_auth == SshAuthentication::PrivateKey {
             inputs.extend(self.managed.inputs());
         }
         if self.credential_input_visible(cx) {
             inputs.push(self.credentials.input.clone());
+        }
+        if let Some(database) = database {
+            inputs.push(self.fields.field(database).clone());
         }
         inputs.push(self.fields.field(key::COMMON_NAME).clone());
         inputs
@@ -209,13 +212,19 @@ impl ProfileForm {
         }
     }
 
+    pub(super) fn page_navigation_blocked(&self, cx: &App) -> bool {
+        self.native_pending
+            || self.prompts.is_blocked()
+            || super::super::has_pending_input(&self.inputs(cx), cx)
+    }
+
     pub(super) fn select_page(
         &mut self,
         advanced: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.native_pending || self.prompts.is_blocked() {
+        if self.page_navigation_blocked(cx) {
             return;
         }
         self.advanced = advanced;
@@ -259,14 +268,24 @@ impl ProfileForm {
     }
 
     fn suggested_name(&self, cx: &App) -> String {
-        let field = match self.kind {
-            ProfileKind::Local => key::WORKSPACE_SHELL,
-            ProfileKind::Sqlite => key::DATABASE_DATABASE_FILE,
-            ProfileKind::Elasticsearch => key::ES_ENDPOINT,
-            ProfileKind::Pve => key::PVE_ENDPOINT,
-            _ => key::WORKSPACE_HOST,
+        let value = match self.kind {
+            ProfileKind::Local => self.fields.get(key::WORKSPACE_SHELL, cx),
+            ProfileKind::Sqlite => self.fields.get(key::DATABASE_DATABASE_FILE, cx),
+            ProfileKind::Elasticsearch => self.fields.get(key::ES_ENDPOINT, cx),
+            ProfileKind::Pve => self.fields.get(key::PVE_ENDPOINT, cx),
+            _ => self.address_name(cx).unwrap_or_default(),
         };
-        suggested_name(self.kind, &self.fields.get(field, cx))
+        suggested_name(self.kind, &value)
+    }
+
+    fn address_name(&self, cx: &App) -> Option<String> {
+        let (host, port) = self.host_and_port(cx).ok()?;
+        let host = normalize_host(&host).ok()?;
+        Some(if Some(port) == self.default_port {
+            host
+        } else {
+            crate::app::route_labels::host(&host, port)
+        })
     }
 
     pub(super) fn profile_name(&self, cx: &App) -> String {
@@ -312,11 +331,14 @@ fn suggested_name(kind: ProfileKind, value: &str) -> String {
         .chars()
         .filter(|ch| !ch.is_control())
         .collect::<String>();
-    let mut end = suggestion.len().min(128);
-    while !suggestion.is_char_boundary(end) {
-        end -= 1;
+    // Keep both the machine name and the domain/port visible.
+    const LIMIT: usize = 128;
+    if suggestion.len() > LIMIT {
+        let half = (LIMIT - "…".len()) / 2;
+        let left = suggestion.floor_char_boundary(half);
+        let right = suggestion.ceil_char_boundary(suggestion.len() - half);
+        suggestion.replace_range(left..right, "…");
     }
-    suggestion.truncate(end);
     if suggestion.is_empty() {
         tr(key::COMMON_NEW_CONNECTION).to_owned()
     } else {
@@ -349,5 +371,9 @@ mod tests {
         let long = suggested_name(ProfileKind::Ssh, &"界".repeat(80));
         assert!(long.len() <= 128);
         assert!(!long.is_empty());
+        let address = format!("office.{}test:3390", "region.".repeat(20));
+        let long = suggested_name(ProfileKind::Rdp, &address);
+        assert!(long.len() <= 128);
+        assert!(long.starts_with("office.") && long.ends_with(".test:3390"));
     }
 }

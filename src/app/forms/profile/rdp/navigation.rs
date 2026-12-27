@@ -244,7 +244,7 @@ impl ProfileForm {
     }
 
     fn select_rdp_page(&mut self, page: RdpPage, window: &mut Window, cx: &mut Context<Self>) {
-        if self.native_pending || self.prompts.is_blocked() {
+        if self.page_navigation_blocked(cx) {
             return;
         }
         if page == RdpPage::Display {

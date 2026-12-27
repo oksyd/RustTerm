@@ -1,6 +1,7 @@
 //! Per-dialog navigation remembers where the user was looking, never a
 //! listing or checked files that they might upload by accident.
-use super::{Directory, ListingState, Picker, PickerMode, ROW_HEIGHT};
+use super::{Directory, ListingState, Picker, PickerMode};
+use crate::app::ui::RowViewport;
 use gpui::{Context, NavigationDirection, Window};
 use std::{
     ffi::OsString,
@@ -24,12 +25,12 @@ pub(super) struct FolderHistory {
 pub(super) struct FolderPosition {
     path: PathBuf,
     cursor: Option<(OsString, bool)>,
-    first: Option<(OsString, bool)>,
-    offset: f32,
+    visible: Vec<(OsString, bool)>,
+    viewport: RowViewport,
 }
 
 impl FolderPosition {
-    fn capture(dir: &Directory, cursor: Option<usize>, offset: f32) -> Self {
+    fn capture(dir: &Directory, cursor: Option<usize>, viewport: RowViewport) -> Self {
         let key = |row| {
             let entry = dir.row(row)?;
             Some((entry.path.file_name()?.to_owned(), entry.is_dir))
@@ -37,8 +38,8 @@ impl FolderPosition {
         Self {
             path: dir.path.clone(),
             cursor: cursor.and_then(key),
-            first: key((offset / ROW_HEIGHT) as usize),
-            offset,
+            visible: viewport.anchor_rows(dir.len()).filter_map(key).collect(),
+            viewport,
         }
     }
 
@@ -55,13 +56,26 @@ impl FolderPosition {
         };
         let cursor = self.cursor.as_ref().and_then(find);
         let offset = self
-            .first
-            .as_ref()
-            .and_then(find)
-            .map_or(self.offset, |row| {
-                row as f32 * ROW_HEIGHT + self.offset % ROW_HEIGHT
-            });
+            .viewport
+            .restore(dir.len(), self.visible.iter().map(find));
         Some((cursor, offset))
+    }
+}
+
+impl Directory {
+    pub(super) fn refresh_position(
+        &mut self,
+        previous: &Self,
+        cursor: Option<usize>,
+        viewport: RowViewport,
+    ) -> Option<(Option<usize>, f32)> {
+        // A file typed in the address bar takes precedence over the previous listing.
+        if self.has_file_input() || self.path != previous.path {
+            return None;
+        }
+        let position = FolderPosition::capture(previous, cursor, viewport).restore(self)?;
+        self.restore_selection(previous, position.0);
+        Some(position)
     }
 }
 
@@ -84,7 +98,7 @@ impl FolderHistory {
         &mut self,
         previous: &Directory,
         cursor: Option<usize>,
-        offset: f32,
+        viewport: RowViewport,
         current: &Path,
         visit: &Visit,
     ) {
@@ -108,7 +122,9 @@ impl FolderHistory {
         if push.len() == 32 {
             push.remove(0);
         }
-        push.push(Arc::new(FolderPosition::capture(previous, cursor, offset)));
+        push.push(Arc::new(FolderPosition::capture(
+            previous, cursor, viewport,
+        )));
     }
 }
 
@@ -130,11 +146,12 @@ fn revisit(entries: &[Arc<FolderPosition>], mode: PickerMode) -> io::Result<Dire
 }
 
 impl Picker {
-    pub(super) fn can_travel(&self, direction: NavigationDirection) -> bool {
+    pub(super) fn can_travel(&self, direction: NavigationDirection, cx: &gpui::App) -> bool {
         !self.editing
             && self.menu.is_none()
             && self.listing_state == ListingState::Idle
             && !self.history.stack(direction).is_empty()
+            && !self.has_pending_input(cx)
     }
 
     pub(super) fn travel(
@@ -143,13 +160,7 @@ impl Picker {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.can_travel(direction)
-            || self.query.read(cx).is_composing()
-            || self
-                .filename
-                .as_ref()
-                .is_some_and(|field| field.read(cx).is_composing())
-        {
+        if !self.can_travel(direction, cx) {
             return;
         }
         // A deleted detour can lead straight back to the current folder.

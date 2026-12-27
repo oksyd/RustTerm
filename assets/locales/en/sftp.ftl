@@ -36,6 +36,8 @@ sftp-could-not-read-directory-error = Could not read directory: { $error }
 sftp-previous-directory-unavailable = Could not reopen the previous directory ({ $path }).
 sftp-terminal-directory-unavailable = Could not open the terminal directory ({ $path }) over SFTP.
 sftp-skipped-missing-folders = Skipped missing folders in history.
+sftp-entry-not-found = Could not find “{ $name }” in this folder.
+sftp-invalid-input = Enter a name or path without control characters.
 
 sftp-could-not-rename-item-error = Could not rename item: { $error }
 

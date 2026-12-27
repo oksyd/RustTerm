@@ -205,11 +205,12 @@ pub struct RdpView {
     menu_focus: FocusHandle,
     menu: Option<menu::OpenMenu>,
     prompt_resume: Option<control::ResumeControl>,
-    menu_keys_down: BTreeMap<String, Modifiers>,
+    menu_keys_down: BTreeMap<input::MenuKey, Modifiers>,
     menu_page: menu::Page,
     menu_anchors: [Option<Bounds<Pixels>>; 4],
     windowed_fullscreen_button: Option<Bounds<Pixels>>,
     desktop_sessions: Vec<DesktopSession>,
+    desktop_labels_dirty: bool,
     menu_index: usize,
     menu_scroll: gpui::ScrollHandle,
     state: State,
@@ -350,6 +351,7 @@ impl RdpView {
             menu_anchors: [None; 4],
             windowed_fullscreen_button: None,
             desktop_sessions: Vec::new(),
+            desktop_labels_dirty: false,
             menu_index: 0,
             menu_scroll: gpui::ScrollHandle::new(),
             state: State::Connecting,
@@ -482,6 +484,9 @@ impl RdpView {
                 this.drop_control();
                 async {}
             }),
+            cx.on_focus_out(focus, window, |this: &mut Self, _, _, _| {
+                this.menu_keys_down.clear();
+            }),
             cx.on_blur(menu_focus, window, |this: &mut Self, _, cx| {
                 if this.menu.take().is_some() {
                     cx.emit(PaneEvent::Activity);
@@ -601,6 +606,7 @@ impl RdpView {
 
     pub(in crate::app) fn leave_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.release_control(cx);
+        self.menu_keys_down.clear();
         #[cfg(target_os = "linux")]
         self.clear_monitor_windows();
         #[cfg(any(windows, target_os = "linux"))]
@@ -866,8 +872,8 @@ impl RdpView {
     }
 
     pub fn apply_settings(&mut self, _: &Settings, cx: &mut Context<Self>) {
-        // Desktop, group and tunnel labels can change without replacing a live session.
-        self.desktop_sessions.clear();
+        // Keep the selected session while refreshing desktop, group and tunnel names.
+        self.desktop_labels_dirty = true;
         cx.notify();
     }
 
@@ -974,18 +980,8 @@ impl RdpView {
     }
 
     fn target(&self) -> String {
-        let host = if self.config.host.contains(':')
-            && !(self.config.host.starts_with('[') && self.config.host.ends_with(']'))
-        {
-            format!("[{}]", self.config.host)
-        } else {
-            self.config.host.clone()
-        };
-        let user = match self.config.domain.as_deref().filter(|s| !s.is_empty()) {
-            Some(domain) => format!("{domain}\\{}", self.config.username),
-            None => self.config.username.clone(),
-        };
-        format!("{user}@{host}:{}", self.config.port)
+        use crate::app::route_labels::{host, rdp_login};
+        rdp_login(&self.config, host(&self.config.host, self.config.port))
     }
 
     fn set_unread(&mut self, unread: bool) {

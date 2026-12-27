@@ -482,6 +482,12 @@ impl RedisView {
                 .then_some(i18n_key::REDIS_REVIEW_DRAFT))
             .or_else(|| {
                 let editor = self.doc.editor.as_ref()?;
+                if let Some(reason) = [&editor.name, &editor.value, &editor.extra]
+                    .into_iter()
+                    .find_map(|field| field.read(cx).submission_blocker())
+                {
+                    return Some(reason);
+                }
                 let EditAction::Ttl(initial) = editor.action else {
                     return None;
                 };
@@ -1122,6 +1128,29 @@ mod tests {
             assert_eq!(view.save_blocker(cx), None);
             assert_eq!(view.editor_command(cx).unwrap().arguments[0], b"PERSIST");
         });
+    }
+
+    #[gpui::test]
+    fn rejected_ttl_paste_cannot_save_the_previous_deadline(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        let (client, _server) = super::super::tests::delayed_redis();
+        view.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            draft_key(view, window, cx);
+            view.client = Some(client);
+            view.finish_review(view.doc.info.clone().unwrap());
+            assert!(view.save_blocker(cx).is_none());
+        });
+        cx.run_until_parked();
+        crate::app::text_input::paste_oversized_text(cx);
+        view.update_in(cx, |view, _, cx| {
+            assert!(view.error.is_some());
+            view.save_editor(cx);
+            assert!(view.busy.is_none(), "sent the old TTL");
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("90");
+        view.read_with(cx, |view, cx| assert!(view.save_blocker(cx).is_none()));
     }
 
     #[gpui::test]

@@ -47,13 +47,11 @@ impl LockState {
             |ws| Some(ws.primary.state.handle),
             &password,
             cx,
-            |this, _, event, window, cx| match event {
+            |this, field, event, window, cx| match event {
                 InputEvent::Submit => this.unlock_workspace(window, cx),
                 InputEvent::Changed => {
                     this.lock_screen.error = None;
-                    this.lock_screen
-                        .password
-                        .update(cx, |input, cx| input.set_invalid(false, cx));
+                    field.update(cx, |input, cx| input.set_invalid(false, cx));
                     cx.notify();
                 }
                 InputEvent::Rejected(message) => {
@@ -414,10 +412,11 @@ impl Workspace {
     }
 
     fn unlock_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let password = self.lock_screen.password.read(cx);
         if !self.lock_screen.locked
             || self.modal_saving
-            || self.lock_screen.password.read(cx).value().is_empty()
-            || self.lock_screen.password.read(cx).is_composing()
+            || password.has_pending_input()
+            || password.accepted_value().is_none_or(str::is_empty)
             || Instant::now() < self.lock_screen.retry_at
             || !self.can_verify_lock(cx)
         {
@@ -861,6 +860,41 @@ mod tests {
             !desktop.read_with(cx, |view, _| view.is_running()),
             "Disconnect did not run"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn unlock_skips_pending_and_rejected_password_replacements(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.app_lock.password_hash = Some(app_lock::create("fixture password").unwrap());
+            ws.lock_workspace(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("previous");
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        let button = cx.debug_bounds("unlock-workspace").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        let no_attempt = |cx: &mut gpui::VisualTestContext| {
+            owner.read_with(cx, |ws, _| {
+                assert!(ws.lock_screen.locked && !ws.lock_screen.busy);
+                assert_eq!(ws.lock_screen.failures, 0);
+            });
+        };
+        no_attempt(cx);
+        cx.update(|_, cx| copy.publish("replacement".into(), cx));
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.lock_screen.password.read(cx).value(), "replacement")
+        });
+        crate::app::text_input::paste_oversized_text(cx);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        no_attempt(cx);
     }
 
     #[cfg(target_os = "linux")]

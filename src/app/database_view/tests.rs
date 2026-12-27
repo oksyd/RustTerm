@@ -252,6 +252,75 @@ pub(super) fn sqlite_fixture(directory: &tempfile::TempDir) -> (DatabaseConfig, 
         })
 }
 
+fn sql_editor<'a>(
+    app: &'a mut gpui::TestAppContext,
+    directory: &tempfile::TempDir,
+) -> (Entity<DatabaseView>, &'a mut gpui::VisualTestContext) {
+    let (config, client) = sqlite_fixture(directory);
+    let (view, cx) = results_pane(app);
+    view.update_in(cx, |view, window, cx| {
+        view.config = config;
+        view.client = Some(client);
+        view.state = State::Connected;
+        view.documents[0].sql_input.update(cx, |input, cx| {
+            input.set_value("SELECT 1", cx);
+            input.focus_handle().focus(window, cx);
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    (view, cx)
+}
+
+#[gpui::test]
+fn run_waits_for_a_fresh_click_after_a_pending_sql_paste(app: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (view, cx) = sql_editor(app, &directory);
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    cx.run_until_parked();
+    let run = cx.debug_bounds("database-run").unwrap().center();
+    cx.simulate_click(run, Default::default());
+    cx.update(|_, cx| copy.publish("SELECT 2".into(), cx));
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert!(view.documents[0].history.is_empty());
+        assert_eq!(view.documents[0].sql_input.read(cx).value(), "SELECT 2");
+    });
+    cx.simulate_click(run, Default::default());
+    view.update_in(cx, |view, _, cx| {
+        assert_eq!(view.documents[0].history, ["SELECT 2"]);
+        view.disconnect(cx);
+    });
+}
+
+#[gpui::test]
+fn rejected_sql_paste_cannot_run_the_previous_selection_or_script(app: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (view, cx) = sql_editor(app, &directory);
+    crate::app::text_input::paste_oversized_text(cx);
+    cx.simulate_keystrokes("ctrl-enter");
+    for id in ["database-run", "database-run-script"] {
+        let button = cx.debug_bounds(id).unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+    }
+    view.update_in(cx, |view, window, cx| {
+        let doc = &view.documents[0];
+        assert!(doc.history.is_empty(), "ran {:?}", doc.history);
+        assert!(doc.error.is_some());
+        assert_eq!(doc.sql_input.read(cx).value(), "SELECT 1");
+        doc.sql_input.read(cx).focus_handle().focus(window, cx);
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("SELECT 2");
+    cx.simulate_keystrokes("ctrl-enter");
+    view.update_in(cx, |view, _, cx| {
+        assert_eq!(view.documents[0].history, ["SELECT 2"]);
+        view.disconnect(cx);
+    });
+}
+
 #[gpui::test]
 fn ctrl_enter_can_only_submit_sql_from_a_visible_query_editor(app: &mut gpui::TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
@@ -401,6 +470,26 @@ fn compact_query_toolbar_preserves_run_and_restore_actions_across_tabs(
         cx.debug_bounds("database-cell-0-0").unwrap().top(),
         original
     );
+}
+
+#[gpui::test]
+fn menu_paste_into_sql_waits_for_the_terminal_selection(app: &mut gpui::TestAppContext) {
+    let (view, cx) = results_pane(app);
+    let (input, copy) = view.update_in(cx, |view, window, cx| {
+        let input = view.documents[0].sql_input.clone();
+        input.update(cx, |input, cx| {
+            input.set_value("draft", cx);
+            input.select_all(cx);
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string("SELECT 1".into()));
+        let copy = crate::app::clipboard::SelectionBuffer::Clipboard.request(cx);
+        view.paste_sql(window, cx);
+        (input, copy)
+    });
+    input.read_with(cx, |field, _| assert_eq!(field.value(), "draft"));
+    cx.update(|_, cx| copy.publish("SELECT 2".into(), cx));
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| assert_eq!(field.value(), "SELECT 2"));
 }
 
 #[gpui::test]

@@ -1,4 +1,4 @@
-use super::{LeaveAction, Tab, Workspace};
+use super::{LeaveAction, Tab, Workspace, tab_windows::SessionWindow};
 use crate::app::pane::Pane;
 use gpui::{AnyWindowHandle, App, Context, PromptLevel, Window, WindowId};
 use rustterm::config::Connection;
@@ -64,13 +64,26 @@ pub(super) struct ClosePrompt {
 }
 
 impl ClosePrompt {
-    fn with_command_draft(prompt: Option<Self>, dirty: bool, quit: bool) -> Option<Self> {
-        if !dirty {
+    fn with_drafts<'a>(
+        prompt: Option<Self>,
+        hosts: impl IntoIterator<Item = &'a SessionWindow>,
+        quit: bool,
+        cx: &App,
+    ) -> Option<Self> {
+        let mut command = false;
+        let mut forwarding = false;
+        for host in hosts {
+            command |= host.ui.palette.has_command_edits(cx);
+            forwarding |= host.dock.edited_ports(cx).is_some();
+        }
+        if !command && !forwarding {
             return prompt;
         }
         let mut prompt = prompt.unwrap_or_else(|| Self {
             title: tr(if quit {
                 key::WORKSPACE_QUIT_CONFIRM
+            } else if forwarding {
+                key::CONNECTIONS_UNSAVED_CHANGES
             } else {
                 key::WORKSPACE_DISCARD_COMMAND
             })
@@ -82,15 +95,18 @@ impl ClosePrompt {
                 key::COMMON_CLOSE
             },
         });
-        let warning = format!(
-            "{}\n{}",
-            tr(key::WORKSPACE_SAVED_COMMAND),
-            tr(key::WORKSPACE_CLOSE_UNSAVED_EDITS)
-        );
-        prompt.detail = Some(match prompt.detail {
-            Some(previous) => format!("{previous}\n\n{warning}"),
-            None => warning,
-        });
+        let mut details: Vec<_> = prompt.detail.into_iter().collect();
+        if command {
+            details.push(format!(
+                "{}\n{}",
+                tr(key::WORKSPACE_SAVED_COMMAND),
+                tr(key::WORKSPACE_CLOSE_UNSAVED_EDITS)
+            ));
+        }
+        if forwarding {
+            details.push(tr(key::PORTS_RULE_UNSAVED).to_owned());
+        }
+        prompt.detail = Some(details.join("\n\n"));
         Some(prompt)
     }
 
@@ -242,11 +258,11 @@ impl Workspace {
             .flat_map(|tab| tab.layout.pane_ids())
             .filter_map(|id| self.closing_pane(id, cx))
             .collect();
-        ClosePrompt::with_command_draft(
+        ClosePrompt::with_drafts(
             ClosePrompt::for_exit(&panes, !self.detached.is_empty()),
-            self.hosts()
-                .any(|host| host.ui.palette.has_command_edits(cx)),
+            self.hosts(),
             true,
+            cx,
         )
     }
 
@@ -321,7 +337,7 @@ impl Workspace {
         if self.lock_screen.locked
             || self.closing
             || self.confirming_close
-            || self.ui_for(window).dialog.composing(cx)
+            || self.ui_for(window).dialog.has_pending_input(cx)
             || self.host_state(window).prompts.is_busy()
         {
             return false;
@@ -426,11 +442,18 @@ impl Workspace {
         else {
             return;
         };
-        let dirty =
-            target == CloseTarget::Window && self.ui_for(window).palette.has_command_edits(cx);
-        let Some(prompt) =
-            ClosePrompt::with_command_draft(ClosePrompt::for_panes(&panes), dirty, false)
-        else {
+        let handle = window.window_handle();
+        let closes_window = target == CloseTarget::Window
+            || (handle != self.primary.state.handle
+                && self
+                    .window_pane_ids(handle.window_id())
+                    .all(|id| ids.contains(&id)));
+        let Some(prompt) = ClosePrompt::with_drafts(
+            ClosePrompt::for_panes(&panes),
+            closes_window.then(|| self.host(window)),
+            false,
+            cx,
+        ) else {
             self.finish_close(ids, target, window, cx);
             return;
         };
@@ -654,7 +677,11 @@ mod tests {
                     .unwrap()
                     .contains(tr(key::WORKSPACE_CLOSE_UPLOADS))
             );
-            ws.menu_action(MenuAction::Disconnect, window, cx);
+            let Pane::Terminal(view) = &ws.panes[&id] else {
+                panic!("expected a terminal");
+            };
+            let (target, _) = view.read(cx).connection_command();
+            ws.menu_action(MenuAction::TerminalConnection(target), window, cx);
             id
         });
         cx.run_until_parked();

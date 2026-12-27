@@ -455,7 +455,7 @@ impl DatabaseView {
         let Some(edit) = &table.edit else {
             return false;
         };
-        if edit.input.read(cx).is_composing() {
+        if edit.mode == CellMode::Value && edit.input.read(cx).submission_blocker().is_some() {
             return false;
         }
         let Some(schema) = &table.schema else {

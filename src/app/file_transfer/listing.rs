@@ -10,9 +10,10 @@ struct SearchPreview {
     row: Option<usize>,
 }
 
-enum SearchChange {
+pub(super) enum SearchChange {
     Query,
     Listing,
+    ScrolledPastPreview,
 }
 
 pub(super) struct FileSearch {
@@ -76,7 +77,7 @@ pub(super) fn wide_listing(width: f32) -> bool {
 
 impl FileTransferView {
     pub(super) fn cancel_file_search(&mut self, cx: &mut Context<Self>) {
-        self.restore_search_origin();
+        self.reset_search_preview();
         self.finish_file_search(cx);
     }
 
@@ -85,28 +86,22 @@ impl FileTransferView {
         self.search.origin = None;
         self.search.preview = None;
         self.search.matches.clear();
-        let input = self.search.query.read(cx);
-        if !input.value().is_empty() || input.is_composing() || input.edit_rejected() {
-            self.search.query.update(cx, |input, cx| input.clear(cx));
-        }
+        // Even an empty field can have a pending paste or undo history.
+        self.search.query.update(cx, |input, cx| input.clear(cx));
     }
 
-    fn restore_search_origin(&mut self) {
+    pub(super) fn reset_search_preview(&mut self) {
+        self.search.preview = None;
         if let Some(origin) = self.search.origin.take() {
             self.restore_scroll(origin);
         }
     }
 
-    pub(super) fn update_file_matches(&mut self, cx: &mut Context<Self>) {
-        self.sync_file_search(SearchChange::Listing, cx);
-    }
-
-    fn sync_file_search(&mut self, change: SearchChange, cx: &mut Context<Self>) {
+    pub(super) fn sync_file_search(&mut self, change: SearchChange, cx: &mut Context<Self>) {
         let query = self.search.query.read(cx).value();
         self.search.matches = matching_files(&self.entries, query);
         if query.is_empty() {
-            self.search.preview = None;
-            self.restore_search_origin();
+            self.reset_search_preview();
         } else {
             if self.search.origin.is_none() {
                 self.search.origin = Some(self.scroll_position());
@@ -121,10 +116,14 @@ impl FileTransferView {
             }
             // A refresh may find the first match but must not replace a vanished
             // target. Only editing the query or navigating may choose another.
-            if let Some(index) = self.search.current() {
-                self.scroll.scroll_to_item(index, ScrollStrategy::Center);
-            } else if self.search.preview.is_none() || matches!(change, SearchChange::Query) {
-                self.preview_match(nearest_match(&self.search.matches, self.cursor));
+            match self.search.current() {
+                Some(index) if !matches!(change, SearchChange::ScrolledPastPreview) => {
+                    self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+                }
+                None if self.search.preview.is_none() || matches!(change, SearchChange::Query) => {
+                    self.preview_match(nearest_match(&self.search.matches, self.cursor));
+                }
+                _ => {}
             }
         }
         cx.notify();
@@ -149,15 +148,13 @@ impl FileTransferView {
         self.sort.select(column);
         sort_entries(&mut self.entries, self.sort);
         self.restore_position(position);
-        self.scroll.scroll_to_item_strict(
-            self.cursor.unwrap_or(0),
-            if self.cursor.is_some() {
-                ScrollStrategy::Center
-            } else {
-                ScrollStrategy::Top
-            },
-        );
-        self.update_file_matches(cx);
+        if let Some(row) = self.primary_selection().or(self.cursor) {
+            self.scroll
+                .scroll_to_item_strict(row, ScrollStrategy::Center);
+        } else {
+            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        }
+        self.sync_file_search(SearchChange::Listing, cx);
     }
 
     fn column_header(&self, column: Column, cx: &Context<Self>) -> AnyElement {
@@ -177,6 +174,7 @@ impl FileTransferView {
             Some((self.column_header(Column::Modified, cx), self.wide)),
             self.column_header(Column::Size, cx),
         )
+        .map(|header| self.keep_editor_focus(header, cx))
         .pr(px(10. + ui::SCROLLBAR_WIDTH))
         .h(px(FILE_ROW_HEIGHT))
         .flex_shrink_0()

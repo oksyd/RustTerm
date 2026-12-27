@@ -89,7 +89,8 @@ impl CommandNames {
 impl Palette {
     pub(in crate::app::workspace) fn has_command_edits(&self, cx: &App) -> bool {
         self.editing.as_ref().is_some_and(|draft| {
-            draft.fields().0 != self.name.read(cx).value()
+            self.has_pending_input(cx)
+                || draft.fields().0 != self.name.read(cx).value()
                 || !draft.same_text(self.command.read(cx).value())
         })
     }
@@ -145,6 +146,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let panel = &self.ui_for(window).palette;
+        if panel.has_pending_input(cx) {
+            return;
+        }
         let Some(draft) = panel.editing.clone() else {
             return;
         };
@@ -221,7 +225,7 @@ impl Workspace {
             || self.modal_saving
             || self.lock_screen.locked
             || self.host_state(window).prompts.is_busy()
-            || panel.is_composing(cx)
+            || panel.has_pending_input(cx)
         {
             return;
         }
@@ -320,17 +324,42 @@ impl Workspace {
         } else {
             ("save-command", i18n_key::COMMON_SAVE)
         };
-        card.child(tr(i18n_key::WORKSPACE_SAVED_COMMAND))
-            .child(panel.name.clone())
-            .child(div().h(px(150.)).child(panel.command.clone()))
+        let field = |input: &Entity<TextInput>, other: &Entity<TextInput>| {
+            let other = other.clone();
+            div()
+                .flex_shrink_0()
+                .capture_any_mouse_down(move |event, window, cx| {
+                    if matches!(event.button, MouseButton::Left | MouseButton::Right)
+                        && other.read(cx).has_pending_input()
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                })
+                .child(input.clone())
+        };
+        let fields = div()
+            .id("command-edit-fields")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_h_0()
+            .overflow_y_scroll()
+            .map(ui::preserve_scroll_axes)
+            .child(field(&panel.name, &panel.command))
+            .child(field(&panel.command, &panel.name))
             .when(conflict, |card| {
                 card.child(ui::feedback(tr(i18n_key::WORKSPACE_COMMAND_CHANGED), false))
-            })
+            });
+        card.child(tr(i18n_key::WORKSPACE_SAVED_COMMAND))
+            .child(ui::scrollable(fields, Some(panel.editor_scroll.clone())))
             .child(
                 div()
                     .flex()
+                    .flex_shrink_0()
                     .gap_2()
                     .justify_end()
+                    .map(ui::preserve_input_focus)
                     .when(matches!(draft, Draft::Saved(_)) && !conflict, |row| {
                         row.child(
                             ui::text_button_with_reason(

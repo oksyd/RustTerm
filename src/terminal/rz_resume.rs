@@ -32,7 +32,7 @@ impl Terminal {
         }
         let text: String = (start.0..=end.0)
             .map(Line)
-            .map(|row| self.row_text(row, 0..self.content_columns(row), true))
+            .map(|row| self.row_text(row, 0..self.content_columns(row)))
             .collect();
         text.strip_prefix('l').unwrap_or(&text) == NOTICE
     }

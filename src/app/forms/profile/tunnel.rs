@@ -34,6 +34,7 @@ impl Route<'_> {
                 title: vpn.name.clone(),
                 detail: Some(vpn.gateway.protocol_name().to_owned()),
                 address: None,
+                group: None,
             },
             Self::Ssh(profile) => match &profile.connection {
                 Connection::Ssh(ssh) => {
@@ -41,10 +42,12 @@ impl Route<'_> {
                     let route = labels
                         .vpn(profile)
                         .map_or_else(String::new, |vpn| format!("{vpn} → SSH · "));
+                    let group = path(profile);
                     Choice {
                         title: profile.name.clone(),
-                        detail: Some(format!("{route}{} · {address}", path(profile))),
+                        detail: Some(format!("{route}{group} · {address}")),
                         address: Some(address),
+                        group: Some(group.to_owned()),
                     }
                 }
                 _ => Choice::label(&profile.name),

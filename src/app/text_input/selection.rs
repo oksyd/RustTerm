@@ -9,9 +9,14 @@ pub(super) enum Unit {
 }
 
 #[derive(Default)]
-pub(super) enum Motion {
+pub(super) enum Interaction {
     #[default]
     Idle,
+    // The paste belongs to this selection. Moving the caret, editing, or
+    // leaving the field replaces the interaction and drops the waiting task.
+    Pasting {
+        _task: gpui::Task<()>,
+    },
     Column(usize),
     Drag {
         unit: Unit,
@@ -20,7 +25,7 @@ pub(super) enum Motion {
     },
 }
 
-impl Motion {
+impl Interaction {
     pub(super) fn vertical_offset(
         &self,
         text: &str,
@@ -52,13 +57,7 @@ impl Motion {
 }
 
 impl TextInput {
-    pub(super) fn move_vertical(
-        &mut self,
-        motion: Motion,
-        key: &str,
-        extend: bool,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn move_vertical(&mut self, key: &str, extend: bool, cx: &mut Context<Self>) {
         let down = matches!(key, "down" | "pagedown" | "page-down");
         let rows = if matches!(key, "up" | "down") {
             1
@@ -79,9 +78,11 @@ impl TextInput {
             }
             rows as usize
         };
-        let (target, column) = motion.vertical_offset(&self.content, self.cursor, down, rows);
-        self.motion = Motion::Column(column);
+        let (target, column) =
+            self.interaction
+                .vertical_offset(&self.content, self.cursor, down, rows);
         self.move_cursor(target, extend, cx);
+        self.interaction = Interaction::Column(column);
     }
 
     pub(super) fn horizontal_offset(&self, forward: bool, by_word: bool) -> usize {
@@ -146,17 +147,17 @@ impl TextInput {
             origin = self.anchor..self.anchor;
         }
         self.anchor = origin.start;
-        self.motion = Motion::Drag {
+        self.move_cursor(cursor, true, cx);
+        self.interaction = Interaction::Drag {
             unit,
             origin,
             edge: None,
         };
-        self.move_cursor(cursor, true, cx);
     }
 
     // A drag belongs to its starting field, including moves outside its hitbox.
     pub(super) fn capture_selection(&self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.motion, Motion::Drag { .. }) {
+        if !matches!(self.interaction, Interaction::Drag { .. }) {
             return;
         }
         let input = cx.weak_entity();
@@ -166,14 +167,14 @@ impl TextInput {
             }
             let Some(input) = input.upgrade() else { return };
             input.update(cx, |this, cx| {
-                let Motion::Drag { edge, .. } = &mut this.motion else {
+                let Interaction::Drag { edge, .. } = &mut this.interaction else {
                     return;
                 };
                 if event.pressed_button != Some(MouseButton::Left)
                     || !window.is_window_active()
                     || !this.focus.is_focused(window)
                 {
-                    this.motion = Motion::Idle;
+                    this.interaction = Interaction::Idle;
                     cx.notify();
                     return;
                 }
@@ -202,18 +203,18 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.motion, Motion::Drag { .. }) {
+        if !matches!(self.interaction, Interaction::Drag { .. }) {
             return;
         }
         if window.is_window_active() && self.focus.is_focused(window) {
             self.extend_selection(event.position);
         }
-        self.motion = Motion::Idle;
+        self.interaction = Interaction::Idle;
         cx.notify();
     }
 
     pub(super) fn extend_selection(&mut self, position: Point<Pixels>) -> bool {
-        let Motion::Drag { unit, origin, .. } = &self.motion else {
+        let Interaction::Drag { unit, origin, .. } = &self.interaction else {
             return false;
         };
         let Some(bounds) = self.bounds else {
@@ -246,10 +247,10 @@ impl TextInput {
         window: &mut Window,
         cx: &App,
     ) -> Option<Point<Pixels>> {
-        let Motion::Drag {
+        let Interaction::Drag {
             edge: Some((pointer, last)),
             ..
-        } = &mut self.motion
+        } = &mut self.interaction
         else {
             return None;
         };

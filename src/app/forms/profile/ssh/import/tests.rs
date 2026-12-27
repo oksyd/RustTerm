@@ -107,6 +107,36 @@ fn invalid_merged_forwards_leave_all_fields_untouched(app: &mut gpui::TestAppCon
 }
 
 #[gpui::test]
+fn an_ssh_import_error_stays_with_the_failed_host(app: &mut gpui::TestAppContext) {
+    let (view, cx) = form(app, false);
+    for (field, value, visible) in [
+        (key::COMMON_NAME, "Office", true),
+        (key::WORKSPACE_PORT, "2222", false),
+        (key::WORKSPACE_USERNAME, "bob", false),
+        (key::WORKSPACE_HOST, "other.example", false),
+    ] {
+        read_config(&view, cx, "Port invalid");
+        assert!(view.read_with(cx, |form, _| form.ssh_import_error.is_some()));
+        view.update_in(cx, |form, window, cx| {
+            window.activate_window();
+            form.fields
+                .field(field)
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(value);
+        cx.run_until_parked();
+        view.read_with(cx, |form, cx| {
+            assert_eq!(form.fields.get(field, cx), value);
+            assert_eq!(form.ssh_import_error.is_some(), visible);
+        });
+    }
+}
+
+#[gpui::test]
 fn stale_confirmation_does_not_replace_newer_edits(app: &mut gpui::TestAppContext) {
     let (view, cx) = form(app, true);
     read(&view, cx, "User bob");

@@ -41,6 +41,58 @@ fn edit_ssh(
 }
 
 #[gpui::test]
+fn changing_connection_pages_waits_for_the_pasted_host(app: &mut TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(940.), px(700.)));
+    let form = edit_ssh(&owner, cx);
+    let host = form.read_with(cx, |form, cx| {
+        form.inputs(cx)
+            .into_iter()
+            .find(|input| input.read(cx).value() == "host.example")
+            .expect("SSH host field")
+    });
+    cx.update(|window, cx| host.read(cx).focus_handle().focus(window, cx));
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    assert!(host.read_with(cx, |input, _| input.is_pasting()));
+    click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+    cx.update(|_, cx| copy.publish("build.example".into(), cx));
+    cx.run_until_parked();
+    host.read_with(cx, |input, _| assert_eq!(input.value(), "build.example"));
+    click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+    assert!(!form.read_with(cx, |form, cx| form.inputs(cx).contains(&host)));
+}
+
+#[gpui::test]
+fn route_picker_and_connection_close_one_layer_per_plain_escape(app: &mut TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(940.), px(700.)));
+    edit_ssh(&owner, cx);
+    click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+    click(cx, "ssh-tunnel");
+    let search = cx.update(|window, cx| window.focused(cx).unwrap());
+    for key in ["ctrl-tab", "shift-escape"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("profile-picker").is_some(), "{key}");
+        cx.update(|window, _| assert!(search.is_focused(window), "{key}"));
+    }
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-v escape");
+    cx.update(|_, cx| copy.publish("late".into(), cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profile-picker").is_some());
+    cx.update(|window, _| assert!(search.is_focused(window)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("profile-picker").is_none());
+    assert!(cx.debug_bounds("ssh-tunnel").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| assert!(ws.primary.ui.dialog.modal.is_none()));
+}
+
+#[gpui::test]
 fn pending_forward_returns_save_test_and_enter_to_the_rule(app: &mut TestAppContext) {
     let (_directory, owner, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(930.), px(650.)));
@@ -85,6 +137,68 @@ fn pending_forward_returns_save_test_and_enter_to_the_rule(app: &mut TestAppCont
         assert!(cx.debug_bounds("profile-pending-rule").is_some());
         assert!(cx.debug_bounds("modal-error").is_none());
     }
+}
+
+#[gpui::test]
+fn releasing_cancel_after_the_destination_test_finishes_keeps_the_result(app: &mut TestAppContext) {
+    check_late_cancel(app, ProbeScope::Destination, "test-profile");
+}
+
+#[gpui::test]
+fn releasing_cancel_after_the_gateway_test_finishes_keeps_the_result(app: &mut TestAppContext) {
+    check_late_cancel(app, ProbeScope::Gateway, "test-vpn-gateway");
+}
+
+fn check_late_cancel(app: &mut TestAppContext, scope: ProbeScope, selector: &'static str) {
+    use crate::app::{connection_progress::Attempt, forms::ProfileTest};
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(1024.), px(840.)));
+    let form = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        // Leave both endpoints empty so a fresh test only runs local validation.
+        ws.edit_profile(None, ProfileKind::Ssh, window, cx);
+        let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
+            panic!("expected the SSH editor");
+        };
+        form.clone()
+    });
+    cx.run_until_parked();
+    if scope == ProbeScope::Gateway {
+        click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+        click(cx, "ssh-tunnel");
+        cx.simulate_input("anyconnect");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+    }
+    form.update_in(cx, |form, _, cx| {
+        form.test = Some(ProfileTest::new(
+            1,
+            scope,
+            Default::default(),
+            gpui::Task::ready(()),
+            Attempt::start(cx).1,
+        ));
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let point = cx.debug_bounds(selector).unwrap().center();
+    cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+    form.update_in(cx, |form, _, cx| {
+        form.test.as_mut().unwrap().finish(
+            Err("offline".to_owned().into()),
+            std::time::Duration::from_millis(10),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds(selector).unwrap().contains(&point));
+    cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(form.read_with(cx, |form, _| {
+        form.test.as_ref().is_some_and(ProfileTest::failed)
+    }));
+    click(cx, selector);
+    assert!(form.read_with(cx, |form, _| form.test.is_none()));
 }
 
 #[gpui::test]
@@ -347,12 +461,32 @@ fn successful_save_only_clears_its_own_errors(app: &mut TestAppContext) {
 #[gpui::test]
 fn group_validation_stays_in_the_editor(app: &mut TestAppContext) {
     let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
-    workspace.update_in(cx, |ws, window, cx| {
+    let name = workspace.update_in(cx, |ws, window, cx| {
+        window.activate_window();
         ws.edit_group(None, None, window, cx);
+        ws.primary.ui.dialog.inputs(cx)[0].clone()
+    });
+    cx.run_until_parked();
+    workspace.update_in(cx, |ws, window, cx| {
+        ws.primary.ui.dialog.save.focus(window, cx);
         ws.save_modal(window, cx);
     });
-    assert!(cx.debug_bounds("modal-error").is_some());
-    cx.update(|_, cx| assert!(workspace.read(cx).notices.latest().is_none()));
+    cx.update(|window, cx| {
+        assert!(workspace.read(cx).notices.latest().is_none());
+        assert!(name.read(cx).focus_handle().is_focused(window));
+    });
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+    cx.simulate_input("Operations");
+    cx.run_until_parked();
+    cx.update(|_, cx| assert_eq!(name.read(cx).value(), "Operations"));
+    assert!(cx.debug_bounds("input-validation-error").is_none());
+    assert!(cx.debug_bounds("modal-error").is_none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    workspace.read_with(cx, |ws, _| {
+        assert!(ws.primary.ui.dialog.modal.is_none());
+        assert_eq!(ws.config.groups[0].name, "Operations");
+    });
 }
 
 #[gpui::test]
@@ -423,14 +557,12 @@ fn an_incorrect_current_password_returns_to_its_input(app: &mut TestAppContext) 
     });
 }
 
-#[gpui::test]
-fn sync_rejects_a_wrong_device_password_in_place_and_keeps_the_repository(
-    app: &mut TestAppContext,
-) {
-    let (directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
+fn open_sync_settings(
+    workspace: &gpui::Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> (gpui::Entity<TextInput>, gpui::Entity<TextInput>) {
     cx.simulate_resize(size(px(1080.), px(840.)));
-    let address = directory.path().join("repository").display().to_string();
-    let (repository, password) = workspace.update_in(cx, |ws, window, cx| {
+    workspace.update_in(cx, |ws, window, cx| {
         window.activate_window();
         ws.config.app_lock.password_hash =
             Some(rustterm::app_lock::create("example password").unwrap());
@@ -438,13 +570,49 @@ fn sync_rejects_a_wrong_device_password_in_place_and_keeps_the_repository(
         ws.open_settings(SettingsSection::Sync, window, cx);
         let inputs = ws.primary.ui.dialog.inputs(cx);
         (inputs[0].clone(), inputs[1].clone())
-    });
-    let input = cx.debug_bounds("sync-address-input").unwrap();
-    cx.simulate_click(input.center(), Modifiers::default());
-    cx.simulate_input(&address);
+    })
+}
+
+#[gpui::test]
+fn a_cancelled_paste_cannot_replace_a_sync_address(app: &mut TestAppContext) {
+    let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
+    let (repository, _) = open_sync_settings(&workspace, cx);
+    click(cx, "sync-address-input");
+    cx.simulate_input("repository");
+    for action in ["caret", "escape"] {
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        assert!(repository.read_with(cx, |field, _| field.is_pasting()));
+        if action == "caret" {
+            click(cx, "sync-address-input");
+        } else {
+            cx.simulate_keystrokes("escape");
+        }
+        cx.update(|_, cx| copy.publish("late".into(), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("sync-address-input").is_some());
+        repository.read_with(cx, |field, _| assert_eq!(field.value(), "repository"));
+    }
+}
+
+#[gpui::test]
+fn sync_rejects_a_wrong_device_password_in_place_and_keeps_the_repository(
+    app: &mut TestAppContext,
+) {
+    let (directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
+    let address = directory.path().join("repository").display().to_string();
+    let (repository, password) = open_sync_settings(&workspace, cx);
+    click(cx, "sync-address-input");
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-v");
+    click(cx, "sync-password-input");
+    let target = cx.debug_bounds("sync-password-input").unwrap().center();
+    cx.simulate_mouse_down(target, MouseButton::Right, Modifiers::none());
+    cx.simulate_mouse_up(target, MouseButton::Right, Modifiers::none());
+    cx.update(|_, cx| copy.publish(address.clone(), cx));
+    cx.run_until_parked();
     cx.update(|_, cx| assert_eq!(repository.read(cx).value(), address));
-    let input = cx.debug_bounds("sync-password-input").unwrap();
-    cx.simulate_click(input.center(), Modifiers::default());
+    click(cx, "sync-password-input");
     cx.simulate_input("wrong password");
     cx.update(|_, cx| assert_eq!(password.read(cx).value(), "wrong password"));
     cx.simulate_keystrokes("enter");
@@ -601,6 +769,17 @@ fn shortcut_search_enter_and_escape_stay_inside_the_settings_dialog(app: &mut Te
     cx.run_until_parked();
     let query = owner.read_with(cx, |ws, cx| ws.primary.ui.dialog.inputs(cx)[0].clone());
     query.read_with(cx, |input, _| assert_eq!(input.value(), "ctrl shift r"));
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    assert!(query.read_with(cx, |input, _| input.is_pasting()));
+    cx.simulate_keystrokes("escape");
+    cx.update(|_, cx| copy.publish("ctrl shift b".into(), cx));
+    cx.run_until_parked();
+    query.read_with(cx, |input, _| {
+        assert!(!input.is_pasting());
+        assert_eq!(input.value(), "ctrl shift r");
+        assert_eq!(input.selected_text(), Some("ctrl shift r"));
+    });
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     owner.update_in(cx, |ws, window, cx| {
@@ -611,6 +790,73 @@ fn shortcut_search_enter_and_escape_stay_inside_the_settings_dialog(app: &mut Te
     cx.simulate_keystrokes("escape");
     cx.run_until_parked();
     owner.read_with(cx, |ws, _| assert!(ws.primary.ui.dialog.modal.is_none()));
+}
+
+#[gpui::test]
+fn dismissing_a_field_menu_does_not_close_the_settings_dialog(app: &mut TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(1024.), px(700.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::Shortcuts, window, cx);
+    });
+    cx.run_until_parked();
+    let filter = cx.debug_bounds("shortcut-filter").unwrap().center();
+    cx.simulate_mouse_down(filter, gpui::MouseButton::Right, Default::default());
+    cx.simulate_mouse_up(filter, gpui::MouseButton::Right, Default::default());
+    cx.run_until_parked();
+    let close = cx.debug_bounds("settings-cancel").unwrap().center();
+    assert!(
+        !cx.debug_bounds("input-edit-paste")
+            .unwrap()
+            .contains(&close)
+    );
+    cx.simulate_click(close, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("input-edit-paste").is_none());
+    assert!(cx.debug_bounds("settings-dialog").is_some());
+    cx.simulate_click(close, Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-dialog").is_none());
+}
+
+#[gpui::test]
+fn pending_settings_paste_stays_in_its_field_until_the_new_value_arrives(app: &mut TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(1024.), px(700.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::Appearance, window, cx);
+    });
+    cx.run_until_parked();
+    let font = owner.read_with(cx, |ws, cx| ws.primary.ui.dialog.inputs(cx)[0].clone());
+    for (key, value) in [
+        ("tab", "Example Mono"),
+        ("shift-tab", "Other Mono"),
+        ("save", "Last Mono"),
+        ("section", "Another Mono"),
+    ] {
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        assert!(font.read_with(cx, |input, _| input.is_pasting()));
+        match key {
+            "section" => click(cx, i18n_key::CONNECTIONS_GENERAL),
+            "save" => click(cx, "settings-save"),
+            _ => cx.simulate_keystrokes(key),
+        }
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("settings-dialog").is_some(),
+            "{key} submitted stale settings"
+        );
+        cx.update(|_, cx| copy.publish(value.into(), cx));
+        cx.run_until_parked();
+        font.read_with(cx, |input, _| {
+            assert_eq!(input.value(), value, "{key} discarded the paste")
+        });
+    }
+    cx.simulate_keystrokes("tab");
+    cx.update(|window, cx| assert!(!font.read(cx).focus_handle().is_focused(window)));
 }
 
 #[gpui::test]
@@ -897,9 +1143,7 @@ fn modal_rejected_alias_paste_cannot_rename_the_session_to_the_previous_draft(
 }
 
 #[gpui::test]
-fn modal_rejected_password_paste_blocks_enter_and_connect_until_corrected(
-    app: &mut TestAppContext,
-) {
+fn modal_password_paste_blocks_enter_and_connect_until_accepted(app: &mut TestAppContext) {
     let profile = Profile::rdp(
         "Desktop",
         RdpConfig {
@@ -929,9 +1173,17 @@ fn modal_rejected_password_paste_blocks_enter_and_connect_until_corrected(
         assert_eq!(secret.read(cx).value(), "previous");
         secret.read(cx).focus_handle().focus(window, cx);
     });
-    cx.simulate_keystrokes("ctrl-a");
-    cx.simulate_input("corrected");
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    click(cx, "connection-auth-submit");
+    cx.update(|_, cx| copy.publish("corrected".into(), cx));
     cx.run_until_parked();
+    cx.update(|window, cx| {
+        let Some(Modal::Auth { secret, .. }) = owner.read(cx).modal_in(window) else {
+            panic!("submitted a password before the paste completed")
+        };
+        assert_eq!(secret.read(cx).value(), "corrected");
+    });
     assert!(cx.debug_bounds("input-validation-error").is_none());
     cx.update(|window, cx| assert!(owner.read(cx).modal_submit_enabled(window, cx)));
 }
@@ -1062,6 +1314,25 @@ fn edit_office_gateway(
     cx.run_until_parked();
     click(&mut cx, "manage-vpn");
     (_directory, owner, cx, form, gateway)
+}
+
+#[gpui::test]
+fn testing_a_gateway_waits_for_the_pasted_url(app: &mut TestAppContext) {
+    let (_directory, _owner, ref mut cx, form, _) = edit_office_gateway(app);
+    let url = form.read_with(cx, |form, cx| form.inputs(cx)[1].clone());
+    cx.update(|window, cx| url.read(cx).focus_handle().focus(window, cx));
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-a backspace ctrl-v");
+    url.read_with(cx, |input, _| {
+        assert!(input.value().is_empty() && input.is_pasting());
+    });
+    click(cx, "test-vpn-gateway");
+    cx.update(|_, cx| copy.publish("https://vpn.example.invalid".into(), cx));
+    cx.run_until_parked();
+    url.read_with(cx, |input, _| {
+        assert_eq!(input.value(), "https://vpn.example.invalid");
+        assert!(input.validation_message().is_none());
+    });
 }
 
 #[gpui::test]

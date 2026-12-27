@@ -2,7 +2,6 @@ use super::*;
 use alacritty_terminal::{
     index::Side,
     selection::{Selection, SelectionType},
-    term::cell::LineLength,
 };
 use std::time::{Duration, Instant};
 
@@ -397,7 +396,7 @@ impl Terminal {
         let mut text = String::new();
         while line <= grid.bottommost_line() && text.len() < MAX_COMMAND_BYTES {
             let count = width.min(MAX_COMMAND_BYTES - text.len());
-            text.push_str(&self.row_text(line, 0..count, true));
+            text.push_str(&self.row_text(line, 0..count));
             if count < width || !self.row_wraps(line) {
                 break;
             }
@@ -502,7 +501,7 @@ impl Terminal {
             Side::Right
         } else if end.column.0 == 0 && end.line > start.line {
             end.line.0 -= 1;
-            end.column = Column(grid[end.line].line_length().0.saturating_sub(1));
+            end.column = Column(self.content_columns(end.line).saturating_sub(1));
             Side::Right
         } else {
             Side::Left
@@ -606,13 +605,18 @@ impl Terminal {
         let id = id
             .or(self.shell.snapshot.focused_command)
             .or_else(|| self.last_completed_command().map(|command| command.id));
-        let anchor = self
+        let command = self
             .shell
             .snapshot
             .commands
             .iter()
-            .find(|command| Some(command.id) == id)
-            .and_then(|command| command.anchors.output.clone());
+            .find(|command| Some(command.id) == id);
+        // Only an explicit output selection includes the recorded final newline.
+        // A manual selection can cover the same cells without selecting it.
+        let trailing_newline = command
+            .and_then(|command| command.output.as_deref())
+            .is_some_and(|text| text.ends_with('\n'));
+        let anchor = command.and_then(|command| command.anchors.output.clone());
         let Some(anchor) = anchor.filter(|anchor| {
             let mut previous = None;
             anchor.stamps.iter().all(|&stamp| {
@@ -642,24 +646,12 @@ impl Terminal {
         self.viewport_anchor = Some(anchor.start.0);
         self.restore_viewport();
         self.selection_anchor = Some(anchor);
-        self.selection_kind = Some(SelectionKind::Character);
+        self.selection_kind = Some(SelectionKind::CommandBlock { trailing_newline });
         self.selection_invalidated = false;
         self.shell.snapshot.command_unavailable = None;
         self.term.selection = Some(selection);
         self.shell.snapshot.focused_command = id;
         self.version = self.version.wrapping_add(1);
-    }
-
-    pub(super) fn selected_command_output(
-        &self,
-        anchor: &reading::SelectionAnchor,
-    ) -> Option<&str> {
-        self.shell
-            .snapshot
-            .commands
-            .iter()
-            .find(|command| command.anchors.output.as_ref() == Some(anchor))
-            .and_then(|command| command.output.as_deref())
     }
 
     fn shell_anchor(&self) -> Option<(u64, usize)> {
@@ -691,7 +683,7 @@ impl Terminal {
             if first > last {
                 return None;
             }
-            let current = self.row_text(line, first..last.min(self.content_columns(line)), true);
+            let current = self.row_text(line, first..last.min(self.content_columns(line)));
             let wrapped = self.row_wraps(line);
             if matches!(kind, ShellText::Command) && !wrapped {
                 text.push_str(current.trim_end_matches(' '));

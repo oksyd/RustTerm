@@ -31,6 +31,7 @@ pub fn preferences_item(
         .id(id)
         .tab_index(0)
         .tab_stop(selected)
+        .map(super::preserve_input_focus)
         .flex()
         .items_center()
         .gap_2()

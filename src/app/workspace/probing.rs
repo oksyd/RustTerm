@@ -50,7 +50,7 @@ impl Workspace {
             || self.modal_saving
             || self.primary.state.is_locked()
             || self.primary.state.prompts.is_busy()
-            || self.primary.ui.dialog.composing(cx)
+            || self.primary.ui.dialog.has_pending_input(cx)
             || self.active_authentication(window, cx).is_some()
         {
             return;

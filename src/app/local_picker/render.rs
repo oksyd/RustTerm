@@ -1,11 +1,17 @@
-use super::{Control, ListingState, Picker, PickerMode, Purpose, RowAction, model::PlaceKind, ui};
+use super::{
+    Control, ListingState, LocalTarget, Picker, PickerMode, Purpose, RowAction, model::PlaceKind,
+    ui,
+};
 use crate::app::{file_transfer::format_bytes, text_input::TextInput, ui::escaped_name};
 use gpui::{
     AnyElement, Context, Div, FontWeight, IntoElement, MouseButton, Render, Window, div,
     prelude::*, px, rgb, rgba, uniform_list,
 };
 use rustterm::i18n::{messages as key, tr};
-use std::ops::Range;
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 use ui::file_sort::{Column, modified_time};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -113,7 +119,7 @@ impl Picker {
             .flex_none()
             .items_center()
             .children(buttons.map(|(direction, id, icon, label)| {
-                ui::icon_button_enabled(id, icon, label, self.can_travel(direction))
+                ui::icon_button_enabled(id, icon, label, self.can_travel(direction, cx))
                     .debug_selector(move || id.into())
                     .on_hover(Self::hover_hint(tr(label).to_owned(), cx))
                     .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
@@ -121,6 +127,23 @@ impl Picker {
                         cx.listener(move |this, _, window, cx| this.travel(direction, window, cx)),
                     )
             }))
+    }
+
+    // Both selecting text and opening its menu can blur the other field before commit.
+    fn preserve_edit(
+        input: &gpui::Entity<TextInput>,
+        cx: &Context<Self>,
+    ) -> impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static {
+        let input = input.clone();
+        cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
+            if matches!(event.button, MouseButton::Left | MouseButton::Right)
+                && input.read(cx).has_pending_input()
+            {
+                this.first_click = None;
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
     }
 
     fn address(&self, cx: &mut Context<Self>) -> Div {
@@ -228,6 +251,9 @@ impl Picker {
         };
         let can_refresh = self.directory.is_some() && self.listing_state == ListingState::Idle;
         div()
+            .when_some(self.filename.as_ref(), |row, name| {
+                row.capture_any_mouse_down(Self::preserve_edit(name, cx))
+            })
             .min_h(px(38.))
             .w_full()
             .flex()
@@ -275,13 +301,19 @@ impl Picker {
             panel,
             false,
         );
-        let mut menu = ui::popup::surface(rendering, "picker-places-menu")
+        let menu = ui::popup::surface(rendering, "picker-places-menu")
             .debug_selector(|| "picker-places-menu".into())
             .absolute()
             .left(area.left() - panel.left())
             .top(area.top() - panel.top())
             .w(area.size.width)
-            .max_h(area.size.height)
+            .max_h(area.size.height);
+        let mut rows = div()
+            .when_some(self.menu, |list, index| {
+                ui::reveal_on_resize(list, &self.places_scroll, index, cx)
+            })
+            .id("picker-places-rows")
+            .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.places_scroll);
         let current = self.directory.as_ref().and_then(|dir| {
@@ -293,7 +325,7 @@ impl Picker {
                 .map(|(i, _)| i)
         });
         if self.places.is_empty() {
-            menu = menu.child(div().px_3().child(tr(key::TERMINAL_LOADING_FILES)));
+            rows = rows.child(div().px_3().child(tr(key::TERMINAL_LOADING_FILES)));
         }
         for (i, place) in self.places.iter().enumerate() {
             let (icon, label) = match place.kind {
@@ -303,7 +335,7 @@ impl Picker {
                 PlaceKind::Root => (ui::Icon::Desktop, tr(key::PICKER_FILESYSTEM).to_owned()),
                 PlaceKind::Volume => (ui::Icon::Desktop, escaped_name(&place.label).into_owned()),
             };
-            menu = menu.child(
+            rows = rows.child(
                 ui::popup::row(("picker-place", i), true, self.menu == Some(i))
                     .on_hover(Self::hover_hint(
                         escaped_name(&place.path.to_string_lossy()).into_owned(),
@@ -320,10 +352,16 @@ impl Picker {
                     ),
             );
         }
-        Some(menu.into_any_element())
+        Some(menu.child(rows).into_any_element())
     }
 
-    fn row(&self, i: usize, columns: Columns, cx: &mut Context<Self>) -> AnyElement {
+    fn row(
+        &self,
+        i: usize,
+        columns: Columns,
+        save_target: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(dir) = &self.directory else {
             return div().into_any_element();
         };
@@ -332,10 +370,14 @@ impl Picker {
         };
         let c = ui::colors();
         let generation = self.generation;
-        let selected = dir.is_selected(i);
+        let mode = self.purpose.mode();
+        let selected = if mode == PickerMode::SaveFile {
+            !entry.is_dir && save_target == Some(entry.path.as_path())
+        } else {
+            dir.is_selected(i)
+        };
         let wide = columns == Columns::Wide;
         let stacked = columns == Columns::Stacked;
-        let mode = self.purpose.mode();
         let name = escaped_name(&entry.name).into_owned();
         let display_size = entry.size.map(format_bytes).unwrap_or_default();
         let modified = entry
@@ -348,6 +390,8 @@ impl Picker {
             modified_time(modified, false)
         );
         let selectable = mode.accepts(entry.is_dir);
+        let opens_on_double_click =
+            entry.is_dir || matches!(mode, PickerMode::RdpFile | PickerMode::SaveFile);
         let check = if selectable && mode != PickerMode::SaveFile {
             selection_mark(usize::from(selected), 1)
         } else {
@@ -377,7 +421,7 @@ impl Picker {
                         rgba(0)
                     })
                     .when(selected, |d| d.bg(rgb(c.selected)))
-                    .hover(|s| s.bg(rgb(ui::colors().hover)))
+                    .when(!selected, |d| d.hover(|s| s.bg(rgb(ui::colors().hover))))
                     .child(check)
                     .child(ui::file_icons::column(ui::file_icons::marker(
                         &entry.name,
@@ -455,11 +499,7 @@ impl Picker {
                     } else if event.click_count() == 2
                         && first == Some((generation, i))
                         && !modifiers.shift
-                        && this
-                            .directory
-                            .as_ref()
-                            .and_then(|d| d.row(i))
-                            .is_some_and(|entry| entry.is_dir)
+                        && opens_on_double_click
                     {
                         this.choose(i, RowAction::Open, window, cx);
                     }
@@ -501,7 +541,13 @@ impl Picker {
             })
     }
 
-    fn listing(&self, width: f32, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn listing(
+        &self,
+        width: f32,
+        target: Option<PathBuf>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let c = ui::colors();
         let searching = ui::speed_search::active(&self.query, window, cx);
         let position = self
@@ -516,7 +562,7 @@ impl Picker {
             Columns::Stacked
         };
         let header = |column| {
-            self.sort.header(column).on_click(
+            ui::preserve_input_focus(self.sort.header(column)).on_click(
                 cx.listener(move |this, _, window, cx| this.sort_files(column, window, cx)),
             )
         };
@@ -573,7 +619,11 @@ impl Picker {
             } else {
                 "picker-loading"
             };
+            ui::keep_uniform_selection_visible(&self.scroll, self.cursor, px(super::ROW_HEIGHT));
             div()
+                .when_some(self.filename.as_ref(), |list, name| {
+                    list.capture_any_mouse_down(Self::preserve_edit(name, cx))
+                })
                 .relative()
                 .flex_1()
                 .min_h_0()
@@ -585,7 +635,7 @@ impl Picker {
                         n,
                         cx.processor(move |this, range: Range<usize>, _, cx| {
                             range
-                                .map(|index| this.row(index, layout, cx))
+                                .map(|index| this.row(index, layout, target.as_deref(), cx))
                                 .collect::<Vec<_>>()
                         }),
                     )
@@ -622,7 +672,7 @@ impl Picker {
             ))
     }
 
-    fn footer(&self, cx: &mut Context<Self>) -> Div {
+    fn footer(&self, target: &LocalTarget, cx: &mut Context<Self>) -> Div {
         let c = ui::colors();
         let count = self
             .directory
@@ -640,7 +690,6 @@ impl Picker {
             Purpose::OpenRdp => tr(key::RDP_FILE_OPEN).into(),
             Purpose::SaveFile(_) | Purpose::SaveRdp(_) => tr(key::COMMON_SAVE).into(),
         };
-        let target = self.local_target(cx);
         let unavailable = target.as_ref().err().copied();
         let over_capacity = self.capacity_error(cx);
         let enabled = unavailable.is_none() && over_capacity.is_none();
@@ -698,6 +747,7 @@ impl Picker {
                                 .border_color(rgb(c.border))
                                 .id("picker-filename")
                                 .debug_selector(|| "picker-filename".into())
+                                .capture_any_mouse_down(Self::preserve_edit(&self.path_input, cx))
                                 .child(input),
                         ),
                 )
@@ -747,11 +797,7 @@ impl Picker {
             )
     }
 
-    fn destination_row(
-        &self,
-        target: Result<Option<std::path::PathBuf>, &'static str>,
-        cx: &Context<Self>,
-    ) -> Option<Div> {
+    fn destination_row(&self, target: &LocalTarget, cx: &Context<Self>) -> Option<Div> {
         let label = match self.purpose {
             Purpose::UploadItems(_) => key::PICKER_REMOTE_FOLDER,
             Purpose::ShareReadOnlyFolder => key::PICKER_SHARED_FOLDER,
@@ -853,6 +899,8 @@ impl Render for Picker {
                     .child(div().flex_1().min_w_0().child(self.address(cx))),
             );
         let rendering = ui::RenderPolicy::for_window(window, cx);
+        let target = self.local_target(cx);
+        let footer = self.footer(&target, cx);
         let panel = ui::dialog_surface(rendering)
             .relative()
             .w(px(width))
@@ -861,6 +909,8 @@ impl Render for Picker {
                 this.panel_bounds.replace(bounds) != Some(bounds) && this.menu.is_some()
             }))
             .child(header)
+            .child(self.listing(width, target.ok().flatten(), window, cx))
+            // Clearing an error on the first click must not move the row under the pointer.
             .when_some(self.error.clone(), |d, err| {
                 d.child(
                     div()
@@ -871,8 +921,7 @@ impl Render for Picker {
                         .child(err),
                 )
             })
-            .child(self.listing(width, window, cx))
-            .child(self.footer(cx))
+            .child(footer)
             .when(self.menu.is_some(), |d| {
                 d.child(div().absolute().inset_0().occlude().on_mouse_down(
                     MouseButton::Left,
@@ -1060,24 +1109,222 @@ mod tests {
         cx.simulate_keystrokes("escape");
         assert_eq!(answer.now_or_never(), Some(None));
     }
-    #[gpui::test]
-    fn delayed_path_lookup_does_not_replace_a_rerouted_save_name(app: &mut TestAppContext) {
-        use super::super::{Directory, PickerMode};
-        let dir = tempfile::tempdir().unwrap();
-        let stale = dir.path().join("stale");
-        let output = Rc::new(RefCell::new(None));
+    fn save_picker<'a>(
+        app: &'a mut TestAppContext,
+        dir: &std::path::Path,
+    ) -> (Entity<Picker>, &'a mut VisualTestContext) {
         let (view, cx) = app.add_window_view(|w, cx| {
             Picker::new(
                 Purpose::SaveFile("suggested".into()),
                 "Save".into(),
-                output.clone(),
-                Some(dir.path().to_owned()),
+                Default::default(),
+                Some(dir.to_owned()),
                 w,
                 cx,
             )
         });
         cx.update(|w, _| w.activate_window());
         cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn shrinking_the_picker_keeps_the_selected_volume_ready_for_enter(app: &mut TestAppContext) {
+        use super::super::model::{Place, PlaceKind};
+
+        let dir = tempfile::tempdir().unwrap();
+        let places = (0..8)
+            .map(|n| {
+                let label = format!("Disk {n}");
+                let path = dir.path().join(&label);
+                std::fs::create_dir(&path).unwrap();
+                Place {
+                    kind: PlaceKind::Volume,
+                    label,
+                    path,
+                }
+            })
+            .collect();
+        let (view, cx) = save_picker(app, dir.path());
+        cx.simulate_resize(size(px(640.), px(600.)));
+        cx.run_until_parked();
+        view.update_in(cx, |view, w, cx| {
+            view.focus_control(super::Control::List, w, cx)
+        });
+        let button = cx.debug_bounds("picker-locations").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        view.update_in(cx, |view, _, cx| {
+            view.places = places;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        cx.simulate_resize(size(px(400.), px(280.)));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.directory.as_ref().unwrap().path,
+                dir.path().join("Disk 7")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn a_relative_save_path_keeps_its_folder_during_history_navigation(app: &mut TestAppContext) {
+        use gpui::NavigationDirection::Back;
+        let dir = tempfile::tempdir().unwrap();
+        let current = dir.path().join("current");
+        let child = current.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::create_dir(dir.path().join("child")).unwrap();
+        let (view, cx) = save_picker(app, dir.path());
+        view.update_in(cx, |view, w, cx| view.navigate(current, w, cx));
+        cx.run_until_parked();
+        view.update_in(cx, |view, w, cx| {
+            assert!(view.can_travel(Back, cx));
+            view.travel(Back, w, cx);
+            view.edit_path(w, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("child");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let accept = cx.debug_bounds("picker-accept").unwrap();
+        cx.simulate_click(accept.center(), Default::default());
+        view.read_with(cx, |view, _| {
+            assert_eq!(*view.output.borrow(), Some(vec![child.join("suggested")]));
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_a_row_or_filename_waits_for_the_ime_to_commit_the_address(
+        app: &mut TestAppContext,
+    ) {
+        use gpui::EntityInputHandler;
+
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("报告");
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::create_dir(dir.path().join("bao")).unwrap();
+        let (view, cx) = save_picker(app, dir.path());
+        let filename = cx.debug_bounds("picker-filename").unwrap();
+        cx.simulate_click(filename.center(), Default::default());
+        cx.simulate_keystrokes("ctrl-l");
+        cx.run_until_parked();
+        let address = view.read_with(cx, |view, _| view.path_input.clone());
+        address.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "bao", None, window, cx);
+            assert!(input.is_composing());
+        });
+        cx.run_until_parked();
+        for selector in ["picker-row-0", "picker-filename"] {
+            let point = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_click(point, Default::default());
+            cx.run_until_parked();
+            view.read_with(cx, |view, cx| {
+                assert_eq!(view.directory.as_ref().unwrap().path, dir.path());
+                assert!(address.read(cx).is_composing(), "{selector}");
+            });
+        }
+        address.update_in(cx, |input, window, cx| {
+            input.replace_text_in_range(None, "报告", window, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.directory.as_ref().unwrap().path, destination);
+        });
+    }
+
+    #[gpui::test]
+    fn save_waits_for_the_ime_to_commit_the_filename(app: &mut TestAppContext) {
+        use gpui::EntityInputHandler;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("existing.txt"), []).unwrap();
+        let (view, cx) = save_picker(app, dir.path());
+        let output = view.read_with(cx, |view, _| view.output.clone());
+        let field = view.read_with(cx, |view, _| view.filename.clone().unwrap());
+        let filename = cx.debug_bounds("picker-filename").unwrap();
+        cx.simulate_click(filename.center(), Default::default());
+        cx.simulate_keystrokes("ctrl-a");
+        field.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "bao", None, window, cx);
+            assert!(input.is_composing());
+        });
+        cx.run_until_parked();
+        let row = cx.debug_bounds("picker-row-0").unwrap().center();
+        cx.simulate_click(row, Default::default());
+        cx.run_until_parked();
+        assert!(field.read_with(cx, |input, _| input.is_composing()));
+        let accept = cx.debug_bounds("picker-accept").unwrap().center();
+        cx.simulate_click(accept, Default::default());
+        cx.run_until_parked();
+        assert!(
+            output.borrow().is_none(),
+            "submitted before composition ended"
+        );
+        field.update_in(cx, |input, window, cx| {
+            assert!(input.is_composing());
+            input.replace_text_in_range(None, "报告.csv", window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_click(accept, Default::default());
+        assert_eq!(*output.borrow(), Some(vec![dir.path().join("报告.csv")]));
+    }
+
+    #[gpui::test]
+    fn delayed_path_lookup_preserves_a_rejected_filename_edit(app: &mut TestAppContext) {
+        use super::super::{Control, Directory, PickerMode, Visit};
+        let dir = tempfile::tempdir().unwrap();
+        let (view, cx) = save_picker(app, dir.path());
+        let filename = cx.debug_bounds("picker-filename").unwrap();
+        cx.simulate_click(filename.center(), Default::default());
+        cx.run_until_parked();
+        let file = dir.path().join("from-address.txt");
+        let (release, gate) = tokio::sync::oneshot::channel();
+        view.update_in(cx, |view, window, cx| {
+            let path = file.to_str().unwrap().to_owned();
+            view.path_input
+                .update(cx, |input, cx| input.set_value(&path, cx));
+            view.load(
+                async move {
+                    gate.await.unwrap();
+                    Directory::open(&file, PickerMode::SaveFile)
+                },
+                Visit::Input(path, Control::Name),
+                window,
+                cx,
+            );
+        });
+        crate::app::text_input::paste_oversized_text(cx);
+        assert!(cx.debug_bounds("input-validation-error").is_some());
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        let output = view.read_with(cx, |view, _| view.output.clone());
+        assert!(output.borrow().is_none(), "saved the address bar filename");
+        assert!(cx.debug_bounds("input-validation-error").is_some());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("corrected.txt");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            *output.borrow(),
+            Some(vec![dir.path().join("corrected.txt")])
+        );
+    }
+
+    #[gpui::test]
+    fn delayed_path_lookup_does_not_replace_a_rerouted_save_name(app: &mut TestAppContext) {
+        use super::super::{Directory, PickerMode};
+        let dir = tempfile::tempdir().unwrap();
+        let stale = dir.path().join("stale");
+        let (view, cx) = save_picker(app, dir.path());
+        let output = view.read_with(cx, |view, _| view.output.clone());
         let (release, gate) = tokio::sync::oneshot::channel();
         cx.update(|w, cx| {
             view.update(cx, |view, cx| {

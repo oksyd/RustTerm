@@ -44,16 +44,41 @@ impl TerminalView {
             .then_some(i18n_key::TERMINAL_LOCATE_MAIN_SCREEN_ONLY)
     }
 
+    fn focus_for_insertion(
+        &self,
+        run: rustterm::config::Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.chrome_blocked(cx) || !self.can_insert_history_command(run) {
+            return false;
+        }
+        self.focus.focus(window, cx);
+        true
+    }
+
+    pub fn insert_saved_command(
+        &mut self,
+        run: rustterm::config::Uuid,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.focus_for_insertion(run, window, cx) {
+            self.paste_text(text, window, cx);
+        }
+    }
+
     pub fn insert_history_command(
         &mut self,
         run: rustterm::config::Uuid,
         id: u64,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.chrome_blocked(cx) || !self.can_insert_history_command(run) {
-            return;
+        if self.focus_for_insertion(run, window, cx) {
+            self.send(Command::InsertCommandDraft { id }, cx);
         }
-        self.send(Command::InsertCommandDraft { id }, cx);
     }
 
     pub fn can_insert_history_command(&self, run: rustterm::config::Uuid) -> bool {

@@ -235,6 +235,7 @@ impl Workspace {
         {
             match pane {
                 Pane::Terminal(view) => view.update(cx, |view, cx| view.disconnect(cx)),
+                Pane::Redis(view) => view.update(cx, |view, cx| view.disconnect(cx)),
                 Pane::Rdp(view) => view.update(cx, |view, cx| view.disconnect_if_running(cx)),
                 _ => {}
             }
@@ -314,10 +315,11 @@ impl Workspace {
         {
             return None;
         }
-        let (content, can_retry) = if let Some(message) = notice {
-            (ui::copyable_error(message.render()), false)
-        } else if let Pane::Terminal(_) = pane {
-            let content = div()
+        let can_retry = notice.is_none() && !running && !progress.in_flight();
+        let content = match (notice, pane) {
+            (Some(message), _) => ui::copyable_error(message.render()),
+            (_, Pane::Redis(_)) => div().child(progress.label()),
+            (_, Pane::Terminal(_)) => div()
                 .flex()
                 .flex_col()
                 .gap(px(3.))
@@ -326,22 +328,24 @@ impl Workspace {
                     div()
                         .text_color(rgb(ui::colors().muted))
                         .child(tr(i18n_key::WORKSPACE_RETRY_SSH_DETAIL)),
-                );
-            (content, !running && !progress.in_flight())
-        } else {
-            return None;
+                ),
+            _ => return None,
         };
         Some(
             div()
                 .id(("reconnect-progress", id))
-                .absolute()
-                .occlude()
-                .left(px(8.))
-                .right(px(8.))
-                .bottom(px(30.))
-                .p(px(8.))
-                .rounded(px(4.))
-                .border_1()
+                .map(|bar| match pane {
+                    Pane::Redis(_) => bar.flex_none().border_t_1().px(px(10.)).py(px(4.)),
+                    _ => bar
+                        .absolute()
+                        .occlude()
+                        .left(px(8.))
+                        .right(px(8.))
+                        .bottom(px(30.))
+                        .p(px(8.))
+                        .rounded(px(4.))
+                        .border_1(),
+                })
                 .border_color(rgb(ui::colors().border))
                 .bg(rgb(ui::colors().raised))
                 .flex()
@@ -386,6 +390,7 @@ impl Workspace {
                         i18n_key::WORKSPACE_RETRY_STOP,
                         ui::ButtonStyle::Neutral,
                     )
+                    .debug_selector(|| "retry-stop".into())
                     .tab_index(0)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.stop_pane_retry(id, cx);
@@ -623,7 +628,7 @@ impl Workspace {
             || self.lock_screen.locked
             || self.ui_for(window).palette.is_open()
             || self.host_state(window).prompts.is_busy()
-            || self.ui_for(window).dialog.composing(cx)
+            || self.ui_for(window).dialog.has_pending_input(cx)
             || self.active_authentication(window, cx).is_some()
             || self.ui_for(window).dialog.auth_credentials_loading()
         {
@@ -1598,6 +1603,90 @@ mod tests {
             assert!(matches!(ws.modal_in(window), Some(Modal::Auth { .. })));
             assert_eq!(ws.window_focus(window), id);
             assert_eq!(ws.primary.tabs.len(), 2);
+        });
+    }
+
+    #[gpui::test]
+    fn stopping_a_redis_retry_cancels_the_connection_and_keeps_manual_retry_available(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::redis_view::RedisLaunch;
+        use rustterm::config::RedisConfig;
+
+        // Refuse the initial connection, then hold the retry in the handshake.
+        let listener =
+            socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+        listener
+            .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        let (_directory, owner, ref mut cx) = workspace(app);
+        let id = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.settings.auto_reconnect = false;
+            let config = RedisConfig {
+                host: "127.0.0.1".into(),
+                port: listener.local_addr().unwrap().as_socket().unwrap().port(),
+                tls: true,
+                ..Default::default()
+            };
+            let profile = Profile::redis("Cache", config.clone());
+            ws.config.profiles.push(profile.clone());
+            let slot = ws.reserve_pane(None, None);
+            let id = slot.id;
+            ws.add_redis(
+                profile,
+                RedisLaunch {
+                    config,
+                    secret: None,
+                    sentinel_secret: None,
+                    ssh: None,
+                },
+                slot,
+                window,
+                cx,
+            );
+            id
+        });
+        gateway::wait_for_failures(&owner, cx, &[id]);
+        owner.update_in(cx, |ws, window, cx| {
+            ws.config.settings.auto_reconnect = true;
+            ws.reconnect_tick(window, cx);
+            assert!(matches!(
+                ws.recovery.progress(id, Instant::now()),
+                Some(RetryProgress::Waiting { .. })
+            ));
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("retry-now").is_some());
+        assert!(cx.debug_bounds("retry-stop").is_some());
+        listener.listen(1).unwrap();
+        owner.update_in(cx, |ws, window, cx| {
+            ws.recovery.retries.get_mut(&id).unwrap().phase = RetryPhase::Scheduled(Instant::now());
+            ws.reconnect_tick(window, cx);
+        });
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, cx| ws.panes[&id].is_connecting(cx)));
+        assert!(cx.debug_bounds("retry-now").is_none());
+        let stop = cx
+            .debug_bounds("retry-stop")
+            .expect("the in-flight retry must be cancellable");
+        cx.simulate_click(stop.center(), Default::default());
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            ws.reconnect_tick(window, cx);
+            assert!(!ws.panes[&id].is_running(cx));
+            assert_eq!(
+                ws.recovery.progress(id, Instant::now()),
+                Some(RetryProgress::Stopped)
+            );
+        });
+        let retry = cx.debug_bounds("retry-now").unwrap();
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, _| {
+            assert!(matches!(ws.modal_in(window), Some(Modal::Auth { .. })));
+            assert_eq!(ws.window_focus(window), id);
+            assert!(ws.recovery.progress(id, Instant::now()).is_none());
         });
     }
 

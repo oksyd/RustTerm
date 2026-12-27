@@ -3,6 +3,15 @@ use rustterm::i18n::messages as i18n_key;
 use rustterm::terminal::AnsiPalette;
 
 impl SettingsForm {
+    fn choice_row(
+        &self,
+        label: &'static str,
+        description: Option<&'static str>,
+        control: impl IntoElement,
+    ) -> SettingsRow {
+        self.focus_row(label, setting_row(label, description, control))
+    }
+
     pub(super) fn general(&self, cx: &Context<Self>) -> Div {
         let language = div()
             .flex()
@@ -47,97 +56,104 @@ impl SettingsForm {
                     }))
             }));
         column()
-            .child(setting_row(i18n_key::COMMON_LANGUAGE, None, language))
-            .child(setting_row(
-                i18n_key::SETTINGS_TAB_SWITCH_ORDER,
-                Some(i18n_key::SETTINGS_TAB_SWITCH_HELP),
-                div().flex().flex_wrap().gap_1().children(
-                    [
-                        (TabSwitchOrder::TabBar, i18n_key::SETTINGS_TAB_SWITCH_BAR),
-                        (
-                            TabSwitchOrder::RecentlyUsed,
-                            i18n_key::SETTINGS_TAB_SWITCH_RECENT,
-                        ),
-                    ]
-                    .into_iter()
-                    .map(|(order, label)| {
-                        ui::choice_button(label, label, self.values.tab_switch_order == order, true)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.values.tab_switch_order = order;
-                                cx.notify();
-                            }))
-                    }),
+            .child(self.choice_row(i18n_key::COMMON_LANGUAGE, None, language))
+            .child(
+                self.choice_row(
+                    i18n_key::SETTINGS_TAB_SWITCH_ORDER,
+                    Some(i18n_key::SETTINGS_TAB_SWITCH_HELP),
+                    div().flex().flex_wrap().gap_1().children(
+                        [
+                            (TabSwitchOrder::TabBar, i18n_key::SETTINGS_TAB_SWITCH_BAR),
+                            (
+                                TabSwitchOrder::RecentlyUsed,
+                                i18n_key::SETTINGS_TAB_SWITCH_RECENT,
+                            ),
+                        ]
+                        .into_iter()
+                        .map(|(order, label)| {
+                            ui::choice_button(
+                                label,
+                                label,
+                                self.values.tab_switch_order == order,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.values.tab_switch_order = order;
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    ),
                 ),
-            ))
-            .child(setting_row(
-                i18n_key::SETTINGS_QUICK_OPEN_ORDER,
-                Some(i18n_key::SETTINGS_QUICK_OPEN_ORDER_HELP),
-                div().flex().flex_wrap().gap_1().children(
-                    [
-                        (
-                            QuickOpenOrder::RecentlyUsed,
-                            i18n_key::SETTINGS_TAB_SWITCH_RECENT,
-                        ),
-                        (
-                            QuickOpenOrder::ConnectionList,
-                            i18n_key::SETTINGS_CONNECTION_LIST,
-                        ),
-                    ]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (order, label))| {
-                        ui::choice_button(
-                            ("quick-open-order", index),
-                            label,
-                            self.values.quick_open_order == order,
-                            true,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.values.quick_open_order = order;
-                            cx.notify();
-                        }))
-                    }),
+            )
+            .child(
+                self.choice_row(
+                    i18n_key::SETTINGS_QUICK_OPEN_ORDER,
+                    Some(i18n_key::SETTINGS_QUICK_OPEN_ORDER_HELP),
+                    div().flex().flex_wrap().gap_1().children(
+                        [
+                            (
+                                QuickOpenOrder::RecentlyUsed,
+                                i18n_key::SETTINGS_TAB_SWITCH_RECENT,
+                            ),
+                            (
+                                QuickOpenOrder::ConnectionList,
+                                i18n_key::SETTINGS_CONNECTION_LIST,
+                            ),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (order, label))| {
+                            ui::choice_button(
+                                ("quick-open-order", index),
+                                label,
+                                self.values.quick_open_order == order,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.values.quick_open_order = order;
+                                    cx.notify();
+                                },
+                            ))
+                        }),
+                    ),
                 ),
-            ))
+            )
             .child(section_heading(
                 i18n_key::CONNECTIONS_STARTUP_AND_CONNECTIONS,
             ))
-            .child(
-                toggle(
-                    "restore-workspace",
-                    i18n_key::WORKSPACE_RESTORE_TABS_AND_SPLIT_LAYOUT_ON_STARTUP,
-                    None,
-                    self.values.restore_workspace,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+            .child(self.toggle(
+                "restore-workspace",
+                i18n_key::WORKSPACE_RESTORE_TABS_AND_SPLIT_LAYOUT_ON_STARTUP,
+                None,
+                self.values.restore_workspace,
+                cx.listener(|this, _, _, cx| {
                     this.values.restore_workspace = !this.values.restore_workspace;
                     cx.notify();
-                })),
-            )
-            .child(
-                toggle(
-                    "auto-reconnect",
-                    i18n_key::WORKSPACE_RECONNECT_AFTER_NETWORK_INTERRUPTIONS,
-                    None,
-                    self.values.auto_reconnect,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+                }),
+            ))
+            .child(self.toggle(
+                "auto-reconnect",
+                i18n_key::WORKSPACE_RECONNECT_AFTER_NETWORK_INTERRUPTIONS,
+                None,
+                self.values.auto_reconnect,
+                cx.listener(|this, _, _, cx| {
                     this.values.auto_reconnect = !this.values.auto_reconnect;
                     cx.notify();
-                })),
-            )
-            .child(
-                toggle(
-                    "status-bar-monitoring",
-                    i18n_key::RESOURCES_STATUS_MONITORING,
-                    Some(i18n_key::RESOURCES_STATUS_MONITORING_HELP),
-                    self.values.status_bar_monitoring,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+                }),
+            ))
+            .child(self.toggle(
+                "status-bar-monitoring",
+                i18n_key::RESOURCES_STATUS_MONITORING,
+                Some(i18n_key::RESOURCES_STATUS_MONITORING_HELP),
+                self.values.status_bar_monitoring,
+                cx.listener(|this, _, _, cx| {
                     this.values.status_bar_monitoring = !this.values.status_bar_monitoring;
                     cx.notify();
-                })),
-            )
+                }),
+            ))
     }
 
     pub(super) fn appearance(&self, cx: &Context<Self>) -> Div {
@@ -146,21 +162,19 @@ impl SettingsForm {
             .child(hint(i18n_key::SETTINGS_APPLICATION_THEME_HELP))
             .child(self.theme_picker(cx))
             .child(section_heading(i18n_key::SETTINGS_FILE_ICONS))
-            .child(self.file_icon_picker(cx))
+            .child(self.focus_row(i18n_key::SETTINGS_FILE_ICONS, self.file_icon_picker(cx)))
             .child(section_heading(i18n_key::SETTINGS_CONNECTION_LIST))
-            .child(
-                toggle(
-                    "sidebar-connection-details",
-                    i18n_key::SETTINGS_SHOW_CONNECTION_DETAILS,
-                    Some(i18n_key::SETTINGS_SHOW_CONNECTION_DETAILS_HELP),
-                    self.values.sidebar_connection_details,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+            .child(self.toggle(
+                "sidebar-connection-details",
+                i18n_key::SETTINGS_SHOW_CONNECTION_DETAILS,
+                Some(i18n_key::SETTINGS_SHOW_CONNECTION_DETAILS_HELP),
+                self.values.sidebar_connection_details,
+                cx.listener(|this, _, _, cx| {
                     this.values.sidebar_connection_details =
                         !this.values.sidebar_connection_details;
                     cx.notify();
-                })),
-            )
+                }),
+            ))
             .child(section_heading(i18n_key::CONNECTIONS_TERMINAL_FONT))
             .child(setting_row(
                 i18n_key::WORKSPACE_MONOSPACE_FONT,
@@ -182,7 +196,10 @@ impl SettingsForm {
                 self.number_control(i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER, "×"),
             ))
             .child(section_heading(i18n_key::CONNECTIONS_TERMINAL_COLORS))
-            .child(self.terminal_theme_picker(cx))
+            .child(self.focus_row(
+                i18n_key::CONNECTIONS_TERMINAL_COLORS,
+                self.terminal_theme_picker(cx),
+            ))
             .child(self.terminal_preview(cx));
         for (field, label, saved) in [
             (
@@ -293,8 +310,11 @@ impl SettingsForm {
         } else {
             self.custom_palette.as_ref().map(|draft| &draft.theme)
         };
+        let enabled = !COLOR_FIELDS
+            .iter()
+            .any(|field| self.fields.field(field).read(cx).has_pending_input());
         let button = |label: &'static str, theme: &Theme, selected| {
-            ui::choice_button(label, label, selected, true)
+            ui::choice_button(label, label, selected, enabled)
                 .debug_selector(move || label.into())
                 .gap_2()
                 .child(
@@ -345,7 +365,7 @@ impl SettingsForm {
             .children(AppTheme::ALL.into_iter().enumerate().map(|(index, theme)| {
                 let palette = ui::Colors::for_theme(theme);
                 let selected = self.values.app_theme == theme;
-                div()
+                let card = div()
                     .id(("application-theme", index))
                     .w(px(136.))
                     .p_2()
@@ -426,89 +446,78 @@ impl SettingsForm {
                         this.values.app_theme = theme;
                         ui::set_theme(theme, cx);
                         cx.notify();
-                    }))
+                    }));
+                self.focus_row(theme.label(), card)
             }))
     }
 
     pub(super) fn terminal(&self, cx: &Context<Self>) -> Div {
         column()
             .child(section_heading(i18n_key::CONNECTIONS_OUTPUT_DISPLAY))
-            .child(
-                toggle(
-                    "line-toggle",
-                    i18n_key::CONNECTIONS_SHOW_SEPARATE_LINE_NUMBERS,
-                    None,
-                    self.values.line_numbers,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+            .child(self.toggle(
+                "line-toggle",
+                i18n_key::CONNECTIONS_SHOW_SEPARATE_LINE_NUMBERS,
+                None,
+                self.values.line_numbers,
+                cx.listener(|this, _, _, cx| {
                     this.values.line_numbers = !this.values.line_numbers;
                     cx.notify();
-                })),
-            )
-            .child(
-                toggle(
-                    "timestamp-toggle",
-                    i18n_key::SETTINGS_SHOW_OUTPUT_TIMESTAMPS,
-                    Some(i18n_key::SETTINGS_OUTPUT_TIMESTAMPS_HELP),
-                    self.values.line_timestamps,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+                }),
+            ))
+            .child(self.toggle(
+                "timestamp-toggle",
+                i18n_key::SETTINGS_SHOW_OUTPUT_TIMESTAMPS,
+                Some(i18n_key::SETTINGS_OUTPUT_TIMESTAMPS_HELP),
+                self.values.line_timestamps,
+                cx.listener(|this, _, _, cx| {
                     this.values.line_timestamps = !this.values.line_timestamps;
                     cx.notify();
-                })),
-            )
-            .child(
-                toggle(
-                    "highlight-toggle",
-                    i18n_key::WORKSPACE_TERMINAL_HIGHLIGHTING,
-                    None,
-                    self.values.highlight,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+                }),
+            ))
+            .child(self.toggle(
+                "highlight-toggle",
+                i18n_key::WORKSPACE_TERMINAL_HIGHLIGHTING,
+                None,
+                self.values.highlight,
+                cx.listener(|this, _, _, cx| {
                     this.values.highlight = !this.values.highlight;
                     cx.notify();
-                })),
-            )
-            .child(
-                toggle(
-                    "selection-matches-toggle",
-                    i18n_key::SETTINGS_HIGHLIGHT_SELECTION_MATCHES,
-                    Some(i18n_key::SETTINGS_HIGHLIGHT_SELECTION_MATCHES_HELP),
-                    self.values.highlight_selection_matches,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+                }),
+            ))
+            .child(self.toggle(
+                "selection-matches-toggle",
+                i18n_key::SETTINGS_HIGHLIGHT_SELECTION_MATCHES,
+                Some(i18n_key::SETTINGS_HIGHLIGHT_SELECTION_MATCHES_HELP),
+                self.values.highlight_selection_matches,
+                cx.listener(|this, _, _, cx| {
                     this.values.highlight_selection_matches =
                         !this.values.highlight_selection_matches;
                     cx.notify();
-                })),
-            )
+                }),
+            ))
             .child(self.word_selection_settings(cx))
             .child(section_heading(i18n_key::WORKSPACE_SFTP_FILE_MANAGER))
-            .child(
-                toggle(
-                    "sftp-default-follow",
-                    i18n_key::SETTINGS_SFTP_FOLLOW_DIRECTORY,
-                    Some(i18n_key::SETTINGS_SFTP_FOLLOW_DIRECTORY_HELP),
-                    self.values.sftp_follow_directory,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+            .child(self.toggle(
+                "sftp-default-follow",
+                i18n_key::SETTINGS_SFTP_FOLLOW_DIRECTORY,
+                Some(i18n_key::SETTINGS_SFTP_FOLLOW_DIRECTORY_HELP),
+                self.values.sftp_follow_directory,
+                cx.listener(|this, _, _, cx| {
                     this.values.sftp_follow_directory = !this.values.sftp_follow_directory;
                     cx.notify();
-                })),
-            )
+                }),
+            ))
             .child(section_heading(i18n_key::CONNECTIONS_SCROLLBACK_HISTORY))
-            .child(
-                toggle(
-                    "command-output-cache-toggle",
-                    i18n_key::SETTINGS_CACHE_COMMAND_OUTPUT,
-                    Some(i18n_key::SETTINGS_CACHE_COMMAND_OUTPUT_HELP),
-                    self.values.cache_command_output,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
+            .child(self.toggle(
+                "command-output-cache-toggle",
+                i18n_key::SETTINGS_CACHE_COMMAND_OUTPUT,
+                Some(i18n_key::SETTINGS_CACHE_COMMAND_OUTPUT_HELP),
+                self.values.cache_command_output,
+                cx.listener(|this, _, _, cx| {
                     this.values.cache_command_output = !this.values.cache_command_output;
                     cx.notify();
-                })),
-            )
+                }),
+            ))
             .child(setting_row(
                 i18n_key::WORKSPACE_HISTORY_LINE_LIMIT,
                 None,

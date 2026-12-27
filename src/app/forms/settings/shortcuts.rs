@@ -1,8 +1,8 @@
 use super::{InputEvent, SettingsForm, SettingsSection, TextInput, section_heading, setting_row};
 use crate::app::ui::{self, ButtonStyle, Icon};
 use gpui::{
-    App, Context, Div, Entity, FocusHandle, KeyDownEvent, Modifiers, Subscription, WeakFocusHandle,
-    Window, div, prelude::*, px, rgb,
+    App, Context, Div, Entity, FocusHandle, KeyDownEvent, Modifiers, Subscription, Window, div,
+    prelude::*, px, rgb,
 };
 use rustterm::config::{ShortcutAction, ShortcutChord, Shortcuts};
 use rustterm::i18n::{messages as key, tr};
@@ -24,18 +24,25 @@ pub(super) struct ShortcutEditor {
     pub(super) filter: Entity<TextInput>,
     _filter_changes: Subscription,
     buttons: [FocusHandle; ShortcutAction::ALL.len()],
-    rows: [FocusHandle; ShortcutAction::ALL.len()],
-    previous_focus: Option<WeakFocusHandle>,
     cancel_conflict: FocusHandle,
     reveal: Option<ShortcutAction>,
     notice: Option<String>,
 }
 
 impl ShortcutEditor {
+    fn can_clear_filter(&self, cx: &App) -> bool {
+        let filter = self.filter.read(cx);
+        !filter.value().is_empty() || filter.edit_rejected()
+    }
+
+    fn query(&self, cx: &App) -> String {
+        self.filter.read(cx).value().trim().to_lowercase()
+    }
+
     pub(super) fn new(cx: &mut Context<SettingsForm>) -> Self {
         let filter = cx.new(|cx| TextInput::new(key::SETTINGS_SHORTCUT_SEARCH, false, cx));
         let changes = cx.subscribe(&filter, |this, _, event, cx| {
-            if matches!(event, InputEvent::Changed) {
+            if matches!(event, InputEvent::Changed | InputEvent::Rejected(_)) {
                 this.shortcut_editor.cancel();
                 this.scroll_handle().set_offset(Default::default());
                 cx.notify();
@@ -46,8 +53,6 @@ impl ShortcutEditor {
             _filter_changes: changes,
             edit: Edit::Idle,
             buttons: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
-            rows: std::array::from_fn(|_| cx.focus_handle()),
-            previous_focus: None,
             cancel_conflict: cx.focus_handle().tab_stop(true),
             reveal: None,
             notice: None,
@@ -116,13 +121,7 @@ impl SettingsForm {
     }
 
     fn reveal_binding(&mut self, action: ShortcutAction, cx: &mut Context<Self>) {
-        let query = self
-            .shortcut_editor
-            .filter
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
+        let query = self.shortcut_editor.query(cx);
         if !matches_shortcut(
             &query,
             key::SETTINGS_SHORTCUT_CUSTOMIZABLE,
@@ -144,11 +143,11 @@ impl SettingsForm {
         }
         let stroke = &event.keystroke;
         let filter = self.shortcut_editor.filter.read(cx);
-        if filter.is_composing() {
+        if filter.has_pending_input() {
             return false;
         }
         let searching = filter.focus_handle().is_focused(window);
-        let filtered = !filter.value().is_empty();
+        let filtered = self.shortcut_editor.can_clear_filter(cx);
         let tab = stroke.key == "tab"
             && (!stroke.modifiers.modified() || stroke.modifiers == Modifiers::shift());
         if let Edit::Recording(action) = self.shortcut_editor.edit
@@ -232,13 +231,14 @@ impl SettingsForm {
             .text_size(px(ui::metrics::BODY))
             .font_weight(gpui::FontWeight::NORMAL)
             .child(div().min_w_0().flex_1().child(filter.clone()))
-            .when(!filter.read(cx).value().is_empty(), |row| {
+            .when(self.shortcut_editor.can_clear_filter(cx), |row| {
                 row.child(
                     ui::icon_button(
                         "shortcut-clear-filter",
                         Icon::Close,
                         key::WORKSPACE_CLEAR_FILTER,
                     )
+                    .debug_selector(|| "shortcut-clear-filter".into())
                     .on_click(
                         cx.listener(|this, _, window, cx| this.reset_shortcut_search(window, cx)),
                     ),
@@ -248,23 +248,13 @@ impl SettingsForm {
 
     pub(super) fn shortcuts_page(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let reveal = self.shortcut_editor.reveal.take();
-        // Reveal a newly focused control once without fighting manual scrolling.
-        let focus = window.focused(cx).map(|focus| focus.downgrade());
-        let focus_changed = self.shortcut_editor.previous_focus != focus;
-        self.shortcut_editor.previous_focus = focus;
         let mut page = div().flex().flex_col().gap_2().child(
             div()
                 .pb_2()
                 .text_color(rgb(ui::colors().muted))
                 .child(tr(key::SETTINGS_SHORTCUT_HINT)),
         );
-        let query = self
-            .shortcut_editor
-            .filter
-            .read(cx)
-            .value()
-            .trim()
-            .to_lowercase();
+        let query = self.shortcut_editor.query(cx);
         let mut any = false;
         for action in ShortcutAction::ALL {
             let binding = binding_label(&self.values.shortcuts, action);
@@ -281,38 +271,36 @@ impl SettingsForm {
                 any = true;
             }
             let handle = &self.shortcut_editor.buttons[action as usize];
-            let row_focus = &self.shortcut_editor.rows[action as usize];
             let recording = matches!(self.shortcut_editor.edit, Edit::Recording(a) if a == action)
                 && handle.is_focused(window);
-            let mut row = setting_row(
+            let row = setting_row(
                 action.label(),
                 None,
                 self.shortcut_controls(action, recording, cx),
-            )
-            .track_focus(row_focus);
-            if focus_changed && row_focus.contains_focused(window, cx) && reveal != Some(action) {
-                row = self.reveal_shortcut_row(row);
+            );
+            let detail = match &self.shortcut_editor.edit {
+                Edit::Conflict {
+                    action: target,
+                    proposed,
+                    owner,
+                } if *target == action => {
+                    Some(self.shortcut_conflict(action, *owner, proposed, cx))
+                }
+                _ if recording => self.shortcut_editor.notice.as_ref().map(|msg| {
+                    div()
+                        .text_color(rgb(ui::colors().warning))
+                        .child(msg.clone())
+                }),
+                _ => None,
+            };
+            let mut binding = self.focus_row(action.label(), row);
+            binding.reveal = reveal == Some(action) && detail.is_none();
+            page = page.child(binding);
+            if let Some(detail) = detail {
+                let mut detail = self.focus_row("shortcut-detail", detail);
+                detail.reveal = reveal == Some(action);
+                page = page.child(detail);
             }
-            if let Edit::Conflict {
-                action: target,
-                ref proposed,
-                owner,
-            } = self.shortcut_editor.edit
-                && target == action
-            {
-                page = page.child(row);
-                row = self.shortcut_conflict(action, owner, proposed, cx);
-            }
-            if recording && let Some(msg) = &self.shortcut_editor.notice {
-                page = page.child(row);
-                row = div()
-                    .text_color(rgb(ui::colors().warning))
-                    .child(msg.clone());
-            }
-            if reveal == Some(action) {
-                row = self.reveal_shortcut_row(row);
-            }
-            page = page.child(row);
         }
         for (title, items) in shortcut_groups() {
             let mut shown = false;
@@ -342,15 +330,16 @@ impl SettingsForm {
                 tr(key::SETTINGS_SHORTCUT_EMPTY),
             ))
         })
-    }
-
-    fn reveal_shortcut_row(&self, row: Div) -> Div {
-        let scroll = self.scroll_handle();
-        row.on_children_prepainted(move |children, window, cx| {
-            if let (Some(first), Some(last)) = (children.first(), children.last()) {
-                ui::reveal_bounds(&scroll, first.union(last), false, window, cx);
-            }
-        })
+        .capture_any_mouse_down(cx.listener(
+            |this, event: &gpui::MouseDownEvent, window, cx| {
+                if event.button == gpui::MouseButton::Left
+                    && this.shortcut_editor.filter.read(cx).has_pending_input()
+                {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            },
+        ))
     }
 
     fn shortcut_controls(
@@ -522,13 +511,16 @@ fn matches_shortcut(query: &str, group: &str, label: &str, binding: &str) -> boo
     if query.is_empty() {
         return true;
     }
-    let chord = binding.to_lowercase();
-    chord.contains(query)
-        || (query.contains(' ')
-            && (chord.replace('+', " ").contains(query)
-                || chord.replace(' ', "").contains(&query.replace(' ', ""))))
-        || tr(label).to_lowercase().contains(query)
-        || tr(group).to_lowercase().contains(query)
+    let labels = format!("{} {}", tr(group), tr(label)).to_lowercase();
+    let binding = binding.to_lowercase();
+    if !query.contains(char::is_whitespace) {
+        return binding.contains(query) || labels.contains(query);
+    }
+    // Search each alternative independently so two different bindings can't form a hit.
+    let query = query.replace(" +", "+").replace("+ ", "+");
+    binding
+        .split(" / ")
+        .any(|chord| crate::app::route_labels::matches_terms(&format!("{labels} {chord}"), &query))
 }
 
 fn reference_row(label: &'static str, binding: &'static str) -> Div {
@@ -581,7 +573,8 @@ mod tests {
                 ..Settings::default()
             };
             let updates = cx.new(|cx| Updates::new(&settings, cx));
-            let mut form = SettingsForm::new(&settings, &AppLockConfig::default(), updates, cx);
+            let mut form =
+                SettingsForm::new(&settings, &AppLockConfig::default(), updates, window, cx);
             window.activate_window();
             form.select_section(SettingsSection::Shortcuts, window, cx);
             form.focus_handle(cx).focus(window, cx);
@@ -625,6 +618,28 @@ mod tests {
         cx.simulate_input("ctrl shift p");
         assert!(cx.debug_bounds("shortcut-record-Palette").is_some());
         assert!(cx.debug_bounds("shortcut-record-QuickOpen").is_none());
+    }
+
+    #[gpui::test]
+    fn rejected_shortcut_search_can_be_cleared_without_dismissing_settings(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ref mut cx) = shortcut_dialog(app);
+        click(cx, "shortcut-filter");
+        for mouse in [false, true] {
+            crate::app::text_input::paste_oversized_text(cx);
+            assert!(cx.debug_bounds("input-validation-error").is_some());
+            if mouse {
+                click(cx, "shortcut-clear-filter");
+            } else {
+                cx.simulate_keystrokes("escape");
+            }
+            assert!(cx.debug_bounds("shortcut-filter").is_some());
+            assert!(cx.debug_bounds("input-validation-error").is_none());
+        }
+        cx.simulate_input("ctrl shift p");
+        assert!(cx.debug_bounds("shortcut-record-Palette").is_some());
+        assert!(cx.debug_bounds("shortcut-record-Sidebar").is_none());
     }
 
     #[gpui::test]
@@ -695,6 +710,32 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_search_combines_visible_labels_with_a_single_binding() {
+        let group = key::TERMINAL_SHELL_SHORTCUTS;
+        let label = key::TERMINAL_SHELL_SEARCH_HISTORY;
+        let heading = tr(group).to_lowercase();
+        for query in [
+            format!("{heading} ctrl+r"),
+            format!("ctrl r {heading}"),
+            format!("{} ctrl + r", tr(label).to_lowercase()),
+        ] {
+            assert!(matches_shortcut(&query, group, label, "Ctrl+R"), "{query}");
+            assert!(!matches_shortcut(
+                &query,
+                group,
+                key::TERMINAL_SHELL_KILL_TO_START,
+                "Ctrl+U"
+            ));
+        }
+        assert!(!matches_shortcut(
+            "ctrl+a ctrl+e",
+            group,
+            key::TERMINAL_SHELL_LINE_START_END,
+            "Ctrl+A / Ctrl+E"
+        ));
+    }
+
+    #[test]
     fn shortcut_search_understands_spaced_combinations_and_alternate_terminal_bindings() {
         let finds = |q: &str| {
             shortcut_groups().into_iter().any(|(group, items)| {
@@ -738,6 +779,43 @@ mod tests {
             form.choose_shortcut(action, action.default_binding(), window, cx);
             assert_eq!(form.shortcut_editor.filter.read(cx).value(), label);
         });
+    }
+
+    #[gpui::test]
+    fn shortcut_actions_wait_for_the_filter_paste(app: &mut gpui::TestAppContext) {
+        use ShortcutAction::Sidebar;
+        let (form, cx) = shortcut_page(app);
+        for button in [
+            "shortcut-clear-Sidebar",
+            "shortcut-record-Sidebar",
+            "shortcut-default-Sidebar",
+        ] {
+            if button == "shortcut-default-Sidebar" {
+                click(cx, "shortcut-clear-Sidebar");
+            }
+            let before = form.read_with(cx, |form, _| {
+                form.values.shortcuts.binding(Sidebar).cloned()
+            });
+            click(cx, "shortcut-filter");
+            let copy =
+                cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+            cx.simulate_keystrokes("ctrl-a ctrl-v");
+            click(cx, button);
+            let label = tr(Sidebar.label());
+            cx.update(|_, cx| copy.publish(label.to_owned(), cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let form = form.read(cx);
+                let filter = form.shortcut_editor.filter.read(cx);
+                assert_eq!(
+                    form.values.shortcuts.binding(Sidebar),
+                    before.as_ref(),
+                    "{button}"
+                );
+                assert!(filter.focus_handle().is_focused(window), "{button}");
+                assert_eq!(filter.value(), label);
+            });
+        }
     }
 
     #[gpui::test]

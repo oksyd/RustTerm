@@ -35,11 +35,183 @@ fn shared_server() -> AppConfig {
 }
 
 #[gpui::test]
+fn quick_open_cannot_connect_to_the_old_result_during_a_paste(app: &mut gpui::TestAppContext) {
+    let config = servers(["prod.example", "test.example"]);
+    let target = config.profiles[1].id;
+    let (_dir, owner, ref mut cx) = workspace(app, config);
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    cx.simulate_input("prod.example");
+    cx.run_until_parked();
+    let old = cx.debug_bounds("palette-name-0").unwrap().center();
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-a ctrl-v enter");
+    cx.simulate_click(old, Default::default());
+    cx.simulate_keystrokes("ctrl-,");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert!(ws.primary.ui.palette.is_open());
+        assert!(ws.primary.ui.dialog.modal.is_none());
+    });
+    cx.update(|_, cx| copy.publish("test.example".into(), cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let Some(super::super::Modal::Auth { profile, .. }) = owner.read(cx).modal_in(window)
+        else {
+            panic!("the new result should open its login dialog")
+        };
+        assert_eq!(profile.id, target);
+    });
+}
+
+#[gpui::test]
+fn switching_to_quick_open_after_a_rejected_paste_requires_a_new_choice(
+    app: &mut gpui::TestAppContext,
+) {
+    let config = AppConfig {
+        profiles: vec![rustterm::config::Profile::rdp(
+            "Reports",
+            rustterm::config::RdpConfig {
+                host: "reports.test".into(),
+                ..Default::default()
+            },
+        )],
+        ..Default::default()
+    };
+    let (_dir, owner, ref mut cx) = workspace(app, config);
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_keystrokes("ctrl-shift-p");
+    cx.run_until_parked();
+    cx.simulate_input("reports");
+    crate::app::text_input::paste_oversized_text(cx);
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.run_until_parked();
+    crate::app::repeat_key(cx, "down");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-auth-dialog").is_none());
+    owner.read_with(cx, |ws, cx| {
+        let panel = &ws.primary.ui.palette;
+        assert!(panel.is_open() && panel.scope == PaletteScope::Connections);
+        assert_eq!(panel.query.read(cx).value(), "reports");
+        assert!(panel.query.read(cx).edit_rejected());
+        assert_eq!(panel.selected, None);
+    });
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-auth-dialog").is_some());
+}
+
+#[gpui::test]
+fn exact_name_with_a_protocol_filter_beats_a_longer_name(app: &mut gpui::TestAppContext) {
+    let config = servers(["prod.example", "test.example"]);
+    assert_filter_prefers_second(app, config.clone(), &["SSH api", "api ssh"]);
+    assert_saved_beats_active(app, config, "SSH api");
+}
+
+#[gpui::test]
+fn same_name_connections_prefer_the_requested_group_over_a_suffix(app: &mut gpui::TestAppContext) {
+    let mut config = servers(["prod.example", "test.example"]);
+    for (profile, name) in config
+        .profiles
+        .iter_mut()
+        .zip(["Preproduction", "Production"])
+    {
+        let group = rustterm::config::Group::new(name);
+        profile.group = Some(group.id);
+        profile.name = "Gateway".into();
+        config.groups.push(group);
+    }
+    assert_filter_prefers_second(app, config.clone(), &["production", "production gateway"]);
+    assert_saved_beats_active(app, config.clone(), "production gateway");
+
+    let company = Group::new("Company");
+    for group in &mut config.groups {
+        group.parent = Some(company.id);
+    }
+    config.groups.push(company);
+    assert_filter_prefers_second(
+        app,
+        config.clone(),
+        &["company production", "production", "production gateway"],
+    );
+    assert_saved_beats_active(app, config, "production gateway");
+}
+
+#[gpui::test]
+fn separate_port_terms_distinguish_an_exact_target_from_an_open_backup(
+    app: &mut gpui::TestAppContext,
+) {
+    let mut config = servers(["db.example"; 2]);
+    if let Connection::Ssh(backup) = &mut config.profiles[0].connection {
+        backup.port = 2222;
+    }
+    assert_filter_prefers_second(
+        app,
+        config.clone(),
+        &["db.example 22", "SSH 22 db.example", "deploy@db.example 22"],
+    );
+    assert_saved_beats_active(app, config, "db.example 22");
+}
+
+#[test]
+fn explicit_desktop_port_beats_a_matching_profile_name() {
+    use rustterm::config::{Profile, RdpConfig};
+    let mut config = AppConfig::default();
+    for (name, port) in [("desktop.test", 33890), ("Desktop", 3389)] {
+        config.profiles.push(Profile::rdp(
+            name,
+            RdpConfig {
+                host: "desktop.test".into(),
+                port,
+                ..Default::default()
+            },
+        ));
+    }
+    let rows = connection_items(&config, &[], "desktop.test 3389", PaletteScope::Connections);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].label, "Desktop");
+}
+
+#[gpui::test]
+fn shared_host_filter_keeps_the_complete_connection_name(app: &mut gpui::TestAppContext) {
+    assert_filter_prefers_second(
+        app,
+        shared_server(),
+        &["api db.example", "db.example:22 API"],
+    );
+}
+
+#[gpui::test]
+fn shared_host_quick_open_prefers_the_named_connection_to_an_open_backup(
+    app: &mut gpui::TestAppContext,
+) {
+    assert_saved_beats_active(app, shared_server(), "api db.example");
+    assert_saved_beats_active(app, servers(["db.example"; 2]), "deploy@db.example api");
+}
+
+#[gpui::test]
+fn same_name_connections_prefer_the_whole_account_over_a_suffix(app: &mut gpui::TestAppContext) {
+    let mut config = shared_server();
+    for profile in &mut config.profiles {
+        profile.name = "Gateway".into();
+    }
+    assert_filter_prefers_second(app, config.clone(), &["Gateway ops", "ops Gateway"]);
+    assert_saved_beats_active(app, config, "Gateway ops");
+}
+
+#[gpui::test]
 fn exact_login_in_the_sidebar_beats_a_username_suffix(app: &mut gpui::TestAppContext) {
     assert_filter_prefers_second(
         app,
         shared_server(),
         &[
+            "ops",
+            "SSH ops",
             "ops@db.example",
             "OPS@db.example:22",
             "ops db.example",
@@ -52,8 +224,41 @@ fn exact_login_in_the_sidebar_beats_a_username_suffix(app: &mut gpui::TestAppCon
 fn exact_login_in_quick_open_beats_a_live_session_with_a_username_suffix(
     app: &mut gpui::TestAppContext,
 ) {
+    assert_saved_beats_active(app, shared_server(), "SSH ops");
     assert_saved_beats_active(app, shared_server(), "SSH ops@db.example:22");
     assert_saved_beats_active(app, shared_server(), "SSH ops db.example:22");
+}
+
+#[test]
+fn same_name_web_connections_show_and_match_their_path_and_account() {
+    use rustterm::config::{ElasticsearchAuth, ElasticsearchConfig, Profile, PveAuth, PveConfig};
+    let mut config = AppConfig::default();
+    for user in ["devops", "ops"] {
+        config.profiles.push(Profile::elasticsearch(
+            "Search",
+            ElasticsearchConfig {
+                endpoint: format!("https://search.example/tenant-{user}"),
+                auth: ElasticsearchAuth::Basic,
+                username: user.into(),
+                ..Default::default()
+            },
+        ));
+        config.profiles.push(Profile::pve(
+            "VMs",
+            PveConfig {
+                auth: PveAuth::Password(format!("{user}@pam")),
+                ..Default::default()
+            },
+        ));
+    }
+    for (query, expected, count) in [
+        ("tenant-ops", "ops · https://search.example/tenant-ops/", 1),
+        ("VMs ops@pam", "ops@pam · https://127.0.0.1:8006", 2),
+    ] {
+        let rows = connection_items(&config, &[], query, PaletteScope::Connections);
+        assert_eq!(rows.len(), count, "{query}");
+        assert!(rows[0].detail.contains(expected), "{}", rows[0].detail);
+    }
 }
 
 #[test]

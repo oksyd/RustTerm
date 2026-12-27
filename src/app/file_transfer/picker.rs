@@ -135,45 +135,42 @@ impl FileTransferView {
     }
 
     pub(super) fn download_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.download_entries(self.selected_entries(), window, cx);
-    }
-
-    pub(super) fn download_entries(
-        &mut self,
-        entries: Vec<SftpEntry>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if entries.is_empty() {
+        if self.selected.is_empty() {
             return;
         }
-        if entries
-            .iter()
-            .any(|entry| entry.is_symlink || !valid_remote_name(&entry.name))
-        {
-            self.error = Some(
-                i18n_key::SFTP_DIRECTORY_TRANSFERS_DO_NOT_FOLLOW_SYMBOLIC_LINKS_OR_SPECIAL_FILES
-                    .into(),
-            );
-            cx.notify();
-            return;
-        }
-        if entries.len() > MAX_TRANSFER_ROWS {
-            self.error = Some(rustterm::i18n::Message::with_arg(
-                i18n_key::SFTP_SELECT_AT_MOST_LIMIT_FILES_AT_A_TIME_DOWNLOAD_LARGER,
-                "limit",
-                MAX_TRANSFER_ROWS,
-            ));
-            cx.notify();
-            return;
-        }
-        if entries.len() > self.queue.available() {
-            self.blocked_download = Some(entries.len());
+        if self.download_error().is_some() {
+            self.blocked_download = Some(self.selected.len());
             self.error = None;
             cx.notify();
             return;
         }
-        self.pick_transfer(TransferRequest::download(entries), window, cx);
+        self.pick_transfer(
+            TransferRequest::download(self.selected_entries()),
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn download_error(&self) -> Option<rustterm::i18n::Message> {
+        let count = self.selected.len();
+        if count > MAX_TRANSFER_ROWS {
+            return Some(rustterm::i18n::Message::with_arg(
+                i18n_key::SFTP_SELECT_AT_MOST_LIMIT_FILES_AT_A_TIME_DOWNLOAD_LARGER,
+                "limit",
+                MAX_TRANSFER_ROWS,
+            ));
+        }
+        if self.selected.iter().any(|&i| {
+            self.entries
+                .get(i)
+                .is_none_or(|entry| entry.is_symlink || !valid_remote_name(&entry.name))
+        }) {
+            return Some(
+                i18n_key::SFTP_DIRECTORY_TRANSFERS_DO_NOT_FOLLOW_SYMBOLIC_LINKS_OR_SPECIAL_FILES
+                    .into(),
+            );
+        }
+        local_picker::capacity_error(count, self.queue.available())
     }
 
     pub(super) fn edit_download_name(
@@ -207,24 +204,27 @@ impl FileTransferView {
         );
     }
 
-    pub(super) fn skip_download(&mut self, id: usize, cx: &mut Context<Self>) {
-        if self.prompt_pending || self.prompts.is_blocked() {
-            return;
-        }
+    pub(super) fn skip_download(&mut self, id: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(row) = self
             .queue
             .rows
             .iter_mut()
             .find(|row| row.id == id && row.waiting_for_name())
         {
-            row.progress.state = SftpTransferState::Completed(SftpTransferOutcome::Skipped);
-            if self.editor.as_ref().is_some_and(|editor| matches!(editor.action, NameAction::Download {id: editing, ..} if editing == id)) {
-                self.editor = None;
-            }
+            row.finish_locally(
+                SftpTransferState::Completed(SftpTransferOutcome::Skipped),
+                &mut self.queue.plans,
+            );
             self.queue.publish_deferred_downloads();
-            self.refresh_completed_uploads(cx);
+            if matches!(self.editor.as_ref().map(|edit| &edit.action),
+                Some(NameAction::Download { id: editing, .. }) if *editing == id)
+            {
+                self.cancel_name(window, cx);
+            } else {
+                self.refresh_completed_uploads(cx);
+                cx.notify();
+            }
             cx.emit(FileTransferEvent::Updated);
-            cx.notify();
         }
     }
 
@@ -258,10 +258,8 @@ impl FileTransferView {
         row.local = LocalTarget::Ready(path);
         // Naming an incompatible child is a new, explicit destination.
         row.policy = SftpConflictPolicy::ask();
-        self.editor = None;
-        self.error = None;
+        self.close_name_editor(window, cx);
         self.drive_queue(Some(id), cx);
-        self.focus_handle(cx).focus(window, cx);
     }
 
     fn pick_transfer(

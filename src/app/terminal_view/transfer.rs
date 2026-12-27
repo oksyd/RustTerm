@@ -379,7 +379,9 @@ impl TerminalView {
             .is_some_and(|mark| mark.source == Source::Zmodem { run: run_id, id });
         Some(
             div()
+                .id(format!("zmodem-{run_id}-{id}"))
                 .debug_selector(|| "zmodem-bar".into())
+                .map(ui::preserve_input_focus)
                 .relative()
                 .h(px(ui::metrics::ROW))
                 .flex_shrink_0()
@@ -491,6 +493,7 @@ impl TerminalView {
                             Icon::Close,
                             i18n_key::TERMINAL_DISMISS_TRANSFER_RESULT,
                         )
+                        .debug_selector(|| "zmodem-dismiss".into())
                         .size(px(ui::metrics::CONTROL_COMPACT))
                         .on_click(
                             cx.listener(move |this, _, _, cx| {

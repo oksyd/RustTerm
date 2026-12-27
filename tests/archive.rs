@@ -43,26 +43,7 @@ fn text(session: &Session) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
-#[test]
-fn disconnected_history_supports_search_copy_and_metadata() {
-    let session = spawn("printf 'hello 中文\\nERROR final\\n'; IFS= read -r line");
-    until(|| session.state() == SessionState::Connected);
-    until(|| {
-        refresh(&session);
-        text(&session).contains("ERROR final")
-    });
-    session.disconnect();
-    until(|| session.is_read_only());
-    assert!(session.ended_at().is_some());
-    assert!(session.ended_at().unwrap() >= session.created_at());
-    assert!(!session.id().is_nil());
-    session
-        .send(Command::BeginSelection {
-            column: 0,
-            row: 0,
-            kind: SelectionKind::Line,
-        })
-        .unwrap();
+fn copied_selection(session: &Session) -> Option<String> {
     let mut receipt = session.copy_selection().unwrap();
     let mut copied = None;
     until(|| {
@@ -73,7 +54,41 @@ fn disconnected_history_supports_search_copy_and_metadata() {
         }
         copied.is_some()
     });
-    assert!(copied.flatten().unwrap().contains("hello 中文"));
+    copied.flatten()
+}
+#[test]
+fn disconnected_history_supports_search_copy_and_metadata() {
+    let session = spawn("printf 'hello 中文\\nERROR final\\n'; IFS= read -r line");
+    until(|| session.state() == SessionState::Connected);
+    until(|| {
+        refresh(&session);
+        text(&session).contains("ERROR final")
+    });
+    session
+        .send(Command::BeginSelection {
+            column: 1,
+            row: 1,
+            kind: SelectionKind::Word,
+        })
+        .unwrap();
+    until(|| {
+        refresh(&session);
+        session.snapshot().has_selection
+    });
+    session.disconnect();
+    until(|| session.is_read_only());
+    assert_eq!(copied_selection(&session).as_deref(), Some("ERROR"));
+    assert!(session.ended_at().is_some());
+    assert!(session.ended_at().unwrap() >= session.created_at());
+    assert!(!session.id().is_nil());
+    session
+        .send(Command::BeginSelection {
+            column: 0,
+            row: 0,
+            kind: SelectionKind::Line,
+        })
+        .unwrap();
+    assert!(copied_selection(&session).unwrap().contains("hello 中文"));
     session
         .send(Command::Search {
             query: "ERROR".into(),

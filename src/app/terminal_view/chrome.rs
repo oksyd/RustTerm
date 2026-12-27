@@ -43,7 +43,7 @@ impl TerminalMenu {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PaneMenuAction {
     Pane(PaneCommand),
     Disconnect,
@@ -58,6 +58,22 @@ pub(super) enum PaneMenuAction {
     SelectCommandOutput,
     RestoreDirectory,
     ShowLastDownload,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::app) struct ConnectionTarget {
+    pane: usize,
+    generation: usize,
+    action: PaneMenuAction,
+}
+
+impl ConnectionTarget {
+    pub(in crate::app) fn element_id(self) -> gpui::ElementId {
+        gpui::ElementId::NamedInteger(
+            format!("terminal-{:?}-{}", self.action, self.generation).into(),
+            self.pane as u64,
+        )
+    }
 }
 
 enum MenuSelection {
@@ -238,12 +254,25 @@ impl TerminalView {
         }
     }
 
+    pub(in crate::app) fn connection_command(&self) -> (ConnectionTarget, PaneMenuItem) {
+        let item = self.connection_menu_item();
+        let target = ConnectionTarget {
+            pane: self.index,
+            generation: self.generation,
+            action: item.action,
+        };
+        (target, item)
+    }
+
     pub(in crate::app) fn run_connection_action(
         &mut self,
+        target: ConnectionTarget,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.menu_action(self.connection_menu_item().action, window, cx);
+        if self.connection_command().0 == target {
+            self.menu_action(target.action, window, cx);
+        }
     }
 
     fn menu_items(&self) -> Vec<PaneMenuItem> {
@@ -404,7 +433,17 @@ impl TerminalView {
         {
             return;
         }
-        if matches!(action, PaneMenuAction::Pane(PaneCommand::Zoom)) {
+        if matches!(
+            action,
+            PaneMenuAction::Pane(PaneCommand::Zoom)
+                | PaneMenuAction::PreviousRun
+                | PaneMenuAction::ReturnToLive
+                | PaneMenuAction::PreviousCommand
+                | PaneMenuAction::NextCommand
+                | PaneMenuAction::PreviousFailedCommand
+                | PaneMenuAction::Details
+                | PaneMenuAction::ShowLastDownload
+        ) {
             self.close_menu_restoring_focus(window, cx);
         } else {
             self.close_menu(window, cx);
@@ -459,17 +498,14 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        // Escape can dismiss an IME or a local control and move focus back to
-        // the shell before key-up. Keep repeats with the original recipient.
-        if !event.is_held {
-            if self.menu.is_some() || (key == "escape" && !self.focus.is_focused(window)) {
-                self.local_keys_down.insert(key.to_owned());
-            } else {
-                self.local_keys_down.remove(key);
-            }
-        }
+        // A held key can outlive the editor that received the press. Allow
+        // repeats inside the editor, but never pass them on to the shell.
+        let shell = self.focus.is_focused(window);
+        let repeat =
+            self.local_keys_down
+                .navigation_repeat(event, self.menu.is_some() || !shell, cx);
         let Some(menu) = self.menu.as_mut() else {
-            if event.is_held && self.local_keys_down.contains(key) {
+            if repeat && (shell || key == "escape") {
                 cx.stop_propagation();
                 window.prevent_default();
             }
@@ -525,21 +561,18 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.local_keys_down.remove(&event.keystroke.key) {
-            cx.stop_propagation();
-            window.prevent_default();
-        }
+        self.local_keys_down.release(&event.keystroke.key);
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
+        cx.stop_propagation();
+        window.prevent_default();
         let Some((key, epoch)) = menu
             .pressed
             .take_if(|(pressed, _)| Some(*pressed) == MenuKey::from_key(&event.keystroke.key))
         else {
             return;
         };
-        cx.stop_propagation();
-        window.prevent_default();
         if !self.menu_focus.is_focused(window)
             || !window.is_window_active()
             || epoch != self.window_state.prompts.lock_epoch()
@@ -1314,6 +1347,35 @@ mod menu_tests {
     }
 
     #[gpui::test]
+    fn terminal_menu_waits_for_a_paste_into_find(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _peer) = connected_pair();
+        let (pane, ref mut cx) = terminal(app, session, &dir);
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error X");
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("shift-left ctrl-v");
+        let trigger = cx.debug_bounds("terminal-menu-trigger").unwrap().center();
+        cx.simulate_click(trigger, Default::default());
+        cx.update(|_, cx| copy.publish("500".into(), cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let view = pane.read(cx);
+            let query = view.search_input.read(cx);
+            assert_eq!(query.value(), "error 500");
+            assert!(query.focus_handle().is_focused(window));
+            assert!(view.menu.is_none());
+        });
+        cx.simulate_click(trigger, Default::default());
+        cx.run_until_parked();
+        assert!(pane.read_with(cx, |view, _| view.menu.is_some()));
+    }
+
+    #[gpui::test]
     fn cancelling_pane_menu_restores_find_instead_of_typing_into_the_shell(
         app: &mut gpui::TestAppContext,
     ) {
@@ -1375,6 +1437,41 @@ mod menu_tests {
         cx.simulate_input("500");
         pane.read_with(cx, |pane, cx| {
             assert_eq!(pane.search_input.read(cx).value(), "error 500")
+        });
+    }
+
+    #[gpui::test]
+    fn switching_runs_from_the_menu_preserves_typing_in_find(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (previous, _peer1) = connected_pair();
+        let (current, _peer2) = connected_pair();
+        let (pane, ref mut cx) = terminal(app, previous, &dir);
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.reconnect(current, cx);
+            view.choose_run(1, window, cx);
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        for (action, archive) in [
+            (PaneMenuAction::PreviousRun, true),
+            (PaneMenuAction::ReturnToLive, false),
+        ] {
+            let trigger = cx.debug_bounds("terminal-menu-trigger").unwrap().center();
+            cx.simulate_click(trigger, Default::default());
+            pane.update_in(cx, |view, window, cx| {
+                assert!(view.menu.is_some());
+                view.menu_action(action, window, cx);
+                assert_eq!(view.viewing_archive(), archive);
+                assert!(view.search_input.read(cx).focus_handle().is_focused(window));
+            });
+            cx.run_until_parked();
+        }
+        cx.simulate_input("42");
+        pane.read_with(cx, |view, cx| {
+            assert_eq!(view.search_input.read(cx).value(), "error 42")
         });
     }
 
@@ -1470,7 +1567,7 @@ mod recovery_tests {
             pane.menu_action(PaneMenuAction::PreviousRun, window, cx);
             pane.menu_action(disconnect.action, window, cx);
             assert_ne!(pane.history_run(), Some(live));
-            pane.run_connection_action(window, cx);
+            pane.run_connection_action(pane.connection_command().0, window, cx);
             assert_eq!(pane.history_run(), Some(live));
         });
         assert!(
@@ -1482,7 +1579,7 @@ mod recovery_tests {
                 pane.connection_menu_item().label,
                 i18n_key::COMMON_DISCONNECT
             );
-            pane.run_connection_action(window, cx);
+            pane.run_connection_action(pane.connection_command().0, window, cx);
         });
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())

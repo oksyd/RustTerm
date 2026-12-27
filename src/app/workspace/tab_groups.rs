@@ -207,7 +207,8 @@ impl Workspace {
         };
         if tab.pinned != pinned {
             tab.pinned = pinned;
-            host.regroup(profiles, true);
+            let reveal = host.selected().is_some_and(|tab| tab.id == id);
+            host.regroup(profiles, reveal);
             self.persist_workspace(cx);
             cx.notify();
         }

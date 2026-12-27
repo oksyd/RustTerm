@@ -57,7 +57,7 @@ pub(super) fn history_items(
     query: &str,
     can_insert: bool,
 ) -> Vec<Item> {
-    if query.is_empty() {
+    if query.trim().is_empty() {
         return Vec::new();
     }
     // The terminal already bounds its history. Keep the most recent command
@@ -66,14 +66,15 @@ pub(super) fn history_items(
     let mut contextual = Vec::new();
     for record in records.iter().rev() {
         let text = record.command.to_lowercase();
-        if text.contains(query) {
+        let mut missing = query
+            .split_whitespace()
+            .filter(|word| !text.contains(word))
+            .peekable();
+        if missing.peek().is_none() {
             direct.push(record);
         } else if let Some(cwd) = &record.cwd {
             let cwd = cwd.to_lowercase();
-            if query
-                .split_whitespace()
-                .all(|word| text.contains(word) || cwd.contains(word))
-            {
+            if missing.all(|word| cwd.contains(word)) {
                 contextual.push(record);
             }
         }
@@ -82,11 +83,14 @@ pub(super) fn history_items(
         .into_iter()
         .chain(contextual)
         .map(|command| {
-            let status = command.exit_status.map_or_else(
-                || tr(i18n_key::WORKSPACE_RUNNING).to_owned(),
-                |code| format!("{} {code}", tr(i18n_key::WORKSPACE_EXIT_STATUS)),
+            let status = command
+                .exit_status
+                .map_or_else(|| "—".into(), |code| code.to_string());
+            let mut detail = format!(
+                "#{} · {} {status}",
+                command.id,
+                tr(i18n_key::WORKSPACE_EXIT_STATUS)
             );
-            let mut detail = format!("#{} · {status}", command.id);
             if let Some(cwd) = &command.cwd {
                 detail.push_str(" · ");
                 detail.push_str(cwd);
@@ -111,7 +115,7 @@ impl Workspace {
         if !self.ui_for(window).palette.is_open()
             || self.ui_for(window).palette.editing.is_some()
             || self.lock_screen.locked
-            || self.ui_for(window).palette.is_composing(cx)
+            || self.ui_for(window).palette.has_pending_input(cx)
         {
             return;
         }
@@ -137,7 +141,7 @@ impl Workspace {
                 self.close_palette(window, cx);
                 self.focus_pane(self.window_focus(window), window, cx);
                 view.update(cx, |terminal, cx| {
-                    terminal.insert_history_command(row.run, row.id, cx)
+                    terminal.insert_history_command(row.run, row.id, window, cx)
                 });
             }
             HistoryAction::CopyOutput if current.has_output => {
@@ -211,6 +215,35 @@ mod tests {
                 command.id
             );
         }
+    }
+
+    #[test]
+    fn history_matches_command_words_before_directory_hits_even_without_a_reported_path() {
+        let mut terminal = Terminal::new(80, 24, 100);
+        terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07git -C repo status\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+        terminal.feed(b"\x1b]7;file://host/srv/git\x07\x1b]133;A\x07$ \x1b]133;B\x07status\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07");
+        let records = terminal.command_history();
+        for query in ["git status", "status git"] {
+            let rows = history_items(Uuid::new_v4(), &records, query, true);
+            assert_eq!(
+                rows.iter().map(|r| r.label.as_ref()).collect::<Vec<&str>>(),
+                ["git -C repo status", "status"]
+            );
+        }
+    }
+
+    #[test]
+    fn completed_history_without_an_exit_code_shows_an_unknown_status() {
+        let mut terminal = Terminal::new(80, 24, 100);
+        terminal.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07/srv\r\n\x1b]133;D\x07");
+        let rows = history_items(Uuid::new_v4(), &terminal.command_history(), "pwd", true);
+        assert!(
+            rows[0]
+                .detail
+                .ends_with(&format!("{} —", tr(i18n_key::WORKSPACE_EXIT_STATUS))),
+            "{}",
+            rows[0].detail
+        );
     }
 
     #[test]

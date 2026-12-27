@@ -26,7 +26,11 @@ pub use credentials::CredentialChange;
 
 use self::ssh::SshAuthentication;
 use super::{Fields, column, hint, input, parse_value};
-use crate::app::{interaction::PromptGate, text_input::TextInput, ui};
+use crate::app::{
+    interaction::PromptGate,
+    text_input::{TextInput, single_line},
+    ui,
+};
 use gpui::{App, Context, Entity, FocusHandle, ScrollHandle, Subscription, Window, prelude::*, px};
 use rustterm::config::{
     Connection, Group, Profile, SqlConfig, SqlEngine, SshJumpHost, TelnetConfig, Uuid,
@@ -164,6 +168,7 @@ pub struct ProfileForm {
     imported_jumps: Option<Vec<SshJumpHost>>,
     credentials: credentials::CredentialEditor,
     input_subscriptions: Vec<Subscription>,
+    default_port: Option<u16>,
     name_suggestion: String,
 }
 impl ProfileForm {
@@ -452,6 +457,19 @@ impl ProfileForm {
             imported_jumps: None,
             credentials: credentials::CredentialEditor::new(cx),
             input_subscriptions: Vec::new(),
+            default_port: match kind {
+                ProfileKind::Ssh => Some(rustterm::config::SshConfig::default().port),
+                ProfileKind::Telnet => Some(TelnetConfig::default().port),
+                ProfileKind::Rdp => Some(rustterm::config::RdpConfig::default().port),
+                ProfileKind::Redis => Some(rustterm::config::RedisConfig::default().port),
+                ProfileKind::Mysql => Some(SqlConfig::mysql().port),
+                ProfileKind::Postgres => Some(SqlConfig::postgres().port),
+                ProfileKind::ClickHouse => Some(SqlConfig::clickhouse().port),
+                ProfileKind::Local
+                | ProfileKind::Sqlite
+                | ProfileKind::Elasticsearch
+                | ProfileKind::Pve => None,
+            },
             name_suggestion: String::new(),
         };
         if kind.uses_network() {
@@ -488,6 +506,14 @@ impl ProfileForm {
             form.input_subscriptions
                 .push(cx.subscribe(input, move |this, _, event, cx| {
                     if matches!(event, crate::app::text_input::InputEvent::Changed) {
+                        if matches!(
+                            label,
+                            i18n_key::WORKSPACE_HOST
+                                | i18n_key::WORKSPACE_PORT
+                                | i18n_key::WORKSPACE_USERNAME
+                        ) {
+                            this.ssh_import_error = None;
+                        }
                         if label == i18n_key::DATABASE_DATABASE_FILE {
                             this.sqlite_error = None;
                             this.sqlite_notice = None;
@@ -794,20 +820,9 @@ impl ProfileForm {
     }
 }
 
-// Match the non-password TextInput's single-line presentation. Keep imported
-// bytes if that presentation is unchanged; editing a row replaces its value.
-fn display_text(text: &str) -> String {
-    text.chars()
-        .filter_map(|ch| match ch {
-            '\r' | '\n' | '\t' => Some(' '),
-            ch if ch.is_control() => None,
-            ch => Some(ch),
-        })
-        .collect()
-}
-
+// Keep the original bytes when the single-line editor's value hasn't changed.
 fn preserve_text(text: &str, original: &str) -> String {
-    if text == display_text(original) {
+    if text == single_line(original) {
         original.to_owned()
     } else {
         text.to_owned()
@@ -816,7 +831,7 @@ fn preserve_text(text: &str, original: &str) -> String {
 
 fn preserved_path(text: &str, original: Option<&PathBuf>) -> PathBuf {
     original
-        .filter(|path| display_text(&path.display().to_string()) == text)
+        .filter(|path| single_line(&path.to_string_lossy()) == text)
         .cloned()
         .unwrap_or_else(|| text.into())
 }

@@ -418,7 +418,7 @@ impl ProfileForm {
         Ok(config)
     }
 
-    fn choose_key(&mut self, cx: &mut Context<Self>) {
+    fn choose_key(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.native_pending || self.ssh_auth != SshAuthentication::PrivateKey {
             return;
         }
@@ -434,34 +434,33 @@ impl ProfileForm {
             multiple: false,
             prompt: Some(tr(i18n_key::CONNECTIONS_SELECT_A_PRIVATE_KEY).into()),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let response = response.await;
-            let _ = this.update(cx, |this, cx| {
-                let valid = permit.is_valid();
-                drop(permit);
+            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
                 this.native_pending = false;
-                if !valid {
-                    cx.notify();
+                cx.notify();
+                if !permit.is_valid() {
                     return;
                 }
-                match response {
-                    Ok(Ok(Some(paths))) => {
-                        if let Some(path) = paths.first() {
-                            if let Some(path) = path.to_str().filter(|path| !path.chars().any(char::is_control)) {
-                                if this.ssh_auth == SshAuthentication::PrivateKey && this.fields.get(i18n_key::CONNECTIONS_PRIVATE_KEY_PATH, cx) == previous {
-                                    this.fields.field(i18n_key::CONNECTIONS_PRIVATE_KEY_PATH).update(cx, |input, cx| input.set_value(path, cx));
-                                } else {
-                                    this.picker_error = Some(i18n_key::CONNECTIONS_THE_PRIVATE_KEY_PATH_CHANGED_WHILE_THE_PICKER_WAS_OPEN);
-                                }
-                            } else {
-                                this.picker_error = Some(i18n_key::CONNECTIONS_THE_SELECTED_PATH_CANNOT_BE_ENTERED_AS_TEXT_CHOOSE_A);
-                            }
-                        }
+                let paths = match response {
+                    Ok(Ok(Some(paths))) => paths,
+                    Ok(Ok(None)) => return,
+                    _ => {
+                        this.picker_error = Some(i18n_key::COMMON_COULD_NOT_OPEN_THE_FILE_PICKER_PLEASE_TRY_AGAIN);
+                        return;
                     }
-                    Ok(Ok(None)) => {}
-                    _ => this.picker_error = Some(i18n_key::COMMON_COULD_NOT_OPEN_THE_FILE_PICKER_PLEASE_TRY_AGAIN),
+                };
+                let Some(path) = paths.first() else { return };
+                let Some(path) = path.to_str().filter(|path| !path.chars().any(char::is_control)) else {
+                    this.picker_error = Some(i18n_key::CONNECTIONS_THE_SELECTED_PATH_CANNOT_BE_ENTERED_AS_TEXT_CHOOSE_A);
+                    return;
+                };
+                let field = this.fields.field(i18n_key::CONNECTIONS_PRIVATE_KEY_PATH);
+                if this.ssh_auth != SshAuthentication::PrivateKey || field.read(cx).value() != previous {
+                    this.picker_error = Some(i18n_key::CONNECTIONS_THE_PRIVATE_KEY_PATH_CHANGED_WHILE_THE_PICKER_WAS_OPEN);
+                    return;
                 }
-                cx.notify();
+                field.update(cx, |input, cx| input.choose_value(path, window, cx));
             });
         }).detach();
         cx.notify();
@@ -604,7 +603,9 @@ impl ProfileForm {
                                 .border_1()
                                 .border_color(rgb(ui::colors().border))
                                 .focus(|style| style.border_color(rgb(ui::colors().accent)))
-                                .on_click(cx.listener(|this, _, _, cx| this.choose_key(cx))),
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.choose_key(window, cx)),
+                                ),
                             ),
                     ))
                 },

@@ -158,9 +158,13 @@ pub(super) fn copy_shortcut(key: &str, mods: Modifiers) -> bool {
         || (mods == (Modifiers::control() | Modifiers::shift()) && key == "c")
 }
 
-// Forward normal key repeats to the desktop without restarting the pending copy.
-pub(super) fn starts_remote_copy(event: &KeyDownEvent) -> bool {
-    !event.is_held && copy_shortcut(&event.keystroke.key, event.keystroke.modifiers)
+// X11 can repeat a press without marking it held. Forward the key normally,
+// but only start a clipboard request on the first press.
+pub(super) fn starts_remote_copy(event: &KeyDownEvent, pressed: &BTreeSet<u16>) -> bool {
+    let key = &event.keystroke;
+    !event.is_held
+        && copy_shortcut(&key.key, key.modifiers)
+        && scancode(&key.key).is_some_and(|code| !pressed.contains(&code))
 }
 
 pub(super) fn paste_shortcut(
@@ -446,9 +450,6 @@ impl RdpView {
         if self.menu_key_down(event, window, cx) {
             return;
         }
-        if self.fullscreen && self.toolbar_navigation(event, window, cx) {
-            return;
-        }
         if !self.focus.is_focused(window) {
             return;
         }
@@ -480,7 +481,8 @@ impl RdpView {
             && !self.closed
         {
             // Keep Home repeats with this shortcut even if Ctrl and Alt are released first.
-            self.menu_keys_down.insert(key.key.clone(), mods);
+            self.menu_keys_down
+                .insert(MenuKey::from(key.key.as_str()), mods);
             let resume = self.menu_control();
             self.release_control(cx);
             self.toolbar_focus.resume_remote = resume;
@@ -541,7 +543,10 @@ impl RdpView {
             }
             return;
         }
-        if self.config.clipboard && starts_remote_copy(event) && !self.start_remote_copy(cx) {
+        if self.config.clipboard
+            && starts_remote_copy(event, &self.pressed_keys)
+            && !self.start_remote_copy(cx)
+        {
             return;
         }
         // AltGr text must not be interpreted as a Ctrl+Alt remote shortcut.
@@ -588,16 +593,6 @@ impl RdpView {
         cx: &mut Context<Self>,
     ) {
         if self.menu_key_up(event, window, cx) {
-            return;
-        }
-        if event.keystroke.key == "escape"
-            && std::mem::take(&mut self.toolbar_focus.escape_pressed)
-            && self.fullscreen
-            && self.toolbar_focus.focused(window).is_some()
-        {
-            self.return_from_toolbar(window, cx);
-            window.prevent_default();
-            cx.stop_propagation();
             return;
         }
         if release_end_shortcut(&event.keystroke.key, &mut self.consumed_end) {
@@ -1735,6 +1730,19 @@ fn key_scancode_with_caps(
     Some((scancode(&key.key)?, modifiers))
 }
 
+// The symbol can change between press and release when Shift or Alt changes.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum MenuKey {
+    ScanCode(u16),
+    Named(String),
+}
+
+impl From<&str> for MenuKey {
+    fn from(key: &str) -> Self {
+        scancode(key).map_or_else(|| Self::Named(key.to_owned()), Self::ScanCode)
+    }
+}
+
 /// Set-1 scan codes; the high E0 byte marks extended RDP keys.
 fn scancode(key: &str) -> Option<u16> {
     Some(match key {
@@ -1810,7 +1818,9 @@ fn scancode(key: &str) -> Option<u16> {
         "scrolllock" | "scroll_lock" => 0x46,
         "kana_lock" => 0x70,
         "subtract" => 0x4a,
+        "begin" => 0x4c,
         "add" => 0x4e,
+        "decimal" => 0x53,
         "f11" => 0x57,
         "f12" => 0x58,
         "f13" => 0x64,
@@ -1835,7 +1845,7 @@ fn scancode(key: &str) -> Option<u16> {
         "pagedown" => 0xe051,
         "insert" => 0xe052,
         "delete" => 0xe053,
-        "printscreen" => 0xe037,
+        "printscreen" | "print" | "sys_req" => 0xe037,
         "super" | "cmd" => 0xe05b,
         "menu" => 0xe05d,
         "forward" => 0xe069,
@@ -2411,6 +2421,8 @@ mod tests {
             ("f22", 0x6d),
             ("f23", 0x6e),
             ("f24", 0x76),
+            ("begin", 0x4c),
+            ("printscreen", 0xe037),
             ("back", 0xe06a),
             ("forward", 0xe069),
         ] {
@@ -2437,6 +2449,7 @@ mod tests {
             ("multiply", "*", 0x37),
             ("subtract", "-", 0x4a),
             ("add", "+", 0x4e),
+            ("decimal", ".", 0x53),
         ] {
             for modifiers in [
                 Modifiers::default(),
@@ -2469,6 +2482,8 @@ mod tests {
             ("o", Some("o"), 0x18),
             ("space", Some(" "), 0x39),
             ("1", Some("1"), 0x02),
+            ("5", Some("5"), 0x06),
+            (".", Some("."), 0x34),
             ("'", Some("'"), 0x28),
             ("enter", None, 0x1c),
             ("backspace", None, 0x0e),

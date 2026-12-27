@@ -1,6 +1,6 @@
 use super::super::{column, field_error, row};
 use super::{ProfileForm, TextInput};
-use crate::app::{forms::ProbeScope, ui};
+use crate::app::forms::ProbeScope;
 use gpui::{AnyElement, App, Context, Entity, EventEmitter, div, prelude::*};
 
 impl EventEmitter<ProbeScope> for ProfileForm {}
@@ -250,26 +250,14 @@ impl ProfileForm {
     }
 
     pub(super) fn test_vpn_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let running = self
-            .test
-            .as_ref()
-            .filter(|t| t.is_running())
-            .map(|t| t.scope);
-        let label = if running == Some(ProbeScope::Gateway) {
-            key::CONNECTIONS_CANCEL_TEST
-        } else if self.is_proxy() {
+        let label = if self.is_proxy() {
             key::CONNECTIONS_PROXY_TEST
         } else {
             key::CONNECTIONS_TEST_VPN_GATEWAY
         };
-        ui::text_button_with_reason(
-            "test-vpn-gateway",
-            label,
-            ui::ButtonStyle::Neutral,
-            (running == Some(ProbeScope::Destination)).then_some(key::CONNECTIONS_WAIT_FOR_TEST),
-        )
-        .debug_selector(|| "test-vpn-gateway".into())
-        .on_click(cx.listener(|_, _, _, cx| cx.emit(ProbeScope::Gateway)))
+        ProbeScope::Gateway
+            .button(self.test.as_ref(), label)
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(ProbeScope::Gateway)))
     }
 
     pub(super) fn vpn_fields(&self, cx: &mut Context<Self>) -> AnyElement {
