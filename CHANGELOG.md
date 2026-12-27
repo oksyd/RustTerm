@@ -3,6 +3,10 @@
 ### 🚀 Features
 
 - Adapt rendering to display and power settings
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.56
 ## [0.1.55] - 2026-12-26
 
 ### 🚀 Features
