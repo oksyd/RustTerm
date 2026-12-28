@@ -29,7 +29,11 @@ enum Capture {
 }
 
 impl Capture {
-    fn start(window: &Window) -> Option<Self> {
+    fn start(window: &Window, cx: &App) -> Option<Self> {
+        if cx.is_test() {
+            // A GPUI test window has no native handle or compositor connection.
+            return None;
+        }
         #[cfg(target_os = "linux")]
         match gpui::guess_compositor() {
             "Wayland" => wayland::Lock::new(window).map(Self::Wayland),
@@ -81,7 +85,7 @@ impl RdpView {
         {
             return;
         }
-        let Some(lock) = Capture::start(window) else {
+        let Some(lock) = Capture::start(window, cx) else {
             self.fail_pointer_lock(cx);
             return;
         };

@@ -1,7 +1,7 @@
 //! Wayland assigns fullscreen state per output. All surfaces here share the
 //! desktop session, including its framebuffer, input sender and clipboard.
 use super::{
-    wayland_span::{Span, SpanEvent},
+    wayland_span::{AuxiliaryActivity, Span, SpanEvent, shared_receipt},
     *,
 };
 use anyhow::{Context as _, Result};
@@ -19,6 +19,7 @@ pub(super) struct Presentation {
     main: Option<(uuid::Uuid, [i32; 4])>,
     size: (u16, u16),
     auxiliary: Option<Auxiliary>,
+    activity: AuxiliaryActivity,
 }
 
 struct Auxiliary {
@@ -50,26 +51,38 @@ impl RdpView {
         self.monitor_windows
             .as_ref()
             .is_some_and(|presentation| presentation.main.is_none())
+            && self.auxiliary_activity().visible()
+    }
+
+    pub(super) fn auxiliary_activity(&self) -> AuxiliaryActivity {
+        if !self.visible || self.window_state.is_locked() {
+            return AuxiliaryActivity::Hidden;
+        }
+        self.monitor_windows
+            .as_ref()
+            .map_or(AuxiliaryActivity::Hidden, |p| p.activity)
     }
 
     pub(super) fn auxiliary_keyboard_focused(&self) -> bool {
-        self.monitor_windows
-            .as_ref()
-            .and_then(|presentation| presentation.auxiliary.as_ref())
-            .is_some_and(|auxiliary| auxiliary.span.keyboard_focused())
+        matches!(self.auxiliary_activity(), AuxiliaryActivity::Focused(_))
     }
 
-    pub(super) fn minimize_monitor_windows(&mut self) {
+    pub(super) fn minimize_monitor_windows(&mut self, cx: &mut Context<Self>) {
         if self.monitor_windows.is_some() {
-            self.clear_monitor_windows();
+            self.clear_monitor_windows(cx);
             self.monitor_transition = FullscreenTransition::Minimized;
         }
     }
 
-    pub(super) fn clear_monitor_windows(&mut self) {
+    pub(super) fn clear_monitor_windows(&mut self, cx: &mut Context<Self>) {
         self.monitor_transition = FullscreenTransition::Ready;
+        let visible = self.session_visible();
         if self.monitor_windows.take().is_some() {
             self.release_input();
+            self.invalidate_frame_acknowledgements();
+            if visible != self.session_visible() {
+                self.sync_surface_visibility(cx);
+            }
         }
     }
 
@@ -78,7 +91,7 @@ impl RdpView {
             .monitor_windows
             .as_ref()
             .is_some_and(|p| p.main.is_some());
-        self.clear_monitor_windows();
+        self.clear_monitor_windows(cx);
         if main && window.is_fullscreen() {
             self.monitor_transition = FullscreenTransition::Leaving;
             window.toggle_fullscreen();
@@ -111,7 +124,7 @@ impl RdpView {
                 cx.defer_in(window, |this, window, cx| this.monitor_failure(window, cx));
             } else if let Some((id, _)) = presentation.main {
                 if self.fullscreen && !fullscreen {
-                    self.clear_monitor_windows();
+                    self.clear_monitor_windows(cx);
                 } else if fullscreen
                     && window
                         .display(cx)
@@ -181,7 +194,7 @@ impl RdpView {
     }
 
     pub(in crate::app) fn monitor_failure(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_monitor_windows();
+        self.clear_monitor_windows(cx);
         if window.is_fullscreen() {
             self.monitor_transition = FullscreenTransition::Leaving;
             window.toggle_fullscreen();
@@ -223,6 +236,7 @@ impl RdpView {
             main: main.map(|(_, id, rect)| (id, rect)),
             size,
             auxiliary: None,
+            activity: AuxiliaryActivity::Hidden,
         };
         if layout.display_ids().len() == usize::from(main.is_some()) {
             return Ok(presentation);
@@ -291,13 +305,14 @@ impl RdpView {
             || self.window_state.is_locked()
             || self.state != State::Connected
         {
-            self.clear_monitor_windows();
+            self.clear_monitor_windows(cx);
             return ControlFlow::Break(());
         }
-        let Some(auxiliary) = self
-            .monitor_windows
-            .as_mut()
-            .and_then(|p| p.auxiliary.as_mut())
+        let Some(Presentation {
+            auxiliary: Some(auxiliary),
+            activity,
+            ..
+        }) = &mut self.monitor_windows
         else {
             return ControlFlow::Break(());
         };
@@ -310,8 +325,20 @@ impl RdpView {
             }
         };
         let deadline = span.wake_after();
-        if let Some(token) = span.take_presented() {
-            auxiliary.presented = Some(token);
+        let current = span.activity();
+        let previous = std::mem::replace(activity, current);
+        let presented = span.presented();
+        let painted = presented != auxiliary.presented.as_ref();
+        if painted {
+            auxiliary.presented = presented.cloned();
+        }
+        if previous != current {
+            self.sync_frame_interval(window, cx);
+            if previous.visible() != current.visible() && !self.surface_visible() {
+                self.sync_surface_visibility(cx);
+            }
+        }
+        if painted || previous.visible() != current.visible() {
             self.report_monitor_presentation();
         }
         for event in events {
@@ -366,14 +393,14 @@ impl RdpView {
     }
 
     pub(super) fn reactivate_monitor_keyboard(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.input_enabled() {
+        if !self.auxiliary_keyboard_focused() || !self.input_enabled() {
             return false;
         }
         let Some(commands) = self
             .monitor_windows
             .as_mut()
             .and_then(|p| p.auxiliary.as_mut())
-            .and_then(|auxiliary| auxiliary.span.reactivate_keyboard())
+            .map(|auxiliary| auxiliary.span.reactivate_keyboard())
         else {
             return false;
         };
@@ -385,22 +412,21 @@ impl RdpView {
         true
     }
 
-    /// Each legacy receipt covers the whole desktop. With two renderers,
-    /// release only frames through the earlier of their consumed receipts.
     pub(super) fn report_monitor_presentation(&self) -> bool {
-        let Some((outputs, peer)) = self
+        let Some(peer) = self
             .monitor_windows
             .as_ref()
-            .and_then(|p| Some((p, p.auxiliary.as_ref()?)))
+            .and_then(|p| p.auxiliary.as_ref())
         else {
             return false;
         };
-        let auxiliary = peer.presented.as_ref();
-        let receipt = if outputs.main.is_some() {
-            shared_receipt(self.consumed_acknowledgement.as_ref(), auxiliary)
-        } else {
-            auxiliary
-        };
+        let receipt = shared_receipt([
+            (
+                self.surface_visible() && !self.native_monitor_renders_desktop(),
+                self.consumed_acknowledgement.as_ref(),
+            ),
+            (self.auxiliary_activity().visible(), peer.presented.as_ref()),
+        ]);
         if let Some(receipt) = receipt.filter(|t| t.requires_presentation())
             && let Some(sender) = &self.sender
         {
@@ -421,20 +447,87 @@ impl RdpView {
     }
 }
 
-fn shared_receipt<'a, T: PartialOrd>(
-    main: Option<&'a T>,
-    auxiliary: Option<&'a T>,
-) -> Option<&'a T> {
-    let (main, auxiliary) = (main?, auxiliary?);
-    match main.partial_cmp(auxiliary)? {
-        std::cmp::Ordering::Greater => Some(auxiliary),
-        _ => Some(main),
-    }
-}
-
 #[cfg(test)]
 mod presentation_tests {
     use super::*;
+
+    // Inject the same activity snapshot the private Wayland connection reports.
+    fn auxiliary_desktop(activity: AuxiliaryActivity) -> Presentation {
+        Presentation {
+            main: None,
+            size: (128, 96),
+            auxiliary: None,
+            activity,
+        }
+    }
+
+    #[gpui::test]
+    fn hiding_the_host_keeps_a_visible_auxiliary_desktop_interactive(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, _, cx| {
+            view.monitor_windows = Some(auxiliary_desktop(AuxiliaryActivity::Visible));
+            view.config.audio_output = true.into();
+            view.config.mute_audio_in_background = true;
+            view.toggle_audio_mute(cx);
+            view.window_state.visibility.simulate_visibility(false);
+        });
+        cx.run_until_parked();
+        view.update_in(cx, |view, _, cx| {
+            assert!(!view.surface_visible());
+            assert!(
+                view.input_enabled(),
+                "the other monitor still shows the desktop"
+            );
+            assert!(!view.effective_audio_mute());
+            view.window_state.set_locked(true);
+            assert!(!view.input_enabled());
+            assert!(view.effective_audio_mute());
+            view.window_state.set_locked(false);
+            view.set_visible(false, cx);
+            assert!(!view.input_enabled());
+            assert!(view.effective_audio_mute());
+        });
+    }
+
+    #[gpui::test]
+    fn focused_auxiliary_desktop_uses_its_own_display_interval(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.deactivate_window();
+        view.update_in(cx, |view, window, cx| {
+            let interval = Duration::from_secs(1) / 120;
+            view.monitor_windows = Some(auxiliary_desktop(AuxiliaryActivity::Focused(Some(
+                interval,
+            ))));
+            view.sync_frame_interval(window, cx);
+            let sender = view.sender.as_ref().unwrap();
+            assert_eq!(sender.display_interval(), Some(interval));
+            view.monitor_windows.as_mut().unwrap().activity = AuxiliaryActivity::Visible;
+            view.sync_frame_interval(window, cx);
+            assert_eq!(
+                sender.display_interval(),
+                Some(ui::frame_interval(window, cx))
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn the_visible_host_resumes_presenting_when_all_selected_screens_are_suspended(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, _, _| {
+            view.monitor_windows = Some(auxiliary_desktop(AuxiliaryActivity::Visible));
+            assert!(view.native_monitor_renders_desktop());
+            view.monitor_windows.as_mut().unwrap().activity = AuxiliaryActivity::Hidden;
+            assert!(view.surface_visible());
+            assert!(
+                !view.native_monitor_renders_desktop(),
+                "the host must consume the desktop"
+            );
+        });
+    }
 
     #[gpui::test]
     fn minimizing_a_selected_monitor_withdraws_the_presentation_and_keeps_the_session(
@@ -450,6 +543,7 @@ mod presentation_tests {
                     main: Some((id, [0, 0, 128, 96])),
                     size: (128, 96),
                     auxiliary: None,
+                    activity: AuxiliaryActivity::Hidden,
                 });
                 cx.notify();
             });
@@ -468,11 +562,28 @@ mod presentation_tests {
 
     #[test]
     fn legacy_receipts_wait_for_every_output_and_allow_skipped_frames() {
-        assert_eq!(shared_receipt(None, Some(&2)), None);
-        assert_eq!(shared_receipt(Some(&1), None), None);
-        assert_eq!(shared_receipt(Some(&1), Some(&2)), Some(&1));
-        assert_eq!(shared_receipt(Some(&4), Some(&2)), Some(&2));
-        assert_eq!(shared_receipt(Some(&4), Some(&4)), Some(&4));
-        assert_eq!(shared_receipt(Some(&f64::NAN), Some(&4.)), None);
+        for (main, peer, expected) in [
+            (None, Some(&2), None),
+            (Some(&1), None, None),
+            (Some(&1), Some(&2), Some(&1)),
+            (Some(&4), Some(&2), Some(&2)),
+            (Some(&4), Some(&4), Some(&4)),
+        ] {
+            assert_eq!(shared_receipt([(true, main), (true, peer)]), expected);
+        }
+        assert_eq!(
+            shared_receipt([(true, Some(&f64::NAN)), (true, Some(&4.))]),
+            None
+        );
+    }
+
+    #[test]
+    fn suspended_outputs_do_not_hold_up_visible_monitors_or_acknowledge_hidden_frames() {
+        assert_eq!(shared_receipt([(false, None), (true, Some(&2))]), Some(&2));
+        assert_eq!(
+            shared_receipt([(true, Some(&4)), (false, Some(&2))]),
+            Some(&4)
+        );
+        assert_eq!(shared_receipt([(false, Some(&4)), (false, Some(&2))]), None);
     }
 }

@@ -91,7 +91,10 @@ fn presents_each_frame_crop_fullscreen_on_its_requested_wayland_output() {
         let mut fds = [PollFd::new(&span.connection, PollFlags::IN)];
         assert!(poll(&mut fds, Some(&Timespec::try_from(remaining).unwrap())).unwrap() > 0);
     }
+    assert!(span.activity().visible());
+    assert!(span.setup_deadline.is_none());
     for (i, s) in span.state.screens.iter().enumerate() {
+        assert!(s.visible());
         assert_eq!(
             span.state.outputs[&s.output].connector,
             layout.display_ids()[i]

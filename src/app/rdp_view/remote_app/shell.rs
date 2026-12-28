@@ -1,10 +1,12 @@
 use super::*;
+use gpui::MouseButton::{self, Left, Right};
 use rustrdp::remote_app::{Notification, NotificationId, NotifyAction, WindowImage};
 
 #[derive(Default)]
 pub(in crate::app::rdp_view) struct Shell {
     pub(super) tabs: TabGroups,
     icons: BTreeMap<NotificationId, TrayIcon>,
+    pressed: std::collections::HashMap<MouseButton, NotificationId>,
     windows: BTreeMap<(u32, bool), Arc<RenderImage>>,
 }
 
@@ -94,6 +96,9 @@ impl Shell {
         self.icons.get(&id).is_some_and(|icon| !icon.state.hidden)
     }
     fn update(&mut self, state: Notification) -> Vec<Arc<RenderImage>> {
+        if state.hidden {
+            self.forget_presses(state.id);
+        }
         let mut old = self.icons.remove(&state.id);
         let image = if let Some(icon) = old.as_mut().filter(|old| old.state.image == state.image) {
             icon.image.take()
@@ -114,7 +119,12 @@ impl Shell {
         );
         old.and_then(|i| i.image).into_iter().collect()
     }
+    fn forget_presses(&mut self, id: NotificationId) {
+        self.pressed.retain(|_, owner| *owner != id);
+    }
+
     pub(super) fn remove(&mut self, id: NotificationId) -> Vec<Arc<RenderImage>> {
+        self.forget_presses(id);
         self.icons
             .remove(&id)
             .and_then(|i| i.image)
@@ -169,12 +179,56 @@ impl Shell {
 }
 
 impl RdpView {
-    fn notify_action(&mut self, id: NotificationId, action: NotifyAction, cx: &mut Context<Self>) {
-        if self.applications.shell.visible(id) && !self.window_state.prompts.is_busy() {
-            self.send(
-                RdpCommand::RemoteApp(RemoteAppCommand::Notify { id, action }),
-                cx,
-            );
+    fn notify_action(
+        &mut self,
+        id: NotificationId,
+        action: NotifyAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.applications.shell.visible(id) || self.window_state.prompts.is_busy() {
+            return false;
+        }
+        self.send(
+            RdpCommand::RemoteApp(RemoteAppCommand::Notify { id, action }),
+            cx,
+        )
+    }
+
+    fn press_notification(
+        &mut self,
+        id: NotificationId,
+        event: &gpui::MouseDownEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let action = match (event.button, event.click_count) {
+            (Left, 2) => NotifyAction::DoubleClick,
+            (Left, _) => NotifyAction::LeftDown,
+            (Right, 2) => NotifyAction::RightDoubleClick,
+            (Right, _) => NotifyAction::RightDown,
+            _ => return,
+        };
+        if self.notify_action(id, action, cx) {
+            self.applications.shell.pressed.insert(event.button, id);
+        }
+    }
+
+    fn release_notification(&mut self, button: MouseButton, cx: &mut Context<Self>) {
+        if let Some(id) = self.applications.shell.pressed.remove(&button) {
+            let action = if button == Left {
+                NotifyAction::LeftUp
+            } else {
+                NotifyAction::RightUp
+            };
+            self.notify_action(id, action, cx);
+        }
+    }
+
+    pub(in crate::app::rdp_view) fn release_notification_buttons(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) {
+        for button in [Left, Right] {
+            self.release_notification(button, cx);
         }
     }
 
@@ -223,7 +277,6 @@ impl RdpView {
     }
 
     pub(super) fn notification_area(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
-        use gpui::MouseButton::{Left, Right};
         let mut icons = self
             .applications
             .shell
@@ -232,12 +285,35 @@ impl RdpView {
             .filter(|i| !i.state.hidden)
             .peekable();
         icons.peek()?;
+        // An icon owns its button until release, even if typing hides hover
+        // or the server reorders the icons during the press.
+        let owner = cx.weak_entity();
+        let releases = gpui::canvas(
+            |_, _, _| (),
+            move |_, (), window, _| {
+                window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, _, cx| {
+                    if phase == gpui::DispatchPhase::Capture
+                        && let Some(view) = owner.upgrade()
+                        && view
+                            .read(cx)
+                            .applications
+                            .shell
+                            .pressed
+                            .contains_key(&event.button)
+                    {
+                        view.update(cx, |this, cx| this.release_notification(event.button, cx));
+                    }
+                });
+            },
+        )
+        .absolute();
         Some(
             div()
                 .flex()
                 .flex_col()
                 .gap_2()
                 .mt_3()
+                .child(releases)
                 .child(tr(i18n_key::RDP_REMOTE_APP_NOTIFICATIONS))
                 .children(icons.enumerate().map(|(index, icon)| {
                     let id = icon.state.id;
@@ -248,6 +324,7 @@ impl RdpView {
                     };
                     let button = div()
                         .id(("remote-app-icon", index))
+                        .debug_selector(|| format!("remote-app-icon-{index}"))
                         .flex()
                         .items_center()
                         .gap_2()
@@ -260,46 +337,9 @@ impl RdpView {
                             row.child(gpui::img(image.clone()).size(px(20.)).flex_shrink_0())
                         })
                         .child(div().truncate().child(label))
-                        .on_mouse_down(
-                            Left,
-                            cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                                this.notify_action(
-                                    id,
-                                    if e.click_count == 2 {
-                                        NotifyAction::DoubleClick
-                                    } else {
-                                        NotifyAction::LeftDown
-                                    },
-                                    cx,
-                                )
-                            }),
-                        )
-                        .on_mouse_up(
-                            Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.notify_action(id, NotifyAction::LeftUp, cx)
-                            }),
-                        )
-                        .on_mouse_down(
-                            Right,
-                            cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
-                                this.notify_action(
-                                    id,
-                                    if e.click_count == 2 {
-                                        NotifyAction::RightDoubleClick
-                                    } else {
-                                        NotifyAction::RightDown
-                                    },
-                                    cx,
-                                )
-                            }),
-                        )
-                        .on_mouse_up(
-                            Right,
-                            cx.listener(move |this, _, _, cx| {
-                                this.notify_action(id, NotifyAction::RightUp, cx)
-                            }),
-                        );
+                        .on_any_mouse_down(cx.listener(move |this, event, _, cx| {
+                            this.press_notification(id, event, cx);
+                        }));
                     div().flex().flex_col().child(button).when_some(
                         icon.state
                             .balloon
@@ -331,6 +371,55 @@ impl RdpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn notification_press_keeps_its_owner_across_typing_and_icon_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::super::test_support::connected_desktop(app);
+        let id = NotificationId { owner: 1, icon: 2 };
+        view.update_in(cx, |view, window, cx| {
+            view.config.remote_app = Some(rustterm::config::RdpRemoteApp {
+                program: "||test".into(),
+                ..Default::default()
+            });
+            view.notification(
+                Notification {
+                    id,
+                    tooltip: "Sync".into(),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let at = cx.debug_bounds("remote-app-icon-0").unwrap().center();
+        for button in [Left, Right] {
+            cx.simulate_mouse_down(at, button, Modifiers::default());
+            cx.simulate_keystrokes("left");
+            view.read_with(cx, |v, _| {
+                assert_eq!(v.applications.shell.pressed.get(&button), Some(&id))
+            });
+            cx.simulate_mouse_up(at, button, Modifiers::default());
+            view.read_with(cx, |v, _| assert!(v.applications.shell.pressed.is_empty()));
+        }
+        cx.simulate_mouse_down(at, Left, Modifiers::default());
+        view.update_in(cx, |v, window, cx| {
+            assert_eq!(v.applications.shell.pressed.get(&Left), Some(&id));
+            v.notification(
+                Notification {
+                    id,
+                    hidden: true,
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
+            assert!(v.applications.shell.pressed.is_empty());
+        });
+    }
 
     #[test]
     fn taskbar_tab_order_is_scoped_to_the_owner_and_removed_with_it() {

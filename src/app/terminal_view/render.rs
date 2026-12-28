@@ -497,9 +497,11 @@ impl Render for TerminalView {
                     canvas(
                         move |bounds, window, cx| {
                             entity.update(cx, |this, cx| this.layout_canvas(bounds, window, cx));
+                            window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal)
                         },
-                        move |bounds, _, window, cx| {
+                        move |bounds, hitbox, window, cx| {
                             paint_entity.update(cx, |this, cx| {
+                                this.capture_pinch(hitbox, window, cx);
                                 this.capture_selection_input(window, cx);
                                 window.handle_input(
                                     &this.focus,

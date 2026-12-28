@@ -60,6 +60,31 @@ fn edit_first_title(cx: &mut gpui::VisualTestContext) {
 }
 
 #[gpui::test]
+fn table_paste_ignores_files_and_preserves_empty_strings(app: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (view, cx) = table_pane(app, &directory);
+    view.update_in(cx, |view, window, cx| {
+        let files = gpui::ExternalPaths([directory.path().join("sample")].into_iter().collect());
+        cx.write_to_clipboard(gpui::ClipboardEntry::ExternalPaths(files).into());
+        view.paste_sql(window, cx);
+        assert!(view.inline_cell_input(0, 1).is_none());
+        cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        view.paste_sql(window, cx);
+        let input = view
+            .inline_cell_input(0, 1)
+            .expect("empty string is editable");
+        assert_eq!(input.read(cx).value(), "");
+    });
+    cx.simulate_keystrokes("enter");
+    view.read_with(cx, |view, _| {
+        assert_eq!(
+            view.current_result().unwrap().rows[0][1].as_deref(),
+            Some("")
+        );
+    });
+}
+
+#[gpui::test]
 fn rejected_cell_paste_keeps_the_draft_open_until_corrected(app: &mut gpui::TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let (view, cx) = table_pane(app, &directory);

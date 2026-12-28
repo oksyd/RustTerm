@@ -49,7 +49,7 @@ impl gpui::Render for Label {
 struct Strip {
     owner: WeakEntity<Workspace>,
     handle: AnyWindowHandle,
-    bounds: Bounds<Pixels>,
+    hitbox: gpui::Hitbox,
     viewport: Bounds<Pixels>,
     selected: Option<usize>,
     following: Option<usize>,
@@ -99,12 +99,19 @@ struct Active {
     _escape: Subscription,
 }
 
+struct GroupDrag {
+    source: WindowId,
+    first: usize,
+    preview: WeakEntity<Label>,
+}
+
 #[derive(Default)]
 struct Targets {
     building: HashMap<WindowId, Vec<Slot>>,
     strips: HashMap<WindowId, Strip>,
     panes: HashMap<WindowId, Vec<(usize, Bounds<Pixels>)>>,
     active: Option<Active>,
+    group: Option<GroupDrag>,
     serial: u64,
     #[cfg(target_os = "linux")]
     quit: Option<Subscription>,
@@ -269,7 +276,7 @@ pub(in crate::app::workspace) fn pane_site(
     .inset_0()
 }
 
-pub(super) fn drop_slot(element: Stateful<Div>, id: usize, group: Option<Uuid>) -> Stateful<Div> {
+fn drop_slot(element: Stateful<Div>, id: usize, group: Option<Uuid>) -> Stateful<Div> {
     element.child(
         canvas(
             move |bounds, window, cx| {
@@ -290,6 +297,23 @@ pub(super) fn drop_slot(element: Stateful<Div>, id: usize, group: Option<Uuid>) 
         .absolute()
         .inset_0(),
     )
+}
+
+pub(super) fn group(
+    element: Stateful<Div>,
+    first: usize,
+    profile: Uuid,
+    title: String,
+) -> Stateful<Div> {
+    drop_slot(element, first, Some(profile)).on_drag(Label(title), move |label, _, window, cx| {
+        let preview = cx.new(|_| label.clone());
+        cx.default_global::<Targets>().group = Some(GroupDrag {
+            source: window.window_handle().window_id(),
+            first,
+            preview: preview.downgrade(),
+        });
+        preview
+    })
 }
 
 pub(in crate::app::workspace) fn tab(
@@ -420,7 +444,7 @@ pub(in crate::app::workspace) fn strip(
                         Strip {
                             owner,
                             handle,
-                            bounds,
+                            hitbox: window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
                             viewport: Bounds::new(Point::default(), window.viewport_size()),
                             selected,
                             following,
@@ -487,15 +511,36 @@ pub(in crate::app::workspace) fn strip(
 }
 
 impl Targets {
+    fn take_group_drop(
+        &mut self,
+        position: Point<Pixels>,
+        window: &Window,
+    ) -> Option<(WeakEntity<Workspace>, usize, usize)> {
+        // Group headers only reorder inside their own strip. Keyboard navigation
+        // can suppress GPUI hover while the pointer stays over the destination.
+        let group = self.group.take()?;
+        let id = window.window_handle().window_id();
+        let strip = self.strips.get(&id)?;
+        if group.source != id
+            || group.preview.upgrade().is_none()
+            || !strip.hitbox.is_hovered_at(position, window)
+        {
+            return None;
+        }
+        let x = f32::from(position.x);
+        let slot = strip.slots.iter().find(|s| s.left <= x && x < s.right)?;
+        Some((strip.owner.clone(), group.first, slot.first))
+    }
+
     fn hit(&self, active: &Active, window: WindowId, position: Point<Pixels>) -> Option<Marker> {
         let drag = active.drag;
         let strip = self.strips.get(&window)?;
         if strip.live.strong_count() == 0 {
             return None;
         }
-        if !strip.bounds.contains(&position) {
+        if !strip.hitbox.contains(&position) {
             if !strip.viewport.contains(&position) {
-                return (!strip.bounds.dilate(px(12.)).contains(&position))
+                return (!strip.hitbox.dilate(px(12.)).contains(&position))
                     .then_some(Marker::Detach);
             }
             let &(pane, bounds) = self
@@ -506,7 +551,7 @@ impl Targets {
             // Dragging down over the active tab's own contents must still work
             // in a maximized window. Other neutral areas have no drop action.
             if matches!(drag, Dragged::Tab(id) if Some(id) == strip.selected) {
-                return (position.y > strip.bounds.bottom() + px(12.)).then_some(Marker::Detach);
+                return (position.y > strip.hitbox.bottom() + px(12.)).then_some(Marker::Detach);
             }
             if matches!(drag, Dragged::Pane { pane: from, .. } if from == pane) {
                 return None;
@@ -528,7 +573,7 @@ impl Targets {
             window,
             before: before.or(strip.following),
             x: if strip.slots.is_empty() {
-                strip.bounds.left()
+                strip.hitbox.left()
             } else {
                 px(edge)
             },
@@ -580,6 +625,13 @@ fn release(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let targets = cx.default_global::<Targets>();
     let marker = targets.hit_target(position, window);
     let Some(active) = targets.active.take() else {
+        if let Some((owner, from, to)) = targets.take_group_drop(position, window)
+            && cx.stop_active_drag(window)
+        {
+            window.prevent_default();
+            cx.stop_propagation();
+            let _ = owner.update(cx, |ws, cx| ws.reorder_tab(from, to, true, cx));
+        }
         return;
     };
     #[cfg(target_os = "linux")]
@@ -645,7 +697,7 @@ mod tests {
             let slot = strip.slots.first().expect("drag requires a visible tab");
             (
                 slot.first,
-                point(px(slot.left.midpoint(slot.right)), strip.bounds.center().y),
+                point(px(slot.left.midpoint(slot.right)), strip.hitbox.center().y),
             )
         })
     }
@@ -710,7 +762,7 @@ mod tests {
             } else {
                 first.left + 4.
             };
-            (point(px(x), strip.bounds.center().y), px(second.right))
+            (point(px(x), strip.hitbox.center().y), px(second.right))
         });
         let from = cx.debug_bounds("active-workspace-tab").unwrap().center();
         let preview = drop_on_strip(cx, from, to);
@@ -800,7 +852,7 @@ mod tests {
             assert!(last.group.is_some());
             assert!(strip.slots.len() < expected.len());
             (
-                point(px(last.right - 3.), strip.bounds.center().y),
+                point(px(last.right - 3.), strip.hitbox.center().y),
                 px(last.right),
             )
         });
@@ -841,7 +893,7 @@ mod tests {
             let last = strip.slots.last().unwrap();
             (
                 strip.slots.len(),
-                point(px(last.right - 3.), strip.bounds.center().y),
+                point(px(last.right - 3.), strip.hitbox.center().y),
             )
         });
         assert!((2..expected.len()).contains(&visible));
@@ -1022,7 +1074,7 @@ mod tests {
         start(&mut detached, origin);
         let destination = main.update(|w, cx| {
             cx.global::<Targets>().strips[&w.window_handle().window_id()]
-                .bounds
+                .hitbox
                 .center()
         });
         main.simulate_mouse_move(destination, MouseButton::Left, Default::default());

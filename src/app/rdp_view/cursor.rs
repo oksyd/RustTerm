@@ -103,9 +103,11 @@ impl CursorOverlay {
     pub(super) fn track_hitbox(&mut self, hitbox: Option<gpui::HitboxId>, window: &mut Window) {
         self.hitbox = hitbox;
         if let Some(hitbox) = hitbox {
-            let hovered = hitbox.is_hovered(window);
+            let hovered = self.covers_pointer(window);
             window.on_mouse_event(move |_: &gpui::MouseMoveEvent, phase, window, _| {
-                if phase == gpui::DispatchPhase::Capture && hitbox.is_hovered(window) != hovered {
+                if phase == gpui::DispatchPhase::Capture
+                    && hitbox.should_handle_scroll(window) != hovered
+                {
                     window.refresh();
                 }
             });
@@ -114,7 +116,14 @@ impl CursorOverlay {
 
     fn is_hovered(&self, window: &Window) -> bool {
         // Platforms can retain the last in-window coordinates after the pointer leaves.
-        window.is_window_hovered() && self.hitbox.is_some_and(|hitbox| hitbox.is_hovered(window))
+        window.is_window_hovered() && self.covers_pointer(window)
+    }
+
+    fn covers_pointer(&self, window: &Window) -> bool {
+        // The current frame's scroll hit test keeps occlusion by menus and the
+        // toolbar, even when GPUI suppresses hover styles after a key press.
+        self.hitbox
+            .is_some_and(|hitbox| hitbox.should_handle_scroll(window))
     }
 
     /// Called after GPUI applies the hit-tested local cursor. Only shape/scale
@@ -563,6 +572,13 @@ mod tests {
             cx.notify();
             view.bounds.unwrap().center()
         });
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        // GPUI's synthetic window never reports native hover. Check the
+        // in-window hit test independently from the window exit below.
+        cx.update(|window, cx| assert!(view.read(cx).cursor.covers_pointer(window)));
+        cx.simulate_keystrokes("a");
+        cx.run_until_parked();
+        cx.update(|window, cx| assert!(view.read(cx).cursor.covers_pointer(window)));
         cx.simulate_mouse_move(position, None, Modifiers::default());
         cx.simulate_event(gpui::MouseExitEvent {
             position,

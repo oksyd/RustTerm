@@ -8,8 +8,6 @@ use std::{
 };
 use wayland_client::protocol::wl_compositor;
 
-mod text_input;
-
 #[test]
 fn surface_lease_rejects_overlap_and_releases_on_drop() {
     let first = SurfaceLease::acquire(1, 2).unwrap();
@@ -103,6 +101,7 @@ fn mock_server(
                     (1, "wl_compositor", 4),
                     (2, "wl_seat", 7),
                     (3, "zwp_keyboard_shortcuts_inhibit_manager_v1", 1),
+                    (4, "zwp_text_input_manager_v3", 1),
                 ] {
                     if purpose == Purpose::ObserveLocks && name == 3 {
                         continue;
@@ -124,6 +123,7 @@ fn mock_server(
                     1 => "wl_compositor",
                     2 => "wl_seat",
                     3 => "zwp_keyboard_shortcuts_inhibit_manager_v1",
+                    4 => panic!("only GPUI may bind the seat's text input manager"),
                     _ => panic!("unexpected global"),
                 };
                 objects.insert(new_id, interface);
@@ -290,7 +290,6 @@ fn send_keys(
 fn foreign_keyboard(
     client: UnixStream,
     purpose: Purpose,
-    desktop: &str,
 ) -> (
     Connection,
     EventQueue<Original>,
@@ -309,7 +308,6 @@ fn foreign_keyboard(
             NonNull::new(original.backend().display_ptr().cast()).unwrap(),
             NonNull::new(surface.id().as_ptr().cast()).unwrap(),
             purpose,
-            desktop,
         )
     }
     .unwrap();
@@ -323,7 +321,7 @@ fn focused_locks_arrive_without_requesting_an_inhibitor() {
     let server =
         thread::spawn(move || mock_server(server, commands, vec![], Purpose::ObserveLocks));
     let (original, mut queue, _surface, mut observer) =
-        foreign_keyboard(client, Purpose::ObserveLocks, "ubuntu:GNOME");
+        foreign_keyboard(client, Purpose::ObserveLocks);
     assert!(observer.needs_lock_dispatch());
     assert_eq!(observer.keyboard_locks(), None);
     for (caps_lock, num_lock) in [(true, false), (false, true)] {
@@ -347,10 +345,10 @@ fn focused_locks_arrive_without_requesting_an_inhibitor() {
             }
         );
         if caps_lock {
-            observer.set_keyboard_mode(KeyboardMode::Inactive);
+            observer.set_keyboard_active(false);
             assert!(!observer.needs_lock_dispatch());
             assert_eq!(observer.keyboard_locks(), None);
-            observer.set_keyboard_mode(KeyboardMode::Observe);
+            observer.set_keyboard_active(true);
             assert!(observer.needs_lock_dispatch());
             assert_eq!(observer.keyboard_locks(), None);
         }
@@ -379,7 +377,7 @@ fn protocol_lifecycle(
         mock_server(server, request, initially_held, Purpose::InhibitShortcuts)
     });
     let (original, mut queue, surface, mut capture) =
-        foreign_keyboard(client, Purpose::InhibitShortcuts, "ubuntu:GNOME");
+        foreign_keyboard(client, Purpose::InhibitShortcuts);
     assert_eq!(capture.state.status, CaptureStatus::Pending);
     drive_until(&original, &mut queue, &mut capture, CaptureStatus::Active);
     assert!(

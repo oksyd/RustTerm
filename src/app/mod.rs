@@ -328,6 +328,8 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
         restore,
         exit_update: exit_update.clone(),
     };
+    // GPUI consumes Wayland startup variables before any worker threads may run.
+    let (application, display) = desktop_application();
     let logs = paths.logs();
     diagnostics::record(&logs, "application-start", 0);
     diagnostics::record(
@@ -368,8 +370,10 @@ fn run_application(context: &mut startup_error::StartupContext) -> Result<()> {
             cx.new(|cx| workspace::Workspace::new(config, paths, lock, startup, window, cx))
         })
     };
-    let (application, display) = desktop_application();
     application.with_assets(ui::Assets).run(move |cx| {
+        // GPUI hides the platform cursor before dispatching a key. Restoring
+        // its local arrow on motion would overwrite the remote native shape.
+        cx.set_cursor_hide_mode(gpui::CursorHideMode::Never);
         let attach = display.map(|request| cx.request_windowing(request));
         cx.spawn(async move |cx| {
             let result = async {

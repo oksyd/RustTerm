@@ -1,7 +1,7 @@
 //! Native file and image selections. Only snapshot data while holding the system clipboard.
 use super::{MAX_CONTENT_BYTES, ReadError, SelectionData, content};
+use crate::app::clipboard::windows::{self, ClipboardLock, DataError};
 use std::{
-    mem::DropGuard,
     ptr,
     sync::{
         Arc, OnceLock,
@@ -13,10 +13,8 @@ use windows_sys::Win32::{
     Foundation::HWND,
     System::{
         DataExchange::{
-            CloseClipboard, GetClipboardData, GetClipboardSequenceNumber,
-            IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+            GetClipboardSequenceNumber, IsClipboardFormatAvailable, RegisterClipboardFormatW,
         },
-        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
         Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT},
     },
     UI::Shell::CFSTR_PREFERREDDROPEFFECT,
@@ -108,9 +106,9 @@ fn snapshot(
             return Err(ReadError::Failed);
         }
         if available(effect) {
-            files::check_copy_effect(&copy_data(effect, 64)?)?;
+            files::check_copy_effect(&copy_data(&clipboard, effect, 64)?)?;
         }
-        let bytes = copy_data(u32::from(CF_HDROP), super::MAX_LIST_BYTES)?;
+        let bytes = copy_data(&clipboard, u32::from(CF_HDROP), super::MAX_LIST_BYTES)?;
         let sequence = clipboard_sequence();
         drop(clipboard);
         return Ok((
@@ -121,12 +119,14 @@ fn snapshot(
     let unicode = u32::from(CF_UNICODETEXT);
     let text = available(unicode)
         .then(|| {
-            with_data(unicode, |bytes| {
-                Ok(bytes[..bytes.len().min(MAX_UNICODE_BYTES)].to_vec())
-            })
+            clipboard
+                .with_data(unicode, |bytes| {
+                    Ok(bytes[..bytes.len().min(MAX_UNICODE_BYTES)].to_vec())
+                })
+                .map_err(ReadError::from)
         })
         .transpose();
-    let image = read_image_data();
+    let image = read_image_data(&clipboard);
     // Delayed rendering can advance the sequence while the clipboard is open.
     let sequence = clipboard_sequence();
     drop(clipboard);
@@ -156,12 +156,12 @@ fn snapshot(
     Ok((SelectionData::Content(content), sequence))
 }
 
-fn read_image_data() -> Result<Option<NativeImage>, ReadError> {
+fn read_image_data(clipboard: &ClipboardLock) -> Result<Option<NativeImage>, ReadError> {
     for format in image_formats()
         .into_iter()
         .filter(|format| available(*format))
     {
-        match copy_data(format, MAX_CONTENT_BYTES) {
+        match copy_data(clipboard, format, MAX_CONTENT_BYTES) {
             Ok(bytes) if format == png_format() => return Ok(Some(NativeImage::Png(bytes))),
             Ok(bytes) => return Ok(Some(NativeImage::Dib(bytes))),
             Err(ReadError::Failed) => continue,
@@ -173,35 +173,23 @@ fn read_image_data() -> Result<Option<NativeImage>, ReadError> {
 
 const MAX_UNICODE_BYTES: usize = (rustterm::rdp::MAX_CLIPBOARD_BYTES + 1) * 2;
 
-fn decode_unicode_text(bytes: &[u8]) -> Result<String, ReadError> {
-    let units = bytes.as_chunks::<2>().0;
-    let end = units.iter().position(|unit| *unit == [0, 0]).ok_or(
-        if bytes.len() == MAX_UNICODE_BYTES {
-            ReadError::TextTooLarge
-        } else {
-            ReadError::Invalid
-        },
-    )?;
-    let mut text = String::new();
-    for ch in char::decode_utf16(units[..end].iter().copied().map(u16::from_le_bytes)) {
-        let ch = ch.map_err(|_| ReadError::Invalid)?;
-        if text.len() + ch.len_utf8() > rustterm::rdp::MAX_CLIPBOARD_BYTES {
-            return Err(ReadError::TextTooLarge);
+impl From<DataError> for ReadError {
+    fn from(error: DataError) -> Self {
+        match error {
+            DataError::Unavailable => Self::Failed,
+            DataError::Invalid => Self::Invalid,
+            DataError::TooLarge => Self::TooLarge,
         }
-        text.push(ch);
     }
-    Ok(text)
 }
 
-pub(super) struct ClipboardLock(std::marker::PhantomData<*mut ()>);
-
-impl Drop for ClipboardLock {
-    fn drop(&mut self) {
-        // SAFETY: a lock is constructed only after opening on this thread.
-        unsafe {
-            CloseClipboard();
+fn decode_unicode_text(bytes: &[u8]) -> Result<String, ReadError> {
+    windows::decode_unicode_text(bytes, rustterm::rdp::MAX_CLIPBOARD_BYTES).map_err(|error| {
+        match error {
+            DataError::TooLarge => ReadError::TextTooLarge,
+            other => other.into(),
         }
-    }
+    })
 }
 
 pub(super) fn open_clipboard(
@@ -213,9 +201,8 @@ pub(super) fn open_clipboard(
         if cancelled() {
             return Err(ReadError::Cancelled);
         }
-        // SAFETY: callers use their live window or NULL for read-only access.
-        if unsafe { OpenClipboard(window) } != 0 {
-            return Ok(ClipboardLock(std::marker::PhantomData));
+        if let Some(lock) = ClipboardLock::try_open(window) {
+            return Ok(lock);
         }
         if Instant::now() >= deadline {
             return Err(ReadError::TimedOut);
@@ -224,43 +211,15 @@ pub(super) fn open_clipboard(
     }
 }
 
-/// The caller keeps the clipboard open. All supported formats use HGLOBAL.
-fn copy_data(format: u32, limit: usize) -> Result<Vec<u8>, ReadError> {
-    with_data(format, |bytes| {
-        if bytes.len() > limit {
-            return Err(ReadError::TooLarge);
-        }
-        Ok(bytes.to_vec())
-    })
-}
-
-fn with_data<T>(
-    format: u32,
-    read: impl FnOnce(&[u8]) -> Result<T, ReadError>,
-) -> Result<T, ReadError> {
-    // SAFETY: the clipboard is open on this thread. Its data is borrowed from
-    // Windows and copied while locked; it is never freed or used after closing.
-    unsafe {
-        let handle = GetClipboardData(format);
-        if handle.is_null() {
-            return Err(ReadError::Failed);
-        }
-        let size = GlobalSize(handle);
-        if size > isize::MAX as usize {
-            return Err(ReadError::TooLarge);
-        }
-        if size == 0 {
-            return Err(ReadError::Invalid);
-        }
-        let data = GlobalLock(handle);
-        if data.is_null() {
-            return Err(ReadError::Failed);
-        }
-        let _unlock = DropGuard::new(handle, |handle| {
-            GlobalUnlock(handle);
-        });
-        read(std::slice::from_raw_parts(data.cast::<u8>(), size))
-    }
+fn copy_data(clipboard: &ClipboardLock, format: u32, limit: usize) -> Result<Vec<u8>, ReadError> {
+    clipboard
+        .with_data(format, |bytes| {
+            if bytes.len() > limit {
+                return Err(DataError::TooLarge);
+            }
+            Ok(bytes.to_vec())
+        })
+        .map_err(Into::into)
 }
 
 #[cfg(test)]

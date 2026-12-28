@@ -15,7 +15,11 @@ pub(crate) fn frame_interval(window: &Window, cx: &App) -> Duration {
     )
 }
 
-fn presentation_interval(display: Option<Duration>, active: bool, saving: bool) -> Duration {
+pub(crate) fn presentation_interval(
+    display: Option<Duration>,
+    active: bool,
+    saving: bool,
+) -> Duration {
     let interval = display
         .filter(|d| !d.is_zero())
         .unwrap_or(Duration::from_secs(1) / 60);

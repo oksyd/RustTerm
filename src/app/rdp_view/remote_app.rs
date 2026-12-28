@@ -11,11 +11,12 @@ use gpui::{
 };
 use rustrdp::remote_app::{RemoteAppCommand, RemoteAppEvent, RemoteWindow, SystemCommand};
 use rustterm::rdp::RdpError;
-use std::collections::BTreeMap;
+use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 use window::ApplicationWindow;
 
 const MAX_PIXELS: u64 = 33_554_432;
 const MAX_NATIVE_WINDOWS: usize = 64;
+const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 type SizeLimits = ((u16, u16), (u16, u16));
 
 #[derive(Default)]
@@ -23,7 +24,9 @@ pub(super) struct Applications {
     windows: BTreeMap<u32, RemoteWindow>,
     pub(super) shell: shell::Shell,
     native: BTreeMap<u32, WindowHandle<ApplicationWindow>>,
-    opening: BTreeMap<u32, Task<()>>,
+    // One activation flag per open request. A weak reference distinguishes an
+    // obsolete request from a later window reusing the same server ID.
+    opening: BTreeMap<u32, Rc<Cell<bool>>>,
     limits: BTreeMap<u32, SizeLimits>,
     pub(super) active: Option<u32>,
     pub(super) parent: Option<gpui::AnyWindowHandle>,
@@ -32,6 +35,50 @@ pub(super) struct Applications {
 }
 
 impl RdpView {
+    fn can_activate_application(&self, cx: &App) -> bool {
+        !self.window_state.is_locked()
+            && cx.active_window().is_some_and(|active| {
+                (self.visible && self.applications.parent == Some(active))
+                    || self
+                        .applications
+                        .native
+                        .values()
+                        .any(|handle| active == (*handle).into())
+            })
+    }
+
+    fn activate_application(&mut self, id: u32, cx: &mut App) {
+        // A newer activation supersedes all pending requests. Dropping an
+        // opening window also drops its request, even if the ID is reused.
+        let foreground = self.can_activate_application(cx);
+        for (&target, activate) in &self.applications.opening {
+            activate.set(foreground && target == id);
+        }
+        if foreground && let Some(handle) = self.applications.native.get(&id) {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+    }
+
+    pub(super) fn set_application_active(&mut self, id: u32, active: bool, cx: &mut Context<Self>) {
+        // A previous window's blur can arrive after the new one took focus.
+        let next = if active {
+            Some(id)
+        } else {
+            self.applications.active.filter(|&current| current != id)
+        };
+        if next == self.applications.active {
+            return;
+        }
+        let muted = self.effective_audio_mute();
+        if self.applications.active.is_some() {
+            self.cancel_file_clipboard_read();
+        }
+        self.applications.active = next;
+        if muted != self.effective_audio_mute() {
+            self.sync_audio_mute(cx);
+        }
+    }
+
     pub(super) fn remote_app_event(
         &mut self,
         event: RemoteAppEvent,
@@ -49,7 +96,7 @@ impl RdpView {
                 self.keyboard.remote_ime = Some(ime);
                 #[cfg(windows)]
                 for handle in self.applications.native.values() {
-                    let _ = handle.update(cx, |app, window, _| app.sync_ime(ime, window));
+                    let _ = handle.update(cx, |_, _, cx| cx.notify());
                 }
             }
             RemoteAppEvent::Notification(icon) => self.notification(icon, window, cx),
@@ -73,11 +120,15 @@ impl RdpView {
             }
             RemoteAppEvent::Window(remote) => {
                 self.applications.suspended = false;
+                if !remote.is_visible() {
+                    self.set_application_active(remote.id, false, cx);
+                }
                 self.applications.windows.insert(remote.id, remote);
                 self.sync_application_windows(window, cx);
                 self.refresh_application_frames(cx);
             }
             RemoteAppEvent::Deleted(id) => {
+                self.set_application_active(id, false, cx);
                 self.applications.windows.remove(&id);
                 self.applications.shell.tabs.remove(id);
                 for overlay in [false, true] {
@@ -93,23 +144,14 @@ impl RdpView {
             }
             RemoteAppEvent::Desktop { active_window, .. } => {
                 self.applications.suspended = false;
-                // Do not steal focus from another local application. The remote
-                // server can activate a dialog only while this session has focus.
-                let active = window.is_window_active()
-                    || self.applications.native.values().any(|handle| {
-                        handle
-                            .update(cx, |_, window, _| window.is_window_active())
-                            .unwrap_or(false)
-                    });
-                if active
-                    && !self.window_state.is_locked()
-                    && let Some(handle) =
-                        active_window.and_then(|id| self.applications.native.get(&id))
-                {
-                    let _ = handle.update(cx, |_, window, _| window.activate_window());
+                if let Some(id) = active_window {
+                    self.activate_application(id, cx);
                 }
             }
             RemoteAppEvent::Suspended => {
+                if let Some(id) = self.applications.active {
+                    self.set_application_active(id, false, cx);
+                }
                 self.applications.suspended = true;
                 self.applications.windows.clear();
                 self.applications.limits.clear();
@@ -174,6 +216,7 @@ impl RdpView {
             self.close_application_windows(cx);
             return;
         }
+        let mut focus_on_open = None;
         for remote in self.applications.windows.values() {
             if !remote.is_visible() {
                 self.applications.opening.remove(&remote.id);
@@ -249,9 +292,9 @@ impl RdpView {
                 }),
                 is_resizable: remote.style & 0x0004_0000 != 0,
                 is_minimizable: remote.style & 0x0002_0000 != 0,
-                focus: remote.extended_style & 0x0800_0000 == 0
-                    && ((self.visible && parent.is_window_active())
-                        || self.applications.active.is_some()),
+                // Decide focus once the window exists. The server can change
+                // its target or the user can switch apps while it opens.
+                focus: false,
                 kind: if remote.style & 0x00c0_0000 != 0 {
                     gpui::WindowKind::Normal
                 } else {
@@ -260,32 +303,37 @@ impl RdpView {
                 ..Default::default()
             };
             let state = self.window_state.clone();
-            let owner = cx.weak_entity();
             let remote = remote.clone();
             let id = remote.id;
+            if remote.extended_style & WS_EX_NOACTIVATE == 0 {
+                focus_on_open = Some(id);
+            }
             let clipboard = self.config.clipboard;
-            let open = cx.open_window(options, move |window, cx| {
-                let view = cx.new(|cx| {
-                    ApplicationWindow::new(
-                        remote,
-                        owner.clone(),
-                        sender,
-                        state,
-                        clipboard,
-                        window,
-                        cx,
-                    )
-                });
-                // Register during creation so a server deletion before the task
-                // resumes can still close the newly created native window.
-                let handle = WindowHandle::new(window.window_handle().window_id());
-                let _ = owner.update(cx, |owner, _| {
-                    owner.applications.native.insert(id, handle);
-                });
-                view
-            });
-            let task = cx.spawn(async move |this, cx| {
-                let result = open.await;
+            let activate = Rc::new(Cell::new(false));
+            let request = Rc::downgrade(&activate);
+            self.applications.opening.insert(id, activate);
+            cx.spawn(async move |this, cx| {
+                if request.strong_count() == 0 {
+                    return;
+                }
+                let owner = this.clone();
+                let result = cx
+                    .open_window(options, move |window, cx| {
+                        cx.new(|cx| {
+                            ApplicationWindow::new(
+                                remote, owner, sender, state, clipboard, window, cx,
+                            )
+                        })
+                    })
+                    .await;
+                // A server deletion can race native creation. Always collect
+                // its result so a cancelled request cannot leave a window.
+                let Some(activate) = request.upgrade() else {
+                    if let Ok(handle) = result {
+                        let _ = handle.update(cx, |view, window, _| view.remove(window));
+                    }
+                    return;
+                };
                 let _ = this.update(cx, |this, cx| {
                     this.applications.opening.remove(&id);
                     let Ok(handle) = result else {
@@ -293,6 +341,8 @@ impl RdpView {
                         cx.notify();
                         return;
                     };
+                    this.applications.native.insert(id, handle);
+                    let activate = activate.get() && this.can_activate_application(cx);
                     let _ = handle.update(cx, |view, window, cx| {
                         view.follow_layout =
                             this.config.session.keyboard == rustterm::config::RdpKeyboard::Local;
@@ -305,11 +355,17 @@ impl RdpView {
                         {
                             view.update_remote(remote.clone(), window, cx);
                         }
+                        if activate {
+                            window.activate_window();
+                        }
                     });
                     this.refresh_application_frames(cx);
                 });
-            });
-            self.applications.opening.insert(id, task);
+            })
+            .detach();
+        }
+        if let Some(id) = focus_on_open {
+            self.activate_application(id, cx);
         }
     }
 
@@ -433,11 +489,8 @@ impl RdpView {
                                     }),
                                     cx,
                                 );
-                                if let Some(handle) = this.applications.native.get(&id) {
-                                    let _ =
-                                        handle.update(cx, |_, window, _| window.activate_window());
-                                }
                                 this.sync_application_windows(window, cx);
+                                this.activate_application(id, cx);
                             }))
                     }),
             )
@@ -451,5 +504,112 @@ impl RdpView {
             })
             .when_some(self.notice, |panel, notice| panel.child(tr(notice)))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn show(id: u32) -> RemoteAppEvent {
+        RemoteAppEvent::Window(RemoteWindow {
+            id,
+            size: (640, 480),
+            show_state: 5,
+            ..Default::default()
+        })
+    }
+
+    fn activate(id: u32) -> RemoteAppEvent {
+        RemoteAppEvent::Desktop {
+            active_window: Some(id),
+            z_order: None,
+        }
+    }
+
+    #[gpui::test]
+    fn opening_windows_honor_the_latest_activation_in_the_batch(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            for event in [
+                show(41),
+                show(42),
+                activate(42),
+                activate(41),
+                RemoteAppEvent::Desktop {
+                    active_window: None,
+                    z_order: Some(vec![41, 42]),
+                },
+            ] {
+                view.remote_app_event(event, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.applications.native.len(), 2);
+            assert_eq!(view.applications.active, Some(41));
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.remote_app_event(activate(42), window, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| assert_eq!(view.applications.active, Some(42)));
+    }
+
+    #[gpui::test]
+    fn reused_window_id_does_not_inherit_an_activation(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            let replacement = RemoteAppEvent::Window(RemoteWindow {
+                id: 41,
+                size: (640, 480),
+                show_state: 5,
+                extended_style: WS_EX_NOACTIVATE,
+                ..Default::default()
+            });
+            for event in [
+                show(41),
+                activate(41),
+                RemoteAppEvent::Deleted(41),
+                replacement,
+            ] {
+                view.remote_app_event(event, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.cx.windows().len(), 2, "only the parent and replacement");
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.applications.native.len(), 1);
+            assert_eq!(view.applications.active, None);
+        });
+    }
+
+    #[gpui::test]
+    fn suspension_cancels_an_opening_dialog(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            for event in [show(41), activate(41), RemoteAppEvent::Suspended] {
+                view.remote_app_event(event, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.cx.windows().len(), 1, "only the parent");
+        view.read_with(cx, |view, _| assert!(view.applications.native.is_empty()));
+    }
+
+    #[gpui::test]
+    fn pending_activation_does_not_steal_focus_after_switching_away(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            view.remote_app_event(show(41), window, cx);
+            view.remote_app_event(activate(41), window, cx);
+        });
+        cx.deactivate_window();
+        view.read_with(cx, |view, cx| {
+            assert_eq!(view.applications.native.len(), 1);
+            assert!(cx.active_window().is_none());
+        });
     }
 }

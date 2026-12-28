@@ -16,6 +16,10 @@ pub(super) struct Preedit {
 }
 
 impl EntityInputHandler for TerminalView {
+    fn accepts_text_input(&self, window: &mut Window, _: &mut Context<Self>) -> bool {
+        self.accepts_text_input(window)
+    }
+
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -259,6 +263,43 @@ impl PreeditLayout {
 mod tests {
     use super::super::test_support::wait_for_terminal;
     use super::*;
+
+    #[gpui::test]
+    fn terminal_ime_follows_the_focused_live_run(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, ready_terminal_pair};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, _first_peer) = focused_terminal(app, &dir);
+        let (second, _second_peer) = ready_terminal_pair();
+        pane.update_in(cx, |view, window, cx| {
+            assert!(EntityInputHandler::accepts_text_input(view, window, cx));
+            view.reconnect(second, cx);
+            view.choose_run(0, window, cx);
+            assert!(view.focus.is_focused(window));
+            assert!(!EntityInputHandler::accepts_text_input(view, window, cx));
+            view.choose_run(1, window, cx);
+            assert!(EntityInputHandler::accepts_text_input(view, window, cx));
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_ime_releases_unfinished_composition_on_disconnect(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, peer) = super::super::test_support::focused_terminal(app, &dir);
+        let connected = pane.update_in(cx, |view, window, cx| {
+            view.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            assert!(view.composing());
+            view.state.clone()
+        });
+        drop(peer);
+        wait_for_terminal(&pane, cx, "disconnected", |view, _| {
+            !view.is_running() && view.state != connected
+        });
+        pane.update_in(cx, |view, window, cx| {
+            assert!(!view.composing());
+            assert!(!EntityInputHandler::accepts_text_input(view, window, cx));
+        });
+    }
 
     #[gpui::test]
     fn terminal_multiline_text_commit_waits_for_review_before_reaching_the_shell(

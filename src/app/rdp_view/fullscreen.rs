@@ -640,7 +640,7 @@ impl RdpView {
                     .track_focus(self.toolbar_focus.handle(ToolbarButton::Minimize))
                     .on_click(cx.listener(|this, _, window, cx| {
                         #[cfg(target_os = "linux")]
-                        this.minimize_monitor_windows();
+                        this.minimize_monitor_windows(cx);
                         this.release_control(cx);
                         this.focus.focus(window, cx);
                         cx.emit(PaneEvent::MinimizeWindow);
@@ -675,6 +675,7 @@ impl RdpView {
             .occlude()
             .cursor(CursorStyle::Arrow)
             .on_scroll(|_, _, cx| cx.stop_propagation())
+            .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered, _, cx| {
                 this.toolbar_hovered = *hovered;
                 if *hovered {
@@ -788,15 +789,16 @@ impl RdpView {
     fn toolbar_trigger(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let view = cx.weak_entity();
         canvas(
-            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal).id,
+            |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |_, trigger, window, _| {
                 let moving = view.clone();
+                let trigger_id = trigger.id;
                 window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                     if phase != DispatchPhase::Capture {
                         return;
                     }
                     let Some(view) = moving.upgrade() else { return };
-                    let inside = trigger.is_hovered(window);
+                    let inside = trigger_id.is_hovered(window);
                     if view.read(cx).toolbar_position.pointer_in_trigger == inside {
                         return;
                     }
@@ -812,10 +814,10 @@ impl RdpView {
                     });
                 });
                 let released = view.clone();
-                window.on_mouse_event(move |_: &MouseUpEvent, phase, window, cx| {
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                     if phase == DispatchPhase::Capture {
                         // The desktop may have captured every preceding drag move.
-                        let inside = trigger.is_hovered(window);
+                        let inside = trigger.is_hovered_at(event.position, window);
                         let _ = released.update(cx, |this, _| {
                             this.toolbar_position.pointer_in_trigger = inside
                         });
@@ -918,6 +920,31 @@ mod tests {
 
     pub(super) struct Touchscreen;
     impl gpui::Global for Touchscreen {}
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn typing_does_not_hide_the_fullscreen_bar_under_the_pointer(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            window.toggle_fullscreen();
+            view.update(cx, |_, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        let bar = view.read_with(cx, |view, _| view.toolbar_position.bounds);
+        let pointer = bar.origin + gpui::point(px(2.), px(6.));
+        cx.simulate_mouse_move(pointer, None, gpui::Modifiers::default());
+        assert!(view.read_with(cx, |view, _| view.toolbar_hovered));
+        cx.simulate_keystrokes("a");
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-toolbar-pin").is_some());
+        let desktop = view.read_with(cx, |view, _| view.bounds.unwrap().center());
+        cx.simulate_mouse_move(desktop, None, gpui::Modifiers::default());
+        cx.run_until_parked();
+        cx.background_executor.advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-toolbar-pin").is_none());
+    }
 
     #[cfg(not(windows))]
     #[gpui::test]
@@ -1411,6 +1438,7 @@ mod tests {
                 "desktop received drag motion"
             );
         });
+        cx.simulate_keystrokes("w");
         cx.simulate_mouse_up(edge, MouseButton::Left, modifiers);
         cx.update(|_, cx| {
             assert!(

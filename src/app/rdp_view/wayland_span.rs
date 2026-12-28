@@ -38,14 +38,42 @@ use wayland_protocols::{
 type Rect = [i32; 4];
 const SETUP_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AuxiliaryActivity {
+    Hidden,
+    Visible,
+    Focused(Option<Duration>),
+}
+
+impl AuxiliaryActivity {
+    pub(super) fn visible(self) -> bool {
+        !matches!(self, Self::Hidden)
+    }
+}
+
 struct Output {
     handle: WlOutput,
     connector: String,
     logical: Option<[i32; 2]>,
     origin: Option<[i32; 2]>,
     pixels: [i32; 2],
+    interval: Option<Duration>,
     rotated: bool,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScreenMode {
+    Unmapped,
+    Windowed,
+    Fullscreen,
+    Suspended,
+}
+
+impl ScreenMode {
+    fn fullscreen(self) -> bool {
+        matches!(self, Self::Fullscreen | Self::Suspended)
+    }
+}
+
 struct Screen {
     surface: WlSurface,
     _shell: XdgSurface,
@@ -54,9 +82,8 @@ struct Screen {
     output: u32,
     rect: Rect,
     logical: [i32; 2],
-    pending: Option<[i32; 2]>,
-    fullscreen: bool,
-    configured: bool,
+    pending: Option<([i32; 2], ScreenMode)>,
+    mode: ScreenMode,
     entered: bool,
     submitted: Option<rustrdp::FrameToken>,
     painted: Option<rustrdp::FrameToken>,
@@ -67,6 +94,10 @@ struct Screen {
 }
 
 impl Screen {
+    fn visible(&self) -> bool {
+        self.mode == ScreenMode::Fullscreen && self.entered
+    }
+
     fn present(
         &mut self,
         index: usize,
@@ -74,7 +105,7 @@ impl Screen {
         shm: &WlShm,
         qh: &QueueHandle<State>,
     ) -> Result<()> {
-        if !self.ready || !self.configured || self.sequence == Some(frame.sequence) {
+        if !self.visible() || !self.ready || self.sequence == Some(frame.sequence) {
             return Ok(());
         }
         let [l, t, r, b] = self.rect;
@@ -186,8 +217,7 @@ impl State {
                 rect: *rect,
                 logical,
                 pending: None,
-                fullscreen: false,
-                configured: false,
+                mode: ScreenMode::Unmapped,
                 entered: false,
                 submitted: None,
                 painted: None,
@@ -216,7 +246,7 @@ impl State {
         let screen = self
             .screens
             .iter()
-            .find(|s| s.surface == *surface && s.configured)?;
+            .find(|s| s.surface == *surface && s.visible())?;
         let [left, top] = self.outputs.get(&screen.output)?.origin.unwrap_or_default();
         let [width, height] = screen.logical;
         let pos = [f64::from(left) + x, f64::from(top) + y];
@@ -293,12 +323,29 @@ pub(super) struct Span {
     state: State,
     size: (u16, u16),
     latest: Option<Arc<RdpFrame>>,
-    started: Instant,
+    setup_deadline: Option<Instant>,
     write_blocked: bool,
-    acknowledged: Option<rustrdp::FrameToken>,
-    presented: Option<rustrdp::FrameToken>,
 }
 impl Span {
+    pub(super) fn activity(&self) -> AuxiliaryActivity {
+        let mut activity = AuxiliaryActivity::Hidden;
+        for screen in &self.state.screens {
+            if !screen.visible() {
+                continue;
+            }
+            if self.state.input.keyboard_output == Some(screen.output) {
+                let interval = self
+                    .state
+                    .outputs
+                    .get(&screen.output)
+                    .and_then(|o| o.interval);
+                return AuxiliaryActivity::Focused(interval);
+            }
+            activity = AuxiliaryActivity::Visible;
+        }
+        activity
+    }
+
     pub(super) fn main_drag_position(&self, remote: Rect, local: [f64; 2]) -> Option<(u16, u16)> {
         let (logical, _) = self
             .state
@@ -355,10 +402,8 @@ impl Span {
             state,
             size: ((r - l).try_into()?, (b - t).try_into()?),
             latest: None,
-            started: Instant::now(),
+            setup_deadline: Some(Instant::now() + SETUP_TIMEOUT),
             write_blocked: false,
-            acknowledged: None,
-            presented: None,
         };
         span.flush()?;
         Ok(span)
@@ -375,10 +420,9 @@ impl Span {
         self.connection.as_fd().try_clone_to_owned()
     }
     pub(super) fn wake_after(&self) -> Option<Duration> {
-        let needs_setup =
-            self.state.screens.is_empty() || self.state.screens.iter().any(|s| !s.configured);
         [
-            needs_setup.then(|| SETUP_TIMEOUT.saturating_sub(self.started.elapsed())),
+            self.setup_deadline
+                .map(|end| end.saturating_duration_since(Instant::now())),
             self.write_blocked.then_some(Duration::from_millis(10)),
             self.state.input.repeat_after(),
         ]
@@ -386,8 +430,14 @@ impl Span {
         .flatten()
         .min()
     }
-    pub(super) fn take_presented(&mut self) -> Option<rustrdp::FrameToken> {
-        self.presented.take()
+    pub(super) fn presented(&self) -> Option<&rustrdp::FrameToken> {
+        // A suspended surface may not get another frame callback until it is visible.
+        shared_receipt(
+            self.state
+                .screens
+                .iter()
+                .map(|s| (s.visible(), s.painted.as_ref())),
+        )
     }
     pub(super) fn update(&mut self, frame: Option<&Arc<RdpFrame>>) -> Result<Vec<SpanEvent>> {
         self.queue.dispatch_pending(&mut self.state)?;
@@ -410,12 +460,19 @@ impl Span {
         if let Some(e) = self.state.error.take() {
             return Err(e);
         }
-        let configured =
-            !self.state.screens.is_empty() && self.state.screens.iter().all(|s| s.configured);
-        if !configured && self.started.elapsed() >= SETUP_TIMEOUT {
-            bail!("Wayland fullscreen configuration timed out")
+        if let Some(end) = self.setup_deadline {
+            let screens = &self.state.screens;
+            if !screens.is_empty()
+                && screens
+                    .iter()
+                    .all(|s| s.visible() || s.mode == ScreenMode::Suspended)
+            {
+                self.setup_deadline = None;
+            } else if Instant::now() >= end {
+                bail!("Wayland fullscreen configuration timed out")
+            }
         }
-        if configured && !self.state.input.is_available() {
+        if self.setup_deadline.is_none() && !self.state.input.is_available() {
             bail!("Wayland compositor did not provide a usable input seat")
         }
         self.state.input.repeat(&mut self.state.events);
@@ -432,29 +489,27 @@ impl Span {
                 screen.present(index, frame, shm, &handle)?
             }
         }
-        // wl_surface.frame callbacks confirm a compositor repaint. Monitors can
-        // refresh at different rates; legacy RDP receipts follow the slowest.
-        if let Some(first) = self.state.screens.first().and_then(|s| s.painted.as_ref())
-            && self.state.screens.iter().all(|s| s.entered)
-            && let Some(oldest) = self.state.screens.iter().try_fold(first, |oldest, s| {
-                let token = s.painted.as_ref()?;
-                Some(if token.partial_cmp(oldest)?.is_lt() {
-                    token
-                } else {
-                    oldest
-                })
-            })
-            && self.acknowledged.as_ref().is_none_or(|previous| {
-                oldest
-                    .partial_cmp(previous)
-                    .is_none_or(|order| order.is_gt())
-            })
-        {
-            self.acknowledged = Some(oldest.clone());
-            self.presented = Some(oldest.clone());
-        }
         self.refresh_cursor_background();
         self.flush()?;
         Ok(std::mem::take(&mut self.state.events))
     }
+}
+
+/// A legacy receipt covers a complete desktop, so each visible renderer must
+/// have consumed at least that revision. No visible output means no receipt.
+pub(super) fn shared_receipt<'a, T: PartialOrd + 'a>(
+    outputs: impl IntoIterator<Item = (bool, Option<&'a T>)>,
+) -> Option<&'a T> {
+    let mut visible = outputs
+        .into_iter()
+        .filter_map(|(show, token)| show.then_some(token));
+    let first = visible.next()??;
+    visible.try_fold(first, |oldest, token| {
+        let token = token?;
+        Some(if token.partial_cmp(oldest)?.is_lt() {
+            token
+        } else {
+            oldest
+        })
+    })
 }

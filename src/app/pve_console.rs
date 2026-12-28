@@ -31,6 +31,7 @@ pub struct PveConsoleView {
     pending_image: bool,
     area: Option<Bounds<Pixels>>,
     keys: BTreeMap<String, u32>,
+    physical_modifiers: Modifiers,
     modifiers: Modifiers,
     buttons: u8,
     pointer: (u16, u16),
@@ -101,6 +102,7 @@ impl PveConsoleView {
             pending_image: true,
             area: None,
             keys: BTreeMap::new(),
+            physical_modifiers: Modifiers::none(),
             modifiers: Modifiers::default(),
             buttons: 0,
             pointer: (0, 0),
@@ -202,11 +204,16 @@ impl PveConsoleView {
             && !self.state.prompts.is_busy()
             && matches!(self.display, Display::Frame(_))
     }
+    fn accepts_keyboard(&self, window: &Window) -> bool {
+        // Windows reports a modifier snapshot before GPUI activates the window.
+        window.is_window_active() && self.focus.is_focused(window) && self.interactive()
+    }
     fn release(&mut self) {
         for symbol in std::mem::take(&mut self.keys).into_values() {
             self.session.send(Input::Key(symbol, false));
         }
-        self.sync_modifiers(Modifiers::default());
+        self.physical_modifiers = Modifiers::none();
+        self.sync_modifiers(Modifiers::none());
         if self.buttons != 0 {
             self.buttons = 0;
             self.session
@@ -227,33 +234,29 @@ impl PveConsoleView {
             }
         }
     }
-    fn key(&mut self, key: &Keystroke, down: bool) {
-        if !self.interactive() {
+    fn key(&mut self, key: &Keystroke, down: bool, window: &Window) {
+        if !self.accepts_keyboard(window) {
             return;
         }
         self.state.note_input();
-        self.sync_modifiers(key.modifiers);
+        self.physical_modifiers = key.modifiers;
         let symbol = if down {
-            let symbol = input::keysym(
-                &key.key,
-                key.key_char.as_deref(),
-                key.modifiers.control
-                    || key.modifiers.platform
-                    || (key.modifiers.alt && key.key_char.is_none()),
-            );
+            let (modifiers, symbol) = input::press(key);
+            self.sync_modifiers(modifiers);
             if let Some(sym) = symbol {
                 self.keys.insert(key.key.clone(), sym);
             }
             symbol
         } else {
+            self.sync_modifiers(self.modifiers & key.modifiers);
             self.keys.remove(&key.key)
         };
         if let Some(symbol) = symbol {
             self.session.send(Input::Key(symbol, down));
         }
     }
-    fn secure_attention(&mut self) {
-        if !self.interactive() {
+    fn secure_attention(&mut self, window: &Window) {
+        if !self.accepts_keyboard(window) {
             return;
         }
         self.state.note_input();
@@ -394,7 +397,7 @@ impl Render for PveConsoleView {
                 )
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.focus.focus(window, cx);
-                    this.secure_attention();
+                    this.secure_attention(window);
                 })),
             )
             .child(
@@ -482,21 +485,26 @@ impl Render for PveConsoleView {
                     }),
                 );
         }
-        root.on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-            this.key(&event.keystroke, true);
+        root.on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            this.key(&event.keystroke, true, window);
             cx.stop_propagation();
         }))
-        .on_key_up(cx.listener(|this, event: &KeyUpEvent, _, cx| {
-            this.key(&event.keystroke, false);
+        .on_key_up(cx.listener(|this, event: &KeyUpEvent, window, cx| {
+            this.key(&event.keystroke, false, window);
             cx.stop_propagation();
         }))
-        .on_modifiers_changed(
-            cx.listener(|this, event: &gpui::ModifiersChangedEvent, _, _| {
-                if this.interactive() {
-                    this.sync_modifiers(event.modifiers);
+        .on_modifiers_changed(cx.listener(
+            |this, event: &gpui::ModifiersChangedEvent, window, _| {
+                if this.accepts_keyboard(window) {
+                    let previous = std::mem::replace(&mut this.physical_modifiers, event.modifiers);
+                    this.sync_modifiers(input::changed_modifiers(
+                        previous,
+                        event.modifiers,
+                        this.modifiers,
+                    ));
                 }
-            }),
-        )
+            },
+        ))
         .child(
             viewport.child(
                 canvas(

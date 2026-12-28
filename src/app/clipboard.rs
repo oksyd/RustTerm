@@ -6,22 +6,41 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+#[cfg(windows)]
+pub(super) mod windows;
+
 pub(super) fn copy_shortcut(stroke: &gpui::Keystroke, command_modifier: bool) -> bool {
     (stroke.key == "c" && command_modifier)
         || (stroke.key == "insert" && stroke.modifiers == gpui::Modifiers::control())
 }
 
-/// Only the local address field accepts native file references. GPUI's
-/// ClipboardItem::text concatenates paths, which could name a different file.
-pub(super) fn local_path(item: ClipboardItem) -> Option<String> {
-    let mut paths = item.entries().iter().flat_map(|entry| match entry {
-        gpui::ClipboardEntry::ExternalPaths(paths) => paths.paths(),
-        _ => &[],
-    });
-    match (paths.next(), paths.next()) {
-        (Some(path), None) if path.is_absolute() => Some(path.to_str()?.to_owned()),
-        (None, None) => item.text(),
-        _ => None,
+/// File offers always go to the address field. A batch or an unreadable
+/// offer must reach validation even when the clipboard also advertises text.
+pub(super) enum LocalPaste {
+    File(Option<String>),
+    Text(String),
+}
+
+impl LocalPaste {
+    fn file(path: Option<String>) -> Self {
+        Self::File(path.filter(|path| std::path::Path::new(path).is_absolute()))
+    }
+
+    pub(super) fn read(cx: &App) -> Option<Self> {
+        #[cfg(windows)]
+        if !cx.is_test() {
+            return windows::read_local_paste();
+        }
+        let item = cx.read_from_clipboard()?;
+        let mut files = item.entries().iter().filter_map(|entry| match entry {
+            gpui::ClipboardEntry::ExternalPaths(paths) => Some(paths.paths()),
+            _ => None,
+        });
+        match (files.next(), files.next()) {
+            (Some([path]), None) => Some(Self::file(path.to_str().map(str::to_owned))),
+            (None, _) => SelectionBuffer::text(item).map(Self::Text),
+            _ => Some(Self::File(None)),
+        }
     }
 }
 
@@ -81,6 +100,8 @@ impl SelectionBuffer {
 
     pub(super) fn read_text(self, cx: &App) -> Option<String> {
         let item = match self {
+            #[cfg(windows)]
+            Self::Clipboard if !cx.is_test() => return windows::read_text(),
             Self::Clipboard => cx.read_from_clipboard(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::Primary => cx.read_from_primary(),

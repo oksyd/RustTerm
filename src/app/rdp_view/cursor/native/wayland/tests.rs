@@ -107,7 +107,7 @@ impl Peer {
                     self.objects.insert(surface, "surface");
                     if self.target == 0 {
                         self.target = surface;
-                    } else {
+                    } else if self.cursor_surface == 0 {
                         self.cursor_surface = surface;
                     }
                 }
@@ -225,12 +225,17 @@ impl Fixture {
             )),
             1.,
         );
+        self.prepare_remote((1, 1));
+    }
+    fn prepare_remote(&mut self, hotspot: (i32, i32)) {
         assert!(
-            cursor
+            self.cursor
+                .as_mut()
+                .unwrap()
                 .prepare(&Image {
                     width: 4,
                     height: 4,
-                    hotspot: (1, 1),
+                    hotspot,
                     scale: 2,
                     pixels: vec![255; 64]
                 })
@@ -278,6 +283,44 @@ fn a_hidden_pointer_needs_no_previous_image_and_is_not_reapplied_on_motion() {
     assert!(f.cursor.as_mut().unwrap().show(true).unwrap());
     f.pump();
     assert_eq!(f.peer.sets.last(), Some(&(42, f.peer.cursor_surface, 1, 1)));
+}
+
+#[test]
+fn releasing_control_restores_a_local_cursor_without_cursor_shape_protocol() {
+    let mut f = Fixture::new();
+    f.setup();
+    f.cursor.as_mut().unwrap().hide(true).unwrap();
+    f.pump();
+    assert_eq!(f.peer.sets, [(42, 0, 0, 0)]);
+
+    f.cursor.as_mut().unwrap().suspend();
+    f.pump();
+    assert_eq!(
+        f.peer.sets.len(),
+        2,
+        "the local pointer must be restored without motion"
+    );
+    let (serial, local, _, _) = f.peer.sets[1];
+    assert_eq!(serial, 42);
+    assert_ne!(local, 0);
+    assert_ne!(local, f.peer.cursor_surface);
+    f.cursor.as_mut().unwrap().suspend();
+    f.pump();
+    assert_eq!(f.peer.sets.len(), 2);
+
+    assert!(f.cursor.as_mut().unwrap().show(true).unwrap());
+    f.pump();
+    assert_eq!(f.peer.sets[2], (42, f.peer.cursor_surface, 1, 1));
+    f.prepare_remote((0, 0));
+    f.cursor.as_mut().unwrap().suspend();
+    f.pump();
+    assert_eq!(f.peer.sets[3], f.peer.sets[1]);
+    assert_eq!(f.peer.buffers, 3, "the local cursor is reused");
+    drop(f.cursor.take());
+    f.pump();
+    for surface in [local, f.peer.cursor_surface] {
+        assert!(f.peer.destroyed.contains(&("surface", surface)));
+    }
 }
 
 #[test]

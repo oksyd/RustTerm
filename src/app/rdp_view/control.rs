@@ -45,7 +45,7 @@ impl ControlWake {
                 return Some(Self::X11(changes));
             }
             if view.has_native_capture() || lease.is_some_and(|lease| lease.needs_dispatch()) {
-                // The registry, seat capabilities, keyboard/text focus and
+                // The registry, seat capabilities, keyboard focus and
                 // shortcut approval can each require a display round trip.
                 return Some(Self::Wayland { setup_polls: 4 });
             }
@@ -131,6 +131,7 @@ impl RdpView {
                 self.control = KeyboardControl::Suspended;
             }
         } else {
+            self.release_notification_buttons(cx);
             // A local toolbar drag can outlive remote keyboard control. Its
             // mouse-up may go to another window while this one is inactive.
             self.cancel_toolbar_drag();
@@ -138,6 +139,7 @@ impl RdpView {
     }
 
     pub fn release_control(&mut self, cx: &mut Context<Self>) {
+        self.release_notification_buttons(cx);
         if self.fullscreen {
             self.show_fullscreen_bar(cx);
         }
@@ -192,7 +194,12 @@ impl RdpView {
     }
 
     #[cfg(windows)]
-    pub(super) fn observe_native_gesture(&mut self, previous: Modifiers) {
+    pub(super) fn observe_native_gesture(&mut self, previous: Modifiers, current: Modifiers) {
+        // AltGr may arrive as two presses, synthesized Ctrl then Right Alt.
+        // Windowed local shortcuts have no low-level hook to identify it.
+        if current.alt && super::keyboard::right_alt_pressed() {
+            self.release_gesture.interrupt();
+        }
         if let KeyboardControl::Active(capture) = &self.control {
             note_native_input(
                 &mut self.release_gesture,
@@ -382,8 +389,6 @@ impl RdpView {
             KeyboardControl::Pending(capture) => (CaptureStatus::Pending, capture),
             KeyboardControl::Active(capture) => (CaptureStatus::Active, capture),
             KeyboardControl::LocalShortcuts | KeyboardControl::Limited(_) => {
-                #[cfg(windows)]
-                self.sync_ime(window);
                 return ControlWake::for_view(self).is_some();
             }
             _ => return false,
@@ -400,8 +405,6 @@ impl RdpView {
                     KeyboardControl::Pending(capture) => KeyboardControl::Active(capture),
                     state => state,
                 };
-                #[cfg(windows)]
-                self.sync_ime(window);
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
             }
@@ -581,6 +584,123 @@ mod tests {
             assert!(view.read(cx).pressed_buttons.is_empty());
         });
         cx.simulate_mouse_up(center, gpui::MouseButton::Left, Modifiers::default());
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn desktop_forwards_alt_shift_then_releases_on_a_standalone_ctrl_alt(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            view.config.session.shortcuts = rustterm::config::RdpShortcuts::Fullscreen;
+            view.request_control(window, cx);
+        });
+        let alt = Modifiers::alt();
+        let ctrl = Modifiers::control();
+        cx.simulate_modifiers_change(alt);
+        cx.simulate_modifiers_change(alt | Modifiers::shift());
+        view.read_with(cx, |view, _| {
+            assert!(view.pressed_keys.contains(&0x38));
+            assert!(view.pressed_keys.contains(&0x2a));
+        });
+        cx.simulate_modifiers_change(Modifiers::none());
+        view.read_with(cx, |view, _| {
+            assert!(view.pressed_keys.is_empty());
+            assert!(view.remote_input_enabled());
+        });
+        for modifiers in [ctrl, ctrl | alt, alt, Modifiers::none()] {
+            cx.simulate_modifiers_change(modifiers);
+        }
+        view.read_with(cx, |view, _| {
+            assert!(!view.captures_keyboard());
+            assert!(view.pressed_keys.is_empty());
+        });
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn late_host_preedit_cannot_take_over_a_focused_desktop(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            view.config.session.shortcuts = rustterm::config::RdpShortcuts::Fullscreen;
+            view.request_control(window, cx);
+            assert!(view.remote_input_enabled());
+            gpui::EntityInputHandler::replace_and_mark_text_in_range(
+                view, None, "ni", None, window, cx,
+            );
+            assert!(!view.input_composing(cx));
+        });
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn server_ime_status_survives_release_but_does_not_enable_a_local_field(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        let status = rustrdp::KeyboardIme {
+            open: true,
+            conversion_mode: 9,
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.config.session.shortcuts = rustterm::config::RdpShortcuts::Fullscreen;
+            view.handle_event(RdpEvent::KeyboardIme(status), window, cx);
+        });
+        for _ in 0..2 {
+            view.update_in(cx, |view, window, cx| view.request_control(window, cx));
+            cx.run_until_parked();
+            view.update_in(cx, |view, window, cx| {
+                assert!(view.remote_input_enabled());
+                assert_eq!(view.keyboard.remote_ime, Some(status));
+                assert_eq!(
+                    gpui::EntityInputHandler::accepts_text_input(view, window, cx),
+                    cfg!(windows)
+                );
+                view.release_control(cx);
+                assert!(!gpui::EntityInputHandler::accepts_text_input(
+                    view, window, cx
+                ));
+            });
+            cx.run_until_parked();
+        }
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn desktop_routes_typing_to_the_remote_ime_after_refocus(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        for _ in 0..2 {
+            view.update_in(cx, |view, window, cx| {
+                view.focus.focus(window, cx);
+                view.config.session.shortcuts = rustterm::config::RdpShortcuts::Fullscreen;
+                view.request_control(window, cx);
+                assert!(view.remote_input_enabled());
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let mut handler =
+                    gpui::ElementInputHandler::new(view.read(cx).bounds.unwrap(), view.clone());
+                assert!(
+                    !gpui::InputHandler::accepts_text_input(&mut handler, window, cx),
+                    "GPUI must not enable the host IME over the remote desktop"
+                );
+            });
+            for (key, scan) in [("n", 0x31), ("i", 0x17), ("space", 0x39)] {
+                let keystroke = gpui::Keystroke::parse(key).unwrap();
+                cx.simulate_event(gpui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                });
+                view.read_with(cx, |view, _| assert!(view.pressed_keys.contains(&scan)));
+                cx.simulate_event(gpui::KeyUpEvent { keystroke });
+                view.read_with(cx, |view, _| assert!(view.pressed_keys.is_empty()));
+            }
+            cx.update(|window, cx| window.blur(cx));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| assert!(!view.remote_input_enabled()));
+        }
     }
 
     #[cfg(target_os = "linux")]

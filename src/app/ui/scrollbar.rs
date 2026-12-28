@@ -706,7 +706,10 @@ fn bind_mouse(
         if phase != DispatchPhase::Capture {
             return;
         }
-        let Some(hovered) = bars.iter().find(|bar| bar.hitbox.is_hovered(window)) else {
+        let Some(hovered) = bars
+            .iter()
+            .find(|bar| bar.hitbox.should_handle_scroll(window))
+        else {
             return;
         };
         let delta = event.delta.pixel_delta(px(20.));
@@ -738,6 +741,41 @@ fn bind_mouse(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn wheel_over_the_track_after_typing_still_scrolls_the_custom_view(
+        app: &mut gpui::TestAppContext,
+    ) {
+        struct View(f32);
+        impl Render for View {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let offset = self.0;
+                let view = cx.entity().downgrade();
+                div().size_full().relative().child(scrollbar(
+                    "track",
+                    ScrollAxis::Vertical,
+                    move |_| ScrollMetrics {
+                        content: 400.,
+                        viewport: 100.,
+                        offset,
+                    },
+                    move |offset, _, cx| {
+                        view.update(cx, |view, _| view.0 = offset).unwrap();
+                    },
+                ))
+            }
+        }
+        let (view, cx) = app.add_window_view(|_, _| View(0.));
+        let position = cx.update(|window, _| point(window.viewport_size().width - px(4.), px(50.)));
+        cx.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        cx.simulate_keystrokes("a");
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-40.))),
+            ..Default::default()
+        });
+        assert!(view.read_with(cx, |view, _| view.0) > 0.);
+    }
 
     fn marker(row: usize) -> SearchMarker {
         SearchMarker {

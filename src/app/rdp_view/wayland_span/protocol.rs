@@ -1,4 +1,4 @@
-use super::{Callback, Output, SpanEvent, State};
+use super::{Callback, Output, ScreenMode, SpanEvent, State};
 use wayland_client::{
     Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
     protocol::{
@@ -32,7 +32,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                 "wl_compositor" if version >= 4 => {
                     state.compositor = Some(registry.bind(name, 4, qh, ()))
                 }
-                "xdg_wm_base" => state.wm = Some(registry.bind(name, 1, qh, ())),
+                "xdg_wm_base" => state.wm = Some(registry.bind(name, version.min(6), qh, ())),
                 "wl_shm" => state.shm = Some(registry.bind(name, 1, qh, ())),
                 "wp_viewporter" => state.viewporter = Some(registry.bind(name, 1, qh, ())),
                 "wp_cursor_shape_manager_v1" => state.cursor.bind_shape_manager(registry, name, qh),
@@ -46,6 +46,7 @@ impl Dispatch<wl_registry::WlRegistry, ()> for State {
                             handle: registry.bind(name, version.min(4), qh, name),
                             connector: String::new(),
                             pixels: [0; 2],
+                            interval: None,
                             rotated: false,
                             logical: None,
                             origin: None,
@@ -121,8 +122,13 @@ impl Dispatch<wl_output::WlOutput, u32> for State {
                 flags: WEnum::Value(flags),
                 width,
                 height,
-                ..
-            } if flags.contains(wl_output::Mode::Current) => o.pixels = [width, height],
+                refresh,
+            } if flags.contains(wl_output::Mode::Current) => {
+                o.pixels = [width, height];
+                // wl_output.mode reports millihertz, or zero for an unknown rate.
+                o.interval =
+                    (refresh > 0).then(|| std::time::Duration::from_secs(1000) / refresh as u32);
+            }
             wl_output::Event::Geometry {
                 transform: WEnum::Value(t),
                 ..
@@ -187,19 +193,24 @@ impl Dispatch<xdg_toplevel::XdgToplevel, usize> for State {
                 height,
                 states,
             } => {
-                let fullscreen = (xdg_toplevel::State::Fullscreen as u32).to_ne_bytes();
-                s.fullscreen = states.as_chunks::<4>().0.contains(&fullscreen);
-                // Mutter can first send an unconstrained initial configure and
-                // then the requested fullscreen configure before mapping.
-                if s.configured && !s.fullscreen {
-                    state.error = Some(anyhow::anyhow!(
-                        "Compositor declined fullscreen on the selected display"
-                    ));
-                    return;
-                }
-                if width > 0 && height > 0 {
-                    s.pending = Some([width, height]);
-                }
+                let states = states.as_chunks::<4>().0;
+                let contains =
+                    |state: xdg_toplevel::State| states.contains(&(state as u32).to_ne_bytes());
+                // A compositor can send several proposals before the
+                // xdg_surface.configure serial commits the last one.
+                let mode = if !contains(xdg_toplevel::State::Fullscreen) {
+                    ScreenMode::Windowed
+                } else if contains(xdg_toplevel::State::Suspended) {
+                    ScreenMode::Suspended
+                } else {
+                    ScreenMode::Fullscreen
+                };
+                let size = if width > 0 && height > 0 {
+                    [width, height]
+                } else {
+                    s.logical
+                };
+                s.pending = Some((size, mode));
             }
             _ => (),
         }
@@ -212,20 +223,44 @@ impl Dispatch<xdg_surface::XdgSurface, usize> for State {
         event: xdg_surface::Event,
         index: &usize,
         _: &Connection,
-        _: &QueueHandle<Self>,
+        qh: &QueueHandle<Self>,
     ) {
         if let xdg_surface::Event::Configure { serial } = event
             && let Some(s) = state.screens.get_mut(*index)
         {
             surface.ack_configure(serial);
-            if let Some(logical) = s.pending.take()
-                && logical != s.logical
-            {
+            let Some((logical, mode)) = s.pending.take() else {
+                return;
+            };
+            let previous = std::mem::replace(&mut s.mode, mode);
+            if previous.fullscreen() && !mode.fullscreen() {
+                state.error = Some(anyhow::anyhow!(
+                    "Compositor left fullscreen on the selected display"
+                ));
+                return;
+            }
+            if logical != s.logical {
                 s.logical = logical;
                 s.sequence = None;
             }
             s.viewport.set_destination(s.logical[0], s.logical[1]);
-            s.configured = s.fullscreen;
+            // Some compositors confirm fullscreen only after the first commit.
+            // Map an opaque pixel first. No desktop pixels leave the client
+            // until the compositor confirms fullscreen on the requested output.
+            if previous == ScreenMode::Unmapped
+                && let Some(shm) = &state.shm
+            {
+                let black = crate::app::wayland_bitmap::Argb8888 {
+                    pixels: &[0, 0, 0, 255],
+                    width: 1,
+                    height: 1,
+                    scale: 1,
+                };
+                match black.attach(shm, &s.surface, qh, ()) {
+                    Ok(buffer) => buffer.destroy(),
+                    Err(error) => state.error = Some(error),
+                }
+            }
         }
     }
 }
@@ -238,23 +273,22 @@ impl Dispatch<wl_surface::WlSurface, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_surface::Event::Enter { output } = event
-            && let Some(s) = state.screens.iter_mut().find(|s| s.surface == *surface)
-        {
-            if state
-                .outputs
-                .get(&s.output)
-                .is_some_and(|o| o.handle == output)
-            {
-                s.entered = true
-            } else {
-                state.error = Some(anyhow::anyhow!(
-                    "Compositor placed the fullscreen surface on a different display"
-                ))
+        let Some(screen) = state.screens.iter_mut().find(|s| s.surface == *surface) else {
+            return;
+        };
+        let Some(target) = state.outputs.get(&screen.output) else {
+            return;
+        };
+        match event {
+            wl_surface::Event::Enter { output } if output == target.handle => screen.entered = true,
+            wl_surface::Event::Leave { output } if output == target.handle => {
+                screen.entered = false
             }
+            _ => {}
         }
     }
 }
+delegate_noop!(State: ignore wl_buffer::WlBuffer);
 impl Dispatch<wl_buffer::WlBuffer, (usize, usize)> for State {
     fn event(
         state: &mut Self,

@@ -22,6 +22,8 @@ pub use components::{
     feedback, form_row, panel_header, setting_row, toggle_row, toggle_row_enabled,
 };
 pub use preferences::{disclosure, preferences_item, preferences_layout, preferences_navigation};
+#[cfg(target_os = "linux")]
+pub(crate) use rendering::presentation_interval;
 pub(crate) use rendering::{RenderPolicy, frame_interval, power_saving};
 pub use theme::{Colors, colors, file_icon_theme, is_light_theme, set_file_icon_theme, set_theme};
 

@@ -1518,6 +1518,43 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn desktop_drop_after_typing_uploads_once_to_the_hovered_folder(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        finish_listing(&files, cx);
+        let local = dir.path().join("note.txt");
+        std::fs::write(&local, b"test").unwrap();
+        files.update_in(cx, |view, _, cx| {
+            view.entries = vec![SftpEntry {
+                is_dir: true,
+                path: "/srv/build/docs".into(),
+                ..entry("docs")
+            }];
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("a");
+        let zone = cx.debug_bounds("sftp-drop-zone").unwrap();
+        let position = gpui::point(zone.center().x, zone.top() + px(FILE_ROW_HEIGHT / 2.));
+        cx.simulate_event(gpui::FileDropEvent::Entered {
+            position,
+            paths: gpui::ExternalPaths([local].into_iter().collect()),
+        });
+        cx.simulate_event(gpui::FileDropEvent::Pending { position });
+        files.read_with(cx, |view, _| assert!(view.dropping_into(0)));
+        cx.simulate_event(gpui::FileDropEvent::Submit { position });
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.queue.rows.len(), 1);
+            assert_eq!(view.queue.rows[0].remote, "/srv/build/docs/note.txt");
+            assert!(view.drop_target.is_none());
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn desktop_drag_previews_the_folder_and_queues_only_that_upload(
         app: &mut gpui::TestAppContext,
     ) {
@@ -1527,7 +1564,7 @@ mod tests {
         finish_listing(&files, cx);
         let local = dir.path().join("附件.pdf");
         std::fs::write(&local, b"test").unwrap();
-        let generation = files.update_in(cx, |view, _, cx| {
+        files.update_in(cx, |view, _, cx| {
             view.entries = vec![
                 SftpEntry {
                     is_dir: true,
@@ -1541,15 +1578,15 @@ mod tests {
                 },
             ];
             cx.notify();
-            view.generation
         });
         cx.run_until_parked();
         let zone = cx.debug_bounds("sftp-drop-zone").unwrap();
         let folder = gpui::point(zone.center().x, zone.top() + px(FILE_ROW_HEIGHT / 2.));
         let symlink = gpui::point(folder.x, folder.y + px(FILE_ROW_HEIGHT));
+        let paths = gpui::ExternalPaths([local.clone()].into_iter().collect());
         cx.simulate_event(gpui::FileDropEvent::Entered {
             position: symlink,
-            paths: Default::default(),
+            paths: paths.clone(),
         });
         files.read_with(cx, |view, _| assert!(view.drop_target.is_none()));
         cx.simulate_event(gpui::FileDropEvent::Pending { position: folder });
@@ -1558,18 +1595,22 @@ mod tests {
                 .unwrap()
                 .contains(&folder)
         );
-        let paths = std::slice::from_ref(&local);
-        files.update_in(cx, |view, _, cx| {
-            view.drop_upload(None, generation, paths, cx);
+        cx.simulate_event(gpui::FileDropEvent::Submit {
+            position: zone.center(),
+        });
+        files.read_with(cx, |view, _| {
             assert!(
                 view.queue.rows.is_empty(),
                 "no fallback to the containing directory"
             );
         });
-        cx.simulate_event(gpui::FileDropEvent::Pending { position: folder });
-        files.update_in(cx, |view, _, cx| {
-            view.drop_upload(Some(0), generation, paths, cx);
-            view.drop_upload(Some(0), generation, paths, cx);
+        cx.simulate_event(gpui::FileDropEvent::Entered {
+            position: folder,
+            paths,
+        });
+        cx.simulate_event(gpui::FileDropEvent::Submit { position: folder });
+        cx.simulate_event(gpui::FileDropEvent::Submit { position: folder });
+        files.read_with(cx, |view, _| {
             assert_eq!(view.queue.rows.len(), 1);
             let job = &view.queue.rows[0];
             assert_eq!(job.remote, "/srv/build/docs/附件.pdf");
@@ -1610,9 +1651,11 @@ mod tests {
         cx.run_until_parked();
         let zone = cx.debug_bounds("sftp-drop-zone").unwrap();
         let position = gpui::point(zone.center().x, zone.top() + px(1.5 * FILE_ROW_HEIGHT));
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"contents").unwrap();
         cx.simulate_event(gpui::FileDropEvent::Entered {
             position,
-            paths: Default::default(),
+            paths: gpui::ExternalPaths([file].into_iter().collect()),
         });
         cx.run_until_parked();
         files.read_with(cx, |view, _| assert!(view.dropping_into(51)));
@@ -1628,12 +1671,9 @@ mod tests {
             leaf.size.width >= px(30.) && leaf.right() <= zone.right(),
             "{leaf:?}"
         );
-        let file = dir.path().join("a.txt");
-        std::fs::write(&file, b"contents").unwrap();
-        files.update_in(cx, |view, _, cx| {
-            let generation = view.generation;
-            view.refresh_directory(cx);
-            view.drop_upload(Some(51), generation, &[file], cx);
+        files.update_in(cx, |view, _, cx| view.refresh_directory(cx));
+        cx.simulate_event(gpui::FileDropEvent::Submit { position });
+        files.read_with(cx, |view, _| {
             assert!(view.queue.rows.is_empty());
             assert!(view.drop_target.is_none());
         });

@@ -72,7 +72,7 @@ fn windows_pastes_received_files_and_folders_as_a_native_copy() {
     let export = Export::begin(Snapshot::capture().unwrap()).unwrap();
     pump_until(|| export.publish(directory.clone(), paths.clone())).unwrap();
     drop(export);
-    let _clipboard = open_clipboard(clipboard.0, || false).unwrap();
+    let clipboard_lock = open_clipboard(clipboard.0, || false).unwrap();
     // SAFETY: the test keeps the clipboard open while the Shell reads its HDROP.
     let selections = unsafe {
         let drop = GetClipboardData(u32::from(CF_HDROP));
@@ -99,7 +99,7 @@ fn windows_pastes_received_files_and_folders_as_a_native_copy() {
     // SAFETY: the system format name is a nul-terminated constant.
     let effect = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
     assert_eq!(
-        copy_data(effect, 64).unwrap()[..4],
+        copy_data(&clipboard_lock, effect, 64).unwrap()[..4],
         DROPEFFECT_COPY.to_le_bytes()
     );
 }
@@ -323,6 +323,74 @@ fn windows_bitmaps_and_png_become_browser_paste_images() {
 }
 
 #[test]
+fn windows_picker_reads_only_an_unambiguous_file_or_normalized_text() {
+    use crate::app::clipboard::{LocalPaste, windows::read_local_paste};
+    use windows_sys::Win32::{
+        System::Ole::{CF_HDROP, CF_UNICODETEXT},
+        UI::{
+            Shell::{DefSubclassProc, SetWindowSubclass},
+            WindowsAndMessaging::WM_RENDERFORMAT,
+        },
+    };
+    static RENDERED: AtomicBool = AtomicBool::new(false);
+    unsafe extern "system" fn observe(
+        window: HWND,
+        message: u32,
+        wparam: usize,
+        lparam: isize,
+        _: usize,
+        _: usize,
+    ) -> isize {
+        if message == WM_RENDERFORMAT {
+            RENDERED.store(true, Ordering::Relaxed);
+        }
+        // SAFETY: the fixture owns this subclass and its window on this thread.
+        unsafe { DefSubclassProc(window, message, wparam, lparam) }
+    }
+
+    let _serial = CLIPBOARD_TEST.lock().unwrap();
+    let clipboard = Clipboard::new();
+    // SAFETY: the observer has no borrowed state and lives until window destruction.
+    assert_ne!(
+        unsafe { SetWindowSubclass(clipboard.0, Some(observe), 1, 0) },
+        0
+    );
+    let bytes = |text: &str| {
+        text.encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let text = bytes("a\r\nb\0");
+    let unicode = u32::from(CF_UNICODETEXT);
+    let file = r"C:\Team Files\报告.txt";
+    let mut files = vec![0; size_of::<windows_sys::Win32::UI::Shell::DROPFILES>()];
+    files[..4].copy_from_slice(&20u32.to_le_bytes());
+    files[16] = 1;
+    files.extend(bytes(&format!("{file}\0\0")));
+    let drop = u32::from(CF_HDROP);
+    clipboard.put_formats(&[(unicode, &text), (drop, &files)]);
+    assert!(matches!(read_local_paste(), Some(LocalPaste::File(Some(path))) if path == file));
+    files.truncate(files.len() - 2);
+    files.extend(bytes("C:\\other.txt\0\0"));
+    clipboard.put_formats(&[(unicode, &text), (drop, &files)]);
+    assert!(matches!(read_local_paste(), Some(LocalPaste::File(None))));
+
+    clipboard.put(unicode, &text);
+    {
+        let _lock = ClipboardLock::try_open(clipboard.0).unwrap();
+        // SAFETY: advertise a delayed PNG owned by this fixture.
+        unsafe { SetClipboardData(png_format(), ptr::null_mut()) };
+    }
+    assert!(available(png_format()));
+    assert!(matches!(read_local_paste(), Some(LocalPaste::Text(text)) if text == "a\nb"));
+    assert!(!RENDERED.load(Ordering::Relaxed));
+    let _lock = ClipboardLock::try_open(clipboard.0).unwrap();
+    // SAFETY: confirm the delayed format really dispatches WM_RENDERFORMAT.
+    unsafe { GetClipboardData(png_format()) };
+    assert!(RENDERED.load(Ordering::Relaxed));
+}
+
+#[test]
 fn windows_terminal_paste_keeps_unicode_text_when_the_selection_also_offers_an_image() {
     let _serial = CLIPBOARD_TEST.lock().unwrap();
     let clipboard = Clipboard::new();
@@ -350,6 +418,10 @@ fn windows_terminal_paste_keeps_unicode_text_when_the_selection_also_offers_an_i
         (vec![(unicode, encoded.as_slice())], false),
     ] {
         clipboard.put_formats(&formats);
+        assert_eq!(
+            crate::app::clipboard::windows::read_text().as_deref(),
+            Some("第一行\n🦀")
+        );
         let Some(SelectionData::Content(content)) = read_content(false).unwrap() else {
             panic!("missing clipboard text");
         };

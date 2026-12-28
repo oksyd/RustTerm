@@ -1,7 +1,7 @@
 use super::*;
 use gpui::{
     AnyElement, ContentMask, CursorStyle, DevicePixels, ElementInputHandler, HitboxBehavior,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, canvas, div, point, px, rgb, size,
+    MouseButton, MouseDownEvent, MouseMoveEvent, canvas, div, point, px, rgb, size,
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::rdp::{RDP_TILE_SIZE, RdpTile};
@@ -525,67 +525,33 @@ impl Render for RdpView {
             .cursor(CursorStyle::Arrow);
         if paint_desktop {
             for &(local, button) in input::DESKTOP_MOUSE_BUTTONS {
-                body = body
-                    .on_mouse_down(
-                        local,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            if this.toolbar_position.is_pressed() {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                                return;
-                            }
-                            if !this.contains_desktop(event.position) {
-                                this.release_control(cx);
-                                return;
-                            }
-                            if !this.accept_desktop_press(button, event.modifiers, window, cx) {
-                                window.prevent_default();
-                                cx.stop_propagation();
-                                return;
-                            }
-                            this.mouse_button(
-                                button,
-                                true,
-                                event.position,
-                                event.modifiers,
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_mouse_up(
-                        local,
-                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                            this.mouse_button(
-                                button,
-                                false,
-                                event.position,
-                                event.modifiers,
-                                window,
-                                cx,
-                            );
-                            // Wait until the compositor releases its implicit
-                            // button grab before requesting a pointer lock.
-                            if this.contains_desktop(event.position)
-                                && this.physical_buttons.is_empty()
-                            {
-                                this.lock_pointer(window, cx);
-                            }
-                        }),
-                    )
-                    .on_mouse_up_out(
-                        local,
-                        cx.listener(move |this, event: &MouseUpEvent, window, cx| {
-                            this.mouse_button(
-                                button,
-                                false,
-                                event.position,
-                                event.modifiers,
-                                window,
-                                cx,
-                            );
-                        }),
-                    );
+                body = body.on_mouse_down(
+                    local,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        if this.toolbar_position.is_pressed() {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        if !this.contains_desktop(event.position) {
+                            this.release_control(cx);
+                            return;
+                        }
+                        if !this.accept_desktop_press(button, event.modifiers, window, cx) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
+                        this.mouse_button(
+                            button,
+                            true,
+                            event.position,
+                            event.modifiers,
+                            window,
+                            cx,
+                        );
+                    }),
+                );
             }
             body = body
                 .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
@@ -596,7 +562,7 @@ impl Render for RdpView {
                 .child(
                     canvas(
                         move |bounds, window, cx| {
-                            let cursor_bounds = entity.update(cx, |this, cx| {
+                            let desktop_bounds = entity.update(cx, |this, _| {
                                 this.bounds = Some(bounds);
                                 if refresh_in_prepaint {
                                     this.refresh_images(window);
@@ -604,18 +570,29 @@ impl Render for RdpView {
                                         window.request_animation_frame();
                                     }
                                 }
-                                this.desktop_has_cursor(cx)
-                                    .then(|| this.visible_desktop_bounds(bounds).intersect(&bounds))
+                                this.visible_desktop_bounds(bounds).intersect(&bounds)
                             });
-                            cursor_bounds
-                                .map(|bounds| window.insert_hitbox(bounds, HitboxBehavior::Normal))
+                            window.insert_hitbox(desktop_bounds, HitboxBehavior::Normal)
                         },
-                        move |bounds, pointer_hitbox, window, cx| {
+                        move |bounds, hitbox, window, cx| {
                             paint_entity.update(cx, |this, cx| {
-                                this.cursor
-                                    .track_hitbox(pointer_hitbox.map(|h| h.id), window);
-                                this.capture_pointer_drag(window, cx);
+                                let cursor_id = this.desktop_has_cursor(cx).then_some(hitbox.id);
+                                this.cursor.track_hitbox(cursor_id, window);
+                                this.capture_pointer_drag(hitbox, window, cx);
                                 if this.remote_input_enabled() {
+                                    #[cfg(windows)]
+                                    if this.preedit.is_empty() {
+                                        let status = this.keyboard.remote_ime.filter(|_| {
+                                            this.focus.is_focused(window)
+                                                && !this.window_state.prompts.is_busy()
+                                        });
+                                        this.keyboard.host_ime.prepare(
+                                            status,
+                                            window,
+                                            cx,
+                                            |view| &mut view.keyboard.host_ime,
+                                        );
+                                    }
                                     window.handle_input(
                                         &this.focus,
                                         ElementInputHandler::new(bounds, paint_entity.clone()),
@@ -1029,10 +1006,6 @@ impl RdpView {
     }
 
     fn acknowledge_consumed_frame(&mut self) {
-        #[cfg(target_os = "linux")]
-        if self.native_monitor_renders_desktop() {
-            return;
-        }
         let Some(token) = &self.image_acknowledgement else {
             return;
         };
@@ -1050,7 +1023,9 @@ impl RdpView {
         // bitmap was copied. GPU image retirement has its own frame callbacks.
         self.consumed_acknowledgement = Some(token.clone());
         #[cfg(target_os = "linux")]
-        if self.report_monitor_presentation() {
+        // Retain the preview's receipt so it can take over immediately if
+        // the compositor suspends every selected monitor.
+        if self.native_monitor_renders_desktop() || self.report_monitor_presentation() {
             return;
         }
         sender.frame_presented(token.clone());

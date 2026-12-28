@@ -1097,6 +1097,10 @@ impl TerminalView {
             return NextPoll::Change;
         };
         let previous_status = self.status_text();
+        // A remote disconnect can end composition without a local focus change.
+        if self.composing() && session_state != SessionState::Connected {
+            self.preedit = Default::default();
+        }
         let state = state_label(session_state.clone());
         let state_changed = state != self.state;
         let insert_ready = self.can_insert_history_command(session.id());

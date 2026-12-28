@@ -18,7 +18,7 @@ use gpui::{
 use rustterm::config::{Connection, Group, Uuid};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap, rc::Rc};
 
 use super::menus::APPLICATION_MENUS;
 
@@ -142,6 +142,77 @@ enum TabAppearance {
     Inactive,
     Active,
     Preview,
+}
+
+type ButtonPress = Rc<Cell<Option<MouseDownEvent>>>;
+
+fn button_press(button: MouseButton, window: &mut Window) -> ButtonPress {
+    let key = if button == MouseButton::Left {
+        "left-press"
+    } else {
+        "middle-press"
+    };
+    window.with_global_id(key.into(), |id, window| {
+        window.with_element_state(id, |press: Option<ButtonPress>, _| {
+            let press = press.unwrap_or_default();
+            (press.clone(), press)
+        })
+    })
+}
+
+/// A keypress suppresses GPUI hover. Match mouse releases against the
+/// pressed control's current hitbox, leaving keyboard and touch to GPUI.
+fn strip_click(
+    button: MouseButton,
+    activate: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl FnOnce(Stateful<Div>) -> Stateful<Div> {
+    let activate = Rc::new(activate);
+    move |element| {
+        let target = gpui::canvas(
+            |bounds, window, _| window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal),
+            {
+                let activate = activate.clone();
+                move |_, hitbox: gpui::Hitbox, window: &mut Window, cx: &mut App| {
+                    let press = button_press(button, window);
+                    if cx.has_active_drag() {
+                        press.take();
+                    }
+                    let down = press.clone();
+                    let id = hitbox.id;
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                        if phase.bubble() && event.button == button && id.is_hovered(window) {
+                            down.set(Some(event.clone()));
+                        }
+                    });
+                    let mut released = None;
+                    window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+                        if phase.capture() {
+                            released = press.take();
+                        } else if let Some(down) = released.take()
+                            && event.button == button
+                            && !cx.has_active_drag()
+                            && hitbox.is_hovered_at(event.position, window)
+                        {
+                            let click = gpui::MouseClickEvent {
+                                down,
+                                up: event.clone(),
+                            };
+                            activate(&gpui::ClickEvent::Mouse(click), window, cx);
+                        }
+                    });
+                }
+            },
+        );
+        element
+            .when(button == MouseButton::Left, |element| {
+                element.on_click(move |event, window, cx| {
+                    if !matches!(event, gpui::ClickEvent::Mouse(_)) {
+                        activate(event, window, cx);
+                    }
+                })
+            })
+            .child(target.absolute().inset_0())
+    }
 }
 
 impl SessionWindow {
@@ -685,7 +756,7 @@ impl Workspace {
                 activate(this, event, window, cx);
             }
         });
-        move |button| ui::preserve_input_focus(button).on_click(on_click)
+        move |button| ui::preserve_input_focus(button).map(strip_click(MouseButton::Left, on_click))
     }
 
     fn render_workspace_tab(
@@ -796,9 +867,6 @@ impl Workspace {
                     cx.stop_propagation();
                 }),
             )
-            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                this.reorder_tab(drag.id, id, drag.whole_group, cx);
-            }))
             .when(tab.pinned, |d| {
                 d.child(
                     div()
@@ -815,14 +883,13 @@ impl Workspace {
                 )
             })
             .when(!tab.pinned, |d| {
-                let d = d.on_aux_click(cx.listener(
-                    move |this, click: &gpui::ClickEvent, window, cx| {
-                        if click.is_middle_click() {
-                            cx.stop_propagation();
-                            this.dismiss_menu(window, cx);
-                            this.confirm_hosted_close(leaves.clone(), window, cx);
-                        }
-                    },
+                let d = d.map(strip_click(
+                    MouseButton::Middle,
+                    cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_menu(window, cx);
+                        this.confirm_hosted_close(leaves.clone(), window, cx);
+                    }),
                 ));
                 d.child(
                     icon_button(
@@ -849,10 +916,13 @@ impl Workspace {
                             cx.stop_propagation();
                         }),
                     )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.confirm_hosted_close(close_ids.clone(), window, cx);
-                    })),
+                    .map(strip_click(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.confirm_hosted_close(close_ids.clone(), window, cx);
+                        }),
+                    )),
                 )
             })
             .child(
@@ -1021,10 +1091,13 @@ impl Workspace {
                     .bg(rgb(color)),
             )
             .map(ui::preserve_input_focus)
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.toggle_tab_group(profile, window, cx);
-                cx.stop_propagation();
-            }))
+            .map(strip_click(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.toggle_tab_group(profile, window, cx);
+                    cx.stop_propagation();
+                }),
+            ))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -1032,19 +1105,8 @@ impl Workspace {
                     window.prevent_default();
                     cx.stop_propagation();
                 }),
-            )
-            .on_drag(
-                TabDrag {
-                    id: first,
-                    title: name.to_owned(),
-                    whole_group: true,
-                },
-                |drag, _, _, cx| cx.new(|_| drag.clone()),
-            )
-            .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
-                this.reorder_tab(drag.id, first, drag.whole_group, cx);
-            }));
-        tab_drag::drop_slot(element, first, Some(profile)).into_any_element()
+            );
+        tab_drag::group(element, first, profile, name.to_owned()).into_any_element()
     }
 
     pub(super) fn render_tabs(
@@ -1225,22 +1287,6 @@ impl Workspace {
             cx.weak_entity(),
         )
         .into_any_element()
-    }
-}
-
-#[derive(Clone)]
-struct TabDrag {
-    id: usize,
-    title: String,
-    whole_group: bool,
-}
-impl gpui::Render for TabDrag {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .px_3()
-            .py_2()
-            .bg(rgb(ui::colors().selected))
-            .child(self.title.clone())
     }
 }
 
@@ -1440,6 +1486,53 @@ mod strip_tests {
         (dir, owner, cx)
     }
 
+    fn click_while_typing(cx: &mut gpui::VisualTestContext, target: &'static str) {
+        let point = cx.debug_bounds(target).unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("end");
+        cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn group_click_survives_a_keypress_before_release(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        owner.update_in(cx, |ws, window, cx| {
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+        });
+        click_while_typing(cx, "ssh-tab-group-expanded");
+        assert!(cx.debug_bounds("ssh-tab-group-collapsed").is_some());
+        click_while_typing(cx, "ssh-tab-group-collapsed");
+        assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
+    }
+
+    #[gpui::test]
+    fn tab_menu_click_survives_a_keypress_before_release(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = overflowing_workspace(app);
+        owner.update_in(cx, |ws, window, cx| {
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+        });
+        click_while_typing(cx, "all-workspace-tabs");
+        assert!(cx.debug_bounds("workspace-popup").is_some());
+    }
+
+    #[gpui::test]
+    fn keyboard_opened_palette_blocks_a_pending_tab_close(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        let close = cx.debug_bounds("active-tab-close").unwrap().center();
+        cx.simulate_mouse_down(close, MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.primary.ui.palette.is_open()));
+        cx.simulate_mouse_up(close, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.tabs.len()), 3);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        click_while_typing(cx, "active-tab-close");
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.tabs.len()), 2);
+    }
+
     #[gpui::test]
     fn middle_click_closes_only_unpinned_tabs_without_switching(app: &mut gpui::TestAppContext) {
         let (_dir, owner, ref mut cx) = grouped_workspace(app);
@@ -1459,10 +1552,12 @@ mod strip_tests {
             cx.run_until_parked();
             let outside = cx.debug_bounds("active-workspace-tab").unwrap().center();
             cx.simulate_mouse_down(tab, MouseButton::Middle, Default::default());
+            cx.simulate_keystrokes("end");
             cx.simulate_mouse_up(outside, MouseButton::Middle, Default::default());
             cx.run_until_parked();
             assert_eq!(owner.read_with(cx, |ws, _| ws.primary.tabs.len()), 3);
             cx.simulate_mouse_down(tab, MouseButton::Middle, Default::default());
+            cx.simulate_keystrokes("end");
             cx.simulate_mouse_up(tab, MouseButton::Middle, Default::default());
             cx.run_until_parked();
             cx.update(|window, cx| {
@@ -1525,23 +1620,53 @@ mod strip_tests {
     }
 
     #[gpui::test]
-    fn cancelling_a_group_drag_preserves_the_connection_filter(app: &mut gpui::TestAppContext) {
+    fn ssh_group_drop_uses_the_release_point_after_a_keypress(app: &mut gpui::TestAppContext) {
         let (_dir, owner, ref mut cx) = grouped_workspace(app);
-        owner.update_in(cx, |ws, window, cx| {
+        let original = owner.update_in(cx, |ws, window, cx| {
+            ws.set_active(0, window, cx);
             ws.session_filter.read(cx).focus_handle().focus(window, cx);
+            ws.primary.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>()
         });
-        cx.simulate_input("Build");
+        cx.run_until_parked();
         let from = cx.debug_bounds("ssh-tab-group-expanded").unwrap().center();
-        let to = from + gpui::point(px(30.), px(0.));
+        let to = cx.debug_bounds("active-workspace-tab").unwrap().center();
         cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
         cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("left");
         assert!(cx.update(|_, cx| cx.has_active_drag()));
-        cx.simulate_keystrokes("escape");
-        assert!(!cx.update(|_, cx| cx.has_active_drag()));
         cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
         cx.run_until_parked();
-        assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
+        owner.read_with(cx, |ws, _| {
+            let order = ws.primary.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>();
+            assert_eq!(order, [original[1], original[2], original[0]]);
+            assert_eq!(ws.primary.selected().unwrap().id, original[0]);
+        });
+    }
+
+    #[gpui::test]
+    fn cancelling_a_group_drag_preserves_the_connection_filter(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        let first = owner.update_in(cx, |ws, window, cx| {
+            ws.set_active(0, window, cx);
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+            ws.primary.tabs[0].id
+        });
+        cx.simulate_input("Build");
+        cx.run_until_parked();
+        let from = cx.debug_bounds("ssh-tab-group-expanded").unwrap().center();
+        let to = cx.debug_bounds("active-workspace-tab").unwrap().center();
+        for release in [to, from] {
+            cx.simulate_mouse_down(from, MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+            assert!(cx.update(|_, cx| cx.has_active_drag()));
+            cx.simulate_keystrokes("escape");
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            cx.simulate_mouse_up(release, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
+        }
         owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.primary.tabs[0].id, first);
             assert_eq!(ws.session_filter.read(cx).value(), "Build")
         });
     }

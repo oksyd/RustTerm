@@ -309,8 +309,7 @@ impl RdpView {
         self.displays.ready
             && !self.displays.switching()
             && self.state == State::Connected
-            && self.surface_visible()
-            && !self.window_state.is_locked()
+            && self.session_visible()
             && !self.closed
     }
 
@@ -325,7 +324,7 @@ impl RdpView {
             && current.monitors() == layout.monitors()
         {
             #[cfg(target_os = "linux")]
-            self.clear_monitor_windows();
+            self.clear_monitor_windows(cx);
             self.physical_layout = Some(layout);
             if self.notice == Some(i18n_key::RDP_LOCAL_MONITORS_UNAVAILABLE) {
                 self.notice = None;
@@ -428,7 +427,7 @@ impl RdpView {
         }
         self.displays.cancel_debounce();
         #[cfg(target_os = "linux")]
-        self.clear_monitor_windows();
+        self.clear_monitor_windows(cx);
         let timeout = Duration::from_secs(self.config.timeout_secs);
         self.displays.pending = Some(Pending {
             local,

@@ -10,6 +10,13 @@ use view::DetachedWindow;
 #[cfg(test)]
 mod tests;
 
+/// A drag belongs to its source window. Startup belongs to the workspace,
+/// whose primary window can change while the native window is opening.
+pub(super) enum WindowRequest {
+    Detach(AnyWindowHandle),
+    Restore(Option<rustterm::config::WindowPlacement>),
+}
+
 impl Tab {
     pub(super) fn single(id: usize, pane: usize, title: String) -> Self {
         Self {
@@ -57,8 +64,6 @@ impl SessionWindow {
         panels: rustterm::config::WindowPanels,
         cx: &mut Context<Workspace>,
     ) -> Self {
-        #[cfg(target_os = "linux")]
-        state.keyboard_source.register(state.handle.window_id(), cx);
         Self {
             ui: window_ui::WindowUi::new(state.handle, panels, cx),
             dock: utilities::SessionDock::new(cx),
@@ -509,9 +514,8 @@ impl Workspace {
 
     pub(super) fn open_tab_window(
         &self,
-        source: AnyWindowHandle,
+        request: WindowRequest,
         options: gpui::WindowOptions,
-        previous: Option<rustterm::config::WindowPlacement>,
         cx: &mut Context<Self>,
         finish: impl FnOnce(&mut Self, anyhow::Result<SessionWindow>, &mut Window, &mut Context<Self>)
         + 'static,
@@ -523,16 +527,22 @@ impl Workspace {
         cx.spawn(async move |owner, cx| {
             let opened = opening.await;
             let handle = opened.as_ref().ok().copied();
-            let installed = Self::update_host(&owner, source, cx, |ws, window, cx| {
+            let install = |ws: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
                 if ws.closing {
                     return false;
                 }
-                let host =
-                    opened.and_then(|handle| ws.attach_tab_window(handle, previous.as_ref(), cx));
+                let previous = match &request {
+                    WindowRequest::Detach(_) => None,
+                    WindowRequest::Restore(placement) => placement.as_ref(),
+                };
+                let host = opened.and_then(|handle| ws.attach_tab_window(handle, previous, cx));
                 finish(ws, host, window, cx);
                 true
-            });
-            // The source can close while the platform is creating its new window.
+            };
+            let installed = match request {
+                WindowRequest::Detach(source) => Self::update_host(&owner, source, cx, install),
+                WindowRequest::Restore(_) => Self::update_primary(&owner, cx, install),
+            };
             if !matches!(installed, Ok(true))
                 && let Some(handle) = handle
             {
@@ -605,27 +615,32 @@ impl Workspace {
         }
         let Some(destination) = target else {
             let options = Self::detached_window_options(window, cx);
-            self.open_tab_window(source, options, None, cx, move |ws, result, window, cx| {
-                match result {
-                    Ok(host) => {
-                        let id = host.state.handle.window_id();
-                        ws.detached.insert(id, host);
-                        // Re-plan after the await. The tab or its split may have moved or closed.
-                        if ws.host_of_tab(drag.tab()) == Some(source) {
-                            ws.move_content(drag, Some(id), placement, window, cx);
+            self.open_tab_window(
+                WindowRequest::Detach(source),
+                options,
+                cx,
+                move |ws, result, window, cx| {
+                    match result {
+                        Ok(host) => {
+                            let id = host.state.handle.window_id();
+                            ws.detached.insert(id, host);
+                            // Re-plan after the await. The tab or its split may have moved or closed.
+                            if ws.host_of_tab(drag.tab()) == Some(source) {
+                                ws.move_content(drag, Some(id), placement, window, cx);
+                            }
+                            ws.remove_empty_host(id, window, cx);
                         }
-                        ws.remove_empty_host(id, window, cx);
+                        Err(error) => {
+                            ws.notices.report_in(
+                                window,
+                                NoticeSource::Workspace,
+                                Message::from_error(error),
+                            );
+                            cx.notify();
+                        }
                     }
-                    Err(error) => {
-                        ws.notices.report_in(
-                            window,
-                            NoticeSource::Workspace,
-                            Message::from_error(error),
-                        );
-                        cx.notify();
-                    }
-                }
-            });
+                },
+            );
             return;
         };
         let new_layout = plan.split.is_some() || matches!(drag, Dragged::Pane { .. });

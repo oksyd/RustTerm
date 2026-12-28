@@ -253,11 +253,6 @@ impl FileTransferView {
         .when(!self.dropping_into(index), |row| {
             row.hover(|s| s.bg(rgb(ui::colors().hover)))
         })
-        .on_drop(
-            cx.listener(move |this, paths: &gpui::ExternalPaths, _, cx| {
-                this.drop_upload(Some(index), generation, paths.paths(), cx);
-            }),
-        )
         .cursor_pointer()
         .on_mouse_down(
             MouseButton::Left,

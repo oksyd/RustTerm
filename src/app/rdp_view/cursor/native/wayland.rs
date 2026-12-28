@@ -19,6 +19,8 @@ pub(super) struct Cursor {
     queue: EventQueue<State>,
     registry: wl_registry::WlRegistry,
     state: State,
+    remote: Option<CursorSurface>,
+    local: Option<CursorSurface>,
 }
 
 struct Seat {
@@ -31,7 +33,7 @@ struct Seat {
 #[derive(PartialEq)]
 enum Installed {
     Local,
-    Remote,
+    Remote { hotspot: (i32, i32) },
     Hidden,
 }
 
@@ -40,11 +42,44 @@ struct State {
     compositor: Option<wl_compositor::WlCompositor>,
     manager: Option<manager::WpCursorShapeManagerV1>,
     shm: Option<wl_shm::WlShm>,
-    surface: Option<wl_surface::WlSurface>,
-    buffer: Option<wl_buffer::WlBuffer>,
-    hotspot: (i32, i32),
     bounds: Option<Bounds<Pixels>>,
     seats: BTreeMap<u32, Seat>,
+}
+
+struct CursorSurface {
+    surface: wl_surface::WlSurface,
+    buffer: wl_buffer::WlBuffer,
+    hotspot: (i32, i32),
+}
+
+impl CursorSurface {
+    fn new(
+        compositor: &wl_compositor::WlCompositor,
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<State>,
+        image: &Image,
+    ) -> Result<Self> {
+        let surface = compositor.create_surface(qh, ());
+        let buffer = image
+            .install(shm, &surface, qh, ())
+            .inspect_err(|_| surface.destroy())?;
+        Ok(Self {
+            surface,
+            buffer,
+            hotspot: image.hotspot,
+        })
+    }
+
+    fn show(&self, pointer: &wl_pointer::WlPointer, serial: u32) {
+        pointer.set_cursor(serial, Some(&self.surface), self.hotspot.0, self.hotspot.1);
+    }
+}
+
+impl Drop for CursorSurface {
+    fn drop(&mut self) {
+        self.surface.destroy();
+        self.buffer.destroy();
+    }
 }
 
 impl Image {
@@ -102,14 +137,13 @@ impl Cursor {
             connection,
             queue,
             registry,
+            remote: None,
+            local: None,
             state: State {
                 target,
                 compositor: None,
                 manager: None,
                 shm: None,
-                surface: None,
-                buffer: None,
-                hotspot: (0, 0),
                 bounds: None,
                 seats: BTreeMap::new(),
             },
@@ -137,17 +171,14 @@ impl Cursor {
             return Ok(false);
         };
         let qh = self.queue.handle();
-        let surface = self
-            .state
-            .surface
-            .get_or_insert_with(|| compositor.create_surface(&qh, ()));
-        let buffer = image.install(shm, surface, &qh, ())?;
-        if let Some(previous) = self.state.buffer.replace(buffer) {
-            previous.destroy();
-        }
-        self.state.hotspot = image.hotspot;
-        for seat in self.state.seats.values_mut() {
-            seat.installed = Installed::Local;
+        // Updating an attached surface changes the image, not pointer ownership.
+        if let Some(remote) = &mut self.remote {
+            let buffer = image.install(shm, &remote.surface, &qh, ())?;
+            remote.buffer.destroy();
+            remote.buffer = buffer;
+            remote.hotspot = image.hotspot;
+        } else {
+            self.remote = Some(CursorSurface::new(compositor, shm, &qh, image)?);
         }
         self.flush()?;
         Ok(true)
@@ -162,21 +193,20 @@ impl Cursor {
             self.suspend();
             return Ok(false);
         }
+        let Some(remote) = &self.remote else {
+            return Ok(false);
+        };
         let mut active = false;
         for seat in self.state.seats.values_mut() {
-            let (Some(pointer), Some(serial), Some(surface)) =
-                (&seat.pointer, seat.serial, &self.state.surface)
-            else {
+            let (Some(pointer), Some(serial)) = (&seat.pointer, seat.serial) else {
                 continue;
             };
-            if seat.installed != Installed::Remote {
-                pointer.set_cursor(
-                    serial,
-                    Some(surface),
-                    self.state.hotspot.0,
-                    self.state.hotspot.1,
-                );
-                seat.installed = Installed::Remote;
+            let desired = Installed::Remote {
+                hotspot: remote.hotspot,
+            };
+            if seat.installed != desired {
+                remote.show(pointer, serial);
+                seat.installed = desired;
             }
             active = true;
         }
@@ -204,14 +234,31 @@ impl Cursor {
         self.state.bounds = None;
         // GPUI caches the last local style. Releasing remote input over the
         // same hitbox can leave that style unchanged and the pointer hidden.
+        let qh = self.queue.handle();
         for seat in self.state.seats.values_mut() {
-            if seat.installed != Installed::Local
-                && let (Some(pointer), Some(serial), Some(manager)) =
-                    (&seat.pointer, seat.serial, &self.state.manager)
-            {
-                let device = manager.get_pointer(pointer, &self.queue.handle(), ());
+            if seat.installed == Installed::Local {
+                continue;
+            }
+            let (Some(pointer), Some(serial)) = (&seat.pointer, seat.serial) else {
+                continue;
+            };
+            if let Some(manager) = &self.state.manager {
+                let device = manager.get_pointer(pointer, &qh, ());
                 device.set_shape(serial, device::Shape::Default);
                 device.destroy();
+            } else {
+                // Core Wayland needs a real cursor surface. Keep it separate
+                // so resuming control can reuse the prepared remote image.
+                if self.local.is_none()
+                    && let (Some(compositor), Some(shm)) = (&self.state.compositor, &self.state.shm)
+                {
+                    self.local =
+                        CursorSurface::new(compositor, shm, &qh, &Image::fallback_arrow()).ok();
+                }
+                let Some(local) = &self.local else {
+                    continue;
+                };
+                local.show(pointer, serial);
             }
             seat.installed = Installed::Local;
         }
@@ -231,12 +278,8 @@ impl Drop for Cursor {
             }
             seat.proxy.release();
         }
-        if let Some(surface) = self.state.surface.take() {
-            surface.destroy();
-        }
-        if let Some(buffer) = self.state.buffer.take() {
-            buffer.destroy();
-        }
+        self.remote.take();
+        self.local.take();
         // These globals have no destructor at the versions we bind.
         for id in self
             .state

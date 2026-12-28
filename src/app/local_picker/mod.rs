@@ -5,6 +5,7 @@ mod navigation;
 mod render;
 
 use super::{
+    clipboard::LocalPaste,
     text_input::{InputEvent, TextInput},
     ui,
 };
@@ -1100,17 +1101,14 @@ impl Picker {
                     return;
                 }
                 if !event.is_held
-                    && let Some(item) = cx.read_from_clipboard()
+                    && let Some(item) = LocalPaste::read(cx)
                 {
-                    let field = if item
-                        .entries()
-                        .iter()
-                        .any(|entry| matches!(entry, gpui::ClipboardEntry::ExternalPaths(_)))
-                    {
-                        self.edit_path(window, cx);
-                        &self.path_input
-                    } else {
-                        &self.query
+                    let field = match item {
+                        LocalPaste::File(_) => {
+                            self.edit_path(window, cx);
+                            &self.path_input
+                        }
+                        LocalPaste::Text(_) => &self.query,
                     };
                     field.update(cx, |input, cx| input.paste_item(Some(item), cx));
                 }

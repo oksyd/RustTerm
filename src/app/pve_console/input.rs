@@ -1,5 +1,32 @@
+use gpui::{Keystroke, Modifiers};
+
+/// Ignore modifiers released for a character until the user presses them again.
+pub(super) fn changed_modifiers(
+    previous: Modifiers,
+    current: Modifiers,
+    forwarded: Modifiers,
+) -> Modifiers {
+    let changed = previous ^ current;
+    current & (forwarded | changed)
+}
+
+pub(super) fn press(key: &Keystroke) -> (Modifiers, Option<u32>) {
+    if let Some(text) = crate::app::text_input::alt_gr_text(key) {
+        // RFB carries the resolved character as a keysym. Sending the host's
+        // Ctrl+Alt alongside it would invoke a shortcut in the guest.
+        return (Modifiers::none(), character(text));
+    }
+    let mods = key.modifiers;
+    let text = if mods.control || mods.platform {
+        None
+    } else {
+        key.key_char.as_deref()
+    };
+    (mods, keysym(&key.key, text))
+}
+
 /// RFC 6143 uses X11 keysyms, including the Unicode keysym range.
-pub(super) fn keysym(key: &str, text: Option<&str>, shortcut: bool) -> Option<u32> {
+fn keysym(key: &str, text: Option<&str>) -> Option<u32> {
     let special = match key {
         "backspace" => 0xff08,
         "tab" => 0xff09,
@@ -33,7 +60,10 @@ pub(super) fn keysym(key: &str, text: Option<&str>, shortcut: bool) -> Option<u3
     {
         return Some(0xffbd + u32::from(n));
     }
-    let text = if shortcut { key } else { text.unwrap_or(key) };
+    character(text.unwrap_or(key))
+}
+
+fn character(text: &str) -> Option<u32> {
     let mut chars = text.chars();
     let ch = chars.next()?;
     if chars.next().is_some() || ch.is_control() {
@@ -83,13 +113,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn altgr_uses_the_layout_character_instead_of_the_ctrl_alt_shortcut() {
+        let mut key = Keystroke::parse("ctrl-alt-q").unwrap();
+        key.key_char = Some("@".into());
+        assert_eq!(press(&key), (Modifiers::none(), Some(u32::from('@'))));
+        key.key_char = Some("€".into());
+        assert_eq!(press(&key), (Modifiers::none(), Some(0x0100_20ac)));
+        key.key_char = None;
+        assert_eq!(press(&key), (key.modifiers, Some(u32::from('q'))));
+        key.key = "left".into();
+        assert_eq!(press(&key), (key.modifiers, Some(0xff51)));
+    }
+
+    #[test]
+    fn releasing_altgr_in_two_steps_keeps_ctrl_released() {
+        let ctrl = Modifiers::control();
+        let altgr = ctrl | Modifiers::alt();
+        let none = Modifiers::none();
+        assert_eq!(changed_modifiers(altgr, ctrl, none), none);
+        assert_eq!(changed_modifiers(altgr, ctrl, altgr), ctrl);
+        assert_eq!(changed_modifiers(none, ctrl, none), ctrl);
+    }
+
+    #[test]
     fn special_unicode_and_shortcut_keys_use_x11_keysyms() {
-        assert_eq!(keysym("delete", None, false), Some(0xffff));
-        assert_eq!(keysym("f12", None, false), Some(0xffc9));
-        assert_eq!(keysym("a", Some("\u{1}"), true), Some(97));
-        assert_eq!(keysym("1", Some("!"), false), Some(33));
-        assert_eq!(keysym("a", Some("你"), false), Some(0x01004f60));
-        assert_eq!(keysym("unidentified", None, false), None);
+        let mut key = Keystroke::parse("ctrl-a").unwrap();
+        key.key_char = Some("\u{1}".into());
+        assert_eq!(press(&key), (Modifiers::control(), Some(97)));
+        assert_eq!(keysym("delete", None), Some(0xffff));
+        assert_eq!(keysym("f12", None), Some(0xffc9));
+        assert_eq!(keysym("1", Some("!")), Some(33));
+        assert_eq!(keysym("a", Some("你")), Some(0x01004f60));
+        assert_eq!(keysym("unidentified", None), None);
     }
 
     #[test]

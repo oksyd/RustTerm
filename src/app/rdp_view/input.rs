@@ -362,7 +362,7 @@ impl RdpView {
         let previous = std::mem::replace(&mut self.physical_modifiers, modifiers);
         if self.captures_keyboard() && !self.system_keys_via_gpui() {
             #[cfg(windows)]
-            self.observe_native_gesture(previous);
+            self.observe_native_gesture(previous, modifiers);
             if !self.preedit.is_empty() || !self.physical_buttons.is_empty() {
                 self.release_gesture.interrupt();
             }
@@ -549,7 +549,10 @@ impl RdpView {
         {
             return;
         }
-        // AltGr text must not be interpreted as a Ctrl+Alt remote shortcut.
+        if platform_composes(event) {
+            self.sync_modifiers(Modifiers::none(), cx);
+            return;
+        }
         if let Some(text) = alt_gr_text(key) {
             // GPUI's Linux backends only forward text automatically when the
             // modifiers are a subset of Shift. Deliver AltGr text explicitly.
@@ -565,7 +568,7 @@ impl RdpView {
             .keyboard
             .local
             .map_or_else(|| window.capslock().on, |locks| locks.caps_lock);
-        if let Some((scancode, mods)) = key_scancode_with_caps(key, window.modifiers(), caps) {
+        if let Some((scancode, mods)) = key_scancode(key, window.modifiers(), caps) {
             // A picker can close on key-down. Repeat only a press that this
             // desktop received, never the local key that dismissed the picker.
             if (!event.is_held || self.pressed_keys.contains(&scancode))
@@ -729,7 +732,45 @@ impl RdpView {
 
     // Register during paint. GPUI's element mouse-move listener stops at its
     // hitbox, while a button accepted by the remote desktop owns the whole drag.
-    pub(super) fn capture_pointer_drag(&self, window: &mut Window, cx: &Context<Self>) {
+    pub(super) fn capture_pointer_drag(
+        &self,
+        desktop: gpui::Hitbox,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) {
+        let target = cx.weak_entity();
+        window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
+            let Some(&(_, button)) = DESKTOP_MOUSE_BUTTONS
+                .iter()
+                .find(|(local, _)| *local == event.button)
+            else {
+                return;
+            };
+            let Some(target) = target.upgrade() else {
+                return;
+            };
+            if !target.read(cx).physical_buttons.contains(&button) {
+                return;
+            }
+            // Outside releases must reach us before other controls consume them.
+            // Inside the desktop, let capture observers (e.g. the toolbar) run first.
+            if phase == DispatchPhase::Capture && desktop.is_hovered_at(event.position, window) {
+                return;
+            }
+            target.update(cx, |this, cx| {
+                this.mouse_button(button, false, event.position, event.modifiers, window, cx);
+                // The compositor's implicit grab ends on the last button up.
+                // Typing during a drag hides hover, but does not move the pointer.
+                if this.relative.enabled
+                    && !this.relative.captured()
+                    && this.physical_buttons.is_empty()
+                    && phase == DispatchPhase::Bubble
+                    && this.contains_desktop(event.position)
+                {
+                    this.lock_pointer(window, cx);
+                }
+            });
+        });
         let target = cx.weak_entity();
         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
             if phase != DispatchPhase::Capture || event.pressed_button.is_none() {
@@ -1327,8 +1368,7 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let application_active =
-            self.config.remote_app.is_some() && self.applications.active.is_some();
+        let application_active = self.application_active();
         let explicit = self.clipboard.awaiting_copy_offer();
         let Some(eligible) = self.clipboard.remote_offer(revision) else {
             return;
@@ -1382,8 +1422,7 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let application_active =
-            self.config.remote_app.is_some() && self.applications.active.is_some();
+        let application_active = self.application_active();
         if self.window_state.is_locked()
             || !self.config.clipboard
             || (!self.visible && !application_active)
@@ -1534,6 +1573,10 @@ impl RdpView {
 }
 
 impl EntityInputHandler for RdpView {
+    fn accepts_text_input(&self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.keyboard.host_ime.accepts_text_input(cx)
+    }
+
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -1568,8 +1611,6 @@ impl EntityInputHandler for RdpView {
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.preedit.clear();
         self.preedit_selection = 0..0;
-        #[cfg(windows)]
-        self.sync_ime(window);
         self.update_release_gate();
         if !window.modifiers().modified() && self.physical_buttons.is_empty() {
             self.release_gesture.reset();
@@ -1598,8 +1639,6 @@ impl EntityInputHandler for RdpView {
             }
         }
         if had_preedit {
-            #[cfg(windows)]
-            self.sync_ime(window);
             cx.notify();
         }
     }
@@ -1612,7 +1651,11 @@ impl EntityInputHandler for RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.remote_input_enabled() || !self.focus.is_focused(window) {
+        // A preedit queued for a local field can arrive after focus changed.
+        if !self.remote_input_enabled()
+            || !self.focus.is_focused(window)
+            || !self.accepts_text_input(window, cx)
+        {
             return;
         }
         self.release_gesture.interrupt();
@@ -1684,11 +1727,17 @@ pub(super) fn utf16_range(text: &str, range: Range<usize>) -> Range<usize> {
     start..offset(text, range.end).max(start)
 }
 
-pub(super) fn key_scancode(key: &Keystroke, physical: Modifiers) -> Option<(u16, Modifiers)> {
-    key_scancode_with_caps(key, physical, false)
+/// Windows translates dead keys and AltGr after dispatch. Leave the event
+/// unconsumed so only the final character reaches the remote session.
+pub(super) fn platform_composes(event: &KeyDownEvent) -> bool {
+    let key = &event.keystroke;
+    let mods = key.modifiers;
+    let plain = !mods.control && !mods.alt && !mods.platform;
+    event.prefer_character_input
+        && ((plain && key.key_char.is_some()) || alt_gr_text(key).is_some())
 }
 
-fn key_scancode_with_caps(
+pub(super) fn key_scancode(
     key: &Keystroke,
     physical: Modifiers,
     caps: bool,
@@ -1714,9 +1763,8 @@ fn key_scancode_with_caps(
                 if !key.key.eq_ignore_ascii_case(text) {
                     return true;
                 }
-                // GPUI on Windows derives key_char from a virtual key state containing
-                // Shift, Ctrl and Alt only. XKB includes the actual Caps Lock state.
-                character.is_ascii_uppercase() ^ (caps && !cfg!(windows))
+                // Both ToUnicode and XKB include Caps Lock in the translated character.
+                character.is_ascii_uppercase() ^ caps
             } else {
                 b"~!@#$%^&*()_+{}|:\"<>?".contains(&character)
             };
@@ -1744,7 +1792,7 @@ impl From<&str> for MenuKey {
 }
 
 /// Set-1 scan codes; the high E0 byte marks extended RDP keys.
-fn scancode(key: &str) -> Option<u16> {
+pub(super) fn scancode(key: &str) -> Option<u16> {
     Some(match key {
         "escape" => 0x01,
         "1" | "!" => 0x02,
@@ -1868,6 +1916,17 @@ fn is_x11() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn desktop_altgr_leaves_dead_keys_to_the_platform(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, _, _| {
+            view.control = control::KeyboardControl::LocalShortcuts;
+            assert!(view.remote_input_enabled());
+        });
+        super::super::test_support::check_altgr_dispatch(cx);
+        view.read_with(cx, |view, _| assert!(view.pressed_keys.is_empty()));
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -2433,7 +2492,7 @@ mod tests {
                     modifiers,
                 };
                 assert_eq!(
-                    key_scancode(&key, modifiers),
+                    key_scancode(&key, modifiers, false),
                     Some((code, modifiers)),
                     "{name}"
                 );
@@ -2462,7 +2521,7 @@ mod tests {
                     modifiers,
                 };
                 assert_eq!(
-                    key_scancode(&key, modifiers),
+                    key_scancode(&key, modifiers, false),
                     Some((code, modifiers)),
                     "{name}"
                 );
@@ -2495,7 +2554,7 @@ mod tests {
                 key_char: text.map(str::to_owned),
                 modifiers: plain,
             };
-            assert_eq!(key_scancode(&key, plain), Some((code, plain)));
+            assert_eq!(key_scancode(&key, plain, false), Some((code, plain)));
         }
     }
 
@@ -2534,7 +2593,7 @@ mod tests {
                 key_char: Some(shifted.into()),
                 modifiers: Modifiers::default(),
             };
-            let (code, modifiers) = key_scancode(&key, shift).unwrap();
+            let (code, modifiers) = key_scancode(&key, shift, false).unwrap();
             assert_eq!(modifiers, shift);
             let mut held = BTreeSet::from([code]);
             assert!(held.remove(&scancode(plain).unwrap()));
@@ -2545,7 +2604,7 @@ mod tests {
     #[test]
     fn synchronized_caps_lock_keeps_letters_on_the_remote_keyboard() {
         for shift in [false, true] {
-            let text = if shift ^ !cfg!(windows) { "A" } else { "a" };
+            let text = if shift { "a" } else { "A" };
             let physical = Modifiers {
                 shift,
                 ..Default::default()
@@ -2555,13 +2614,8 @@ mod tests {
                 key_char: Some(text.into()),
                 modifiers: physical,
             };
-            assert_eq!(
-                key_scancode_with_caps(&key, physical, true),
-                Some((0x1e, physical))
-            );
-            if !cfg!(windows) {
-                assert_eq!(key_scancode(&key, physical), None);
-            }
+            assert_eq!(key_scancode(&key, physical, true), Some((0x1e, physical)));
+            assert_eq!(key_scancode(&key, physical, false), None);
         }
     }
 
@@ -2582,7 +2636,7 @@ mod tests {
                 key_char: Some(text.into()),
                 modifiers: plain,
             };
-            assert_eq!(key_scancode(&key, plain), None);
+            assert_eq!(key_scancode(&key, plain, false), None);
         }
         let alt_gr = Modifiers {
             control: true,
@@ -2594,7 +2648,7 @@ mod tests {
             key_char: Some("@".into()),
             modifiers: alt_gr,
         };
-        assert_eq!(key_scancode(&key, alt_gr), None);
+        assert_eq!(key_scancode(&key, alt_gr, false), None);
         assert_eq!(alt_gr_text(&key), Some("@"));
 
         let shift = Modifiers {
@@ -2609,7 +2663,7 @@ mod tests {
                 key_char: Some(key.into()),
                 modifiers: shift,
             };
-            assert_eq!(key_scancode(&key, shift), None);
+            assert_eq!(key_scancode(&key, shift, false), None);
         }
     }
 
@@ -2636,7 +2690,10 @@ mod tests {
                 key_char: text.map(str::to_owned),
                 modifiers,
             };
-            assert_eq!(key_scancode(&key, modifiers), Some((0x1e, modifiers)));
+            assert_eq!(
+                key_scancode(&key, modifiers, false),
+                Some((0x1e, modifiers))
+            );
         }
     }
 

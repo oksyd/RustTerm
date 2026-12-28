@@ -5,7 +5,7 @@ use crate::app::{
 };
 use gpui::{
     Bounds, Context, DispatchPhase, KeyDownEvent, Modifiers, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent, Window, px,
+    MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta, ScrollEvent, TouchPhase, Window, px,
 };
 use rustterm::{
     session::{Command, SessionState},
@@ -272,9 +272,8 @@ impl DragScroll {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum WheelTarget {
-    #[default]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WheelTarget {
     History,
     Selection,
     Mouse,
@@ -283,12 +282,50 @@ enum WheelTarget {
 }
 
 #[derive(Default)]
-pub(super) struct WheelState {
-    remainder: Point<f32>,
-    target: WheelTarget,
+pub(super) enum WheelState {
+    #[default]
+    Idle,
+    Scroll {
+        target: WheelTarget,
+        remainder: Point<f32>,
+    },
+    Pinch {
+        initial: f32,
+        scale: f32,
+    },
 }
 
 impl WheelState {
+    fn pinch(&mut self, event: &PinchEvent, font_size: f32) -> f32 {
+        if event.phase == TouchPhase::Started {
+            *self = Self::Pinch {
+                initial: font_size,
+                scale: 1.,
+            };
+        }
+        let Self::Pinch { initial, scale } = self else {
+            return font_size;
+        };
+        // GPUI's Windows backend sends scale ratios. Wayland and X11 send
+        // differences between successive scales relative to the gesture start.
+        if cfg!(target_os = "linux") {
+            *scale += event.delta;
+        } else {
+            *scale *= 1. + event.delta;
+        }
+        let size = if event.phase == TouchPhase::Cancelled {
+            *initial
+        } else {
+            // Match Ctrl+wheel's whole-point steps from the configured size.
+            let steps = (*initial * (*scale - 1.)).round();
+            (*initial + steps).clamp(8., 40.)
+        };
+        if matches!(event.phase, TouchPhase::Ended | TouchPhase::Cancelled) {
+            *self = Self::Idle;
+        }
+        size
+    }
+
     fn zoom(&mut self, delta: ScrollDelta, font_size: f32) -> f32 {
         // Keep touchpad sensitivity independent of the current font metrics.
         // A mouse wheel event can contain several lines; change one point at
@@ -310,10 +347,13 @@ impl WheelState {
         cell: Point<Pixels>,
         target: WheelTarget,
     ) -> Point<i32> {
-        if self.target != target {
-            self.remainder = Point::default();
-            self.target = target;
-        }
+        let mut remainder = match *self {
+            Self::Scroll {
+                target: previous,
+                remainder,
+            } if previous == target => remainder,
+            _ => Point::default(),
+        };
         let delta = match delta {
             ScrollDelta::Lines(delta) => delta,
             ScrollDelta::Pixels(delta) => Point {
@@ -327,16 +367,17 @@ impl WheelState {
             *remainder = total - steps as f32;
             steps
         };
-        Point {
+        let steps = Point {
             x: if target == WheelTarget::Mouse {
-                take(&mut self.remainder.x, delta.x)
+                take(&mut remainder.x, delta.x)
             } else {
                 // Local history has no horizontal axis.
-                self.remainder.x = 0.;
                 0
             },
-            y: take(&mut self.remainder.y, delta.y),
-        }
+            y: take(&mut remainder.y, delta.y),
+        };
+        *self = Self::Scroll { target, remainder };
+        steps
     }
 }
 
@@ -552,9 +593,11 @@ impl TerminalView {
         if mods.platform {
             return;
         }
-        // GPUI's Linux backends only commit text automatically when the modifiers
-        // are a subset of Shift. AltGr text must bypass local Ctrl shortcuts.
         if let Some(text) = alt_gr_text(key) {
+            // Let the platform compose AltGr dead keys and send only the final text.
+            if event.prefer_character_input {
+                return;
+            }
             self.commit_text(text, window, cx);
             cx.stop_propagation();
             window.prevent_default();
@@ -985,26 +1028,61 @@ impl TerminalView {
         }
     }
 
+    pub(super) fn capture_pinch(
+        &self,
+        hitbox: gpui::Hitbox,
+        window: &mut Window,
+        cx: &Context<Self>,
+    ) {
+        let view = cx.weak_entity();
+        window.on_mouse_event(move |event: &PinchEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            let Some(view) = view.upgrade() else { return };
+            // Only the start needs a hit test. GPUI suppresses hover after typing.
+            if event.phase == TouchPhase::Started {
+                if !hitbox.is_hovered_at(event.position, window) || view.read(cx).chrome_blocked(cx)
+                {
+                    return;
+                }
+            } else if !matches!(view.read(cx).wheel, WheelState::Pinch { .. }) {
+                return;
+            }
+            view.update(cx, |this, cx| {
+                if event.phase == TouchPhase::Started {
+                    this.flush_motion(cx);
+                }
+                let size = this.wheel.pinch(event, this.font_size);
+                this.apply_zoom(size, cx);
+            });
+        });
+    }
+
+    fn apply_zoom(&mut self, size: f32, cx: &mut Context<Self>) {
+        if size != self.font_size {
+            self.font_size = size;
+            cx.notify();
+        }
+        cx.stop_propagation();
+    }
+
     pub(super) fn scroll(
         &mut self,
         event: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Even sub-cell deltas belong to this canvas; a parent must not consume
-        // the same gesture while it is being accumulated here.
-        cx.stop_propagation();
         if event.modifiers.control && !event.modifiers.alt && !event.modifiers.platform {
             self.flush_motion(cx);
             let size = self.wheel.zoom(event.delta, self.font_size);
-            if size != self.font_size {
-                self.font_size = size;
-                cx.notify();
-            }
+            self.apply_zoom(size, cx);
             // Zoom belongs to the pane, including when a remote application
             // has enabled mouse reporting or alternate-screen scrolling.
             return;
         }
+        // Even sub-cell deltas belong to this canvas.
+        cx.stop_propagation();
         let selecting = self.selection_drag.is_some();
         let target = if !selecting
             && !event.modifiers.shift
@@ -2189,6 +2267,61 @@ mod tests {
         );
     }
 
+    #[gpui::test]
+    fn pinch_after_typing_zooms_only_the_terminal_and_cancels_cleanly(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use gpui::TouchPhase::*;
+        let sent = super::super::test_support::capture_terminal_input(app, |view, cx, _peer| {
+            let position = view.read_with(cx, |v, _| v.bounds.unwrap().center());
+            cx.simulate_keystrokes("a");
+            view.update(&mut cx.cx, |v, _| v.set_font_size(16.));
+            let mut pinch = |phase, delta| {
+                cx.simulate_event(gpui::PinchEvent {
+                    position,
+                    delta,
+                    phase,
+                    ..Default::default()
+                });
+                view.read_with(cx, |v, _| v.font_size)
+            };
+            assert_eq!(pinch(Started, 0.), 16.);
+            for _ in 0..10 {
+                pinch(Moved, 0.01);
+            }
+            assert_eq!(pinch(Ended, 0.), 18.);
+            pinch(Started, 0.);
+            assert_eq!(pinch(Moved, -0.5), 9.);
+            assert_eq!(pinch(Cancelled, 0.), 18.);
+            pinch(Started, 0.);
+            assert_eq!(pinch(Moved, 2.), 40.);
+            let back_to_thirty_percent = if cfg!(target_os = "linux") {
+                -2.7
+            } else {
+                -0.9
+            };
+            assert_eq!(pinch(Moved, back_to_thirty_percent), 8.);
+            assert_eq!(pinch(Ended, 0.), 8.);
+        });
+        assert_eq!(sent, b"a");
+    }
+
+    #[test]
+    fn pinch_without_movement_preserves_fractional_font_sizes() {
+        let mut wheel = WheelState::default();
+        let mut size = 13.5;
+        for phase in [TouchPhase::Started, TouchPhase::Ended] {
+            size = wheel.pinch(
+                &PinchEvent {
+                    phase,
+                    ..Default::default()
+                },
+                size,
+            );
+            assert_eq!(size, 13.5);
+        }
+    }
+
     #[test]
     fn wheel_zoom_handles_mouse_touchpad_and_font_limits() {
         let mut wheel = WheelState::default();
@@ -2229,6 +2362,21 @@ mod tests {
             assert_eq!(wheel.steps(delta, cell, target).y, 0);
             assert_eq!(wheel.steps(delta, cell, target).y, 1);
         }
+    }
+
+    #[gpui::test]
+    fn native_altgr_sends_only_the_composed_text_to_the_terminal(app: &mut gpui::TestAppContext) {
+        let sent = captured_input(app, |cx| {
+            let mut keystroke = gpui::Keystroke::parse("ctrl-alt-7").unwrap();
+            keystroke.key_char = Some("`".into());
+            cx.simulate_event(KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: true,
+            });
+            cx.simulate_input("è");
+        });
+        assert_eq!(sent, "è".as_bytes());
     }
 
     #[test]

@@ -1,11 +1,11 @@
 //! Build each window and its final tab tree before any login starts.
 use super::*;
 use crate::app::workspace::NoticeSource;
+use crate::app::workspace::tab_windows::WindowRequest;
 use rustterm::config::SavedWindow;
 
-struct PendingWindow {
-    tabs: Vec<Tab>,
-    active: usize,
+pub(super) struct PendingWindow {
+    pub(super) tabs: Vec<Tab>,
     saved: SavedWindow,
     preferred: bool,
 }
@@ -36,16 +36,28 @@ impl Workspace {
             .active_window()
             .filter(|handle| self.host_by_id(handle.window_id()).is_some())
             .or_else(|| self.last_visited_pane.and_then(|id| self.pane_window(id)));
-        let mut foreground = None;
-        let mut windows = Vec::new();
-        for (index, host) in self.hosts().enumerate() {
-            let (tabs, active, ui) = (&host.tabs, host.active, &host.ui);
-            let mut window = SavedWindow {
-                placement: ui.placement.clone(),
-                panels: Some(ui.panels),
+        let mounted = self.hosts().map(|host| {
+            let window = SavedWindow {
+                active: host.active,
+                placement: host.ui.placement.clone(),
+                panels: Some(host.ui.panels),
                 rdp_toolbar_position: host.state.rdp_toolbar_position.get(),
+                collapsed_ssh_tab_groups: host.collapsed_tab_groups.iter().copied().collect(),
                 ..Default::default()
             };
+            (&host.tabs, window, front == Some(host.state.handle))
+        });
+        // A save can run while the platform is still creating a window.
+        // Both kinds of tabs must use the same pane indices and profile filters.
+        let opening = self
+            .recovery
+            .opening
+            .iter()
+            .map(|pending| (&pending.tabs, pending.saved.clone(), pending.preferred));
+        let mut foreground = None;
+        let mut windows = Vec::new();
+        for (index, (tabs, mut window, preferred)) in mounted.chain(opening).enumerate() {
+            let active = std::mem::take(&mut window.active);
             for (i, tab) in tabs.iter().enumerate() {
                 let Some(tab) = tab.saved(positions) else {
                     continue;
@@ -54,16 +66,15 @@ impl Workspace {
                 window.tabs.push(tab);
             }
             if index == 0 || !window.tabs.is_empty() {
-                if index != 0 && front == Some(host.state.handle) {
+                if index != 0 && preferred {
                     foreground = Some(windows.len());
                 }
                 window.active = window.active.min(window.tabs.len().saturating_sub(1));
-                window.collapsed_ssh_tab_groups = host
-                    .collapsed_tab_groups
-                    .iter()
-                    .copied()
-                    .filter(|profile| window.contains_profile(*profile, &panes))
-                    .collect();
+                window.collapsed_ssh_tab_groups =
+                    std::mem::take(&mut window.collapsed_ssh_tab_groups)
+                        .into_iter()
+                        .filter(|profile| window.contains_profile(*profile, &panes))
+                        .collect();
                 window.collapsed_ssh_tab_groups.sort_unstable();
                 windows.push(window);
             }
@@ -82,7 +93,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut pending = std::collections::VecDeque::new();
         // Some window managers give the last mapped window focus. Map the
         // preferred one last without relying on a delayed activation.
         let mut windows = snapshot.windows;
@@ -102,9 +112,9 @@ impl Workspace {
                 self.primary.collapsed_tab_groups =
                     saved.collapsed_ssh_tab_groups.into_iter().collect();
             } else if !tabs.is_empty() {
-                pending.push_back(PendingWindow {
+                saved.active = selected;
+                self.recovery.opening.push_back(PendingWindow {
                     tabs,
-                    active: selected,
                     saved,
                     preferred: preferred.is_some() && index == last,
                 });
@@ -114,22 +124,11 @@ impl Workspace {
             .history
             .sync_open(self.primary.tabs.iter().map(|tab| tab.id));
         self.set_active(self.primary.active, window, cx);
-        self.restore_next_window(pending, window, cx);
+        self.restore_next_window(window, cx);
     }
 
-    fn restore_next_window(
-        &mut self,
-        mut pending: std::collections::VecDeque<PendingWindow>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(PendingWindow {
-            mut tabs,
-            active,
-            saved,
-            preferred,
-        }) = pending.pop_front()
-        else {
+    fn restore_next_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pending) = self.recovery.opening.front() else {
             let panes = self
                 .all_tabs()
                 .flat_map(|tab| tab.layout.pane_ids())
@@ -140,16 +139,23 @@ impl Workspace {
             return;
         };
         let source = window.window_handle();
+        let placement = pending.saved.placement.clone();
         let mut options =
-            crate::app::window_placement::options(window.bounds(), saved.placement.as_ref(), cx);
-        let focus = preferred && cx.active_window() == Some(source);
+            crate::app::window_placement::options(window.bounds(), placement.as_ref(), cx);
+        let focus = pending.preferred && cx.active_window() == Some(source);
         options.focus = focus;
         self.open_tab_window(
-            source,
+            WindowRequest::Restore(placement),
             options,
-            saved.placement.clone(),
             cx,
             move |ws, opened, window, cx| {
+                let Some(PendingWindow {
+                    mut tabs, saved, ..
+                }) = ws.recovery.opening.pop_front()
+                else {
+                    return;
+                };
+                let active = saved.active;
                 let result = opened.and_then(|mut host| {
                     let selected = &tabs[active];
                     host.state.handle.update(cx, |_, destination, cx| {
@@ -188,7 +194,7 @@ impl Workspace {
                     ws.notices
                         .report(NoticeSource::Workspace, Message::from_error(error));
                 }
-                ws.restore_next_window(pending, window, cx);
+                ws.restore_next_window(window, cx);
             },
         );
     }

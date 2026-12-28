@@ -3,6 +3,34 @@ use rustterm::config::Secret;
 use std::net::{Ipv4Addr, TcpListener};
 use std::time::Instant;
 
+pub(super) fn check_altgr_dispatch(cx: &mut gpui::VisualTestContext) {
+    let altgr = Modifiers::control() | Modifiers::alt();
+    let plain = Modifiers::none();
+    for (modifiers, key, text, prefer_character_input, propagate) in [
+        (altgr, "7", "`", true, true),
+        (plain, "e", "è", false, true),
+        (plain, "'", "'", true, true),
+        (plain, "e", "é", false, true),
+        (plain, "e", "e", false, false),
+        (altgr, "q", "@", false, false),
+    ] {
+        cx.simulate_modifiers_change(modifiers);
+        let keystroke = gpui::Keystroke {
+            modifiers,
+            key: key.into(),
+            key_char: Some(text.into()),
+        };
+        let event = gpui::PlatformInput::KeyDown(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held: false,
+            prefer_character_input,
+        });
+        let result = cx.update(|window, cx| window.dispatch_event(event, cx));
+        assert_eq!(result.propagate, propagate, "{modifiers:?} + {key}");
+        cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    }
+}
+
 #[cfg(not(windows))]
 pub(super) fn file_offer(revision: u64, offer_id: u64) -> RdpEvent {
     let size = (7 << 30) + 123;
@@ -183,6 +211,41 @@ pub(super) fn connected_desktop(
             _directory: directory,
         },
     )
+}
+
+#[gpui::test]
+fn focused_remote_app_keeps_audio_when_the_host_is_hidden(app: &mut gpui::TestAppContext) {
+    let (view, cx, _connection) = connected_desktop(app);
+    view.update_in(cx, |view, window, cx| {
+        view.config.remote_app = Some(rustterm::config::RdpRemoteApp {
+            program: "||notepad".into(),
+            ..Default::default()
+        });
+        view.config.audio_output = true.into();
+        view.config.mute_audio_in_background = true;
+        view.toggle_audio_mute(cx);
+        view.set_visible(false, cx);
+        assert!(view.effective_audio_mute());
+        view.set_application_active(42, true, cx);
+        assert!(
+            !view.effective_audio_mute(),
+            "the RemoteApp is in the foreground"
+        );
+        view.set_application_active(43, true, cx);
+        view.set_application_active(42, false, cx);
+        assert!(
+            !view.effective_audio_mute(),
+            "late blur of the previous application"
+        );
+        view.window_state.set_locked(true);
+        assert!(view.effective_audio_mute());
+        view.window_state.set_locked(false);
+        view.toggle_audio_mute(cx);
+        assert!(view.effective_audio_mute());
+        view.toggle_audio_mute(cx);
+        view.remote_app_event(rustrdp::remote_app::RemoteAppEvent::Deleted(43), window, cx);
+        assert!(view.effective_audio_mute());
+    });
 }
 
 #[gpui::test]

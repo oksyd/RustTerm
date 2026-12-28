@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::clipboard::LocalPaste;
 use gpui::{Modifiers, ScrollHandle};
 use ui::popup;
 
@@ -145,19 +146,22 @@ impl TextInput {
             self.interaction = selection::Interaction::Pasting { _task: task };
             cx.notify();
             true
+        } else if self.mode == TextMode::LocalPath {
+            self.paste_item(LocalPaste::read(cx), cx)
         } else {
-            self.paste_item(cx.read_from_clipboard(), cx)
+            self.paste_value(clipboard.read_text(cx), cx)
         }
     }
 
     pub(in crate::app) fn paste_item(
         &mut self,
-        item: Option<ClipboardItem>,
+        item: Option<LocalPaste>,
         cx: &mut Context<Self>,
     ) -> bool {
-        let text = item.and_then(match self.mode {
-            TextMode::LocalPath => crate::app::clipboard::local_path,
-            _ => crate::app::clipboard::SelectionBuffer::text,
+        let text = item.and_then(|item| match item {
+            LocalPaste::Text(text) => Some(text),
+            LocalPaste::File(path) if self.mode == TextMode::LocalPath => path,
+            LocalPaste::File(_) => None,
         });
         self.paste_value(text, cx)
     }

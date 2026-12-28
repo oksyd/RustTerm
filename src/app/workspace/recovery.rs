@@ -26,6 +26,7 @@ use startup::Restore;
 #[derive(Default)]
 pub(super) struct Recovery {
     closed: std::collections::VecDeque<closed::ClosedTab>,
+    opening: std::collections::VecDeque<windows::PendingWindow>,
     restoring: Option<Restore>,
     retry_task: Option<gpui::Task<()>>,
     retries: HashMap<usize, Retry>,
@@ -751,7 +752,10 @@ impl Workspace {
         profiles: &[Profile],
         cx: &gpui::App,
     ) -> WorkspaceSnapshot {
-        let ids = self.all_tabs().flat_map(|tab| tab.layout.pane_ids());
+        let ids = self
+            .all_tabs()
+            .chain(self.recovery.opening.iter().flat_map(|window| &window.tabs))
+            .flat_map(|tab| tab.layout.pane_ids());
         let (positions, panes) = self.snapshot_positions(ids, profiles, cx);
         self.snapshot_layout(&positions, panes, cx)
     }
@@ -1242,6 +1246,21 @@ mod tests {
         Entity<Workspace>,
         gpui::VisualTestContext,
     ) {
+        let mounted = mount_workspace(app, config, saved, active);
+        mounted.2.run_until_parked();
+        mounted
+    }
+
+    fn mount_workspace(
+        app: &mut gpui::TestAppContext,
+        config: AppConfig,
+        saved: Option<rustterm::config::WorkspaceState>,
+        active: bool,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Workspace>,
+        gpui::VisualTestContext,
+    ) {
         use crate::app::Startup;
         use rustterm::config::{AppPaths, ConfigLock};
 
@@ -1250,7 +1269,7 @@ mod tests {
         let lock = ConfigLock::acquire(&paths.config).unwrap();
         let profile = config.profiles.last().unwrap().clone();
         app.background_executor.allow_parking();
-        let (workspace, cx) = crate::app::test_window(app, |window, cx| {
+        let handle = app.add_window(|window, cx| {
             if active {
                 window.activate_window();
             }
@@ -1270,8 +1289,12 @@ mod tests {
                 cx,
             )
         });
-        cx.run_until_parked();
-        (directory, workspace, cx)
+        let workspace = handle.root(app).unwrap();
+        (
+            directory,
+            workspace,
+            gpui::VisualTestContext::from_window(handle.into(), app),
+        )
     }
 
     #[gpui::test]
@@ -1899,6 +1922,81 @@ mod tests {
         owner.read_with(cx, |ws, _| {
             let focused = ws.detached[&handle.window_id()].focused();
             assert!(matches!(ws.panes[&focused], Pane::Terminal(_)));
+        });
+    }
+
+    fn opening_third_window(
+        app: &mut gpui::TestAppContext,
+    ) -> (
+        tempfile::TempDir,
+        Entity<Workspace>,
+        gpui::VisualTestContext,
+    ) {
+        let profiles =
+            ["First", "Second", "Third"].map(|name| Profile::local(name, LocalConfig::default()));
+        let (config, mut state) = startup_layout(&profiles, 0);
+        for tab in state.snapshot.windows[0].tabs.split_off(1) {
+            state.snapshot.windows.push(rustterm::config::SavedWindow {
+                tabs: vec![tab],
+                ..Default::default()
+            });
+        }
+        let (dir, owner, cx) = mount_workspace(app, config, Some(state), false);
+        // Stop between the second and third native window completions.
+        while owner.read_with(app, |ws, _| ws.detached.is_empty()) {
+            assert!(app.background_executor.tick());
+        }
+        assert_eq!(owner.read_with(app, |ws, _| ws.hosts().count()), 2);
+        (dir, owner, cx)
+    }
+
+    #[gpui::test]
+    fn pinning_while_opening_a_window_preserves_the_entire_saved_layout(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = opening_third_window(app);
+        let paths = owner.update_in(cx, |ws, _, cx| {
+            ws.set_tab_pinned(ws.primary.tabs[0].id, true, cx);
+            ws.flush_pending_workspace(cx);
+            ws.paths.clone()
+        });
+        cx.run_until_parked();
+        let snapshot = paths.load_workspace().0.snapshot;
+        assert_eq!(snapshot.windows.len(), 3);
+        assert!(snapshot.windows[0].tabs[0].pinned);
+        assert_eq!(snapshot.windows[2].tabs[0].title, "Third");
+        assert_eq!(snapshot.panes.len(), 3);
+    }
+
+    #[gpui::test]
+    fn closing_the_primary_while_opening_a_window_keeps_the_remaining_sessions(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = opening_third_window(app);
+        let next = owner.read_with(cx, |ws, _| {
+            ws.detached.values().next().unwrap().state.handle
+        });
+        let mut other = gpui::VisualTestContext::from_window(next, cx);
+        owner.update_in(&mut other, |ws, window, cx| {
+            let old = ws.primary.state.handle;
+            assert!(ws.promote_window(window, &[ws.primary.focused()], cx));
+            old.update(cx, |_, old, _| old.remove_window()).unwrap();
+        });
+        other.run_until_parked();
+        for _ in 0..3 {
+            other
+                .background_executor
+                .advance_clock(Duration::from_millis(50));
+            other.run_until_parked();
+        }
+        owner.read_with(&other.cx, |ws, _| {
+            assert_eq!(ws.hosts().count(), 2);
+            assert_eq!(ws.panes.len(), 2);
+            assert!(
+                ws.panes
+                    .values()
+                    .all(|pane| matches!(pane, Pane::Terminal(_)))
+            );
         });
     }
 

@@ -557,8 +557,6 @@ impl RdpView {
             cx.observe_window_bounds(window, Self::sync_window_scale),
             cx.observe_window_display(window, Self::sync_window_scale),
             cx.on_release_in(window, |this: &mut Self, window, cx| {
-                #[cfg(target_os = "linux")]
-                this.clear_monitor_windows();
                 this.close_application_windows(cx);
                 this.applications.shell.clear(window);
                 this.drop_control();
@@ -583,6 +581,12 @@ impl RdpView {
                         }
                         this.invalidate_frame_acknowledgements();
                         this.sync_surface_visibility(cx);
+                        #[cfg(target_os = "linux")]
+                        if !visible {
+                            // An auxiliary display may already have painted a
+                            // frame that was waiting for this window's receipt.
+                            this.report_monitor_presentation();
+                        }
                         this.request_resize(cx);
                         // Repaint the retained desktop on restore even if the
                         // server is waiting for outstanding frame ACKs.
@@ -605,7 +609,7 @@ impl RdpView {
         self.release_control(cx);
         self.menu_keys_down.clear();
         #[cfg(target_os = "linux")]
-        self.clear_monitor_windows();
+        self.clear_monitor_windows(cx);
         #[cfg(any(windows, target_os = "linux"))]
         self.touch.deactivate();
         self.toolbar_task = None;
@@ -773,7 +777,7 @@ impl RdpView {
     fn effective_audio_mute(&self) -> bool {
         self.config.playback_muted(
             self.audio.muted,
-            self.surface_visible(),
+            self.session_visible(),
             self.window_state.is_locked(),
         )
     }
@@ -819,7 +823,7 @@ impl RdpView {
                 self.prompt_resume = None;
                 self.flush_pending_view(cx);
                 #[cfg(target_os = "linux")]
-                self.clear_monitor_windows();
+                self.clear_monitor_windows(cx);
                 self.desktop_sessions = Vec::new();
                 self.toolbar_focus.reset_return();
                 self.suspend_metrics();
@@ -842,7 +846,7 @@ impl RdpView {
         self.send(RdpCommand::SetLocked(locked), cx);
         if locked {
             #[cfg(target_os = "linux")]
-            self.clear_monitor_windows();
+            self.clear_monitor_windows(cx);
             self.toolbar_focus.reset_return();
             self.suspend_metrics();
             self.invalidate_frame_acknowledgements();
@@ -990,14 +994,11 @@ impl RdpView {
 
     fn sync_display_updates(&self) {
         if let Some(sender) = &self.sender {
+            let visible = self.desktop_window_visible();
             sender.set_desktop_renderer_visible(
-                self.config.remote_app.is_none() && self.surface_visible(),
+                self.config.remote_app.is_none() && self.visible && visible,
             );
-            sender.set_display_updates(desktop_updates_allowed(
-                self.window_state.content_visible(),
-                self.visible,
-                self.unread,
-            ));
+            sender.set_display_updates(desktop_updates_allowed(visible, self.visible, self.unread));
         }
     }
 
@@ -1014,14 +1015,31 @@ impl RdpView {
         self.visible && self.window_state.content_visible()
     }
 
+    /// Main-window painting is local to GPUI. A second Wayland surface can
+    /// keep consuming the desktop while the compositor suspends that window.
+    fn desktop_window_visible(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.auxiliary_activity().visible() {
+            return true;
+        }
+        self.window_state.content_visible()
+    }
+
+    fn application_active(&self) -> bool {
+        self.config.remote_app.is_some() && self.applications.active.is_some()
+    }
+
+    fn session_visible(&self) -> bool {
+        (self.visible && self.desktop_window_visible())
+            || (self.application_active() && !self.window_state.is_locked())
+    }
+
     fn input_enabled(&self) -> bool {
         #[cfg(feature = "rdp-enterprise")]
         if self.sharing.is_some_and(|s| !s.interactive || s.paused) {
             return false;
         }
-        !self.window_state.is_locked()
-            && (self.surface_visible()
-                || (self.config.remote_app.is_some() && self.applications.active.is_some()))
+        self.session_visible()
             && self.menu.is_none()
             && self.state == State::Connected
             && !self.stale_desktop

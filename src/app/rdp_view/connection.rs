@@ -9,8 +9,16 @@ impl RdpView {
         if self.config.remote_app.is_none()
             && let Some(sender) = &self.sender
         {
-            sender.set_display_interval(ui::frame_interval(window, cx));
+            sender.set_display_interval(self.desktop_frame_interval(window, cx));
         }
+    }
+
+    fn desktop_frame_interval(&self, window: &Window, cx: &App) -> Duration {
+        #[cfg(target_os = "linux")]
+        if let wayland_span::AuxiliaryActivity::Focused(refresh) = self.auxiliary_activity() {
+            return ui::presentation_interval(refresh, true, ui::power_saving(cx));
+        }
+        ui::frame_interval(window, cx)
     }
 
     pub(super) fn connect_after_layout(
@@ -246,7 +254,7 @@ impl RdpView {
                             if this.should_redraw_desktop(metadata_changed, cx) {
                                 cx.notify();
                             }
-                        } else if !this.unread {
+                        } else if !this.session_visible() && !this.unread {
                             this.set_unread(true);
                             activity = true;
                         }
@@ -311,7 +319,10 @@ impl RdpView {
         self.displays = Default::default();
         self.shares = Default::default();
         #[cfg(target_os = "linux")]
-        self.clear_monitor_windows();
+        {
+            self.monitor_windows = None;
+            self.monitor_transition = Default::default();
+        }
         self.invalidate_frame_acknowledgements();
         self.flush_connection_metrics();
         self.suspend_metrics();
@@ -442,7 +453,7 @@ impl RdpView {
                 self.shares = Default::default();
                 self.relative = Default::default();
                 #[cfg(target_os = "linux")]
-                self.clear_monitor_windows();
+                self.clear_monitor_windows(cx);
                 self.keyboard.clear_remote();
                 self.stale_desktop = !self.images.is_empty();
                 self.image_acknowledgement = None;
@@ -564,8 +575,6 @@ impl RdpView {
             RdpEvent::KeyboardIme(ime) => {
                 if self.config.remote_app.is_none() && self.keyboard.remote_ime != Some(ime) {
                     self.keyboard.remote_ime = Some(ime);
-                    #[cfg(windows)]
-                    self.sync_ime(window);
                     cx.notify();
                 }
                 return;

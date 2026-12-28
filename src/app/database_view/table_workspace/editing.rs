@@ -10,7 +10,7 @@ impl DatabaseView {
         if !self.table_editable() {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(text) = crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx) else {
             return;
         };
         if !crate::app::text_input::can_edit_literal(&text) {

@@ -19,7 +19,7 @@ use rustterm::i18n::tr;
 use std::collections::{HashMap, HashSet};
 
 mod drag;
-use drag::LibraryDrag;
+pub(super) use drag::LibraryDragPreview;
 mod search;
 pub(super) use search::LibrarySearch;
 
@@ -1081,7 +1081,7 @@ impl Workspace {
                                 .child(count.to_string()),
                         )
                         .when_some(group, |d, id| {
-                            self.draggable_library_row(d, LibraryDrag { id, group: true }, name)
+                            self.draggable_library_row(d, LibraryItem::Group(Some(id)), name, cx)
                         })
                         .on_click(cx.listener(
                             move |this, event: &gpui::ClickEvent, window, cx| {
@@ -1094,7 +1094,12 @@ impl Workspace {
                             },
                         )),
                 );
-            tree = tree.child(Self::group_drop_target(heading, group, parent, cx));
+            tree = tree.child(self.library_drop_target(
+                heading,
+                LibraryItem::Group(group),
+                parent,
+                cx,
+            ));
             for (index, profile) in profiles {
                 let id = profile.id;
                 let glyph = Icon::for_connection(&profile.connection);
@@ -1281,7 +1286,12 @@ impl Workspace {
                                 this.click_library_row(LibraryItem::Profile(id), event, window, cx);
                             }),
                         )
-                        .map(|row| self.draggable_profile(row, index, profile, cx)),
+                        .map(|row| {
+                            let item = LibraryItem::Profile(id);
+                            let row =
+                                self.draggable_library_row(row, item, profile.name.clone(), cx);
+                            self.library_drop_target(row, item, profile.group, cx)
+                        }),
                 );
             }
         }
@@ -2650,16 +2660,13 @@ mod tests {
     fn dropping_a_connection_into_ungrouped_reveals_it(app: &mut gpui::TestAppContext) {
         let mut config = library();
         config.profiles[0].group = None;
-        let drag = LibraryDrag {
-            id: config.profiles[1].id,
-            group: false,
-        };
+        let id = config.profiles[1].id;
         let (_dir, owner, ref mut cx) = filter_workspace(app, config);
         owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
         cx.simulate_keystrokes("home left");
         owner.update_in(cx, |ws, window, cx| {
-            ws.move_library_item(&drag, None, None, window, cx);
-            assert_eq!(ws.selected_library_profile(), Some(drag.id));
+            ws.move_library_item(LibraryItem::Profile(id), None, None, window, cx);
+            assert_eq!(ws.selected_library_profile(), Some(id));
             assert!(ws.library_index(&ws.library_rows(), None).is_some());
         });
     }
@@ -2715,6 +2722,7 @@ mod tests {
         let after = gpui::point(row.center().x, row.bottom() - px(2.));
         assert!(viewport.contains(&after));
         cx.simulate_mouse_move(after, MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("down");
         cx.simulate_mouse_up(after, MouseButton::Left, Default::default());
         cx.run_until_parked();
         owner.read_with(cx, |ws, _| {
@@ -2742,6 +2750,8 @@ mod tests {
             Default::default(),
         );
         start_library_drag(cx, scroll.bounds_for_item(5).unwrap().center());
+        let to = cx.debug_bounds("group-name-0").unwrap().center();
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
         for key in ["delete", "f2", "shift-f10"] {
             cx.simulate_keystrokes(key);
             owner.read_with(cx, |ws, cx| {
@@ -2755,8 +2765,6 @@ mod tests {
                 assert!(ws.primary.ui.menu.open.is_none(), "{key} opened a menu");
             });
         }
-        let to = cx.debug_bounds("group-name-0").unwrap().center();
-        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
         cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
         cx.run_until_parked();
         cx.simulate_keystrokes("shift-f10");

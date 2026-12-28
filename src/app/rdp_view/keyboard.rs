@@ -2,7 +2,60 @@ use super::*;
 use rustrdp::KeyboardLocks;
 
 #[cfg(windows)]
-pub(super) mod ime;
+mod ime;
+
+/// A server IME notification belongs to the session. Its native input
+/// context belongs only to the currently focused desktop or RemoteApp.
+#[derive(Default)]
+pub(super) struct HostIme {
+    #[cfg(windows)]
+    requested: Option<rustrdp::KeyboardIme>,
+    #[cfg(windows)]
+    context: Option<ime::Context>,
+}
+
+impl HostIme {
+    pub(super) fn accepts_text_input(&self, _cx: &App) -> bool {
+        // Keep scan codes on the remote keyboard by default. X11 routes keys
+        // through XIM before GPUI receives them.
+        #[cfg(target_os = "linux")]
+        return _cx.compositor_name() == "X11";
+        #[cfg(windows)]
+        return self.requested.is_some();
+        #[cfg(not(any(target_os = "linux", windows)))]
+        true
+    }
+
+    #[cfg(windows)]
+    pub(super) fn prepare<T: 'static>(
+        &mut self,
+        status: Option<rustrdp::KeyboardIme>,
+        window: &mut Window,
+        cx: &mut Context<T>,
+        binding: fn(&mut T) -> &mut Self,
+    ) {
+        let active = status.filter(|ime| ime.active() && window.is_window_active());
+        if self.requested == active {
+            return;
+        }
+        self.requested = active;
+        let Some(status) = active else {
+            self.context = None;
+            return;
+        };
+        // GPUI associates IMM after painting the focused input handler. A
+        // synchronous call on mouse-down would see the previous association.
+        cx.on_next_frame(window, move |view, window, _| {
+            let ime = binding(view);
+            if ime.requested == Some(status)
+                && window.is_window_active()
+                && let Some(hwnd) = crate::app::window_controls::native_handle(window)
+            {
+                ime::Context::sync(&mut ime.context, hwnd, status);
+            }
+        });
+    }
+}
 
 #[cfg(all(test, target_os = "linux"))]
 #[test]
@@ -20,8 +73,7 @@ pub(super) struct KeyboardState {
     /// Last Set Keyboard Indicators PDU from this session.
     pub(super) remote: Option<KeyboardLocks>,
     pub(super) remote_ime: Option<rustrdp::KeyboardIme>,
-    #[cfg(windows)]
-    ime_context: Option<ime::Context>,
+    pub(super) host_ime: HostIme,
     initial: Option<tokio::sync::oneshot::Sender<KeyboardLocks>>,
     #[cfg(target_os = "linux")]
     pub(super) observer: Option<crate::app::input_capture::linux_locks::Lease>,
@@ -31,16 +83,13 @@ impl KeyboardState {
     pub(super) fn acquire(&mut self, _host: &WindowState, _window: &Window) {
         #[cfg(target_os = "linux")]
         {
-            self.observer = Some(_host.keyboard_source.control(_window));
+            self.observer = Some(_host.keyboard_source.observe(_window));
         }
     }
 
     pub(super) fn release(&mut self) {
         self.reset_snapshot();
-        #[cfg(windows)]
-        {
-            self.ime_context = None;
-        }
+        self.host_ime = HostIme::default();
         #[cfg(target_os = "linux")]
         {
             self.observer = None;
@@ -84,7 +133,7 @@ impl KeyboardState {
         }
     }
 
-    fn needs_sync(&self, current: KeyboardLocks, native_capture: bool) -> bool {
+    pub(super) fn needs_sync(&self, current: KeyboardLocks, native_capture: bool) -> bool {
         let Some(previous) = self.local else {
             return true;
         };
@@ -99,20 +148,6 @@ impl KeyboardState {
 }
 
 impl RdpView {
-    #[cfg(windows)]
-    pub(super) fn sync_ime(&mut self, window: &Window) {
-        if let Some(status) = self.keyboard.remote_ime
-            && self.remote_input_enabled()
-            && window.is_window_active()
-            && self.focus.is_focused(window)
-            && self.preedit.is_empty()
-            && !self.window_state.prompts.is_busy()
-            && let Some(hwnd) = crate::app::window_controls::native_handle(window)
-        {
-            ime::Context::sync(&mut self.keyboard.ime_context, hwnd, status);
-        }
-    }
-
     pub(super) fn begin_keyboard_sync(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
         self.keyboard.reset_snapshot();
         self.update_keyboard_locks(window, cx, true)
@@ -184,6 +219,13 @@ impl RdpView {
         }
         true
     }
+}
+
+#[cfg(windows)]
+pub(super) fn right_alt_pressed() -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_RMENU};
+    // SAFETY: read the same UI thread keyboard state as GPUI's modifier event.
+    unsafe { GetKeyState(i32::from(VK_RMENU)) < 0 }
 }
 
 /// Snapshot on the UI thread. A connection worker may use a different Windows HKL.

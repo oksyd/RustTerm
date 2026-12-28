@@ -7,7 +7,6 @@ mod history;
 #[cfg(test)]
 mod history_tests;
 mod menu;
-mod password_ime;
 mod selection;
 #[cfg(test)]
 mod selection_tests;
@@ -107,7 +106,6 @@ pub struct TextInput {
     content: Zeroizing<String>,
     placeholder: SharedString,
     password: bool,
-    password_ime: Option<password_ime::Guard>,
     password_visibility_toggle: bool,
     password_revealed: bool,
     read_only: bool,
@@ -154,7 +152,6 @@ impl TextInput {
             content: Zeroizing::new(String::new()),
             placeholder: placeholder.into(),
             password,
-            password_ime: None,
             password_visibility_toggle: false,
             password_revealed: false,
             read_only: false,
@@ -476,7 +473,6 @@ impl TextInput {
             if read_only {
                 self.interaction = selection::Interaction::Idle;
                 self.history = History::default();
-                self.password_ime = None;
                 self.cancel_composition();
                 self.hide_password();
             }
@@ -652,29 +648,12 @@ impl TextInput {
     }
 
     fn blocks_ime(&self) -> bool {
-        password_ime::ENABLED && self.password
-    }
-
-    fn protect_password_input(&self, window: &Window, cx: &mut Context<Self>) {
-        if !self.blocks_ime() || self.password_ime.is_some() || !self.accepts_text(window) {
-            return;
-        }
-        // Let the previous field or RDP view release its IME context first.
-        // Focus listeners can run in either order within the same frame.
-        cx.defer_in(window, |this, window, cx| {
-            if this.bound_window == Some(window.window_handle().window_id())
-                && this.accepts_text(window)
-            {
-                this.password_ime
-                    .get_or_insert_with(|| password_ime::Guard::new(window, cx));
-            }
-        });
+        cfg!(any(windows, target_os = "linux")) && self.password
     }
 
     fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
         self.paste_keys.clear();
-        self.password_ime = None;
         self.cancel_composition();
         self.interaction = selection::Interaction::Idle;
         self.history.boundary();
@@ -814,9 +793,12 @@ impl TextInput {
             return;
         }
         let selected = self.selection();
-        // Linux does not commit Ctrl+Alt text automatically. Handle the actual
-        // character before its normalized key can trigger a clipboard shortcut.
         if let Some(text) = alt_gr_text(&event.keystroke) {
+            // Windows must translate AltGr dead keys before committing WM_CHAR.
+            // Linux supplies the character here without a later text commit.
+            if event.prefer_character_input {
+                return;
+            }
             if self.apply_edit(selected, text, Edit::Typing, cx) {
                 cx.emit(InputEvent::Changed);
                 cx.notify();
@@ -1453,7 +1435,6 @@ impl Render for TextInput {
                         paint_input.update(cx, |this, cx| {
                             this.capture_selection(window, cx);
                             if !this.read_only {
-                                this.protect_password_input(window, cx);
                                 window.handle_input(
                                     &this.focus,
                                     ElementInputHandler::new(bounds, paint_input.clone()),
@@ -1589,6 +1570,12 @@ impl Render for TextInput {
 }
 
 impl EntityInputHandler for TextInput {
+    fn accepts_text_input(&self, _: &mut Window, _: &mut Context<Self>) -> bool {
+        // GPUI uses this preference for Windows and Wayland IMEs. Direct typing still
+        // reaches replace_text_in_range through the installed input handler.
+        !self.blocks_ime()
+    }
+
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -1854,6 +1841,8 @@ mod tests {
             field.select_all(cx);
             for revealed in [false, true] {
                 field.password_revealed = revealed;
+                #[cfg(any(target_os = "linux", windows))]
+                assert!(!EntityInputHandler::accepts_text_input(field, window, cx));
                 field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
                 assert!(!field.is_composing());
                 field.replace_text_in_range(None, "", window, cx);
@@ -1931,14 +1920,15 @@ mod tests {
         let fields = form.read_with(cx, |form, _| form.0.clone());
         let check = |cx: &mut gpui::VisualTestContext, expected: [bool; 3]| {
             cx.run_until_parked();
-            cx.update(|_, cx| {
-                assert_eq!(
-                    fields
-                        .iter()
-                        .map(|input| input.read(cx).password_ime.is_some())
-                        .collect::<Vec<_>>(),
-                    expected
-                );
+            cx.update(|window, cx| {
+                for (input, expected) in fields.iter().zip(expected) {
+                    let blocked = input.update(cx, |field, cx| {
+                        field.focus.is_rendered(window)
+                            && field.accepts_text(window)
+                            && !field.accepts_text_input(window, cx)
+                    });
+                    assert_eq!(blocked, expected);
+                }
             });
         };
         check(cx, [true, false, false]);
@@ -1962,6 +1952,7 @@ mod tests {
         cx.update(|window, cx| fields[2].read(cx).focus_handle().focus(window, cx));
         check(cx, [false; 3]);
         fields[2].update_in(cx, |field, window, cx| {
+            assert!(EntityInputHandler::accepts_text_input(field, window, cx));
             field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
             assert!(field.is_composing());
             field.replace_text_in_range(None, "你", window, cx);

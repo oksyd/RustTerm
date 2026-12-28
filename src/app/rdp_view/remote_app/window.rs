@@ -15,14 +15,13 @@ pub(super) struct ApplicationWindow {
     pub limits: SizeLimits,
     pub(super) follow_layout: bool,
     layout: u32,
-    #[cfg(windows)]
-    ime: Option<keyboard::ime::Context>,
+    keyboard: keyboard::KeyboardState,
     owner: WeakEntity<RdpView>,
     sender: RdpSender,
     focus: FocusHandle,
     images: Vec<(Weak<RdpTile>, Arc<RenderImage>)>,
     bounds: Option<Bounds<Pixels>>,
-    modifiers: Modifiers,
+    physical_modifiers: Modifiers,
     keys: BTreeSet<u16>,
     wheel: (f32, f32),
     preedit: String,
@@ -74,29 +73,11 @@ impl ApplicationWindow {
                 if !window.is_window_active() {
                     this.release();
                 }
-                let _ = this.owner.update(cx, |owner, _| {
-                    if window.is_window_active() {
-                        owner.applications.active = Some(this.remote.id);
-                    } else if owner.applications.active == Some(this.remote.id) {
-                        owner.applications.active = None;
-                        owner.cancel_file_clipboard_read();
-                    }
-                });
-                this.send(RdpCommand::RemoteApp(RemoteAppCommand::Activate {
-                    window_id: this.remote.id,
-                    enabled: window.is_window_active(),
-                }));
+                this.activate(window.is_window_active(), cx);
                 if window.is_window_active() {
                     this.focus.focus(window, cx);
                     this.sync_layout(cx);
-                    #[cfg(windows)]
-                    if let Some(status) = this
-                        .owner
-                        .upgrade()
-                        .and_then(|owner| owner.read(cx).keyboard.remote_ime)
-                    {
-                        this.sync_ime(status, window);
-                    }
+                    this.sync_locks(window);
                 }
                 cx.notify();
             }),
@@ -112,13 +93,12 @@ impl ApplicationWindow {
             }),
         ];
         let position_anchor = (window.bounds().origin, remote.offset);
-        let this = Self {
+        let mut this = Self {
             remote,
             owner,
             follow_layout: false,
             layout: keyboard::layout(cx).layout,
-            #[cfg(windows)]
-            ime: None,
+            keyboard: Default::default(),
             sender,
             window_state,
             shortcuts: Default::default(),
@@ -128,7 +108,7 @@ impl ApplicationWindow {
             surface: Default::default(),
             images: Vec::new(),
             bounds: None,
-            modifiers: window.modifiers(),
+            physical_modifiers: window.modifiers(),
             keys: BTreeSet::new(),
             wheel: (0., 0.),
             preedit: String::new(),
@@ -144,13 +124,30 @@ impl ApplicationWindow {
             resize_task: None,
             _subscriptions: subscriptions,
         };
+        // The prompt gate is shared with the session. Wayland keyboard focus
+        // is specific to this surface, so never borrow the parent's observer.
+        #[cfg(target_os = "linux")]
+        {
+            this.window_state.keyboard_source = Default::default();
+        }
         if window.is_window_active() && this.remote.extended_style & 0x0800_0000 == 0 {
-            this.send(RdpCommand::RemoteApp(RemoteAppCommand::Activate {
-                window_id: this.remote.id,
-                enabled: true,
-            }));
+            this.activate(true, cx);
+            this.sync_locks(window);
         }
         this
+    }
+
+    fn activate(&self, enabled: bool, cx: &mut Context<Self>) {
+        if self.removed {
+            return;
+        }
+        let _ = self.owner.update(cx, |owner, cx| {
+            owner.set_application_active(self.remote.id, enabled, cx);
+        });
+        self.send(RdpCommand::RemoteApp(RemoteAppCommand::Activate {
+            window_id: self.remote.id,
+            enabled,
+        }));
     }
 
     fn enabled(&self) -> bool {
@@ -187,18 +184,6 @@ impl ApplicationWindow {
         }
     }
 
-    #[cfg(windows)]
-    pub(super) fn sync_ime(&mut self, status: rustrdp::KeyboardIme, window: &Window) {
-        if self.enabled()
-            && window.is_window_active()
-            && self.focus.is_focused(window)
-            && self.preedit.is_empty()
-            && let Some(hwnd) = crate::app::window_controls::native_handle(window)
-        {
-            keyboard::ime::Context::sync(&mut self.ime, hwnd, status);
-        }
-    }
-
     fn sync_layout(&mut self, cx: &App) {
         if !self.follow_layout {
             return;
@@ -219,13 +204,10 @@ impl ApplicationWindow {
 
     pub fn release(&mut self) {
         self.shortcuts.clear();
-        #[cfg(windows)]
-        {
-            self.ime = None;
-        }
+        self.keyboard.release();
         let _ = self.sender.try_send(RdpCommand::ReleaseAll);
         self.keys.clear();
-        self.modifiers = Modifiers::default();
+        self.physical_modifiers = Modifiers::default();
         self.preedit.clear();
         self.selection = 0..0;
     }
@@ -463,38 +445,96 @@ impl ApplicationWindow {
         application_position(self.bounds?, surface::content(&self.remote), position)
     }
 
-    fn modifiers(&mut self, current: Modifiers) {
+    fn keyboard_focused(&self, window: &Window) -> bool {
+        self.enabled()
+            && !self.local_move
+            && window.is_window_active()
+            && self.focus.is_focused(window)
+    }
+
+    fn sync_locks(&mut self, window: &Window) {
+        if self.keyboard_focused(window)
+            && self.preedit.is_empty()
+            && self.keys.is_empty()
+            && let Some(locks) = self.keyboard.snapshot(&self.window_state, window)
+            && self.keyboard.needs_sync(locks, false)
+            && self.send(RdpCommand::SynchronizeKeyboard(locks))
+        {
+            self.keyboard.local = Some(locks);
+        }
+    }
+
+    fn apply_modifiers(
+        &mut self,
+        previous: Modifiers,
+        current: Modifiers,
+        forward_presses: bool,
+    ) -> bool {
         for (scancode, pressed) in
-            super::super::input::modifier_changes(self.modifiers, current, &self.keys, true)
+            super::super::input::modifier_changes(previous, current, &self.keys, forward_presses)
                 .into_iter()
                 .flatten()
         {
-            if self.send(RdpCommand::Key { scancode, pressed }) {
-                if pressed {
-                    self.keys.insert(scancode);
-                } else {
-                    self.keys.remove(&scancode);
-                }
+            if !self.send(RdpCommand::Key { scancode, pressed }) {
+                return false;
+            }
+            if pressed {
+                self.keys.insert(scancode);
+            } else {
+                self.keys.remove(&scancode);
             }
         }
-        self.modifiers = current;
+        true
+    }
+
+    fn modifiers_changed(
+        &mut self,
+        event: &gpui::ModifiersChangedEvent,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        // Windows reports a modifier snapshot before GPUI activates the
+        // window. Remember held keys without forwarding the host's Alt+Tab.
+        let previous = std::mem::replace(&mut self.physical_modifiers, event.modifiers);
+        if self.keyboard_focused(window) {
+            self.apply_modifiers(previous, event.modifiers, self.preedit.is_empty());
+            self.sync_locks(window);
+        }
+    }
+
+    fn sync_modifiers(&mut self, current: Modifiers) -> bool {
+        self.apply_modifiers(Modifiers::none(), current, true)
+    }
+
+    fn commit_text(&mut self, text: &str) {
+        // One IMM message can commit a result and start the next composition.
+        // Only losing keyboard ownership tears down the native IME context.
+        self.preedit.clear();
+        self.selection = 0..0;
+        if !text.is_empty() && self.sync_modifiers(Modifiers::none()) {
+            self.send(RdpCommand::Unicode(text.to_owned()));
+        }
     }
 
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.enabled() || self.local_move || !self.preedit.is_empty() {
+        if !self.keyboard_focused(window) || !self.preedit.is_empty() {
             return;
         }
         self.sync_layout(cx);
+        self.sync_locks(window);
         let key = &event.keystroke;
         if self.clipboard && super::super::input::starts_remote_copy(event, &self.keys) {
             let _ = self.owner.update(cx, |owner, cx| {
-                owner.applications.active = Some(self.remote.id);
+                owner.set_application_active(self.remote.id, true, cx);
                 owner.start_remote_copy(cx)
             });
         }
+        if super::super::input::platform_composes(event) {
+            self.sync_modifiers(Modifiers::none());
+            return;
+        }
         if let Some(text) = crate::app::text_input::alt_gr_text(key) {
-            self.release();
-            self.send(RdpCommand::Unicode(text.to_owned()));
+            self.commit_text(text);
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -505,20 +545,21 @@ impl ApplicationWindow {
         {
             if self.shortcuts.consume(event, window, cx) {
                 let _ = self.owner.update(cx, |owner, cx| {
-                    owner.applications.active = Some(self.remote.id);
+                    owner.set_application_active(self.remote.id, true, cx);
                     owner.start_clipboard_action(Some(shortcut), window, cx);
                 });
             }
             return;
         }
         if let Some((scancode, modifiers)) =
-            super::super::input::key_scancode(key, window.modifiers())
+            super::super::input::key_scancode(key, window.modifiers(), window.capslock().on)
         {
-            self.modifiers(modifiers);
-            if self.send(RdpCommand::Key {
-                scancode,
-                pressed: true,
-            }) {
+            if self.sync_modifiers(modifiers)
+                && self.send(RdpCommand::Key {
+                    scancode,
+                    pressed: true,
+                })
+            {
                 self.keys.insert(scancode);
             }
             cx.stop_propagation();
@@ -528,10 +569,12 @@ impl ApplicationWindow {
         }
     }
 
-    fn key_up(&mut self, event: &KeyUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key_up(&mut self, event: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts.release(&event.keystroke.key);
-        if let Some((scancode, _)) =
-            super::super::input::key_scancode(&event.keystroke, self.modifiers)
+        if !self.keyboard_focused(window) {
+            return;
+        }
+        if let Some(scancode) = super::super::input::scancode(&event.keystroke.key)
             && self.keys.remove(&scancode)
         {
             self.send(RdpCommand::Key {
@@ -539,7 +582,8 @@ impl ApplicationWindow {
                 pressed: false,
             });
         }
-        self.modifiers(event.keystroke.modifiers);
+        self.apply_modifiers(self.physical_modifiers, event.keystroke.modifiers, false);
+        self.sync_locks(window);
         cx.stop_propagation();
     }
 
@@ -550,10 +594,9 @@ impl ApplicationWindow {
         position: Point<Pixels>,
         modifiers: Modifiers,
     ) {
-        if self.local_move {
+        if self.local_move || !self.sync_modifiers(modifiers) {
             return;
         }
-        self.modifiers(modifiers);
         let button = match button {
             MouseButton::Left => RdpMouseButton::Left,
             MouseButton::Right => RdpMouseButton::Right,
@@ -604,9 +647,7 @@ impl Render for ApplicationWindow {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
-            .on_modifiers_changed(cx.listener(
-                |this, event: &gpui::ModifiersChangedEvent, _, _| this.modifiers(event.modifiers),
-            ));
+            .on_modifiers_changed(cx.listener(Self::modifiers_changed));
         if self.window_state.is_locked() {
             return root.child(tr(i18n_key::RDP_REMOTE_APP_SUSPENDED));
         }
@@ -664,6 +705,17 @@ impl Render for ApplicationWindow {
                 move |bounds, _, window, cx| {
                     entity.update(cx, |this, cx| {
                         if this.enabled() {
+                            #[cfg(windows)]
+                            if this.preedit.is_empty() {
+                                let status = this
+                                    .owner
+                                    .upgrade()
+                                    .filter(|_| this.focus.is_focused(window))
+                                    .and_then(|owner| owner.read(cx).keyboard.remote_ime);
+                                this.keyboard.host_ime.prepare(status, window, cx, |view| {
+                                    &mut view.keyboard.host_ime
+                                });
+                            }
                             window.handle_input(
                                 &this.focus,
                                 ElementInputHandler::new(bounds, entity.clone()),
@@ -690,6 +742,10 @@ impl Render for ApplicationWindow {
 }
 
 impl EntityInputHandler for ApplicationWindow {
+    fn accepts_text_input(&self, _: &mut Window, cx: &mut Context<Self>) -> bool {
+        self.keyboard.host_ime.accepts_text_input(cx)
+    }
+
     fn text_for_range(
         &mut self,
         range: Range<usize>,
@@ -727,14 +783,14 @@ impl EntityInputHandler for ApplicationWindow {
         &mut self,
         _: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.enabled() && text.len() <= 8192 && !text.chars().any(char::is_control) {
-            self.release();
-            if !text.is_empty() {
-                self.send(RdpCommand::Unicode(text.to_owned()));
-            }
+        if self.keyboard_focused(window)
+            && text.len() <= 8192
+            && !text.chars().any(char::is_control)
+        {
+            self.commit_text(text);
             cx.notify();
         }
     }
@@ -743,10 +799,13 @@ impl EntityInputHandler for ApplicationWindow {
         range: Option<Range<usize>>,
         text: &str,
         selected: Option<Range<usize>>,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.enabled() || text.chars().any(char::is_control) {
+        if !self.keyboard_focused(window)
+            || !self.accepts_text_input(window, cx)
+            || text.chars().any(char::is_control)
+        {
             return;
         }
         let bytes = range
@@ -790,6 +849,162 @@ impl EntityInputHandler for ApplicationWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", windows))]
+    fn with_remote_app(
+        app: &mut gpui::TestAppContext,
+        check: impl FnOnce(gpui::Entity<ApplicationWindow>, &mut gpui::VisualTestContext),
+    ) {
+        let (desktop, cx, _session) = super::super::super::test_support::connected_desktop(app);
+        let (sender, state) = desktop.read_with(cx, |view, _| {
+            (view.sender.clone().unwrap(), view.window_state.clone())
+        });
+        let (remote, cx) = cx.cx.add_window_view(|window, cx| {
+            window.activate_window();
+            ApplicationWindow::new(
+                RemoteWindow {
+                    id: 1,
+                    size: (640, 480),
+                    show_state: 5,
+                    ..Default::default()
+                },
+                desktop.downgrade(),
+                sender,
+                state,
+                true,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        check(remote, cx);
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn remote_app_keeps_typing_on_the_server_after_a_local_preedit(app: &mut gpui::TestAppContext) {
+        with_remote_app(app, |remote, cx| {
+            remote.update_in(cx, |app, window, cx| {
+                assert!(app.focus.is_focused(window));
+                assert!(!app.accepts_text_input(window, cx));
+                app.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                assert!(app.preedit.is_empty());
+            });
+            cx.simulate_event(KeyDownEvent {
+                keystroke: gpui::Keystroke::parse("n").unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            remote.read_with(cx, |app, _| assert!(app.keys.contains(&0x31)));
+        });
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn remote_app_caps_lock_keeps_physical_press_and_release(app: &mut gpui::TestAppContext) {
+        with_remote_app(app, |remote, cx| {
+            cx.simulate_capslock_change(true);
+            let keystroke = gpui::Keystroke {
+                key: "a".into(),
+                key_char: Some("A".into()),
+                modifiers: Modifiers::default(),
+            };
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            remote.read_with(cx, |app, _| assert!(app.keys.contains(&0x1e)));
+            cx.simulate_capslock_change(false);
+            cx.simulate_event(KeyUpEvent { keystroke });
+            remote.read_with(cx, |app, _| assert!(app.keys.is_empty()));
+        });
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn remote_app_ignores_alt_tab_modifiers_before_activation(app: &mut gpui::TestAppContext) {
+        with_remote_app(app, |remote, cx| {
+            remote.update_in(cx, |app, _, _| {
+                #[cfg(target_os = "linux")]
+                assert!(app.keyboard.observer.is_some());
+                app.keyboard.local = Some(rustrdp::KeyboardLocks {
+                    caps_lock: true,
+                    ..Default::default()
+                });
+            });
+            cx.deactivate_window();
+            cx.run_until_parked();
+            cx.simulate_modifiers_change(Modifiers::alt());
+            remote.read_with(cx, |app, _| {
+                assert!(app.keys.is_empty());
+                assert!(app.keyboard.local.is_none());
+                #[cfg(target_os = "linux")]
+                assert!(app.keyboard.observer.is_none());
+            });
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+            #[cfg(target_os = "linux")]
+            remote.read_with(cx, |app, _| assert!(app.keyboard.observer.is_some()));
+            cx.simulate_modifiers_change(Modifiers::control());
+            remote.read_with(cx, |app, _| assert!(app.keys.contains(&0x1d)));
+        });
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    fn remote_app_ime_accepts_the_next_preedit_during_commit(app: &mut gpui::TestAppContext) {
+        with_remote_app(app, |remote, cx| {
+            remote.update_in(cx, |app, window, cx| {
+                let status = rustrdp::KeyboardIme {
+                    open: true,
+                    conversion_mode: 9,
+                };
+                app.keyboard
+                    .host_ime
+                    .prepare(Some(status), window, cx, |app| &mut app.keyboard.host_ime);
+                app.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                assert_eq!(app.preedit, "ni");
+                app.replace_text_in_range(None, "你", window, cx);
+                app.replace_and_mark_text_in_range(None, "hao", None, window, cx);
+                assert_eq!(app.preedit, "hao");
+            });
+        });
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn remote_app_altgr_leaves_dead_keys_to_the_platform(app: &mut gpui::TestAppContext) {
+        with_remote_app(app, |remote, cx| {
+            super::super::super::test_support::check_altgr_dispatch(cx);
+            remote.read_with(cx, |app, _| assert!(app.keys.is_empty()));
+        });
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn remote_app_altgr_text_does_not_repress_modifiers_on_key_up(app: &mut gpui::TestAppContext) {
+        with_remote_app(app, |remote, cx| {
+            let modifiers = Modifiers::control() | Modifiers::alt();
+            cx.simulate_modifiers_change(modifiers);
+            let keystroke = gpui::Keystroke {
+                key: "q".into(),
+                key_char: Some("@".into()),
+                modifiers,
+            };
+            cx.simulate_event(KeyDownEvent {
+                keystroke: keystroke.clone(),
+                is_held: false,
+                prefer_character_input: true,
+            });
+            remote.read_with(cx, |app, _| assert!(app.keys.is_empty()));
+            cx.simulate_event(KeyUpEvent { keystroke });
+            remote.read_with(cx, |app, _| assert!(app.keys.is_empty()));
+            cx.simulate_modifiers_change(Modifiers::none());
+            cx.simulate_modifiers_change(Modifiers::control());
+            remote.read_with(cx, |app, _| assert!(app.keys.contains(&0x1d)));
+        });
+    }
 
     #[test]
     fn remote_app_mouse_hits_the_displayed_content_pixel() {

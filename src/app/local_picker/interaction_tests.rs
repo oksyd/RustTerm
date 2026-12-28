@@ -546,7 +546,10 @@ fn picker_pastes_one_copied_file_in_the_list_or_address_without_submitting(
             std::pin::pin!(cx.update(|window, cx| pick(Purpose::UploadFiles, "test", window, cx)));
         enter_path(cx, &old);
         cx.update(|_, cx| {
-            cx.write_to_clipboard(copied_files(std::slice::from_ref(&file)));
+            let mut item = copied_files(std::slice::from_ref(&file));
+            item.entries
+                .insert(0, old.to_str().unwrap().to_owned().into());
+            cx.write_to_clipboard(item);
         });
         cx.simulate_keystrokes(keys);
         cx.simulate_keystrokes("enter");
@@ -596,8 +599,15 @@ fn picker_rejects_a_copied_batch_without_reusing_an_earlier_upload(app: &mut Tes
     let cx = app.add_empty_window();
     let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
     enter_path(cx, &paths[0]);
+    // A file offer can also advertise text. Never turn a failed file read
+    // into a different upload by accepting its text representation.
+    let mut unreadable = copied_files(&[]);
+    unreadable
+        .entries
+        .push(paths[1].to_str().unwrap().to_owned().into());
     for item in [
         copied_files(&paths),
+        unreadable,
         ClipboardItem::new_string(String::new()),
     ] {
         cx.update(|_, cx| cx.write_to_clipboard(item));

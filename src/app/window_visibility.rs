@@ -1,5 +1,5 @@
-//! Windows and X11 report minimize/restore events; rendering only reads an atomic.
-//! Wayland deliberately stays visible here and relies on compositor frame callbacks.
+//! Native Windows and X11 observers and GPUI's Wayland suspension events
+//! publish one visibility signal per window. Rendering only reads an atomic.
 
 use std::sync::{
     Arc,
@@ -101,6 +101,16 @@ impl WindowVisibility {
                     .fullscreen_observer_failed
                     .store(true, Ordering::Release);
             }
+        } else {
+            state.set_visible(_window.is_visible());
+            let state = Arc::downgrade(&state);
+            _window
+                .observe_window_visibility(move |visibility, _, _| {
+                    if let Some(state) = state.upgrade() {
+                        state.set_visible(visibility.is_visible());
+                    }
+                })
+                .detach();
         }
         Self {
             monitor: Arc::new(Monitor { state }),
@@ -334,6 +344,26 @@ mod x11 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn wayland_visibility_follows_window_suspension_and_restore(app: &mut gpui::TestAppContext) {
+        use gpui::WindowVisibility::{Hidden, Visible};
+
+        let cx = app.add_empty_window();
+        cx.simulate_visibility_change(Hidden);
+        let visibility = cx.update(|window, _| WindowVisibility::new(window));
+        let mut changes = visibility.subscribe();
+        assert!(!visibility.is_visible());
+        assert!(!*changes.borrow_and_update());
+
+        for state in [Visible, Hidden, Visible] {
+            cx.simulate_visibility_change(state);
+            assert!(changes.has_changed().unwrap());
+            assert_eq!(*changes.borrow_and_update(), state.is_visible());
+            assert_eq!(visibility.is_visible(), state.is_visible());
+        }
+    }
 
     #[gpui::test]
     fn rdp_topology_watch_wakes_on_hotplug_but_not_refresh_rate_changes(

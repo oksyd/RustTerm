@@ -1,4 +1,4 @@
-//! Upload an immutable, premultiplied ARGB cursor buffer to a Wayland surface.
+//! Upload an immutable, premultiplied ARGB buffer to a Wayland surface.
 use anyhow::{Result, ensure};
 use std::{io::Write, os::fd::AsFd};
 use wayland_client::{
@@ -35,7 +35,7 @@ impl Argb8888<'_> {
                 && width % self.scale == 0
                 && height % self.scale == 0
                 && stride.and_then(|n| n.checked_mul(height)) == Some(bytes),
-            "Invalid Wayland cursor buffer dimensions"
+            "Invalid Wayland buffer dimensions"
         );
         // The compositor owns the transferred fd. Replacing a buffer cannot
         // overwrite pixels it may still be presenting on another output.

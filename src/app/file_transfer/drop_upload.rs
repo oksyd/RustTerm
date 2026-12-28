@@ -1,11 +1,19 @@
 use super::*;
-use gpui::{DispatchPhase, DragMoveEvent, ExternalPaths, FileDropEvent, Stateful};
+use gpui::{
+    Bounds, DispatchPhase, DragMoveEvent, ExternalPaths, FileDropEvent, HitboxBehavior,
+    MouseUpEvent, Pixels, Point, Stateful,
+};
 
 /// A row is meaningful only within the listing that was shown during the drag.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Target {
+struct Destination {
     generation: usize,
     folder: Option<usize>,
+}
+
+pub(super) struct Target {
+    destination: Destination,
+    files: ExternalPaths,
 }
 
 impl FileTransferView {
@@ -16,82 +24,103 @@ impl FileTransferView {
             && !self.has_pending_input(cx)
     }
 
-    fn target_for_row(&self, row: Option<usize>) -> Option<Target> {
-        let folder = if let Some(index) = row {
-            let entry = self.entries.get(index)?;
-            if entry.is_symlink {
-                return None;
-            }
-            entry.is_dir.then_some(index)
-        } else {
-            None
-        };
-        Some(Target {
-            generation: self.generation,
-            folder,
-        })
-    }
-
-    fn hover_target(&self, event: &DragMoveEvent<ExternalPaths>, cx: &App) -> Option<Target> {
-        let position = event.event.position;
-        if !event.bounds.contains(&position) || !self.accepts_drop(cx) {
+    fn destination_at(
+        &self,
+        generation: usize,
+        position: Point<Pixels>,
+        bounds: Bounds<Pixels>,
+        cx: &App,
+    ) -> Option<Destination> {
+        if generation != self.generation || !bounds.contains(&position) || !self.accepts_drop(cx) {
             return None;
         }
+        let current = Destination {
+            generation,
+            folder: None,
+        };
         if self.entries.is_empty() {
-            return self.target_for_row(None);
+            return Some(current);
         }
-        if position.x >= event.bounds.right() - px(ui::SCROLLBAR_WIDTH) {
+        if position.x >= bounds.right() - px(ui::SCROLLBAR_WIDTH) {
             return None;
         }
         let scroll = &self.scroll.0.borrow().base_handle;
-        let y = position.y - event.bounds.top() - scroll.offset().y;
+        let y = position.y - bounds.top() - scroll.offset().y;
         let index = (f32::from(y) / FILE_ROW_HEIGHT).floor() as usize;
-        self.target_for_row((index < self.entries.len()).then_some(index))
+        match self.entries.get(index) {
+            Some(entry) if entry.is_symlink => None,
+            Some(entry) if entry.is_dir => Some(Destination {
+                generation,
+                folder: Some(index),
+            }),
+            _ => Some(current),
+        }
+    }
+
+    fn preview(&self) -> Option<Destination> {
+        self.drop_target.as_ref().map(|target| target.destination)
     }
 
     pub(super) fn dropping_into(&self, index: usize) -> bool {
-        self.drop_target
-            == Some(Target {
+        self.preview()
+            == Some(Destination {
                 generation: self.generation,
                 folder: Some(index),
             })
     }
 
-    fn destination(&self) -> Option<&str> {
-        let target = self
-            .drop_target
-            .filter(|t| t.generation == self.generation)?;
-        match target.folder {
+    fn directory_for(&self, destination: Destination) -> Option<&str> {
+        if destination.generation != self.generation {
+            return None;
+        }
+        match destination.folder {
             Some(index) => self.entries.get(index).map(|entry| entry.path.as_str()),
             None => Some(&self.directory),
         }
     }
 
     pub(super) fn end_drag(&mut self, cx: &mut Context<Self>) {
-        if self.drop_target.take().is_some() {
-            self.navigate_pending(cx);
-            self.refresh_completed_uploads(cx);
-            cx.notify();
-        }
+        self.finish_drag(None, cx);
     }
 
-    pub(super) fn drop_upload(
+    fn preview_drag(
         &mut self,
-        row: Option<usize>,
         generation: usize,
-        paths: &[PathBuf],
+        event: &DragMoveEvent<ExternalPaths>,
         cx: &mut Context<Self>,
     ) {
-        // Use GPUI's actual drop hitbox to verify the preview before any I/O.
-        if self.accepts_drop(cx)
-            && generation == self.generation
-            && self.target_for_row(row) == self.drop_target
-            && let Some(directory) = self.destination()
-            && !paths.is_empty()
-        {
-            self.enqueue_upload(directory.to_owned(), paths, cx);
+        let Some(destination) =
+            self.destination_at(generation, event.event.position, event.bounds, cx)
+        else {
+            return self.end_drag(cx);
+        };
+        if self.preview() == Some(destination) {
+            return;
         }
-        self.end_drag(cx);
+        if let Some(target) = &mut self.drop_target {
+            target.destination = destination;
+        } else {
+            self.drop_target = Some(Target {
+                destination,
+                files: event.drag(cx).clone(),
+            });
+        }
+        cx.notify();
+    }
+
+    fn finish_drag(&mut self, released: Option<Destination>, cx: &mut Context<Self>) {
+        let Some(target) = self.drop_target.take() else {
+            return;
+        };
+        if Some(target.destination) == released
+            && let Some(directory) = self.directory_for(target.destination)
+            && !target.files.paths().is_empty()
+        {
+            self.enqueue_upload(directory.to_owned(), target.files.paths(), cx);
+        }
+        self.navigate_pending(cx);
+        self.refresh_completed_uploads(cx);
+        cx.notify();
     }
 
     pub(super) fn drop_zone(
@@ -105,13 +134,36 @@ impl FileTransferView {
             .relative()
             .child(
                 gpui::canvas(
-                    |_, _, _| (),
-                    move |_, _, window, _| {
+                    |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
+                    move |bounds, hitbox, window, _| {
+                        let exit = weak.clone();
                         window.on_mouse_event(move |event: &FileDropEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture
-                                && matches!(event, FileDropEvent::Exited)
+                                && matches!(event, FileDropEvent::Exited | FileDropEvent::Ended)
                             {
-                                let _ = weak.update(cx, |view, cx| view.end_drag(cx));
+                                let _ = exit.update(cx, |view, cx| view.end_drag(cx));
+                            }
+                        });
+                        // GPUI translates external drops to mouse-up without leaving
+                        // keyboard mode. Test the release point, not hover styling.
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                            if phase == DispatchPhase::Bubble
+                                && event.button == MouseButton::Left
+                                && cx.has_active_drag()
+                                && hitbox.is_hovered_at(event.position, window)
+                            {
+                                let _ = weak.update(cx, |view, cx| {
+                                    if view.drop_target.is_some() {
+                                        let released = view.destination_at(
+                                            generation,
+                                            event.position,
+                                            bounds,
+                                            cx,
+                                        );
+                                        view.finish_drag(released, cx);
+                                        cx.stop_propagation();
+                                    }
+                                });
                             }
                         });
                     },
@@ -121,25 +173,12 @@ impl FileTransferView {
             )
             .debug_selector(|| "sftp-drop-zone".into())
             .on_drag_move(
-                cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
-                    let next = this.hover_target(event, cx);
-                    if this.drop_target != next {
-                        if let Some(target) = next {
-                            this.drop_target = Some(target);
-                            cx.notify();
-                        } else {
-                            this.end_drag(cx);
-                        }
-                    }
-                }),
+                cx.listener(move |this, event, _, cx| this.preview_drag(generation, event, cx)),
             )
-            .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
-                this.drop_upload(None, generation, paths.paths(), cx);
-            }))
     }
 
     pub(super) fn drop_header(&self, cx: &Context<Self>) -> Option<gpui::Div> {
-        let directory = escaped_name(self.destination()?);
+        let directory = escaped_name(self.directory_for(self.preview()?)?);
         let (parent, leaf) = directory.split_at(directory.rfind('/').unwrap_or_default());
         let host = escaped_name(self.terminal.read(cx).endpoint()).into_owned();
         Some(

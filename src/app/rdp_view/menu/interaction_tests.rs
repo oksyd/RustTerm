@@ -145,6 +145,43 @@ fn relative_mouse_requires_negotiation_and_an_explicit_desktop_click(
 }
 
 #[gpui::test]
+fn relative_mouse_finishes_the_capture_click_after_typing(app: &mut gpui::TestAppContext) {
+    use gpui::MouseButton::Left;
+    let (view, cx, _session) = connected_desktop(app);
+    open_menu(&view, cx, Page::Actions);
+    view.update_in(cx, |view, window, cx| {
+        view.handle_event(RdpEvent::RelativeMouseReady(true), window, cx);
+        view.run_menu_action(Action::RelativeMouse, window, cx);
+        assert!(view.relative.enabled);
+    });
+    cx.run_until_parked();
+    let desktop = view.read_with(cx, |v, _| v.bounds.unwrap());
+    let at = desktop.center();
+    let outside = gpui::point(at.x, desktop.top() - px(1.));
+    cx.simulate_mouse_down(at, Left, Modifiers::default());
+    cx.simulate_mouse_move(outside, Left, Modifiers::default());
+    cx.simulate_mouse_up(outside, Left, Modifiers::default());
+    cx.simulate_mouse_up(at, Left, Modifiers::default());
+    view.read_with(cx, |v, _| {
+        assert!(v.physical_buttons.is_empty());
+        assert!(v.relative.enabled && !v.relative.captured());
+    });
+    cx.simulate_mouse_down(at, Left, Modifiers::default());
+    cx.simulate_keystrokes("w");
+    view.read_with(cx, |v, _| {
+        assert!(v.captures_keyboard());
+        assert!(!v.relative.captured());
+    });
+    cx.simulate_mouse_up(at, Left, Modifiers::default());
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.physical_buttons.is_empty());
+        // A test window has no native pointer to lock.
+        assert_eq!(v.notice, Some(i18n_key::RDP_RELATIVE_MOUSE_FAILED));
+    });
+}
+
+#[gpui::test]
 fn connection_details_show_the_painted_frame_rate_and_refresh_to_zero_when_idle(
     app: &mut gpui::TestAppContext,
 ) {

@@ -318,6 +318,28 @@ fn alt_shortcuts_preserve_the_selection_and_allow_altgr_text(app: &mut gpui::Tes
 }
 
 #[gpui::test]
+fn native_altgr_waits_for_composed_text_even_in_password_fields(app: &mut gpui::TestAppContext) {
+    for password in [false, true] {
+        let (input, ref mut cx) = focused_input(app, "draft", password);
+        cx.simulate_keystrokes("ctrl-a");
+        let mut keystroke = gpui::Keystroke::parse("ctrl-alt-7").unwrap();
+        keystroke.key_char = Some("`".into());
+        let dead_key = gpui::PlatformInput::KeyDown(KeyDownEvent {
+            keystroke,
+            is_held: false,
+            prefer_character_input: true,
+        });
+        let result = cx.update(|window, cx| window.dispatch_event(dead_key, cx));
+        assert!(result.propagate, "Windows must receive the dead key");
+        input.read_with(cx, |field, _| assert_eq!(field.value(), "draft"));
+        input.update_in(cx, |field, window, cx| {
+            field.replace_text_in_range(None, "è", window, cx);
+            assert_eq!(field.value(), "è");
+        });
+    }
+}
+
+#[gpui::test]
 fn modified_enter_preserves_single_line_fields_and_sql_shortcuts(app: &mut gpui::TestAppContext) {
     let (input, ref mut cx) = focused_input(app, "SELECT 1", false);
     let mut events = cx.cx.events(&input);

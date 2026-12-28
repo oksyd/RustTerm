@@ -35,6 +35,7 @@ pub(super) struct Input {
     manager: Option<(u32, manager::ZwpKeyboardShortcutsInhibitManagerV1)>,
     inhibition: Option<inhibitor::ZwpKeyboardShortcutsInhibitorV1>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
+    pub(super) keyboard_output: Option<u32>,
     pub(super) pointer: Option<wl_pointer::WlPointer>,
     pub(super) serial: Option<u32>,
     pub(super) surface: Option<wl_surface::WlSurface>,
@@ -53,16 +54,9 @@ pub(super) struct Input {
 }
 
 impl Span {
-    pub(in crate::app::rdp_view) fn keyboard_focused(&self) -> bool {
-        self.state.input.indicators.focused
-    }
-
-    pub(in crate::app::rdp_view) fn reactivate_keyboard(&mut self) -> Option<Vec<RdpCommand>> {
-        if !self.keyboard_focused() {
-            return None;
-        }
+    pub(in crate::app::rdp_view) fn reactivate_keyboard(&mut self) -> Vec<RdpCommand> {
         let input = &mut self.state.input;
-        Some(input.restore_keyboard(input.indicators.snapshot()))
+        input.restore_keyboard(input.indicators.snapshot())
     }
 }
 
@@ -328,6 +322,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for State {
             } else if let Some(keyboard) = input.keyboard.take() {
                 keyboard.release();
                 input.end_inhibition();
+                input.keyboard_output = None;
                 input.indicators.focus(false);
                 input.release(&mut state.events);
             }
@@ -359,11 +354,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for State {
             wl_keyboard::Event::Keymap { format, fd, size } => {
                 state.input.indicators.keymap(format, fd, size)
             }
-            wl_keyboard::Event::Enter { surface, keys, .. } if state.is_our_surface(&surface) => {
-                state.input.enter(&surface, &keys, &mut state.events, qh)
+            wl_keyboard::Event::Enter { surface, keys, .. } => {
+                if let Some(screen) = state.screens.iter().find(|s| s.surface == surface) {
+                    state.input.keyboard_output = Some(screen.output);
+                    state.input.enter(&surface, &keys, &mut state.events, qh)
+                }
             }
             wl_keyboard::Event::Leave { .. } => {
                 state.input.pending_blur = true;
+                state.input.keyboard_output = None;
                 state.input.indicators.focus(false);
                 state.input.end_inhibition();
             }
