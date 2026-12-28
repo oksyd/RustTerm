@@ -1,3 +1,8 @@
+## [0.1.57] - 2026-12-27
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.57
 ## [0.1.56] - 2026-12-27
 
 ### 🚀 Features
