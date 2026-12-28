@@ -1,3 +1,13 @@
+## [0.1.59] - 2026-12-28
+
+### 🐛 Bug Fixes
+
+- Resolve input, clipboard, and window regressions after GPUI upgrade
+## [0.1.58] - 2026-12-28
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.58
 ## [0.1.57] - 2026-12-27
 
 ### ⚙️ Miscellaneous Tasks
