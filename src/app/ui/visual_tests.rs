@@ -69,15 +69,17 @@ fn narrow_terminal_keeps_search_controls_clear_of_output() -> Result<()> {
     let image = capture(&mut app, pane.into())?;
     assert_eq!(image.dimensions(), (720, 400));
     assert!(ink(&image, 24..350, 84..118) > 150, "search prompt");
-    for (name, center) in [
-        ("case", 506),
-        ("previous", 568),
-        ("next", 624),
-        ("close", 680),
-    ] {
+    // The compact bar has a 2px inset and four adjacent 24px controls at 2x.
+    for (slot, name) in ["close", "next", "previous", "case"]
+        .into_iter()
+        .enumerate()
+    {
+        let center =
+            image.width() - 4 - (slot as u32 * 2 + 1) * super::metrics::CONTROL_COMPACT as u32;
+        let pixels = ink(&image, center - 21..center + 21, 80..122);
         assert!(
-            ink(&image, center - 21..center + 21, 80..122) > 22,
-            "{name}"
+            pixels > 22,
+            "{name} at {center} has only {pixels} visible pixels"
         );
     }
     assert_eq!(ink(&image, 0..720, 133..148), 0, "output overlaps search");

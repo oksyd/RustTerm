@@ -1043,22 +1043,61 @@ fn search_crosses_soft_wrap_and_respects_hard_breaks() {
 }
 
 #[test]
+fn search_reveals_the_whole_wrapped_hit_at_the_bottom_of_the_viewport() {
+    for width in [8, 12] {
+        let mut t = Terminal::new(width, 3, 100);
+        t.feed(b"zero\r\none\r\n12345needle\r\nafter");
+        t.scroll_to(usize::MAX);
+        t.start_search("needle".into(), true);
+        assert_eq!(finish_search(&mut t).matches, 1);
+        assert!(t.search_next(false));
+        if width == 12 {
+            // Shrinking the pane wraps a previously visible match.
+            assert!(text(&t)[0].starts_with("zero"));
+            t.resize(8, 3);
+            assert_eq!(finish_search(&mut t).current, Some(0));
+        }
+        let snapshot = t.snapshot();
+        assert!(text(&t)[0].starts_with("one"), "width={width}");
+        let highlighted: String = snapshot
+            .lines
+            .iter()
+            .flat_map(|line| line.cells.iter())
+            .filter(|cell| cell.search_highlight == Some(SearchHighlight::Current))
+            .map(|cell| cell.text.as_str())
+            .collect();
+        assert_eq!(highlighted, "needle", "width={width}");
+    }
+}
+
+#[test]
+fn search_keeps_the_start_of_a_hit_taller_than_the_viewport() {
+    let mut t = Terminal::new(4, 2, 100);
+    t.feed(b"zero\r\nABCDEFGHIJKL\r\nlast");
+    t.scroll_to(usize::MAX);
+    t.start_search("ABCDEFGHIJKL".into(), true);
+    assert_eq!(finish_search(&mut t).matches, 1);
+    assert!(t.search_next(true));
+    assert_eq!(text(&t), ["ABCD", "EFGH"]);
+}
+
+#[test]
 fn scrollbar_search_markers_follow_results_across_the_whole_history() {
     let mut t = Terminal::new(12, 3, 100);
     t.feed(b"hit hit\r\n1\r\n2\r\nhit\r\n4\r\n5");
     t.start_search("hit".into(), true);
     assert_eq!(t.search_step(1).matches, 2);
-    assert_eq!(&*t.snapshot().search_markers.rows, &[0]);
+    assert_eq!(t.snapshot().search_markers.positions(), &[0]);
     assert_eq!(finish_search(&mut t).matches, 3);
     assert!(t.search_next(false));
     let marks = t.snapshot().search_markers;
-    assert_eq!(&*marks.rows, &[0, 3]);
+    assert_eq!(marks.positions(), &[0, 3]);
     assert_eq!(marks.current, Some(3));
     assert!(t.search_next(false));
     assert_eq!(t.snapshot().search_markers.current, Some(0));
     t.feed(b"\r\nhit");
     finish_search(&mut t);
-    assert_eq!(&*t.snapshot().search_markers.rows, &[0, 3, 6]);
+    assert_eq!(t.snapshot().search_markers.positions(), &[0, 3, 6]);
     t.feed(b"\x1b[?1049h");
     assert!(t.snapshot().search_markers.rows.is_empty());
     t.feed(b"\x1b[?1049l");
@@ -1066,6 +1105,25 @@ fn scrollbar_search_markers_follow_results_across_the_whole_history() {
     assert!(t.snapshot().search_markers.rows.is_empty());
     t.cancel_search();
     assert!(t.snapshot().search_markers.current.is_none());
+}
+
+#[test]
+fn a_search_tick_tracks_its_line_across_eviction_without_reusing_the_old_index() {
+    let mut t = Terminal::new(20, 3, 3);
+    t.feed(b"hit old\r\nline\r\nhit target\r\nhit later\r\nmore\r\nend");
+    let query = t.start_search("hit".into(), true);
+    assert_eq!(finish_search(&mut t).matches, 3);
+    let marks = t.snapshot().search_markers;
+    t.feed(b"\r\nnew");
+    assert_eq!(finish_search(&mut t).matches, 2);
+    assert!(!t.select_search_marker(query, marks.rows[0].line_id));
+    assert!(t.select_search_marker(query, marks.rows[1].line_id));
+    assert_eq!(t.search_status().current, Some(0));
+    assert!(text(&t)[0].starts_with("hit target"));
+    t.start_search("later".into(), true);
+    finish_search(&mut t);
+    assert!(!t.select_search_marker(query, marks.rows[2].line_id));
+    assert_eq!(t.search_status().current, None);
 }
 
 #[test]

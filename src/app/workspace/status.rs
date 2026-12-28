@@ -317,6 +317,7 @@ impl Workspace {
                         .child(self.menu_button_bounds(menu, cx))
                         .child(warning)
                         .child(count.to_string())
+                        .map(ui::preserve_input_focus)
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.toggle_menu(menu, window, cx);
                         })),

@@ -146,13 +146,11 @@ impl TerminalView {
         });
         search_input.update(cx, |input, cx| input.set_compact(true, cx));
         let search_subscription = cx.subscribe(&search_input, |this, _, event, cx| {
-            match event {
-                InputEvent::Submit => this.next_match(false, cx),
-                InputEvent::Changed | InputEvent::Rejected(_) if this.search_origin.is_some() => {
-                    this.search_seed = super::search::Seed::Idle;
-                    this.sync_search(cx);
-                }
-                _ => {}
+            if this.search_origin.is_some()
+                && matches!(event, InputEvent::Changed | InputEvent::Rejected(_))
+            {
+                this.search_seed = super::search::Seed::Idle;
+                this.sync_search(cx);
             }
             cx.notify();
         });
@@ -197,6 +195,7 @@ impl TerminalView {
             search_input,
             search_seed: super::search::Seed::Idle,
             search_origin: None,
+            search_enter_pressed: false,
             search_case: false,
             search_scope: Default::default(),
             show_final_alternate: false,
@@ -293,6 +292,7 @@ impl TerminalView {
             let active = window.is_window_active();
             if !active {
                 this.local_keys_down.clear();
+                this.search_enter_pressed = false;
                 this.primary_copy_task.take();
                 this.release_input();
             }
@@ -503,10 +503,20 @@ impl TerminalView {
             })
     }
 
+    fn needs_attention(&self) -> bool {
+        // Before the first run the error is the connection state itself.
+        if self.runs.is_empty() {
+            self.notices.error().is_some()
+        } else {
+            self.notices.active_error().is_some()
+        }
+    }
+
     /// The status bar also describes the buffer currently on screen.
     pub fn status_text(&self) -> String {
         let mut label = self.connection_status_text();
-        if self.notices.error().is_some() && !(self.is_ssh() && self.runs.is_empty()) {
+        let attention = self.needs_attention();
+        if attention && !(self.is_ssh() && self.runs.is_empty()) {
             label.push_str(tr(i18n_key::TERMINAL_STATUS_ATTENTION_NEEDED));
         }
         if self.show_final_alternate {
@@ -518,7 +528,7 @@ impl TerminalView {
                 .is_some_and(Session::is_read_only)
         {
             label.push_str(tr(i18n_key::TERMINAL_STATUS_READ_ONLY_HISTORY));
-        } else if self.notices.error().is_none()
+        } else if !attention
             && self
                 .runs
                 .get(self.viewed_run)
@@ -546,7 +556,7 @@ impl TerminalView {
         let run = self.runs.get(self.viewed_run);
         visible_shell_interaction(
             run.map(Session::state),
-            self.notices.error().is_some()
+            self.needs_attention()
                 || self.show_final_alternate
                 || run.is_some_and(Session::is_read_only),
             self.snapshot.as_deref(),
@@ -555,7 +565,7 @@ impl TerminalView {
 
     pub fn status_color(&self) -> u32 {
         let state = self.connection_state();
-        if self.notices.error().is_some() || matches!(state, Some(SessionState::Failed { .. })) {
+        if self.needs_attention() || matches!(state, Some(SessionState::Failed { .. })) {
             ui::colors().danger
         } else if self.viewing_archive() {
             connection_color(state)
@@ -1248,6 +1258,7 @@ impl TerminalView {
                 Command::Scroll(_)
                     | Command::ScrollFractional(_)
                     | Command::ScrollTo(_)
+                    | Command::SelectSearchMarker { .. }
                     | Command::ScrollToBottom
             );
         if remote_input {
@@ -1300,7 +1311,7 @@ impl TerminalView {
                     cx.emit(PaneEvent::Activity);
                 }
                 cx.notify();
-            } else if self.notices.clear_error() {
+            } else if direct_input && self.notices.clear_error() {
                 cx.emit(PaneEvent::Activity);
                 cx.notify();
             }

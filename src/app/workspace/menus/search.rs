@@ -1,9 +1,13 @@
 //! Search within a live list without changing the order of its rows.
 use super::{ChildMenu, Menu, MenuAction, MenuItem, Workspace, ui};
-use crate::app::route_labels::{ConnectionRank, matches_terms};
+use crate::app::route_labels::{ConnectionRank, DestinationRank, connection_query, matches_terms};
 use crate::app::text_input::TextInput;
-use crate::app::workspace::window_ui::MenuState;
+use crate::app::workspace::{
+    connection_labels::matches_connection, session_names::SessionNames, targets::PaneProfiles,
+    window_ui::MenuState,
+};
 use gpui::{App, Context, KeyDownEvent, Window};
+use rustterm::config::Profile;
 
 impl Menu {
     pub(super) fn searchable(self) -> bool {
@@ -28,6 +32,42 @@ struct SearchPreview {
 }
 
 impl MenuItem {
+    fn opened_session<'a>(&self, profiles: &'a PaneProfiles) -> Option<(usize, &'a Profile)> {
+        let MenuAction::ActivateTab { pane, .. } = self.action else {
+            return None;
+        };
+        Some((pane, profiles.get(&pane)?))
+    }
+
+    fn matches_query(&self, profiles: &PaneProfiles, query: &str) -> bool {
+        if let Some((_, profile)) = self.opened_session(profiles) {
+            matches_connection(query, profile, &self.label, &self.details.join(" "))
+        } else {
+            matches_terms(&self.search_label().to_lowercase(), query)
+        }
+    }
+
+    fn rank(
+        &self,
+        profiles: &PaneProfiles,
+        names: &SessionNames,
+        query: &str,
+    ) -> (bool, DestinationRank) {
+        // A session can have an alias or a number distinct from the saved profile name.
+        let name = ConnectionRank::name(&self.label, query);
+        let Some((pane, profile)) = self.opened_session(profiles) else {
+            return (true, name.with_group(None, query));
+        };
+        let rank = name
+            .with_session_details(self.details.iter().map(String::as_str), query)
+            .with_connection(&profile.connection, query);
+        let group = self.group_line.and_then(|i| self.details.get(i));
+        (
+            !names.matches_number(pane, query),
+            rank.with_group(group.map(String::as_str), query),
+        )
+    }
+
     fn search_label(&self) -> String {
         let mut label = self.label.to_string();
         for detail in &self.details {
@@ -39,32 +79,46 @@ impl MenuItem {
 }
 
 impl SearchPreview {
-    fn search(&mut self, menu: Menu, items: &[MenuItem], query: &str, current: usize) -> usize {
-        let labels = items.iter().map(MenuItem::search_label);
-        // A single fragment follows the current row. Filenames always search literally.
-        if matches!(menu, Menu::Transfers(_)) || query.split_whitespace().nth(1).is_none() {
-            self.query.clear();
-            self.matches = ui::speed_search::matching_names(labels, query);
+    fn search(
+        &mut self,
+        menu: Menu,
+        items: &[MenuItem],
+        profiles: &PaneProfiles,
+        names: &SessionNames,
+        query: &str,
+        current: usize,
+    ) -> usize {
+        // Filenames search literally. Even a single term can be a complete tab name or group path.
+        if matches!(menu, Menu::Transfers(_)) {
+            self.matches =
+                ui::speed_search::matching_names(items.iter().map(MenuItem::search_label), query);
         } else {
-            let query = query.to_lowercase();
+            let query = if matches!(menu, Menu::Tabs(_)) {
+                connection_query(query)
+            } else {
+                query.trim().to_lowercase()
+            };
             self.matches.clear();
-            self.matches
-                .extend(labels.enumerate().filter_map(|(i, label)| {
-                    matches_terms(&label.to_lowercase(), &query).then_some(i)
-                }));
+            self.matches.extend(
+                items
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| item.matches_query(profiles, &query).then_some(i)),
+            );
             // Rank only on edits. Repainting must respect the user's arrow-key choice.
             if self.query != query {
                 self.query = query;
+                // A partial query can briefly be another tab's exact name.
+                // Resolve ties from the opening tab, not that intermediate preview.
+                let origin = items
+                    .iter()
+                    .position(|item| item.action == self.origin)
+                    .unwrap_or(current);
                 return self
                     .matches
                     .iter()
                     .copied()
-                    .min_by_key(|&i| {
-                        (
-                            ConnectionRank::name(&items[i].label, &self.query),
-                            i < current,
-                        )
-                    })
+                    .min_by_key(|&i| (items[i].rank(profiles, names, &self.query), i < origin))
                     .unwrap_or(current);
             }
         }
@@ -104,6 +158,8 @@ impl MenuState {
         &mut self,
         menu: Menu,
         items: &[MenuItem],
+        profiles: &PaneProfiles,
+        names: &SessionNames,
         cx: &App,
     ) -> Option<usize> {
         let action = self.tracked?;
@@ -128,7 +184,7 @@ impl MenuState {
             query: String::new(),
             matches: Vec::new(),
         });
-        Some(preview.search(menu, items, query, current))
+        Some(preview.search(menu, items, profiles, names, query, current))
     }
 
     pub(in crate::app::workspace) fn has_pending_input(&self, cx: &App) -> bool {
@@ -171,7 +227,6 @@ impl MenuState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustterm::config::Profile;
 
     fn open_tab_list(owner: &gpui::Entity<Workspace>, cx: &mut gpui::VisualTestContext) -> usize {
         cx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(440.)));
@@ -186,6 +241,251 @@ mod tests {
         let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
         cx.simulate_click(trigger.center(), Default::default());
         origin
+    }
+
+    #[gpui::test]
+    fn overflow_search_finds_a_compact_group_path_and_prefers_the_complete_tab_name(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::Group;
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(440.)));
+        let [target, backup] = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let company = Group::new("Company");
+            let mut project = Group::new("Project");
+            project.parent = Some(company.id);
+            let group = project.id;
+            ws.config.groups.extend([company, project]);
+            ["api", "api-backup"].map(|name| {
+                let mut profile = Profile::ssh(name, Default::default());
+                profile.group = (name == "api").then_some(group);
+                ws.config.profiles.push(profile.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                slot.id
+            })
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.simulate_input("API");
+        cx.run_until_parked();
+        let selected = |cx: &gpui::VisualTestContext| {
+            owner.read_with(cx, |ws, _| match ws.primary.ui.menu.tracked {
+                Some(MenuAction::ActivateTab { pane, .. }) => Some(pane),
+                _ => None,
+            })
+        };
+        assert_eq!(selected(cx), Some(target));
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert_eq!(selected(cx), Some(backup));
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("company/project");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), backup);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), target);
+    }
+
+    #[gpui::test]
+    fn overflow_search_prefers_the_exact_nested_group_for_identical_tab_names(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::Group;
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(440.)));
+        let [target, other] = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let company = Group::new("Company");
+            let parent = company.id;
+            ws.config.groups.push(company);
+            // A saved connection name can look like a path without being its group.
+            [
+                ("Production", "Gateway"),
+                ("Preproduction", "Production / Legacy"),
+            ]
+            .map(|(name, saved)| {
+                let mut group = Group::new(name);
+                group.parent = Some(parent);
+                let mut profile = Profile::ssh(saved, Default::default());
+                profile.group = Some(group.id);
+                ws.config.groups.push(group);
+                ws.config.profiles.push(profile.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                if saved != "Gateway" {
+                    ws.session_names.set_alias(slot.id, "Gateway");
+                }
+                slot.id
+            })
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.simulate_input("production gateway");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.focused(), other);
+            assert!(matches!(ws.primary.ui.menu.tracked,
+                Some(MenuAction::ActivateTab { pane, .. }) if pane == target));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), target);
+    }
+
+    #[gpui::test]
+    fn overflow_search_distinguishes_session_numbers_from_ssh_ports(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(480.), gpui::px(440.)));
+        let [first, second] = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let profile = Profile::ssh(
+                "Build",
+                rustterm::config::SshConfig {
+                    host: "build.example".into(),
+                    username: "deploy".into(),
+                    ..Default::default()
+                },
+            );
+            let panes = [profile.clone(), profile].map(|profile| {
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                slot.id
+            });
+            ws.session_names.set_alias(panes[1], "Logs");
+            ws.focus_pane(panes[0], window, cx);
+            panes
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        for (query, expected) in [
+            ("build.example:22", first),
+            ("deploy :2", second),
+            ("build :2", second),
+        ] {
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| {
+                assert!(matches!(ws.primary.ui.menu.tracked, Some(MenuAction::ActivateTab { pane, .. }) if pane == expected), "{query}");
+                assert_eq!(ws.primary.focused(), first);
+            });
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), second);
+    }
+
+    #[gpui::test]
+    fn overflow_search_preserves_original_ssh_name_when_qualified_by_host(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(440.)));
+        let [target, backup] = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let panes = ["api", "api-backup"].map(|name| {
+                let profile = Profile::ssh(
+                    name,
+                    rustterm::config::SshConfig {
+                        host: "build.example".into(),
+                        username: "deploy".into(),
+                        ..Default::default()
+                    },
+                );
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                slot.id
+            });
+            ws.session_names.set_alias(panes[0], "Logs");
+            panes
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        for query in [
+            "Logs build.example",
+            "api build.example",
+            "deploy@build.example api",
+        ] {
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| {
+                assert_eq!(ws.primary.focused(), backup);
+                assert!(matches!(ws.primary.ui.menu.tracked, Some(MenuAction::ActivateTab { pane, .. }) if pane == target), "{query}");
+            });
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), target);
+    }
+
+    #[gpui::test]
+    fn overflow_search_prefers_the_exact_live_login_and_accepts_the_copied_address(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(480.), gpui::px(440.)));
+        let [target, other, backup] = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            let panes = [("ops", 22), ("Ops", 22), ("devops", 2222)].map(|(username, port)| {
+                let profile = Profile::ssh(
+                    "Build",
+                    rustterm::config::SshConfig {
+                        host: "build.example".into(),
+                        username: username.into(),
+                        port,
+                        ..Default::default()
+                    },
+                );
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                slot.id
+            });
+            ws.session_names.set_alias(panes[2], "Build logs");
+            panes
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.run_until_parked();
+        for (query, expected, count) in [
+            ("Build", target, 3),
+            ("Build logs", backup, 1),
+            ("ops@build.example:22", target, 3),
+            ("ssh://devops@build.example:2222", backup, 1),
+            ("ssh://Ops@build.example", other, 1),
+            ("ssh://ops@build.example", target, 1),
+        ] {
+            cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(query.into())));
+            cx.simulate_keystrokes("ctrl-a ctrl-v");
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| {
+                let menu = &ws.primary.ui.menu;
+                assert_eq!(menu.match_indices().unwrap().len(), count, "{query}");
+                assert!(
+                    matches!(menu.tracked, Some(MenuAction::ActivateTab { pane, .. }) if pane == expected),
+                    "{query}"
+                );
+                assert_eq!(ws.primary.focused(), backup);
+            });
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), target);
     }
 
     #[gpui::test]

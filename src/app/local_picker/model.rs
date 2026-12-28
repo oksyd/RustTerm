@@ -1,4 +1,5 @@
 use crate::app::ui::file_sort::{FileKey, FileSort};
+use rustterm::session::FileNameKey;
 use std::{
     collections::{BTreeSet, HashSet},
     ffi::OsStr,
@@ -49,6 +50,10 @@ pub(super) struct Entry {
 }
 
 impl Entry {
+    fn sort_key(&self) -> (bool, FileNameKey<'_>, &Path) {
+        (!self.is_dir, FileNameKey(&self.name), &self.path)
+    }
+
     fn identity(&self) -> (&OsStr, bool) {
         (self.path.as_os_str(), self.is_dir)
     }
@@ -134,10 +139,7 @@ impl Directory {
             };
             if mode == PickerMode::RdpFile
                 && metadata.is_file()
-                && !child
-                    .path()
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("rdp"))
+                && !crate::app::is_rdp_file(&child.path())
             {
                 continue;
             }
@@ -151,7 +153,7 @@ impl Directory {
                 });
             }
         }
-        entries.sort_by_cached_key(|entry| (!entry.is_dir, entry.name.to_lowercase()));
+        entries.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
         Ok(Self {
             unlisted_target: mode
                 .needs_destination()
@@ -180,6 +182,20 @@ impl Directory {
 
     pub(super) fn row(&self, row: usize) -> Option<&Entry> {
         self.entries.get(*self.order.get(row)?)
+    }
+
+    // Only the display order changes on sort. Check both groups without
+    // reading the filesystem or scanning the listing on every keystroke.
+    pub(super) fn entry_at(&self, path: &Path) -> Option<&Entry> {
+        let name = path.file_name()?.to_string_lossy();
+        [false, true].into_iter().find_map(|file| {
+            let key = (file, FileNameKey(&name), path);
+            let index = self
+                .entries
+                .binary_search_by(|entry| entry.sort_key().cmp(&key))
+                .ok()?;
+            self.entries.get(index)
+        })
     }
 
     /// Returning to an ancestor highlights the folder we came from. Only a
@@ -406,6 +422,23 @@ impl Directory {
             .collect()
     }
 
+    pub(super) fn checked_paths_text(&self) -> Option<String> {
+        if self.selected.is_empty() || self.mode == PickerMode::SaveFile {
+            return None;
+        }
+        // Each checked path must fit on one line without changing its spelling.
+        let paths = self
+            .selected_in_order()
+            .map(|i| {
+                self.entries[i]
+                    .path
+                    .to_str()
+                    .filter(|path| crate::app::text_input::can_edit_inline_literal(path))
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(paths.join("\n"))
+    }
+
     pub(super) fn selected_count(&self) -> usize {
         self.selected.len() + usize::from(self.unlisted_selection().is_some())
     }
@@ -435,6 +468,20 @@ pub(super) fn resolve_path(current: &Path, input: &str) -> io::Result<PathBuf> {
     };
     if input.is_empty() || input.contains('\0') {
         return Err(io::ErrorKind::InvalidInput.into());
+    }
+    if input.starts_with("file://") {
+        let uri = url::Url::parse(input).map_err(|_| io::ErrorKind::InvalidInput)?;
+        if uri.host().is_some() || uri.query().is_some() || uri.fragment().is_some() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        return uri
+            .to_file_path()
+            .ok()
+            .filter(|path| {
+                path.to_str()
+                    .is_some_and(crate::app::text_input::can_edit_inline_literal)
+            })
+            .ok_or_else(|| io::ErrorKind::InvalidInput.into());
     }
     let path = Path::new(input);
     if let Ok(suffix) = path.strip_prefix("~") {

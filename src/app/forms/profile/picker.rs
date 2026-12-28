@@ -1,7 +1,10 @@
 //! The group and route fields share one transient picker. Filtering never
 //! changes the profile draft. Only accepting a row applies its original index.
+use super::super::FocusRow;
 use super::{ProfileForm, TextInput, Uuid, input, ui};
-use crate::app::route_labels::{ConnectionRank, DestinationRank, matches_terms};
+use crate::app::route_labels::{
+    ConnectionRank, DestinationRank, connection_query, matches_ssh_target, matches_terms,
+};
 use crate::app::text_input::InputEvent;
 use gpui::{
     AnyElement, Bounds, Context, Entity, FocusHandle, KeyDownEvent, Pixels, ScrollStrategy,
@@ -49,8 +52,15 @@ impl Choice {
         }
     }
 
-    fn rank(&self, query: &str) -> DestinationRank {
+    fn rank(&self, field: Field, query: &str) -> DestinationRank {
         let rank = ConnectionRank::name(&self.title, query);
+        if field == Field::Group {
+            // A group displays its full path, but users can also type just the project name.
+            let rank = self.title.rsplit_once(" / ").map_or(rank, |(_, project)| {
+                rank.min(ConnectionRank::name(project, query))
+            });
+            return rank.with_group(Some(&self.title), query);
+        }
         self.address
             .as_deref()
             .map_or(rank, |address| rank.with_address(address, query))
@@ -96,7 +106,10 @@ impl Picker {
 
     fn filter(&mut self, query: &str) {
         let candidate = self.candidate();
-        let query = query.trim().to_lowercase();
+        let query = match self.field {
+            Field::Route => connection_query(query),
+            Field::Group => query.trim().to_lowercase(),
+        };
         self.visible.clear();
         let cursor = if query.is_empty() {
             self.visible.extend(0..self.options.len());
@@ -104,9 +117,19 @@ impl Picker {
             // must not silently turn into the first option (Direct).
             self.selected
         } else {
+            let ssh = query
+                .strip_prefix("ssh://")
+                .filter(|_| self.field == Field::Route);
             self.visible
                 .extend(self.options.iter().enumerate().filter_map(|(index, item)| {
-                    matches_terms(&item.caption().to_lowercase(), &query).then_some(index)
+                    let matches = match ssh {
+                        Some(authority) => item
+                            .address
+                            .as_deref()
+                            .is_some_and(|login| matches_ssh_target(login, authority)),
+                        None => matches_terms(&item.caption().to_lowercase(), &query),
+                    };
+                    matches.then_some(index)
                 }));
             // Keep tree order. Prefer the current candidate among equally
             // ranked matches, but never over a more specific destination.
@@ -115,7 +138,7 @@ impl Picker {
                 .enumerate()
                 .min_by_key(|&(_, &index)| {
                     (
-                        self.options[index].rank(&query),
+                        self.options[index].rank(self.field, &query),
                         Some(index) != candidate,
                         Some(index) != self.selected,
                     )
@@ -353,15 +376,16 @@ impl ProfileForm {
                 }
             })
             .on_click(cx.listener(move |this, _, window, cx| this.open_picker(field, window, cx)));
-        div()
-            .relative()
-            .child(button)
-            .child(popup::measure_button(cx, |this, bounds| {
-                let changed = this.picker.button != bounds;
-                this.picker.button = bounds;
-                changed && this.picker.open.is_some()
-            }))
-            .into_any_element()
+        let trigger =
+            div()
+                .relative()
+                .child(button)
+                .child(popup::measure_button(cx, |this, bounds| {
+                    let changed = this.picker.button != bounds;
+                    this.picker.button = bounds;
+                    changed && this.picker.open.is_some()
+                }));
+        FocusRow::new(field.trigger(), trigger, self.profile_page_scroll()).into_any_element()
     }
 
     pub(super) fn with_picker(

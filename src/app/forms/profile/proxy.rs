@@ -82,7 +82,7 @@ impl ProfileForm {
             }
             .url()?,
             ConnectionKind::Elasticsearch => ElasticsearchConfig {
-                endpoint: get(key::ES_ENDPOINT)?.to_owned(),
+                endpoint: get(key::ES_ENDPOINT)?.trim().to_owned(),
                 ..Default::default()
             }
             .url()?,

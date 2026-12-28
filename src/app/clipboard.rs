@@ -6,6 +6,25 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+pub(super) fn copy_shortcut(stroke: &gpui::Keystroke, command_modifier: bool) -> bool {
+    (stroke.key == "c" && command_modifier)
+        || (stroke.key == "insert" && stroke.modifiers == gpui::Modifiers::control())
+}
+
+/// Only the local address field accepts native file references. GPUI's
+/// ClipboardItem::text concatenates paths, which could name a different file.
+pub(super) fn local_path(item: ClipboardItem) -> Option<String> {
+    let mut paths = item.entries().iter().flat_map(|entry| match entry {
+        gpui::ClipboardEntry::ExternalPaths(paths) => paths.paths(),
+        _ => &[],
+    });
+    match (paths.next(), paths.next()) {
+        (Some(path), None) if path.is_absolute() => Some(path.to_str()?.to_owned()),
+        (None, None) => item.text(),
+        _ => None,
+    }
+}
+
 // The source task owns the ticket. Dropping it cancels the waiting paste
 // without keeping the selection or the source terminal alive.
 #[derive(Default)]
@@ -55,12 +74,21 @@ impl SelectionBuffer {
         Some(receive)
     }
 
+    pub(super) fn copy_pending(self, cx: &App) -> bool {
+        self.latest(cx)
+            .is_some_and(|ticket| ticket.strong_count() > 0)
+    }
+
     pub(super) fn read_text(self, cx: &App) -> Option<String> {
         let item = match self {
             Self::Clipboard => cx.read_from_clipboard(),
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             Self::Primary => cx.read_from_primary(),
         }?;
+        Self::text(item)
+    }
+
+    pub(super) fn text(item: ClipboardItem) -> Option<String> {
         // ClipboardItem::text also converts files to paths and drops empty text.
         item.into_entries()
             .filter_map(|entry| match entry {

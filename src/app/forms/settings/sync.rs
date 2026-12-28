@@ -331,6 +331,45 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tab_reveals_sync_and_disconnect_on_a_short_page(app: &mut gpui::TestAppContext) {
+        let (form, cx) = sync_page(app, true);
+        cx.simulate_resize(gpui::size(px(850.), px(260.)));
+        let (send, actions) = std::sync::mpsc::channel();
+        let _subscription = cx.update(|window, cx| {
+            window.activate_window();
+            cx.subscribe(&form, move |_, event, _| {
+                if let SettingsAction::Sync(action) = event {
+                    send.send(*action).unwrap();
+                }
+            })
+        });
+        cx.run_until_parked();
+        let scroll = form.read_with(cx, |form, _| form.scroll_handle());
+        let activate = |cx: &mut gpui::VisualTestContext, id| {
+            cx.run_until_parked();
+            assert!(
+                ui::fully_visible(cx.debug_bounds(id).unwrap(), scroll.bounds()),
+                "{id}"
+            );
+            cx.simulate_keystrokes("space");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+            });
+            actions.try_recv().unwrap()
+        };
+        cx.update(|window, cx| window.focus_prev(cx));
+        assert!(matches!(
+            activate(cx, "disconnect-sync"),
+            SyncAction::Disconnect
+        ));
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            window.focus_next(cx);
+        });
+        assert!(matches!(activate(cx, "run-sync"), SyncAction::Run(None)));
+    }
+
+    #[gpui::test]
     fn starting_sync_without_a_repository_explains_the_missing_input(
         app: &mut gpui::TestAppContext,
     ) {

@@ -313,23 +313,34 @@ impl TerminalView {
         } else {
             self.close_menu(window, cx);
         }
+        self.run_terminal_action(action, Some(target), window, cx);
+    }
+
+    pub(super) fn run_terminal_action(
+        &mut self,
+        action: Action,
+        target: Option<ContextTarget>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match action {
             Action::Copy => self.copy_selection(cx),
             Action::CopyLink => {
-                if let Some(TerminalLink::Url(text) | TerminalLink::RemotePath(text)) = target.link
+                if let Some(TerminalLink::Url(text) | TerminalLink::RemotePath(text)) =
+                    target.and_then(|t| t.link)
                 {
                     crate::app::clipboard::write(cx, gpui::ClipboardItem::new_string(text));
                 }
             }
             Action::OpenLink => {
-                if let Some(link) = target.link {
+                if let Some(link) = target.and_then(|t| t.link) {
                     self.open_link(link, cx);
                 }
             }
             Action::Paste => self.paste(window, cx),
             Action::SelectAll => self.select(Command::SelectAll, cx),
             Action::CopyCommand | Action::CopyOutput => {
-                if let Some(block) = target.block {
+                if let Some(block) = target.and_then(|t| t.block) {
                     self.copy_block(
                         block.id,
                         if matches!(action, Action::CopyCommand) {
@@ -342,7 +353,7 @@ impl TerminalView {
                 }
             }
             Action::SelectBlock => {
-                if let Some(block) = target.block {
+                if let Some(block) = target.and_then(|t| t.block) {
                     self.select_block(block.id, cx);
                 }
             }

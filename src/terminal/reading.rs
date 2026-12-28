@@ -1,5 +1,5 @@
 //! Selection anchors and incremental search state. Metadata never replaces the grid.
-use super::{SearchHighlight, SearchMarkers, Terminal};
+use super::{SearchHighlight, SearchMarker, SearchMarkers, Terminal};
 use alacritty_terminal::{
     grid::{Dimensions, Scroll},
     index::Side,
@@ -359,7 +359,7 @@ pub(super) struct SearchState {
     pub status: SearchStatus,
     pub results: Vec<SearchMatch>,
     by_row: HashMap<u64, std::ops::Range<usize>>,
-    marker_rows: Arc<[usize]>,
+    marker_rows: Arc<[SearchMarker]>,
     pub watermark: Vec<u64>,
     pub cursor: usize,
     pub pending: String,
@@ -447,13 +447,15 @@ impl SearchState {
         self.marker_rows = self.result_rows(positions);
     }
 
-    fn result_rows(&self, positions: &Positions) -> Arc<[usize]> {
+    fn result_rows(&self, positions: &Positions) -> Arc<[SearchMarker]> {
         let mut rows = Vec::new();
         for item in &self.results {
-            if let Some(row) = positions.get(&item.rows[0].id)
-                && rows.last() != Some(&row)
-            {
-                rows.push(row);
+            let line_id = item.rows[0].id;
+            if let Some(row) = positions.get(&line_id) {
+                let marker = SearchMarker { row, line_id };
+                if rows.last() != Some(&marker) {
+                    rows.push(marker);
+                }
             }
         }
         rows.into()
@@ -1303,6 +1305,10 @@ impl Terminal {
         if !item.rows.iter().all(|&stamp| self.stamp_valid(stamp)) {
             return None;
         }
+        self.search_points(item)
+    }
+
+    fn search_points(&self, item: &SearchMatch) -> Option<(Point, Point)> {
         Some((
             self.point_for(item.rows.first()?.id, item.start_column)?,
             self.point_for(item.rows.last()?.id, item.end_column)?,
@@ -1311,19 +1317,24 @@ impl Terminal {
 
     pub(super) fn current_search_visible(&self) -> bool {
         !self.is_alternate()
-            && self.current_search_points().is_some_and(|(start, end)| {
-                self.viewport()
-                    .lines
-                    .iter()
-                    .any(|&line| line >= start.line && line <= end.line)
-            })
+            && self
+                .current_search_points()
+                .is_some_and(|(start, end)| self.viewport().overlaps(start.line, end.line))
     }
 
     pub(super) fn keep_current_search_visible(&mut self) {
-        if !self.current_search_visible()
-            && let Some((point, _)) = self.current_search_points()
-        {
-            self.reveal_search_point(point);
+        let Some((start, end)) = self.current_search_points() else {
+            return;
+        };
+        let viewport = self.viewport();
+        // Resizing must not rewind a reader partway through a long match.
+        let visible = if end.line.0 - start.line.0 >= i32::from(self.size.rows) {
+            viewport.overlaps(start.line, end.line)
+        } else {
+            viewport.row(start.line).is_some() && viewport.row(end.line).is_some()
+        };
+        if !visible {
+            self.reveal_search_lines(start.line, end.line);
         }
     }
 
@@ -1628,6 +1639,25 @@ impl Terminal {
     }
 
     pub(crate) fn select_search_match(&mut self, query_id: u64, index: usize) -> bool {
+        self.select_search_target(query_id, |_| Some(index))
+    }
+
+    pub(crate) fn select_search_marker(&mut self, query_id: u64, line_id: u64) -> bool {
+        self.select_search_target(query_id, |state| {
+            let on_line = |&index: &usize| state.results[index].rows[0].id == line_id;
+            state
+                .status
+                .current
+                .filter(on_line)
+                .or_else(|| state.by_row.get(&line_id)?.clone().find(on_line))
+        })
+    }
+
+    fn select_search_target(
+        &mut self,
+        query_id: u64,
+        target: impl FnOnce(&SearchState) -> Option<usize>,
+    ) -> bool {
         if self
             .search
             .as_ref()
@@ -1638,7 +1668,7 @@ impl Terminal {
         let Some(mut state) = self.navigation_state() else {
             return false;
         };
-        let moved = self.reveal_search_match(&mut state, index);
+        let moved = target(&state).is_some_and(|index| self.reveal_search_match(&mut state, index));
         self.search = Some(state);
         moved
     }
@@ -1715,17 +1745,17 @@ impl Terminal {
     }
 
     fn reveal_search_match(&mut self, state: &mut SearchState, index: usize) -> bool {
-        let point = state
+        let Some((start, end)) = state
             .results
             .get(index)
-            .and_then(|item| self.point_for(item.rows.first()?.id, item.start_column));
-        let Some(point) = point else {
+            .and_then(|item| self.search_points(item))
+        else {
             return false;
         };
         state.pending_navigation = SearchSteps::default();
         state.status.current = Some(index);
         state.status.current_unavailable = false;
-        self.reveal_search_point(point);
+        self.reveal_search_lines(start.line, end.line);
         self.viewport_evicted = false;
         self.version = self.version.wrapping_add(1);
         true

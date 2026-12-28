@@ -652,6 +652,10 @@ fn command_effect(
             terminal.select_search_match(query_id, index);
             None
         }
+        ActorCommand::User(Command::SelectSearchMarker { query_id, line_id }) => {
+            terminal.select_search_marker(query_id, line_id);
+            None
+        }
         ActorCommand::User(Command::SetTheme(theme)) => {
             terminal.set_theme(theme);
             None

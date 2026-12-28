@@ -1,11 +1,10 @@
-use super::super::{column, field_error, hint, parse_value, row};
+use super::super::{column, hint, parse_value, row};
 use super::{ProfileForm, preserved_path};
 use crate::app::ui::{self, ButtonStyle, Icon};
 use gpui::{AnyElement, App, Context, PathPromptOptions, Window, div, prelude::*, px, rgb};
-use rustterm::i18n::Message;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{
-    config::{AuthMethod, Connection, Profile, SshConfig, Uuid},
+    config::{AuthMethod, Connection, Profile, SshConfig, Uuid, known_hosts::normalize_host},
     i18n::tr,
 };
 use std::path::PathBuf;
@@ -144,8 +143,14 @@ impl ProfileForm {
         cx: &mut Context<Self>,
     ) {
         self.forward_error = None;
-        let editor =
-            cx.new(|cx| crate::app::port_editor::PortEditor::new(rule, self.prompts.clone(), cx));
+        let editor = cx.new(|cx| {
+            crate::app::port_editor::PortEditor::new(
+                rule,
+                self.prompts.clone(),
+                Some(self.page_scroll[1].clone()),
+                cx,
+            )
+        });
         self.forward_subscription =
             Some(
                 cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
@@ -370,12 +375,7 @@ impl ProfileForm {
                     _ => AuthMethod::Password { credential: None },
                 }
             },
-            jump_hosts: self.jump_hosts(cx).map_err(|error| {
-                field_error(
-                    i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED,
-                    Message::from_error(error),
-                )
-            })?,
+            jump_hosts: self.jump_hosts(cx)?,
             forwards: self.forwards.clone(),
             auto_forward: self.auto_forward.clone(),
             timeout_secs: parse_value(
@@ -488,9 +488,10 @@ impl ProfileForm {
                 source
                     .and_then(|s| {
                         s.iter().find(|old| {
-                            old.host == hop.host
-                                && old.port == hop.port
+                            // The form parser normalizes hosts, but OpenSSH keeps their spelling.
+                            old.port == hop.port
                                 && old.username == hop.username
+                                && normalize_host(&old.host).is_ok_and(|host| host == hop.host)
                         })
                     })
                     .cloned()
@@ -533,12 +534,11 @@ impl ProfileForm {
                     .into_iter()
                     .map(|auth| {
                         let label = auth.label();
-                        ui::choice_button(label, label, self.ssh_auth == auth, true)
-                            .focus(|style| style.border_color(rgb(ui::colors().accent)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.native_pending || this.prompts.is_blocked() {
-                                    return;
-                                }
+                        Self::mode_button(
+                            label,
+                            self.ssh_auth == auth,
+                            cx,
+                            move |this, window, cx| {
                                 if this.ssh_auth != auth {
                                     this.managed.close_actions();
                                     this.credentials.reset(cx);
@@ -561,7 +561,9 @@ impl ProfileForm {
                                         .focus(window, cx);
                                 }
                                 cx.notify();
-                            }))
+                            },
+                        )
+                        .focus(|style| style.border_color(rgb(ui::colors().accent)))
                     }),
                 ),
             ))

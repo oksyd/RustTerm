@@ -1,6 +1,8 @@
 use crate::app::connection_kind::ConnectionKind;
 pub(super) use crate::app::route_labels::{ConnectionRank, host};
-use crate::app::route_labels::{RouteLabels, matches_terms, without_port};
+use crate::app::route_labels::{
+    RouteLabels, matches_ssh_target, matches_terms, redis_uri, ssh_login, without_port,
+};
 use gpui::{Div, TextOverflow, div, prelude::*};
 use rustterm::config::{Connection, Profile, RedisTopology};
 use rustterm::i18n::{messages as key, tr};
@@ -136,11 +138,23 @@ pub(super) fn login_address(connection: &Connection, include_domain: bool) -> St
 
 impl ConnectionRank {
     pub(super) fn profile(profile: &Profile, query: &str) -> Self {
-        let rank = Self::name(&profile.name, query);
-        if query.is_empty() || rank == Self::Name {
-            return rank;
+        Self::name(&profile.name, query).with_connection(&profile.connection, query)
+    }
+
+    pub(super) fn with_connection(self, connection: &Connection, query: &str) -> Self {
+        if query.is_empty() || self == Self::Name {
+            return self;
         }
-        let address = login_address(&profile.connection, query.contains('\\'));
+        let rank = match connection {
+            Connection::Mysql(sql) | Connection::Postgres(sql) | Connection::ClickHouse(sql) => {
+                self.with_session_details([sql.database.as_str()], query)
+            }
+            Connection::Redis(redis) => {
+                self.with_session_details([redis.database.to_string().as_str()], query)
+            }
+            _ => self,
+        };
+        let address = login_address(connection, query.contains('\\'));
         rank.with_address(&address, query)
     }
 }
@@ -150,6 +164,22 @@ impl ConnectionRank {
 pub(super) fn matches_connection(query: &str, profile: &Profile, name: &str, detail: &str) -> bool {
     if query.is_empty() {
         return true;
+    }
+    // Match the address copied from a session header against the destination itself.
+    // Web profiles retain their normal URL and path search below.
+    if let Some((scheme, authority)) = query.split_once("://") {
+        let connection = &profile.connection;
+        match (scheme, connection) {
+            ("ssh", Connection::Ssh(ssh)) => return matches_ssh_target(&ssh_login(ssh), authority),
+            ("rdp", Connection::Rdp(_)) | ("telnet", Connection::Telnet(_)) => {
+                return login_address(connection, true).to_lowercase() == authority;
+            }
+            ("redis" | "rediss", Connection::Redis(redis)) => {
+                return redis_uri(redis).to_lowercase() == query;
+            }
+            ("ssh" | "rdp" | "telnet" | "redis" | "rediss", _) => return false,
+            _ => {}
+        }
     }
     // Some account names are searchable but omitted from the compact description.
     let account = match &profile.connection {

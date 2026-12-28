@@ -101,9 +101,12 @@ impl TextInput {
         if !action.enabled(self) || self.is_composing() {
             return;
         }
-        self.interaction = selection::Interaction::Idle;
+        self.interaction.cancel_drag_or_paste();
         match action {
-            Action::Undo | Action::Redo => self.restore_edit(action == Action::Redo, cx),
+            Action::Undo | Action::Redo => {
+                self.interaction = selection::Interaction::Idle;
+                self.restore_edit(action == Action::Redo, cx);
+            }
             Action::SelectAll => self.select_all(cx),
             Action::Copy | Action::Cut => {
                 let range = self.selection();
@@ -134,25 +137,41 @@ impl TextInput {
                 crate::app::interaction::update_origin(&this, cx, |field, window, cx| {
                     field.interaction = selection::Interaction::Idle;
                     cx.notify();
-                    if field.accepts_text(window)
-                        && let Ok(selection) = result
-                        && let Some(text) = selection.current(cx)
-                        && !text.is_empty()
-                    {
-                        field.insert_text(&text, cx);
+                    if field.accepts_text(window) {
+                        field.paste_value(result.ok().and_then(|copy| copy.current(cx)), cx);
                     }
                 });
             });
             self.interaction = selection::Interaction::Pasting { _task: task };
             cx.notify();
-        } else if let Some(text) = clipboard.read_text(cx)
-            && !text.is_empty()
-        {
-            self.insert_text(&text, cx);
+            true
         } else {
-            return false;
+            self.paste_item(cx.read_from_clipboard(), cx)
         }
-        true
+    }
+
+    pub(in crate::app) fn paste_item(
+        &mut self,
+        item: Option<ClipboardItem>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = item.and_then(match self.mode {
+            TextMode::LocalPath => crate::app::clipboard::local_path,
+            _ => crate::app::clipboard::SelectionBuffer::text,
+        });
+        self.paste_value(text, cx)
+    }
+
+    fn paste_value(&mut self, text: Option<String>, cx: &mut Context<Self>) -> bool {
+        if let Some(text) = text.filter(|text| !text.is_empty()) {
+            self.insert_text(&text, cx);
+            return true;
+        }
+        // Enter must not confirm the old selection after an unusable path paste.
+        if self.mode == TextMode::LocalPath {
+            self.reject_edit(i18n_key::PICKER_INVALID_PATH, cx);
+        }
+        false
     }
 
     pub(in crate::app) fn is_paste_shortcut(stroke: &gpui::Keystroke) -> bool {
@@ -220,7 +239,7 @@ impl TextInput {
         if let Some(editor) = &mut self.sql {
             editor.completion = None;
         }
-        self.interaction = selection::Interaction::Idle;
+        self.interaction.cancel_drag_or_paste();
         self.history.boundary();
         let owner = cx.weak_entity();
         let host = window.window_handle();

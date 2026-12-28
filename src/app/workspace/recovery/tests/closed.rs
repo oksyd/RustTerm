@@ -77,6 +77,65 @@ fn recently_closed_preserves_ssh_numbers_and_aliases_only_for_display(
     });
 }
 
+fn reopen_matching_tab(
+    owner: &Entity<Workspace>,
+    cx: &mut gpui::VisualTestContext,
+    from_menu: bool,
+    query: &str,
+) {
+    use crate::app::workspace::palette::PaletteScope;
+    Workspace::in_test_window(owner, cx, |ws, window, cx| {
+        if from_menu {
+            ws.open_tab_menu(
+                ws.primary.tabs[0].id,
+                gpui::point(gpui::px(30.), gpui::px(50.)),
+                window,
+                cx,
+            );
+        } else {
+            ws.toggle_palette(PaletteScope::Commands, window, cx);
+        }
+    });
+    cx.run_until_parked();
+    if from_menu {
+        cx.simulate_keystrokes("end right");
+        cx.run_until_parked();
+    }
+    cx.simulate_input(query);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn reopening_by_exact_title_prefers_the_named_tab_over_a_newer_prefix(
+    app: &mut gpui::TestAppContext,
+) {
+    let profiles = ["Build", "Build-backup", "Current"]
+        .map(|name| Profile::local(name, LocalConfig::default()));
+    for from_menu in [false, true] {
+        let (config, state) = startup_layout(&profiles, 2);
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+            ws.cancel_workspace_recovery(window, cx);
+            let closing = [ws.primary.tabs[0].focused, ws.primary.tabs[1].focused];
+            ws.remove_hosted_panes(&closing, window, cx);
+            assert_eq!(ws.last_closed_tab().unwrap().1, "Build-backup");
+        });
+        reopen_matching_tab(&owner, cx, from_menu, "build");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.tabs.len(), 2, "menu={from_menu}");
+            assert_eq!(
+                ws.primary.selected().unwrap().title,
+                "Build",
+                "menu={from_menu}"
+            );
+            assert_eq!(ws.last_closed_tab().unwrap().1, "Build-backup");
+        });
+    }
+}
+
 #[gpui::test]
 fn recently_closed_search_reopens_the_matching_host_among_equal_names(
     app: &mut gpui::TestAppContext,
@@ -146,8 +205,41 @@ fn check_reopen_by_detail(
 }
 
 #[gpui::test]
+fn recently_closed_uses_the_split_name_shown_at_close(app: &mut gpui::TestAppContext) {
+    let profiles = ["Build", "Logs"].map(|name| Profile::local(name, LocalConfig::default()));
+    let (config, mut state) = startup_layout(&profiles, 0);
+    split_first_pair(&mut state);
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        window.activate_window();
+        ws.cancel_workspace_recovery(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-shift-j");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        assert_eq!(
+            ws.workspace_tab_title(ws.primary.selected().unwrap()),
+            "Logs +1"
+        );
+    });
+    let close = cx.debug_bounds("active-tab-close").unwrap().center();
+    cx.simulate_click(close, Default::default());
+    cx.run_until_parked();
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        let (id, name, details) = ws.recent_tabs(true).next().unwrap();
+        assert_eq!(name, "Logs");
+        assert_eq!(details.join(" ").matches("Build").count(), 1);
+        ws.reopen_closed_tab(id, window, cx);
+        assert_eq!(
+            ws.workspace_tab_title(ws.primary.selected().unwrap()),
+            "Logs +1"
+        );
+    });
+}
+
+#[gpui::test]
 fn recently_closed_search_finds_a_split_by_its_unfocused_ssh_alias(app: &mut gpui::TestAppContext) {
-    use crate::app::workspace::palette::PaletteScope;
     let profiles = [
         Profile::local("Local", LocalConfig::default()),
         Profile::ssh("Build", Default::default()),
@@ -169,25 +261,8 @@ fn recently_closed_search_finds_a_split_by_its_unfocused_ssh_alias(app: &mut gpu
             ws.session_names.set_alias(ids[1], "BuildLogs");
             ws.remove_hosted_panes(&ids, window, cx);
             ws.remove_hosted_panes(&[ws.primary.tabs[0].focused], window, cx);
-            if from_menu {
-                ws.open_tab_menu(
-                    ws.primary.tabs[0].id,
-                    gpui::point(gpui::px(30.), gpui::px(50.)),
-                    window,
-                    cx,
-                );
-            } else {
-                ws.toggle_palette(PaletteScope::Commands, window, cx);
-            }
         });
-        cx.run_until_parked();
-        if from_menu {
-            cx.simulate_keystrokes("end right");
-            cx.run_until_parked();
-        }
-        cx.simulate_input("buildlogs");
-        cx.simulate_keystrokes("enter");
-        cx.run_until_parked();
+        reopen_matching_tab(&owner, cx, from_menu, "buildlogs");
         owner.read_with(cx, |ws, _| {
             assert_eq!(
                 ws.primary.tabs.len(),
@@ -237,7 +312,15 @@ fn reopening_a_closed_split_creates_fresh_sessions_in_the_original_layout(
         ws.confirm_hosted_close(ids.clone(), window, cx);
         assert!(ws.primary.tabs.is_empty());
         assert!(ws.panes.is_empty());
-        assert_eq!(ws.last_closed_tab().map(|(_, title)| title), Some("Pair"));
+        assert_eq!(ws.last_closed_tab().map(|(_, title)| title), Some("Right"));
+        assert!(
+            ws.recent_tabs(true)
+                .next()
+                .unwrap()
+                .2
+                .join(" ")
+                .contains("Pair")
+        );
         window.activate_window();
         ws.toggle_palette(PaletteScope::Commands, window, cx);
         assert!(ws.primary.ui.palette.is_open());

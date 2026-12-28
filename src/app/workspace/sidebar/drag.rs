@@ -13,6 +13,15 @@ struct LibraryDragPreview {
     scroll: gpui::ScrollHandle,
 }
 
+fn insertion_line(style: gpui::StyleRefinement, after: bool) -> gpui::StyleRefinement {
+    let line = style.border_color(rgb(ui::colors().accent));
+    if after {
+        line.border_b_2()
+    } else {
+        line.border_t_2()
+    }
+}
+
 impl LibraryDragPreview {
     fn edge(&self, window: &Window) -> gpui::Pixels {
         let bounds = self.scroll.bounds();
@@ -101,12 +110,7 @@ impl Workspace {
                     } else if drag.group {
                         style.bg(rgb(ui::colors().selected))
                     } else {
-                        let line = style.border_color(rgb(ui::colors().accent));
-                        if after {
-                            line.border_b_2()
-                        } else {
-                            line.border_t_2()
-                        }
+                        insertion_line(style, after)
                     }
                 })
                 .on_drop(cx.listener(move |this, drag: &LibraryDrag, window, cx| {
@@ -137,39 +141,50 @@ impl Workspace {
         parent: Option<Uuid>,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let mut heading = heading
+        let heading = heading
             .drag_over::<LibraryDrag>(|style, _, _, _| style.bg(rgb(ui::colors().selected)))
             .on_drop(cx.listener(move |this, drag: &LibraryDrag, window, cx| {
                 this.move_library_item(drag, group, None, window, cx);
             }));
-        if let Some(id) = group {
-            // Only groups use the upper edge for sibling ordering.
-            // Connections can drop anywhere on the heading.
-            heading = heading.child(
-                div()
-                    .id("group-insert-before")
-                    .absolute()
-                    .top_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(5.))
-                    .drag_over::<LibraryDrag>(|style, drag, _, _| {
-                        if drag.group {
-                            style.bg(rgb(ui::colors().accent))
+        let Some(id) = group.filter(|_| cx.has_active_drag()) else {
+            return heading;
+        };
+        // Only groups use the edges for sibling ordering. Connections can
+        // drop anywhere on the heading.
+        heading.children([false, true].map(|after| {
+            div()
+                .absolute()
+                .when_else(after, |zone| zone.bottom_0(), |zone| zone.top_0())
+                .left_0()
+                .right_0()
+                .h(px(5.))
+                .drag_over::<LibraryDrag>(move |style, drag, _, _| {
+                    if drag.group && drag.id != id {
+                        insertion_line(style, after)
+                    } else {
+                        style
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &LibraryDrag, window, cx| {
+                    if !drag.group {
+                        this.move_library_item(drag, group, None, window, cx);
+                    } else if drag.id != id {
+                        let before = if after {
+                            // The next sibling can be hidden by a filter.
+                            this.config
+                                .groups
+                                .iter()
+                                .filter(|g| g.parent == parent)
+                                .skip_while(|g| g.id != id)
+                                .nth(1)
+                                .map(|g| g.id)
                         } else {
-                            style
-                        }
-                    })
-                    .on_drop(cx.listener(move |this, drag: &LibraryDrag, window, cx| {
-                        if drag.group {
-                            this.move_library_item(drag, parent, Some(id), window, cx);
-                        } else {
-                            this.move_library_item(drag, group, None, window, cx);
-                        }
-                    })),
-            );
-        }
-        heading
+                            Some(id)
+                        };
+                        this.move_library_item(drag, parent, before, window, cx);
+                    }
+                }))
+        }))
     }
 
     pub(super) fn move_library_item(

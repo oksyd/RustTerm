@@ -13,7 +13,7 @@ pub(super) struct ClosedTab {
     id: usize,
     window: gpui::WindowId,
     kind: ConnectionKind,
-    // The live SSH label belongs to history. Keep the saved title for reopening.
+    // History follows the focused pane. The saved tab keeps its own title.
     display_title: String,
     details: Vec<String>,
     neighbours: TabNeighbours,
@@ -84,14 +84,8 @@ impl Workspace {
             .iter()
             .find_map(|(&id, &position)| (position == saved.focused).then_some(id))?;
         let profile = self.pane_profiles.get(&focused)?;
-        let display_title = if tab.layout.is_split()
-            && !self.session_names.contains(focused)
-            && positions.len() == tab.layout.pane_ids().count()
-        {
-            tab.title.clone()
-        } else {
-            self.session_names.name(focused, &profile.name)
-        };
+        let display_title = self.session_names.name(focused, &profile.name);
+        let split = tab.layout.is_split();
         // Reopening targets a whole tab. Both search surfaces must find it
         // through any restorable pane without indexing a removed target.
         let mut skipped = SkippedPanes::default();
@@ -105,17 +99,27 @@ impl Workspace {
                 }
                 continue;
             }
-            if tab.layout.is_split()
+            if split
                 && let Some(name) = self.pane_display_name(pane)
                 && name != display_title
             {
                 details.push(name);
             }
-            details.extend(self.tab_details(pane, Some(groups), routes, cx));
+            details.extend(self.tab_details(pane, Some(groups), routes, cx).lines);
         }
-        if tab.layout.is_split() && details.len() > 1 {
-            // Truncate the row as a whole instead of squeezing each field.
-            details = vec![details.join(" · ")];
+        if split {
+            // A partial split's saved title may name a removed pane.
+            if skipped.missing == 0
+                && skipped.changed == 0
+                && tab.title != display_title
+                && !details.contains(&tab.title)
+            {
+                details.push(tab.title.clone());
+            }
+            if details.len() > 1 {
+                // Truncate the row as a whole instead of squeezing each field.
+                details = vec![details.join(" · ")];
+            }
         }
         Some(ClosedTab {
             id: tab.id,
@@ -179,7 +183,7 @@ impl Workspace {
     pub(in crate::app::workspace) fn recent_tabs(
         &self,
         searching: bool,
-    ) -> impl ExactSizeIterator<Item = (usize, String, &[String])> + '_ {
+    ) -> impl ExactSizeIterator<Item = (usize, String, Vec<String>)> + '_ {
         let closed = &self.recovery.closed;
         closed.iter().rev().map(move |entry| {
             let title = &entry.display_title;
@@ -187,20 +191,32 @@ impl Workspace {
                 || closed
                     .iter()
                     .any(|other| other.id != entry.id && other.display_title == *title);
-            let details = if detailed {
-                entry.details.as_slice()
+            let mut details = if detailed {
+                entry.details.clone()
             } else {
-                &[]
+                Vec::new()
             };
             let count = entry.panes.len() + entry.skipped.missing + entry.skipped.changed;
-            let caption = if count > 1 {
-                let split = rustterm::trf!(i18n_key::WORKSPACE_CLOSED_SPLIT, count = count);
-                format!("{title} · {split}")
+            let context = if count > 1 {
+                Some(rustterm::trf!(
+                    i18n_key::WORKSPACE_CLOSED_SPLIT,
+                    count = count
+                ))
             } else if details.is_empty() || entry.kind == ConnectionKind::Local {
-                format!("{title} · {}", entry.kind.label())
+                Some(entry.kind.label().to_owned())
             } else {
-                title.clone()
+                None
             };
+            let mut caption = title.clone();
+            if let Some(context) = context {
+                // Search ranks the title alone, including when it contains a separator.
+                if searching {
+                    details.insert(0, context);
+                } else {
+                    caption.push_str(" · ");
+                    caption.push_str(&context);
+                }
+            }
             (entry.id, caption, details)
         })
     }

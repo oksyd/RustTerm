@@ -30,6 +30,7 @@ sftp-queue-full = Could not add this batch. The queue holds up to { $limit } ite
 sftp-could-not-create-folder-error = Could not create folder: { $error }
 
 sftp-copy-remote-path = Copy remote path
+sftp-upload-into-folder = Upload to this folder
 
 sftp-could-not-read-directory-error = Could not read directory: { $error }
 

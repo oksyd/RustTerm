@@ -11,6 +11,7 @@ mod windows;
 use super::Workspace;
 use crate::app::layout::Axis;
 use crate::app::ui;
+use crate::app::workspace::tab_groups::tab_profile;
 use crate::app::workspace::tab_windows::moves::{Destination, Dragged, Edge};
 use drop_site::{Slot, insertion};
 use gpui::prelude::*;
@@ -19,6 +20,7 @@ use gpui::{
     Pixels, Point, Stateful, Subscription, WeakEntity, Window, WindowId, canvas, div, fill, point,
     px, rgb, size,
 };
+use rustterm::config::Uuid;
 use rustterm::i18n::{messages as key, tr};
 use std::{
     collections::HashMap,
@@ -88,6 +90,7 @@ struct Active {
     source: AnyWindowHandle,
     drag: Dragged,
     pinned: bool,
+    profile: Option<Uuid>,
     owner: WeakEntity<Workspace>,
     marker: Option<Marker>,
     native_preview_visible: bool,
@@ -266,7 +269,7 @@ pub(in crate::app::workspace) fn pane_site(
     .inset_0()
 }
 
-pub(in crate::app::workspace) fn drop_slot(element: Stateful<Div>, id: usize) -> Stateful<Div> {
+pub(super) fn drop_slot(element: Stateful<Div>, id: usize, group: Option<Uuid>) -> Stateful<Div> {
     element.child(
         canvas(
             move |bounds, window, cx| {
@@ -277,6 +280,7 @@ pub(in crate::app::workspace) fn drop_slot(element: Stateful<Div>, id: usize) ->
                     .or_default();
                 list.push(Slot {
                     first: id,
+                    group,
                     left: bounds.left().into(),
                     right: bounds.right().into(),
                 });
@@ -292,10 +296,11 @@ pub(in crate::app::workspace) fn tab(
     element: Stateful<Div>,
     tab: &super::Tab,
     title: String,
+    group: Option<Uuid>,
     owner: WeakEntity<Workspace>,
 ) -> Stateful<Div> {
     let (id, pinned) = (tab.id, tab.pinned);
-    drop_slot(element, id).on_drag(Label(title), move |label, _, window, cx| {
+    drop_slot(element, id, group).on_drag(Label(title), move |label, _, window, cx| {
         begin(Dragged::Tab(id), pinned, owner.clone(), label, window, cx)
     })
 }
@@ -308,6 +313,18 @@ fn begin(
     window: &mut Window,
     cx: &mut App,
 ) -> gpui::Entity<Label> {
+    // A lone SSH tab can join a group in another window. A torn-off pane
+    // belongs to its own connection, even in a mixed split.
+    let profile = owner.upgrade().and_then(|owner| {
+        let ws = owner.read(cx);
+        match drag {
+            Dragged::Tab(id) => {
+                let tab = ws.host(window).tabs.iter().find(|tab| tab.id == id)?;
+                tab_profile(tab, &ws.pane_profiles)
+            }
+            Dragged::Pane { pane, .. } => ws.pane_profiles.current(&pane).map(|p| p.id),
+        }
+    });
     let escape = cx.intercept_keystrokes(|event, window, cx| {
         if event.keystroke.key == "escape" && cx.default_global::<Targets>().active.take().is_some()
         {
@@ -334,6 +351,7 @@ fn begin(
         source: window.window_handle(),
         drag,
         pinned,
+        profile,
         owner,
         marker: None,
         native_preview_visible: false,
@@ -504,6 +522,7 @@ impl Targets {
             position.x.into(),
             strip.visible_pins,
             active.pinned,
+            active.profile,
         );
         Some(Marker::Strip {
             window,
@@ -694,6 +713,22 @@ mod tests {
             (point(px(x), strip.bounds.center().y), px(second.right))
         });
         let from = cx.debug_bounds("active-workspace-tab").unwrap().center();
+        let preview = drop_on_strip(cx, from, to);
+        let dropped = cx.debug_bounds("active-workspace-tab").unwrap();
+        let edge = if dragging_pin {
+            dropped.right()
+        } else {
+            dropped.left()
+        };
+        assert_eq!(edge, boundary);
+        assert_eq!(preview, edge);
+    }
+
+    fn drop_on_strip(
+        cx: &mut gpui::VisualTestContext,
+        from: Point<Pixels>,
+        to: Point<Pixels>,
+    ) -> Pixels {
         drag(cx, from, to);
         let preview = cx.update(|_, cx| {
             let active = cx.global::<Targets>().active.as_ref().unwrap();
@@ -704,14 +739,77 @@ mod tests {
         });
         cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
         cx.run_until_parked();
-        let dropped = cx.debug_bounds("active-workspace-tab").unwrap();
-        let edge = if dragging_pin {
-            dropped.right()
-        } else {
-            dropped.left()
+        preview
+    }
+
+    #[gpui::test]
+    fn expanded_ssh_group_accepts_member_reordering_and_previews_external_drops_at_its_edges(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ws, ref mut cx) = super::super::strip_tests::grouped_workspace(app);
+        cx.simulate_resize(size(px(1480.), px(700.)));
+        cx.run_until_parked();
+        let order = |cx: &mut gpui::VisualTestContext| {
+            ws.read_with(cx, |ws, _| {
+                ws.primary.tabs.iter().map(|t| t.id).collect::<Vec<_>>()
+            })
         };
-        assert_eq!(edge, boundary);
-        assert_eq!(preview, edge);
+        let [local, first, last] = order(cx)[..] else {
+            panic!("expected a local tab and two SSH tabs");
+        };
+        let header = cx.debug_bounds("ssh-tab-group-expanded").unwrap();
+        let last_tab = cx.debug_bounds("active-workspace-tab").unwrap();
+        let (_, local_center) = first_tab(cx);
+        let left = point(header.right() + px(5.), header.center().y);
+        let right = point(last_tab.left() + px(5.), last_tab.center().y);
+        let preview = drop_on_strip(cx, last_tab.center(), left);
+        assert_eq!(order(cx), [local, last, first]);
+        assert_eq!(preview, header.right());
+
+        let before = drop_on_strip(cx, local_center, left);
+        assert_eq!(order(cx), [local, last, first]);
+        let after = drop_on_strip(cx, local_center, right);
+        assert_eq!(order(cx), [last, first, local]);
+        assert_eq!((before, after), (header.left(), last_tab.right()));
+    }
+
+    #[gpui::test]
+    fn external_drop_keeps_offscreen_ssh_members_together_before_the_next_tab(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ws, ref mut cx) = super::super::strip_tests::grouped_workspace(app);
+        cx.simulate_resize(size(px(1100.), px(700.)));
+        let mut expected = ws.update_in(cx, |ws, window, cx| {
+            let ssh = ws
+                .pane_profiles
+                .current(&ws.primary.tabs[1].focused)
+                .unwrap();
+            let extra = std::iter::repeat_n(ssh.clone(), 6);
+            for profile in extra.chain([Profile::local("Tail", LocalConfig::default())]) {
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+            }
+            ws.set_active(0, window, cx);
+            ws.primary.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>()
+        });
+        cx.run_until_parked();
+        let (_, from) = first_tab(cx);
+        let (to, edge) = cx.update(|window, cx| {
+            let strip = &cx.global::<Targets>().strips[&window.window_handle().window_id()];
+            let last = strip.slots.last().unwrap();
+            assert!(last.group.is_some());
+            assert!(strip.slots.len() < expected.len());
+            (
+                point(px(last.right - 3.), strip.bounds.center().y),
+                px(last.right),
+            )
+        });
+        assert_eq!(drop_on_strip(cx, from, to), edge);
+        let tail = expected.len() - 1;
+        expected[..tail].rotate_left(1);
+        ws.read_with(cx, |ws, _| {
+            assert!(ws.primary.tabs.iter().map(|tab| tab.id).eq(expected));
+        });
     }
 
     #[gpui::test]

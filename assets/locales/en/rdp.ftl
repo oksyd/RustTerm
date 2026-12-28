@@ -743,7 +743,9 @@ rdp-file-route = RDP files cannot represent the SSH, VPN or proxy route for this
 
 rdp-file-read-failed = Could not open the RDP file. Select a regular file up to 1 MiB.
 
-rdp-file-exists = A file with this name already exists. Choose another name.
+rdp-file-extension = Use the .rdp file extension.
+
+rdp-file-exists = This name is already in use. Choose another name.
 
 rdp-file-write-failed = Could not save the RDP file.
 

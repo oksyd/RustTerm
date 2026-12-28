@@ -86,6 +86,7 @@ pub struct TerminalView {
     search_input: Entity<TextInput>,
     search_seed: search::Seed,
     search_origin: Option<search::Origin>,
+    search_enter_pressed: bool,
     search_case: bool,
     search_scope: search::Scope,
     show_final_alternate: bool,
@@ -263,37 +264,23 @@ impl TerminalView {
 
     /// Connection metadata belongs to the pane chrome, never to terminal output.
     pub fn set_profile(&mut self, profile: &Profile, cx: &mut Context<Self>) {
+        use crate::app::route_labels::{host, ssh_login, ssh_target};
         self.display_name = profile.name.clone();
         match &profile.connection {
             Connection::Ssh(ssh) => {
                 self.configured_production = ssh.production_protection;
                 self.kind = TerminalKind::Ssh;
-                let host = if ssh.host.contains(':') && !ssh.host.starts_with('[') {
-                    format!("[{}]", ssh.host)
-                } else {
-                    ssh.host.clone()
-                };
-                self.target = Some(if ssh.port == 22 {
-                    format!("{}@{host}", ssh.username)
-                } else {
-                    format!("{}@{host}:{}", ssh.username, ssh.port)
-                });
+                let login = ssh_login(ssh);
+                self.target = Some(ssh_target(&login).to_owned());
                 self.local_shell = None;
-                self.shell = format!(
-                    "{} · {}@{}:{}",
-                    profile.name, ssh.username, ssh.host, ssh.port
-                );
+                self.shell = format!("{} · {login}", profile.name);
             }
             Connection::Telnet(telnet) => {
                 self.kind = TerminalKind::Telnet;
-                let host = if telnet.host.contains(':') && !telnet.host.starts_with('[') {
-                    format!("[{}]", telnet.host)
-                } else {
-                    telnet.host.clone()
-                };
-                self.target = Some(format!("{host}:{}", telnet.port));
+                let address = host(&telnet.host, telnet.port);
+                self.shell = format!("{} · {address}", profile.name);
+                self.target = Some(address);
                 self.local_shell = None;
-                self.shell = format!("{} · {host}:{}", profile.name, telnet.port);
             }
             Connection::Local(local) => {
                 self.kind = TerminalKind::Local;

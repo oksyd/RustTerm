@@ -22,6 +22,12 @@ use std::collections::HashMap;
 
 use super::menus::APPLICATION_MENUS;
 
+#[derive(Default)]
+pub(super) struct TabDetails {
+    pub(super) lines: Vec<String>,
+    pub(super) group_line: Option<usize>,
+}
+
 impl Tab {
     fn additional_panes(&self) -> Option<String> {
         self.layout.is_split().then(|| {
@@ -610,24 +616,27 @@ impl Workspace {
         groups: Option<&HashMap<Uuid, String>>,
         routes: &RouteLabels<'_>,
         cx: &App,
-    ) -> Vec<String> {
-        let mut details = Vec::new();
+    ) -> TabDetails {
+        let mut details = TabDetails::default();
         if let Some(profile) = self.pane_profiles.get(&pane) {
             if let Some(groups) = groups {
-                details.extend(self.original_name_if_aliased(pane));
+                details.lines.extend(self.original_name_if_aliased(pane));
                 if let Some(path) = profile.group.and_then(|group| groups.get(&group)) {
-                    details.push(path.clone());
+                    details.group_line = Some(details.lines.len());
+                    details.lines.push(path.clone());
                 }
             }
             if self.pane_profiles.previous_target(pane)
                 || (groups.is_some() && !matches!(profile.connection, Connection::Local(_)))
             {
-                details.push(self.session_description(pane, profile, routes));
+                details
+                    .lines
+                    .push(self.session_description(pane, profile, routes));
             }
             if (groups.is_some() || !matches!(profile.connection, Connection::Local(_)))
                 && let Some(path) = self.session_directory(pane, &profile.connection, cx)
             {
-                details.push(path);
+                details.lines.push(path);
             }
         }
         details
@@ -647,7 +656,7 @@ impl Workspace {
                 line.push_str(" · ");
                 line.push_str(tr(i18n_key::CONNECTIONS_PRODUCTION));
             }
-            for detail in self.tab_details(pane, Some(&groups), &routes, cx) {
+            for detail in self.tab_details(pane, Some(&groups), &routes, cx).lines {
                 line.push_str(" · ");
                 line.push_str(&detail);
             }
@@ -667,22 +676,23 @@ impl Workspace {
 
     // Keep the editor focused through mouse-down. A paste can finish before
     // release, and dragging or explicitly closing a tab has its own handler.
-    fn tab_activation(
+    pub(super) fn tab_activation(
         cx: &Context<Self>,
-        activate: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
-        cx.listener(move |this, _, window, cx| {
+        activate: impl Fn(&mut Self, &gpui::ClickEvent, &mut Window, &mut Context<Self>) + 'static,
+    ) -> impl FnOnce(Stateful<Div>) -> Stateful<Div> {
+        let on_click = cx.listener(move |this, event, window, cx| {
             if !this.input_composing(window, cx) {
-                activate(this, window, cx);
+                activate(this, event, window, cx);
             }
-        })
+        });
+        move |button| ui::preserve_input_focus(button).on_click(on_click)
     }
 
     fn render_workspace_tab(
         &self,
         tab: &Tab,
         appearance: TabAppearance,
-        group_color: Option<u32>,
+        group: Option<(Uuid, u32)>,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = tab.id;
@@ -770,10 +780,14 @@ impl Workspace {
                         .bg(rgb(color)),
                 )
             })
-            .map(ui::preserve_input_focus)
-            .on_click(Self::tab_activation(cx, move |this, window, cx| {
+            .map(Self::tab_activation(cx, move |this, _, window, cx| {
                 this.select_hosted_tab(id, window, cx);
             }))
+            .capture_any_mouse_down(|event, window, _| {
+                if event.button == MouseButton::Middle {
+                    window.prevent_default();
+                }
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -801,6 +815,15 @@ impl Workspace {
                 )
             })
             .when(!tab.pinned, |d| {
+                let d = d.on_aux_click(cx.listener(
+                    move |this, click: &gpui::ClickEvent, window, cx| {
+                        if click.is_middle_click() {
+                            cx.stop_propagation();
+                            this.dismiss_menu(window, cx);
+                            this.confirm_hosted_close(leaves.clone(), window, cx);
+                        }
+                    },
+                ));
                 d.child(
                     icon_button(
                         ("tab-close", id),
@@ -841,7 +864,7 @@ impl Workspace {
                     .w(px(1.))
                     .bg(rgb(ui::colors().border)),
             )
-            .when_some(group_color, |tab, color| {
+            .when_some(group, |tab, (_, color)| {
                 tab.child(
                     div()
                         .absolute()
@@ -852,7 +875,14 @@ impl Workspace {
                         .bg(rgb(color)),
                 )
             });
-        tab_drag::tab(element, tab, title, cx.weak_entity()).into_any_element()
+        tab_drag::tab(
+            element,
+            tab,
+            title,
+            group.map(|(id, _)| id),
+            cx.weak_entity(),
+        )
+        .into_any_element()
     }
 
     fn tab_group_label(&self, host: &SessionWindow, group: &TabGroup) -> (&str, &str) {
@@ -1014,7 +1044,7 @@ impl Workspace {
             .on_drop(cx.listener(move |this, drag: &TabDrag, _, cx| {
                 this.reorder_tab(drag.id, first, drag.whole_group, cx);
             }));
-        tab_drag::drop_slot(element, first).into_any_element()
+        tab_drag::drop_slot(element, first, Some(profile)).into_any_element()
     }
 
     pub(super) fn render_tabs(
@@ -1122,7 +1152,7 @@ impl Workspace {
                         },
                         entry
                             .profile
-                            .map(|profile| owner.tab_group_colors.color(profile)),
+                            .map(|profile| (profile, owner.tab_group_colors.color(profile))),
                         cx,
                     ),
                 );
@@ -1144,8 +1174,7 @@ impl Workspace {
                 .debug_selector(|| "new-workspace-tab".into())
                 .mx(px(NEW_TAB_MARGIN))
                 .tab_index(0)
-                .map(ui::preserve_input_focus)
-                .on_click(Self::tab_activation(cx, |this, window, cx| {
+                .map(Self::tab_activation(cx, |this, _, window, cx| {
                     this.pane_event(&PaneEvent::NewTab, window, cx)
                 })),
             )
@@ -1162,8 +1191,7 @@ impl Workspace {
                     .debug_selector(|| "all-workspace-tabs".into())
                     .child(self.menu_button_bounds(menu, cx))
                     .tab_index(0)
-                    .map(ui::preserve_input_focus)
-                    .on_click(Self::tab_activation(cx, move |this, window, cx| {
+                    .map(Self::tab_activation(cx, move |this, _, window, cx| {
                         this.toggle_menu(menu, window, cx)
                     })),
                 )
@@ -1383,7 +1411,7 @@ mod strip_tests {
         (dir, owner, cx)
     }
 
-    fn grouped_workspace(
+    pub(super) fn grouped_workspace(
         app: &mut gpui::TestAppContext,
     ) -> (
         tempfile::TempDir,
@@ -1410,6 +1438,40 @@ mod strip_tests {
         });
         cx.run_until_parked();
         (dir, owner, cx)
+    }
+
+    #[gpui::test]
+    fn middle_click_closes_only_unpinned_tabs_without_switching(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        let other = owner.read_with(cx, |ws, _| ws.primary.tabs[1].id);
+        for pinned in [true, false] {
+            owner.update_in(cx, |ws, window, cx| {
+                ws.set_tab_pinned(other, pinned, cx);
+                ws.select_hosted_tab(other, window, cx);
+            });
+            cx.run_until_parked();
+            let tab = cx.debug_bounds("active-workspace-tab").unwrap().center();
+            let active = owner.update_in(cx, |ws, window, cx| {
+                ws.set_active(2, window, cx);
+                ws.session_filter.read(cx).focus_handle().focus(window, cx);
+                ws.primary.focused()
+            });
+            cx.run_until_parked();
+            let outside = cx.debug_bounds("active-workspace-tab").unwrap().center();
+            cx.simulate_mouse_down(tab, MouseButton::Middle, Default::default());
+            cx.simulate_mouse_up(outside, MouseButton::Middle, Default::default());
+            cx.run_until_parked();
+            assert_eq!(owner.read_with(cx, |ws, _| ws.primary.tabs.len()), 3);
+            cx.simulate_mouse_down(tab, MouseButton::Middle, Default::default());
+            cx.simulate_mouse_up(tab, MouseButton::Middle, Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let ws = owner.read(cx);
+                assert_eq!(ws.primary.focused(), active);
+                assert_eq!(ws.host_of_tab(other).is_some(), pinned);
+                assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+            });
+        }
     }
 
     #[gpui::test]

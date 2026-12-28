@@ -92,12 +92,18 @@ impl Workspace {
         window: &Window,
         cx: &App,
     ) -> Option<&Entity<AuthPrompt>> {
-        if self.ui_for(window).blocks_session_change() {
+        // Leave the challenge pending while a panel covers its pane and owns keyboard input.
+        let host = self.host(window);
+        if host.ui.blocks_session_change()
+            || host.dock.overlay
+            || (window.window_handle() == self.primary.state.handle
+                && self.sidebar_overlay_active())
+        {
             return None;
         }
         let binding = self
             .panes
-            .mounted(self.window_focus(window))?
+            .mounted(host.focused())?
             .authentication
             .as_ref()?;
         binding
@@ -130,5 +136,85 @@ impl Workspace {
             .mounted(id)
             .and_then(|entry| entry.authentication.as_ref())
             .is_some_and(|auth| auth.prompt.read(cx).is_active())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{Workspace, test_support::workspace};
+    use gpui::{Entity, VisualTestContext, px, size};
+    use rustterm::session::{AuthenticationChallenge, AuthenticationPrompt, AuthenticationService};
+
+    fn request_code(
+        owner: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> tokio::sync::oneshot::Receiver<Vec<rustterm::config::Secret>> {
+        let (reply, response) = tokio::sync::oneshot::channel();
+        owner.update_in(cx, |ws, window, cx| {
+            ws.start_authentication(ws.window_focus(window), cx)
+                .try_send(AuthenticationChallenge {
+                    service: AuthenticationService::Ssh,
+                    host: "server.example".into(),
+                    username: "dev".into(),
+                    name: "Sign in".into(),
+                    instructions: String::new(),
+                    prompts: vec![AuthenticationPrompt {
+                        label: "Code".into(),
+                        echo: false,
+                    }],
+                    cancelled: Default::default(),
+                    reply,
+                })
+                .unwrap();
+        });
+        cx.run_until_parked();
+        response
+    }
+
+    #[gpui::test]
+    fn delayed_challenge_waits_for_the_connection_overlay(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        cx.simulate_resize(size(px(550.), px(720.)));
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("ctrl-shift-b");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("add-connection").is_some());
+        cx.simulate_input("lo");
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.library_search.query.read(cx).value(), "lo");
+        });
+        let mut reply = request_code(&owner, cx);
+        cx.simulate_input("cal");
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.library_search.query.read(cx).value(), "local");
+        });
+        cx.simulate_keystrokes("escape escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("auth-continue").is_some());
+        cx.simulate_keystrokes("1 2 3 enter");
+        assert_eq!(reply.try_recv().unwrap()[0].expose(), "123");
+    }
+
+    #[gpui::test]
+    fn delayed_challenge_waits_for_the_tool_overlay(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        cx.simulate_resize(size(px(550.), px(720.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_session_tool(crate::app::pane::SessionTool::Commands, window, cx);
+        });
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.primary.dock.overlay));
+        let tool = cx.update(|window, cx| window.focused(cx).unwrap());
+        let mut reply = request_code(&owner, cx);
+        assert!(cx.update(|window, _| tool.is_focused(window)));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("escape").unwrap(),
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-utility").is_none());
+        cx.simulate_keystrokes("1 2 3 enter");
+        assert_eq!(reply.try_recv().unwrap()[0].expose(), "123");
     }
 }

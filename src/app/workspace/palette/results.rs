@@ -189,6 +189,7 @@ impl Palette {
             _ if count == 0 => None,
             ("up", current) => Some((current.unwrap_or(0) + count - 1) % count),
             ("down", Some(current)) => Some((current + 1) % count),
+            ("end", _) => Some(count - 1),
             (_, None) => Some(0),
             (_, Some(current)) => {
                 let page = ui::page_rows(&self.scroll, f32::from(self.scope.row_height(window)));

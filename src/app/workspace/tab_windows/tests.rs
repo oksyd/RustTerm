@@ -134,6 +134,43 @@ fn detached_plus_opens_and_focuses_a_local_tab_in_its_own_window(app: &mut gpui:
 }
 
 #[gpui::test]
+fn closing_the_active_tab_keeps_typing_in_the_connection_filter(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, 1);
+    cx.simulate_resize(size(px(1450.), px(850.)));
+    let original = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let original = ws.primary.focused();
+        let slot = ws.reserve_pane(None, None);
+        ws.add_session(
+            Profile::local("Other", LocalConfig::default()),
+            Err(anyhow::anyhow!("offline")),
+            slot,
+            window,
+            cx,
+        );
+        original
+    });
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.session_filter.read(cx).focus_handle().focus(window, cx);
+    });
+    cx.simulate_input("prod");
+    let close = cx.debug_bounds("active-tab-close").unwrap();
+    cx.simulate_click(close.center(), Default::default());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert_eq!(ws.primary.tabs.len(), 1);
+        assert_eq!(ws.primary.focused(), original);
+        assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+    });
+    cx.simulate_input("1");
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.session_filter.read(cx).value(), "prod1");
+    });
+}
+
+#[gpui::test]
 fn closing_the_focused_split_follows_its_replacement(app: &mut gpui::TestAppContext) {
     let (_dir, owner, ref mut cx) = workspace(app, 1);
     cx.simulate_resize(size(px(1700.), px(1000.)));
@@ -1490,9 +1527,7 @@ fn merging_a_detached_tab_waits_for_the_connection_filter_paste(app: &mut gpui::
 }
 
 #[gpui::test]
-fn detaching_a_background_tab_preserves_the_source_windows_connection_filter(
-    app: &mut gpui::TestAppContext,
-) {
+fn detaching_tabs_preserves_the_source_windows_connection_filter(app: &mut gpui::TestAppContext) {
     let (_dir, owner, ref mut cx) = workspace(app, 1);
     cx.simulate_resize(size(px(1450.), px(850.)));
     let (background, active) = owner.update_in(cx, |ws, window, cx| {
@@ -1527,6 +1562,17 @@ fn detaching_a_background_tab_preserves_the_source_windows_connection_filter(
     cx.simulate_input("1");
     owner.read_with(cx, |ws, cx| {
         assert_eq!(ws.session_filter.read(cx).value(), "prod1")
+    });
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        ws.move_dragged_tab(ws.primary.selected().unwrap().id, None, None, window, cx);
+    });
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let ws = owner.read(cx);
+        assert!(ws.primary.tabs.is_empty());
+        assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
     });
 }
 
@@ -2460,7 +2506,19 @@ fn clicking_the_active_tab_uncovers_the_session_but_keeps_a_docked_tool(
     app: &mut gpui::TestAppContext,
 ) {
     let (_dir, owner, ref mut cx) = workspace(app, 1);
-    for (width, overlay) in [(450., true), (1480., false)] {
+    let handle = cx.update(|window, _| window.window_handle());
+    cx.simulate_window_decorations_change(
+        handle,
+        gpui::Decorations::Client {
+            tiling: gpui::Tiling::tiled(),
+        },
+    );
+    // With client-side controls, the narrowest window only has room for the tab menu.
+    for (width, overlay, in_menu) in [
+        (450., true, true),
+        (600., true, false),
+        (1480., false, false),
+    ] {
         cx.simulate_resize(size(px(width), px(650.)));
         Workspace::in_test_window(&owner, cx, |ws, window, cx| {
             window.activate_window();
@@ -2469,8 +2527,16 @@ fn clicking_the_active_tab_uncovers_the_session_but_keeps_a_docked_tool(
         cx.run_until_parked();
         assert!(cx.debug_bounds("session-utility").is_some());
         owner.read_with(cx, |ws, _| assert_eq!(ws.primary.dock.overlay, overlay));
-        let tab = cx.debug_bounds("active-workspace-tab").unwrap();
-        cx.simulate_click(tab.center(), Default::default());
+        if in_menu {
+            assert!(cx.debug_bounds("active-workspace-tab").is_none());
+            let menu = cx.debug_bounds("all-workspace-tabs").unwrap();
+            cx.simulate_click(menu.center(), Default::default());
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+        } else {
+            let tab = cx.debug_bounds("active-workspace-tab").unwrap();
+            cx.simulate_click(tab.center(), Default::default());
+        }
         cx.run_until_parked();
         assert_eq!(cx.debug_bounds("session-utility").is_none(), overlay);
         if overlay {

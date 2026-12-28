@@ -283,7 +283,7 @@ impl Workspace {
         {
             view.update(cx, |view, cx| view.suspend_control(cx));
         }
-        let Some((host, profiles)) = self.host_and_profiles(id) else {
+        let Some((host, profiles, _)) = self.host_and_sessions(id) else {
             return;
         };
         let index = index.min(host.tabs.len().saturating_sub(1));
@@ -629,6 +629,9 @@ impl Workspace {
             .bg(rgb(ui::colors().surface))
             .border_b_1()
             .border_color(rgb(ui::colors().border));
+        // This state lives only while the switcher is visible in this window.
+        let state = window.use_state(cx, |_, _| (gpui::ScrollHandle::new(), None));
+        let scroll = state.read(cx).0.clone();
         let mut target = None;
         let (tabs, active) = self.window_tabs(window.window_handle().window_id());
         if let Some(tab) = tabs.get(active) {
@@ -646,6 +649,7 @@ impl Workspace {
                     target = Some((id, position, focused));
                 }
                 let glyph = ui::Icon::for_connection(&profile.connection);
+                let buttons = scroll.clone();
                 strip = strip.child(
                     div()
                         .id(("compact-pane", id))
@@ -671,23 +675,30 @@ impl Workspace {
                         .child(ui::icon(glyph))
                         .child(self.session_label(id, &profile.name))
                         .map(|d| super::chrome::tab_drag::draggable_pane(d, id))
-                        .on_click(cx.listener(move |this, _, window, cx| {
+                        .map(Self::tab_activation(cx, move |this, event, window, cx| {
+                            // A wheel gesture can hide the focused pane button.
+                            if let gpui::ClickEvent::Keyboard(key) = event {
+                                let viewport = buttons.bounds();
+                                let visible = key.bounds.intersect(&viewport).size.width;
+                                if visible < key.bounds.size.width.min(viewport.size.width) {
+                                    buttons.scroll_to_item(position);
+                                    cx.notify();
+                                    return;
+                                }
+                            }
                             this.focus_pane(id, window, cx);
                         })),
                 );
             }
         }
-        // This state lives only while the switcher is visible in this window.
         // Ordinary repaints must leave a manually scrolled strip alone.
-        let state = window.use_state(cx, |_, _| (gpui::ScrollHandle::new(), None));
-        let scroll = state.update(cx, |(scroll, previous), _| {
+        state.update(cx, |(scroll, previous), _| {
             if target != *previous
                 && let Some((_, position, _)) = target
             {
                 scroll.scroll_to_item(position);
             }
             *previous = target;
-            scroll.clone()
         });
         let strip = strip
             .when_some(target, |strip, (_, position, _)| {
@@ -923,6 +934,41 @@ mod tests {
     }
 
     #[gpui::test]
+    fn compact_pane_click_preserves_the_pending_paste_and_restores_search_on_return(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = compact_panes(app);
+        let panes = owner.update_in(cx, |ws, window, cx| {
+            ws.panes[&ws.primary.focused()].open_search(window, cx);
+            ws.primary.selected().unwrap().layout.leaves()
+        });
+        cx.run_until_parked();
+        let search = cx.update(|window, cx| window.focused(cx).unwrap());
+        cx.simulate_input("log X");
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("shift-left ctrl-v");
+        let click = |cx: &mut gpui::VisualTestContext, id| {
+            let button = cx.debug_bounds(id).unwrap();
+            cx.simulate_click(
+                button.left_center() + point(px(18.), px(0.)),
+                Default::default(),
+            );
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| ws.primary.focused())
+        };
+        assert_eq!(click(cx, "compact-pane-1"), panes[0]);
+        assert!(cx.update(|window, _| search.is_focused(window)));
+        cx.update(|_, cx| copy.publish("42".into(), cx));
+        cx.run_until_parked();
+        assert_eq!(click(cx, "compact-pane-1"), panes[1]);
+        assert_eq!(click(cx, "compact-pane-0"), panes[0]);
+        assert!(cx.update(|window, _| search.is_focused(window)));
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("log 42"));
+    }
+
+    #[gpui::test]
     fn compact_pane_focus_reveals_buttons_without_selecting_the_session(
         app: &mut gpui::TestAppContext,
     ) {
@@ -961,6 +1007,41 @@ mod tests {
                 expected,
                 "{chord} up"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn compact_pane_keys_reveal_a_scrolled_away_button_before_switching(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for key in ["enter", "space"] {
+            let (_dir, owner, ref mut cx) = compact_panes(app);
+            let panes = owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().layout.leaves());
+            focus_first_button(&owner, cx);
+            cx.simulate_keystrokes("tab tab");
+            cx.run_until_parked();
+            let strip = cx.debug_bounds("compact-pane-switcher").unwrap();
+            assert!(cx.debug_bounds("compact-pane-2").unwrap().right() <= strip.right());
+            cx.simulate_event(gpui::ScrollEvent {
+                position: strip.center(),
+                delta: gpui::ScrollDelta::Lines(point(0., 20.)),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("compact-pane-2").unwrap().right() > strip.right());
+            for expected in [panes[0], panes[2]] {
+                cx.simulate_keystrokes(key);
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                });
+                cx.run_until_parked();
+                assert_eq!(
+                    owner.read_with(cx, |ws, _| ws.primary.focused()),
+                    expected,
+                    "{key}"
+                );
+                assert!(cx.debug_bounds("compact-pane-2").unwrap().right() <= strip.right());
+            }
         }
     }
 

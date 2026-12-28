@@ -39,6 +39,10 @@ impl Notices {
         self.error.as_ref()
     }
 
+    pub(super) fn active_error(&self) -> Option<&Message> {
+        self.error().filter(|_| !self.error_dismissed)
+    }
+
     fn changed(&mut self) {
         self.revision = self.revision.wrapping_add(1);
     }
@@ -78,10 +82,7 @@ impl Notices {
 
     pub(super) fn header(&self, snapshot: Option<&Snapshot>, show_error: bool) -> Option<String> {
         let mut notes = Vec::new();
-        if show_error
-            && !self.error_dismissed
-            && let Some(error) = self.error()
-        {
+        if show_error && let Some(error) = self.active_error() {
             notes.push(error.render());
         }
         notes.extend(

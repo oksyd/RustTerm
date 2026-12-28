@@ -447,6 +447,10 @@ impl Render for RdpView {
         let fullscreen = fullscreen || self.monitor_windows.is_some();
         let header = crate::app::pane::header(self.index, self.pane_close_visible)
             .min_w_0()
+            // Consume keys held across Escape before GPUI clicks the refocused button.
+            .capture_key_up(cx.listener(|this, event, window, cx| {
+                this.menu_key_up(event, window, cx);
+            }))
             .when(self.menu.is_some(), |header| {
                 header.on_any_mouse_down(cx.listener(|this, _, window, cx| {
                     this.return_from_menu(false, window, cx);
@@ -767,27 +771,6 @@ impl RdpView {
         self.toggle_desktop_fullscreen(window, cx);
         cx.emit(PaneEvent::Activity);
         cx.notify();
-    }
-
-    pub(super) fn render_menu_button(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
-        ui::icon_button(
-            ("rdp-menu", self.index),
-            Icon::More,
-            i18n_key::RDP_REMOTE_DESKTOP_ACTIONS,
-        )
-        .debug_selector(|| "rdp-actions".into())
-        .tab_index(0)
-        .when(self.menu_trigger() == Some(menu::Page::Actions), |button| {
-            button.bg(rgb(ui::colors().selected))
-        })
-        .child(self.menu_anchor(menu::Page::Actions, cx))
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-            window.prevent_default();
-            cx.stop_propagation();
-        })
-        .on_click(
-            cx.listener(|this, _, window, cx| this.toggle_menu(menu::Page::Actions, window, cx)),
-        )
     }
 
     pub fn render_status(&mut self, compact: bool, cx: &mut Context<Self>) -> AnyElement {

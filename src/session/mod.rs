@@ -32,9 +32,9 @@ pub use resources::{
     DiskUsage, MemoryUsage, NetworkUsage, ResourceClient, ResourceError, ResourceSnapshot,
 };
 pub use sftp::{
-    SftpClient, SftpConflict, SftpConflictKind, SftpConflictPolicy, SftpDecision, SftpEntry,
-    SftpError, SftpTransfer, SftpTransferOutcome, SftpTransferProgress, SftpTransferState,
-    local_transfer_path, sftp_filename_parts,
+    FileNameKey, SftpClient, SftpConflict, SftpConflictKind, SftpConflictPolicy, SftpDecision,
+    SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome, SftpTransferProgress,
+    SftpTransferState, local_transfer_path, sftp_filename_parts,
 };
 pub use ssh::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
@@ -234,6 +234,10 @@ pub enum Command {
     SelectSearchMatch {
         query_id: u64,
         index: usize,
+    },
+    SelectSearchMarker {
+        query_id: u64,
+        line_id: u64,
     },
     SetHighlight(bool),
     SetSelectionHighlight(bool),

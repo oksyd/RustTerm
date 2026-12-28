@@ -91,8 +91,27 @@ impl TerminalView {
             },
         )
         .when_some(markers, |bar, snapshot| {
-            let marks = &snapshot.search_markers;
-            bar.with_vertical_markers(marks.rows.clone(), marks.current)
+            let terminal = cx.entity().downgrade();
+            let run = self.history_run();
+            let query_id = snapshot.search.query_id;
+            bar.with_vertical_markers(snapshot.search_markers.clone(), move |marker, cx| {
+                let _ = terminal.update(cx, |view, cx| {
+                    if view.history_run() == run
+                        && !view.chrome_blocked(cx)
+                        && view.snapshot.as_ref().is_some_and(|s| {
+                            s.search.query_id == query_id && view.is_current_search(&s.search, cx)
+                        })
+                    {
+                        view.send(
+                            Command::SelectSearchMarker {
+                                query_id,
+                                line_id: marker.line_id,
+                            },
+                            cx,
+                        );
+                    }
+                });
+            })
         })
     }
 }
@@ -136,6 +155,7 @@ impl TerminalView {
                         .map(ui::preserve_input_focus)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.notices.dismiss(this.snapshot.as_deref());
+                            cx.emit(super::PaneEvent::Activity);
                             cx.notify();
                         })),
                 )
@@ -222,6 +242,7 @@ impl TerminalView {
                         .when(label == i18n_key::TERMINAL_NEW_OUTPUT, |button| {
                             button.bg(rgb(ui::colors().selected))
                         })
+                        .debug_selector(|| "terminal-scroll-to-bottom".into())
                         .when(!self.compact_header, |button| {
                             button
                                 .w_auto()
@@ -231,11 +252,16 @@ impl TerminalView {
                                 .child(tr(label))
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if this.visible && !this.chrome_blocked(cx) {
-                                this.send(Command::ScrollToBottom, cx);
-                            }
-                        })),
+                        .on_click(cx.listener(
+                            |this, event: &gpui::ClickEvent, window, cx| {
+                                if this.visible && !this.chrome_blocked(cx) {
+                                    this.send(Command::ScrollToBottom, cx);
+                                    if event.is_keyboard() {
+                                        this.focus.focus(window, cx);
+                                    }
+                                }
+                            },
+                        )),
                     )
                 },
             )
@@ -342,6 +368,11 @@ impl Render for TerminalView {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        if this.begin_link(event.position, event.modifiers, cx) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                            return;
+                        }
                         let intent = super::input::selection_intent(
                             this.focus.is_focused(window),
                             this.selection_contains(event.position),
@@ -350,11 +381,6 @@ impl Render for TerminalView {
                         );
                         this.focus.focus(window, cx);
                         if this.show_final_alternate {
-                            return;
-                        }
-                        if this.begin_link(event.position, event.modifiers, cx) {
-                            window.prevent_default();
-                            cx.stop_propagation();
                             return;
                         }
                         let kind = if intent == super::input::SelectionIntent::Preserve {
@@ -611,12 +637,116 @@ mod tests {
     }
 
     #[gpui::test]
-    fn dismissing_a_notice_does_not_hide_the_next_failed_paste(app: &mut gpui::TestAppContext) {
-        use super::super::test_support::{connected_pair, terminal};
+    fn clicking_a_search_tick_selects_the_hit_and_keeps_find_ready_for_enter(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
 
         let dir = tempfile::tempdir().unwrap();
-        let (session, _peer) = connected_pair();
-        let (pane, ref mut cx) = terminal(app, session, &dir);
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(format!("hit hit\r\n{}hit", "line\r\n".repeat(300)).as_bytes())
+            .unwrap();
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("hit");
+        wait_for_terminal(&pane, cx, "search ticks", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.search.complete && s.search.matches == 3 && s.history_size > 200)
+                && !view.resize.is_pending()
+        });
+        let bounds = pane.read_with(cx, |view, _| view.bounds.unwrap());
+        let x = bounds.right() + px(ui::SCROLLBAR_WIDTH - 4.);
+        cx.simulate_click(gpui::point(x, bounds.center().y), Default::default());
+        wait_for_terminal(&pane, cx, "page up on empty track", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.display_offset > 0)
+        });
+        let before = pane.read_with(cx, |view, _| {
+            let frame = view.snapshot.as_ref().unwrap();
+            assert_eq!(frame.search.current, None);
+            assert!(frame.display_offset < frame.history_size);
+            frame.display_offset
+        });
+        cx.simulate_click(gpui::point(x, bounds.top() + px(4.)), Default::default());
+        wait_for_terminal(&pane, cx, "jump to first hit", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.display_offset > before)
+        });
+        pane.update_in(cx, |view, window, cx| {
+            let frame = view.snapshot.as_ref().unwrap();
+            assert_eq!(frame.search.current, Some(0));
+            assert_eq!(frame.display_offset, frame.history_size);
+            assert!(view.search_input.read(cx).focus_handle().is_focused(window));
+        });
+        cx.simulate_keystrokes("enter");
+        wait_for_terminal(&pane, cx, "next hit on the same row", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.search.current == Some(1))
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_scroll_to_bottom_keeps_the_terminal_ready_for_typing(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(&b"log\r\n".repeat(100)).unwrap();
+        wait_for_terminal(&pane, cx, "scrollback", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.history_size > 0)
+        });
+        for keyboard in [true, false] {
+            cx.simulate_keystrokes("shift-home");
+            wait_for_terminal(&pane, cx, "history", |view, _| {
+                view.snapshot.as_ref().is_some_and(|s| s.display_offset > 0)
+            });
+            if keyboard {
+                cx.update(|window, cx| {
+                    window.focus_next(cx); // Copy address
+                    window.focus_next(cx); // Scroll to bottom
+                });
+                cx.run_until_parked();
+                cx.simulate_keystrokes("enter");
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                });
+            } else {
+                cx.simulate_keystrokes("ctrl-shift-f");
+                cx.simulate_input("log");
+                let bottom = cx.debug_bounds("terminal-scroll-to-bottom").unwrap();
+                cx.simulate_click(bottom.center(), Default::default());
+            }
+            wait_for_terminal(&pane, cx, "live prompt", |view, _| {
+                view.snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.display_offset == 0)
+            });
+            if keyboard {
+                cx.update(|window, cx| assert!(pane.read(cx).accepts_text_input(window)));
+            } else {
+                cx.simulate_input("s");
+                pane.read_with(cx, |view, cx| {
+                    assert_eq!(view.search_input.read(cx).value(), "logs")
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn dismissing_a_notice_does_not_hide_the_next_failed_paste(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::focused_terminal;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, _peer) = focused_terminal(app, &dir);
+        let status = |cx: &mut gpui::VisualTestContext| {
+            pane.read_with(cx, |view, _| (view.status_text(), view.status_color()))
+        };
+        let normal = status(cx);
         let fail_paste = |cx: &mut gpui::VisualTestContext| {
             pane.update_in(cx, |view, window, cx| {
                 window.activate_window();
@@ -629,10 +759,45 @@ mod tests {
             cx.run_until_parked();
         };
         fail_paste(cx);
+        assert_ne!(status(cx), normal);
         dismiss_after_repeat(cx, fail_paste);
+        assert_eq!(status(cx), normal);
         fail_paste(cx);
+        assert_ne!(status(cx), normal);
         pane.update_in(cx, |view, _, cx| assert!(view.header_notice(cx).is_some()));
         pane.update_in(cx, |view, _, cx| view.close(cx));
+    }
+
+    #[gpui::test]
+    fn a_failed_paste_stays_visible_while_scrolling_until_a_successful_retry(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(&b"log\r\n".repeat(100)).unwrap();
+        wait_for_terminal(&pane, cx, "scrollback", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.history_size > 0)
+        });
+        let paste = |cx: &mut gpui::VisualTestContext, text| {
+            pane.update_in(cx, |view, window, cx| view.paste_text(text, window, cx));
+            cx.run_until_parked();
+        };
+        let notice = "terminal-dismiss-notice";
+        paste(cx, "x".repeat(rustterm::session::MAX_INPUT_BYTES + 1));
+        assert!(cx.debug_bounds(notice).is_some());
+        cx.simulate_keystrokes("shift-home");
+        wait_for_terminal(&pane, cx, "history", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.display_offset > 0)
+        });
+        assert!(
+            cx.debug_bounds(notice).is_some(),
+            "scroll dismissed the failure"
+        );
+        paste(cx, "ok".to_owned());
+        assert!(cx.debug_bounds(notice).is_none());
     }
 
     #[gpui::test]

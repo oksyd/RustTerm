@@ -802,7 +802,7 @@ impl ProfileForm {
             ("profile-content", usize::from(self.advanced)),
             rustterm::i18n::tr(self.page_label(self.advanced)),
             body,
-            self.page_scroll[usize::from(self.advanced)].clone(),
+            self.profile_page_scroll(),
             compact,
         )
         .into_any_element()

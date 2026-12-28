@@ -1,6 +1,6 @@
 use super::listing::SearchChange;
 use super::*;
-use crate::app::ui::RowViewport;
+use crate::app::ui::{RowViewport, file_sort::FileSort};
 use gpui::NavigationDirection::{Back, Forward};
 use rustterm::i18n::messages as i18n_key;
 use std::collections::{HashMap, VecDeque};
@@ -187,6 +187,7 @@ impl FileTransferView {
         let Some(path) = self.path_input.read(cx).accepted_value().map(str::to_owned) else {
             return;
         };
+        self.path_error = None;
         self.path_input.read(cx).focus_handle().focus(window, cx);
         self.navigate_requested(
             path,
@@ -393,7 +394,7 @@ impl FileTransferView {
     ) {
         // Reopening the current path from the address bar is also a refresh.
         // A failed visit elsewhere leaves the current folder usable.
-        if requested == self.directory {
+        if same_remote_directory(requested, &self.directory) {
             self.directory_ready = false;
             self.drop_target = None;
             self.menu = None;
@@ -418,7 +419,6 @@ impl FileTransferView {
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
         self.loading = true;
-        self.path_error = None;
         self.error = None;
         self.notice = None;
         let client = self.client.clone();
@@ -592,7 +592,7 @@ impl FileTransferView {
         } else {
             SearchChange::Listing
         };
-        if self.sort != ui::file_sort::FileSort::default() {
+        if self.sort != FileSort::default() {
             listing::sort_entries(&mut entries, self.sort);
         }
         let position = if directory == self.directory {
@@ -624,11 +624,18 @@ impl FileTransferView {
 
     pub(super) fn scroll_position(&self) -> ScrollPosition {
         let viewport = RowViewport::read(&self.scroll.0.borrow().base_handle, FILE_ROW_HEIGHT);
-        ScrollPosition::capture(&self.entries, viewport)
+        ScrollPosition::capture(&self.entries, viewport, self.sort)
     }
 
     pub(super) fn restore_scroll(&self, position: ScrollPosition) {
-        self.set_scroll_offset(position.restore(&self.entries));
+        if self.sort == position.sort {
+            self.set_scroll_offset(position.restore(&self.entries));
+        } else if let Some(row) = self.primary_selection().or(self.cursor) {
+            self.scroll
+                .scroll_to_item_strict(row, ScrollStrategy::Center);
+        } else {
+            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
+        }
     }
 
     pub(super) fn listing_position(&self) -> ListingPosition {
@@ -673,6 +680,15 @@ fn resolve_path(directory: &str, requested: &str) -> String {
     }
 }
 
+fn same_remote_directory(left: &str, right: &str) -> bool {
+    // A failed request has no canonical path. Ignore separators and "." only.
+    // The server must resolve ".." because a preceding folder may be a symlink.
+    fn components(path: &str) -> impl Iterator<Item = &str> {
+        path.split('/').filter(|part| !matches!(*part, "" | "."))
+    }
+    left.starts_with('/') == right.starts_with('/') && components(left).eq(components(right))
+}
+
 #[derive(PartialEq, Eq)]
 pub(super) struct SavedEntry {
     name: String,
@@ -698,17 +714,19 @@ impl SavedEntry {
 
 pub(super) struct ScrollPosition {
     viewport: RowViewport,
+    sort: FileSort,
     visible: Vec<SavedEntry>,
 }
 
 impl ScrollPosition {
-    fn capture(entries: &[SftpEntry], viewport: RowViewport) -> Self {
+    fn capture(entries: &[SftpEntry], viewport: RowViewport, sort: FileSort) -> Self {
         Self {
             visible: entries[viewport.anchor_rows(entries.len())]
                 .iter()
                 .map(SavedEntry::capture)
                 .collect(),
             viewport,
+            sort,
         }
     }
 
@@ -2116,6 +2134,7 @@ mod tests {
                 height: FILE_ROW_HEIGHT * 3.,
                 row_height: FILE_ROW_HEIGHT,
             },
+            FileSort::default(),
         )
     }
 

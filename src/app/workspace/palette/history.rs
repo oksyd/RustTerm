@@ -51,38 +51,57 @@ pub(super) enum HistoryAction {
     Save,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum HistoryMatch {
+    Exact,
+    Prefix,
+    Phrase,
+    Words,
+    Directory,
+}
+
+fn history_match(record: &ShellCommand, query: &str) -> Option<HistoryMatch> {
+    let text = record.command.trim().to_lowercase();
+    if let Some(start) = text.find(query) {
+        return Some(match start {
+            0 if text.len() == query.len() => HistoryMatch::Exact,
+            0 => HistoryMatch::Prefix,
+            _ => HistoryMatch::Phrase,
+        });
+    }
+    let mut missing = query
+        .split_whitespace()
+        .filter(|word| !text.contains(word))
+        .peekable();
+    if missing.peek().is_none() {
+        return Some(HistoryMatch::Words);
+    }
+    let cwd = record.cwd.as_ref()?.to_lowercase();
+    missing
+        .all(|word| cwd.contains(word))
+        .then_some(HistoryMatch::Directory)
+}
+
 pub(super) fn history_items(
     run: Uuid,
     records: &[ShellCommand],
     query: &str,
     can_insert: bool,
 ) -> Vec<Item> {
-    if query.trim().is_empty() {
+    let query = query.trim();
+    if query.is_empty() {
         return Vec::new();
     }
-    // The terminal already bounds its history. Keep the most recent command
-    // match first, even when a newer execution matches by directory alone.
-    let mut direct = Vec::new();
-    let mut contextual = Vec::new();
-    for record in records.iter().rev() {
-        let text = record.command.to_lowercase();
-        let mut missing = query
-            .split_whitespace()
-            .filter(|word| !text.contains(word))
-            .peekable();
-        if missing.peek().is_none() {
-            direct.push(record);
-        } else if let Some(cwd) = &record.cwd {
-            let cwd = cwd.to_lowercase();
-            if missing.all(|word| cwd.contains(word)) {
-                contextual.push(record);
-            }
-        }
-    }
-    direct
+    // Stable sorting keeps repeated executions newest first within each match.
+    let mut matches: Vec<_> = records
+        .iter()
+        .rev()
+        .filter_map(|command| Some((history_match(command, query)?, command)))
+        .collect();
+    matches.sort_by_key(|&(rank, _)| rank);
+    matches
         .into_iter()
-        .chain(contextual)
-        .map(|command| {
+        .map(|(_, command)| {
             let status = command
                 .exit_status
                 .map_or_else(|| "—".into(), |code| code.to_string());
@@ -215,6 +234,31 @@ mod tests {
                 command.id
             );
         }
+    }
+
+    #[test]
+    fn history_prefers_the_complete_command_over_newer_variants_and_incidental_matches() {
+        let mut terminal = Terminal::new(80, 24, 100);
+        for command in [
+            "git status",
+            "git status --short",
+            "git status",
+            "git status --porcelain",
+            "echo git status",
+            "git -C repo status",
+        ] {
+            terminal.feed(format!(
+                "\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07"
+            ).as_bytes());
+        }
+        let records = terminal.command_history();
+        let rows = history_items(Uuid::new_v4(), &records, "git status", true);
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.history_record().unwrap().id)
+                .collect::<Vec<_>>(),
+            [2, 0, 3, 1, 4, 5].map(|index| records[index].id)
+        );
     }
 
     #[test]

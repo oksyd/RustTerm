@@ -26,6 +26,36 @@ use std::{
     time::Duration,
 };
 
+fn address(status: &ForwardStatus) -> Option<(String, bool, bool)> {
+    if status.rule.kind == ForwardKind::Remote {
+        return None;
+    }
+    let mut address = status.local_address?;
+    if address.ip().is_unspecified() {
+        address.set_ip(match address.ip() {
+            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
+            IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
+        });
+    }
+    let scheme = if status.rule.kind == ForwardKind::Dynamic {
+        None
+    } else {
+        match status.rule.protocol {
+            ForwardProtocol::Tcp => None,
+            ForwardProtocol::Http => Some("http"),
+            ForwardProtocol::Https => Some("https"),
+        }
+    };
+    Some((
+        scheme.map_or_else(
+            || address.to_string(),
+            |scheme| format!("{scheme}://{address}"),
+        ),
+        scheme.is_some(),
+        !address.ip().is_loopback(),
+    ))
+}
+
 #[derive(Clone)]
 pub(super) struct PortSource {
     pub id: Uuid,
@@ -364,28 +394,44 @@ impl TunnelPanel {
         cx.notify();
     }
 
+    fn copy_listener(&self, id: Uuid, cx: &mut App) {
+        if !self.state.is_locked()
+            && let Some(status) = self.statuses.iter().find(|s| s.rule.id == id)
+            && let Some((url, _, _)) = address(status)
+        {
+            crate::app::clipboard::write(cx, ClipboardItem::new_string(url));
+        }
+    }
+
     fn list_key(
         &mut self,
         event: &gpui::KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if !self.list_focus.is_focused(window)
-            || self.editor.is_some()
-            || self.state.is_locked()
-            || event.keystroke.modifiers.modified()
-        {
+        if !self.list_focus.is_focused(window) || self.editor.is_some() || self.state.is_locked() {
+            return false;
+        }
+        let modifiers = event.keystroke.modifiers;
+        let copy = self.picker.is_none()
+            && crate::app::clipboard::copy_shortcut(
+                &event.keystroke,
+                modifiers == gpui::Modifiers::secondary_key(cx),
+            );
+        if modifiers.modified() && !copy {
             return false;
         }
         let key = event.keystroke.key.as_str();
         let (current, len) = self.list_position();
         let scroll = self.list_scroll();
-        if matches!(key, "enter" | "return") {
+        if copy || matches!(key, "enter" | "return") {
             if !event.is_held
                 && let Some(index) = current
                 && ui::popup::ensure_selection_visible(scroll, index + 1, cx)
             {
-                if self.picker.is_some() {
+                if copy {
+                    self.copy_listener(self.statuses[index].rule.id, cx);
+                } else if self.picker.is_some() {
                     self.choose_source(index, window, cx);
                 } else {
                     self.toggle_rule_details(self.statuses[index].rule.id, window, cx);
@@ -465,12 +511,9 @@ impl TunnelPanel {
                 .cloned()
         });
         let prompts = self.state.prompts.clone();
-        let editor = cx.new(|cx| {
-            match &service {
-                Some(service) => PortEditor::automatic(service, policy.clone(), prompts, cx),
-                None => PortEditor::new(original.clone(), prompts, cx),
-            }
-            .dock(cx)
+        let editor = cx.new(|cx| match &service {
+            Some(service) => PortEditor::automatic(service, policy.clone(), prompts, cx),
+            None => PortEditor::new(original.clone(), prompts, None, cx),
         });
         self.editor_subscription =
             Some(

@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn local_picker_orders_numbered_files_by_value_and_keeps_the_selected_path() {
+    let temp = tempfile::tempdir().unwrap();
+    for name in ["log-10.txt", "Log-2.txt", "log-1.txt"] {
+        fs::write(temp.path().join(name), b"log").unwrap();
+    }
+    let selected = temp.path().join("Log-2.txt");
+    let mut dir = Directory::open(&selected, PickerMode::Files).unwrap();
+    let names = |dir: &Directory| {
+        (0..dir.len())
+            .map(|i| dir.row(i).unwrap().name.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&dir), ["log-1.txt", "Log-2.txt", "log-10.txt"]);
+    let mut sort = FileSort::default();
+    sort.select(crate::app::ui::file_sort::Column::Name);
+    dir.sort(sort, None);
+    assert_eq!(names(&dir), ["log-10.txt", "Log-2.txt", "log-1.txt"]);
+    assert_eq!(dir.selection(), [selected]);
+}
+
+#[test]
 fn browse_and_select_respects_each_transfer_mode() {
     let temp = tempfile::tempdir().unwrap();
     let base = temp.path();
@@ -187,6 +208,20 @@ fn a_filename_can_contain_literal_outer_quotes() {
             .selection(),
         [file]
     );
+}
+
+#[test]
+fn local_file_uris_do_not_change_the_target_or_bypass_path_validation() {
+    let current = Path::new(".");
+    for input in [
+        "file://remote.example/share/file",
+        "file:///data/report.txt#fragment",
+        "file:///data/report.txt?query",
+        "file:///data/one%0Atwo",
+        "file:///data/a%00b",
+    ] {
+        assert!(resolve_path(current, input).is_err(), "{input}");
+    }
 }
 
 #[test]

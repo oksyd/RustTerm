@@ -329,6 +329,104 @@ fn print_screen_releases_when_alt_changes_the_xkb_name(app: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn windowed_menu_escape_returns_to_the_keyboard_trigger(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    // The workspace routes Shift+Tab through GPUI's focus order.
+    cx.update(|window, cx| window.focus_prev(cx)); // Fullscreen
+    for page in [Page::Actions, Page::Display] {
+        let trigger = cx.update(|window, cx| {
+            window.focus_prev(cx);
+            window.focused(cx).unwrap()
+        });
+        press(cx, "enter", false);
+        release(cx, "enter");
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.menu_trigger() == Some(page) && view.menu_focus.is_focused(window));
+        });
+        press(cx, "escape", false);
+        release(cx, "escape");
+        cx.update(|window, cx| {
+            assert!(view.read(cx).menu.is_none());
+            assert!(trigger.is_focused(window), "Escape lost the menu button");
+        });
+    }
+}
+
+#[gpui::test]
+fn windowed_menu_stays_closed_when_a_cancelled_enter_repeats(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    let trigger = cx.update(|window, cx| {
+        window.focus_prev(cx); // Fullscreen
+        window.focus_prev(cx); // Actions
+        window.focused(cx).unwrap()
+    });
+    press(cx, "up", false);
+    release(cx, "up");
+    assert!(view.read_with(cx, |v, _| visible_action(v).1 == Action::Disconnect));
+    press(cx, "enter", false);
+    press(cx, "escape", false);
+    release(cx, "escape");
+    cx.update(|window, _| assert!(trigger.is_focused(window)));
+    // X11 can repeat a held Enter without setting the repeat flag.
+    press(cx, "enter", false);
+    release(cx, "enter");
+    view.read_with(cx, |v, _| {
+        assert!(v.state == State::Connected);
+        assert!(v.menu.is_none(), "a cancelled Enter reopened the menu");
+    });
+    press(cx, "enter", false);
+    release(cx, "enter");
+    assert!(view.read_with(cx, |v, _| v.menu_trigger() == Some(Page::Actions)));
+}
+
+#[gpui::test]
+fn windowed_menu_arrows_open_the_focused_button_and_escape_returns_to_it(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    let zoom = view.read_with(cx, |v, _| v.zoom);
+    cx.update(|window, cx| window.focus_prev(cx)); // Fullscreen
+    for (page, key, expected) in [
+        (Page::Actions, "up", Action::Disconnect),
+        (Page::Display, "down", Action::Scale(zoom)),
+    ] {
+        let trigger = cx.update(|window, cx| {
+            window.focus_prev(cx);
+            window.focused(cx).unwrap()
+        });
+        press(cx, "ctrl-up", false);
+        release(cx, "up");
+        press(cx, key, true);
+        release(cx, key);
+        assert!(view.read_with(cx, |v, _| v.menu.is_none()));
+        press(cx, key, false);
+        cx.update(|window, cx| {
+            let v = view.read(cx);
+            assert!(
+                v.menu_trigger() == Some(page),
+                "{key} did not open the focused menu"
+            );
+            assert!(v.menu_focus.is_focused(window));
+            assert!(
+                v.menu_rows()
+                    .any(|(i, a)| i == v.menu_index && a == expected)
+            );
+        });
+        press(cx, "escape", false);
+        release(cx, "escape");
+        // An X11 repeat can look like a fresh press while the arrow is still down.
+        press(cx, key, false);
+        release(cx, key);
+        cx.update(|window, cx| {
+            assert!(trigger.is_focused(window));
+            assert!(view.read(cx).menu.is_none());
+            assert!(view.read(cx).state == State::Connected);
+        });
+    }
+}
+
+#[gpui::test]
 fn windowed_display_menu_confirms_the_current_scale(app: &mut gpui::TestAppContext) {
     let (view, cx, _session) = connected_desktop(app);
     for expected in [Zoom::Actual, Zoom::Fit] {
@@ -386,6 +484,41 @@ fn display_menu_opens_with_resolution_and_scale_after_scrolling_actions(
                 "Display row {row} inherited the actions menu scroll position"
             );
         }
+    });
+}
+
+#[gpui::test]
+fn fullscreen_display_end_reveals_resolution_and_scale(app: &mut gpui::TestAppContext) {
+    let (view, cx, _session) = connected_desktop(app);
+    cx.simulate_resize(size(px(540.), px(160.)));
+    set_fullscreen_list(&view, &[], cx);
+    open_menu(&view, cx, Page::Actions);
+    for key in ["right", "end"] {
+        press(cx, key, false);
+        release(cx, key);
+        cx.run_until_parked();
+    }
+    view.read_with(cx, |v, _| {
+        assert!(v.menu_page == Page::Display);
+        let scroll = &v.menu_scroll;
+        let last = v.menu_rows().count() - 1;
+        assert_eq!(visible_action(v).0, last);
+        let summary = scroll.bounds_for_item(last + 1).unwrap() + scroll.offset();
+        assert!(
+            ui::fully_visible(summary, scroll.bounds()),
+            "End left the display summary below the viewport"
+        );
+    });
+    // When only one row fits, keep the highlighted command readable.
+    cx.simulate_resize(size(px(540.), px(96.)));
+    cx.run_until_parked();
+    for key in ["home", "end"] {
+        press(cx, key, false);
+        release(cx, key);
+        cx.run_until_parked();
+    }
+    view.read_with(cx, |v, _| {
+        assert_eq!(visible_action(v).0, v.menu_rows().count() - 1)
     });
 }
 
@@ -511,6 +644,37 @@ fn connection_information_scrolls_in_a_short_window(app: &mut gpui::TestAppConte
         assert!(view.menu_page == Page::Actions && view.menu_focus.is_focused(window));
         assert!(view.pressed_keys.is_empty());
     });
+}
+
+#[gpui::test]
+fn paging_keyboard_help_keeps_a_split_shortcut_readable(app: &mut gpui::TestAppContext) {
+    let (view, cx, _connection) = connected_desktop(app);
+    cx.simulate_resize(size(px(540.), px(180.)));
+    cx.run_until_parked();
+    open_menu(&view, cx, Page::Actions);
+    let tap = |cx: &mut VisualTestContext, key| {
+        press(cx, key, false);
+        release(cx, key);
+        cx.run_until_parked();
+    };
+    for key in ["end", "up", "enter"] {
+        tap(cx, key);
+    }
+    let scroll = view.read_with(cx, |v, _| v.menu_scroll.clone());
+    let chord = "rdp-shortcut-Ctrl+Alt+End";
+    // Put the page boundary through the shortcut regardless of font metrics.
+    let delta = cx.debug_bounds(chord).unwrap().center().y - scroll.bounds().bottom();
+    cx.simulate_resize(size(px(540.), px(180.) + delta));
+    cx.run_until_parked();
+    let row = cx.debug_bounds(chord).unwrap();
+    assert!(row.top() < scroll.bounds().bottom() && row.bottom() > scroll.bounds().bottom());
+    tap(cx, "pagedown");
+    assert!(
+        ui::fully_visible(cx.debug_bounds(chord).unwrap(), scroll.bounds()),
+        "Page Down left half of the shortcut on the previous page"
+    );
+    tap(cx, "pageup");
+    assert_eq!(scroll.offset().y, px(0.));
 }
 
 #[gpui::test]
@@ -2191,6 +2355,51 @@ fn fullscreen_switcher_preserves_manual_scroll_when_a_background_desktop_reconne
 }
 
 #[gpui::test]
+fn fullscreen_switcher_keeps_the_desktop_under_the_pointer_when_an_earlier_one_closes(
+    app: &mut gpui::TestAppContext,
+) {
+    let (others, _connections): (Vec<_>, Vec<_>) = (0..6)
+        .map(|_| {
+            let (view, _, session) = connected_desktop(app);
+            (view, session)
+        })
+        .unzip();
+    let (view, cx, _session) = connected_desktop(app);
+    cx.simulate_resize(size(px(640.), px(176.)));
+    set_fullscreen_list(&view, &others, cx);
+    open_menu(&view, cx, Page::Sessions);
+    press(cx, "end", false);
+    release(cx, "end");
+    cx.run_until_parked();
+    let scroll = view.read_with(cx, |v, _| v.menu_scroll.clone());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: scroll.bounds().center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(87.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let target = scroll.bounds_for_item(3).unwrap() + scroll.offset();
+    assert!(ui::fully_visible(target, scroll.bounds()));
+
+    view.update_in(cx, |view, window, cx| {
+        let mut rows = vec![view.desktop_session(cx.entity_id(), view.desktop_status(false, None))];
+        rows.extend(others[1..].iter().map(|other| {
+            let desktop = other.read(cx);
+            desktop.desktop_session(other.entity_id(), desktop.desktop_status(true, None))
+        }));
+        view.set_desktop_sessions(rows, |_| Vec::new(), window, cx);
+    });
+    cx.run_until_parked();
+    let mut events = cx.cx.events(&view);
+    cx.simulate_click(target.center(), Modifiers::default());
+    let switched = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+        PaneEvent::SwitchDesktop { to, .. } => Some(to),
+        _ => None,
+    });
+    assert_eq!(switched, Some(others[2].entity_id()));
+}
+
+#[gpui::test]
 fn releasing_a_press_never_switches_to_a_replacement_desktop(app: &mut gpui::TestAppContext) {
     let (other, _, _other_session) = connected_desktop(app);
     let (replacement, _, _replacement_session) = connected_desktop(app);
@@ -2349,17 +2558,23 @@ fn menu_refresh_preserves_escape_when_another_desktop_reconnects(app: &mut gpui:
     });
 }
 
-fn refresh_folder(view: &Entity<RdpView>, cx: &mut VisualTestContext, id: u32) {
+fn refresh_folders(view: &Entity<RdpView>, cx: &mut VisualTestContext, ids: &[u32]) {
     view.update_in(cx, |v, window, cx| {
-        let folder = RdpSharedFolder {
-            name: format!("Drive{id}"),
-            path: std::env::current_dir().unwrap(),
-            read_only: true,
-        };
+        let folders = ids
+            .iter()
+            .map(|&id| {
+                let folder = RdpSharedFolder {
+                    name: format!("Drive{id}"),
+                    path: std::env::current_dir().unwrap().join(format!("folder{id}")),
+                    read_only: true,
+                };
+                (id, folder)
+            })
+            .collect();
         v.handle_event(
             RdpEvent::SharedFolders {
                 enabled: true,
-                folders: vec![(id, folder)],
+                folders,
             },
             window,
             cx,
@@ -2368,9 +2583,83 @@ fn refresh_folder(view: &Entity<RdpView>, cx: &mut VisualTestContext, id: u32) {
 }
 
 #[gpui::test]
+fn shared_folder_refresh_keeps_the_reading_position_until_keyboard_navigation(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    cx.simulate_resize(size(px(640.), px(194.)));
+    refresh_folders(&view, cx, &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    open_menu(&view, cx, Page::Actions);
+    view.update_in(cx, |v, window, cx| {
+        v.run_menu_action(Action::SharedFolders, window, cx)
+    });
+    cx.run_until_parked();
+    for _ in 0..3 {
+        press(cx, "down", false);
+        release(cx, "down");
+    }
+    let scroll = view.read_with(cx, |v, _| {
+        assert!(visible_action(v).1 == Action::UnshareFolder(2));
+        v.menu_scroll.clone()
+    });
+    cx.simulate_event(gpui::ScrollEvent {
+        position: scroll.bounds().center(),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-157.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let row = |i| scroll.bounds_for_item(i).unwrap() + scroll.offset();
+    let reading = row(7); // Drive6, with Drive2 selected above the viewport.
+    assert!(ui::fully_visible(reading, scroll.bounds()));
+    assert!(row(3).bottom() < scroll.bounds().top());
+    refresh_folders(&view, cx, &[2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    cx.run_until_parked();
+    assert_eq!(row(6), reading, "removing Drive1 displaced Drive6");
+
+    // The first Enter reveals the hidden selection without unsharing it.
+    press(cx, "enter", false);
+    release(cx, "enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let v = view.read(cx);
+        assert!(v.menu_page == Page::SharedFolders && v.menu_focus.is_focused(window));
+        assert!(visible_action(v).1 == Action::UnshareFolder(2));
+    });
+}
+
+#[gpui::test]
+fn shared_folder_menu_follows_the_selected_folder_until_it_disappears(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _session) = connected_desktop(app);
+    refresh_folders(&view, cx, &[1, 2]);
+    open_menu(&view, cx, Page::Actions);
+    view.update_in(cx, |v, window, cx| {
+        v.run_menu_action(Action::SharedFolders, window, cx)
+    });
+    cx.run_until_parked();
+    press(cx, "end", false);
+    release(cx, "end");
+    for (ids, expected) in [
+        (&[2, 3][..], Action::UnshareFolder(2)),
+        (&[3][..], Action::Back),
+    ] {
+        press(cx, "enter", false);
+        refresh_folders(&view, cx, ids);
+        release(cx, "enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let v = view.read(cx);
+            assert!(v.menu_page == Page::SharedFolders && v.menu_focus.is_focused(window));
+            assert!(visible_action(v).1 == expected, "shares {ids:?}");
+        });
+    }
+}
+
+#[gpui::test]
 fn mouse_release_never_removes_a_replacement_shared_folder(app: &mut gpui::TestAppContext) {
     let (view, cx, _session) = connected_desktop(app);
-    refresh_folder(&view, cx, 1);
+    refresh_folders(&view, cx, &[1]);
     open_menu(&view, cx, Page::Actions);
     view.update_in(cx, |v, window, cx| {
         v.run_menu_action(Action::SharedFolders, window, cx)
@@ -2380,7 +2669,7 @@ fn mouse_release_never_removes_a_replacement_shared_folder(app: &mut gpui::TestA
         v.menu_scroll.bounds_for_item(2).unwrap().center() + v.menu_scroll.offset()
     });
     cx.simulate_mouse_down(row, MouseButton::Left, Modifiers::default());
-    refresh_folder(&view, cx, 2);
+    refresh_folders(&view, cx, &[2]);
     cx.run_until_parked();
     cx.simulate_mouse_up(row, MouseButton::Left, Modifiers::default());
     cx.update(|window, cx| {
@@ -2398,7 +2687,7 @@ fn mouse_release_never_removes_a_replacement_shared_folder(app: &mut gpui::TestA
 #[gpui::test]
 fn menu_refresh_preserves_escape_when_shared_folders_change(app: &mut gpui::TestAppContext) {
     let (view, cx, _session) = connected_desktop(app);
-    let refresh = |cx: &mut VisualTestContext, id| refresh_folder(&view, cx, id);
+    let refresh = |cx: &mut VisualTestContext, id| refresh_folders(&view, cx, &[id]);
     refresh(cx, 1);
     open_menu(&view, cx, Page::Actions);
     view.update_in(cx, |v, window, cx| {

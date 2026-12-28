@@ -132,7 +132,7 @@ pub(super) struct Viewport {
 impl Viewport {
     pub(super) fn project_search_markers(
         &self,
-        rows: Arc<[usize]>,
+        rows: Arc<[SearchMarker]>,
         current: Option<usize>,
     ) -> SearchMarkers {
         let mut folds = self
@@ -146,7 +146,7 @@ impl Viewport {
         let mut projected = Vec::with_capacity(rows.len());
         let mut selected = None;
         let mut hidden = 0;
-        for &row in rows.iter() {
+        for &SearchMarker { row, line_id } in rows.iter() {
             while let Some(block) = folds.next_if(|block| block.output.end <= row) {
                 hidden += block.output.len();
             }
@@ -155,17 +155,21 @@ impl Viewport {
                 .filter(|block| block.output.contains(&row))
                 .map_or(row, |block| block.header)
                 .saturating_sub(hidden);
+            let mark = SearchMarker {
+                row: visible,
+                line_id,
+            };
             if current == Some(row) {
-                selected = Some(visible);
+                selected = Some(mark);
             }
-            projected.push(visible);
+            projected.push(mark);
         }
-        // A multiline command can have visible rows between its header and output.
-        projected.sort_unstable();
-        projected.dedup();
+        // Folded hits share a header. Prefer the active hit, otherwise the first.
+        projected.sort_by_key(|mark| (mark.row, Some(*mark) != selected));
+        projected.dedup_by_key(|mark| mark.row);
         SearchMarkers {
             rows: projected.into(),
-            current: selected,
+            current: selected.map(|mark| mark.row),
         }
     }
 
@@ -212,6 +216,10 @@ impl Viewport {
 
     pub fn row(&self, line: Line) -> Option<usize> {
         self.lines.binary_search(&line).ok()
+    }
+
+    pub fn overlaps(&self, start: Line, end: Line) -> bool {
+        self.lines.iter().any(|&line| line >= start && line <= end)
     }
 
     pub fn runs(&self) -> Vec<(usize, Range<i32>)> {
@@ -717,14 +725,16 @@ impl Terminal {
         self.projection(&ranges)
     }
 
-    pub(super) fn reveal_search_point(&mut self, point: Point) {
+    pub(super) fn reveal_search_lines(&mut self, start: Line, end: Line) {
         self.scroll_fraction = 0.;
-        let projection = self.expand_at(point.line);
+        let projection = self.expand_at(start);
         let grid = self.term.grid();
         let top = projection.visual(grid.history_size() - grid.display_offset());
-        let hit = projection.visual((grid.history_size() as i32 + point.line.0) as usize);
-        // The top can be anywhere from the hit's first to its last visible position.
-        let next = top.clamp((hit + 1).saturating_sub(grid.screen_lines()), hit);
+        let visual = |line: Line| projection.visual((grid.history_size() as i32 + line.0) as usize);
+        // Reveal both ends of a wrapped hit. If it exceeds the viewport, keep its start.
+        let next = top
+            .max((visual(end) + 1).saturating_sub(grid.screen_lines()))
+            .min(visual(start));
         if next != top {
             self.scroll_in_projection(&projection, projection.history.saturating_sub(next));
         }
@@ -1006,16 +1016,27 @@ mod tests {
         command(&mut t, "second", "hit\r\n");
         t.start_search("hit".into(), true);
         while !t.search_step(64).complete {}
-        assert_eq!(&*t.snapshot().search_markers.rows, &[1, 2, 4]);
+        assert_eq!(t.snapshot().search_markers.positions(), &[1, 2, 4]);
         t.toggle_command_fold(1);
-        assert_eq!(&*t.snapshot().search_markers.rows, &[0, 2]);
+        assert_eq!(t.snapshot().search_markers.positions(), &[0, 2]);
         t.start_scoped_search("hit".into(), true, SearchScope::Command(1));
         while !t.search_step(64).complete {}
-        assert_eq!(&*t.snapshot().search_markers.rows, &[0]);
-        assert!(t.search_next(false));
+        let folded = t.snapshot();
+        assert_eq!(folded.search_markers.positions(), &[0]);
+        assert!(t.select_search_marker(
+            folded.search.query_id,
+            folded.search_markers.rows[0].line_id
+        ));
         let marks = t.snapshot().search_markers;
-        assert_eq!(&*marks.rows, &[1, 2]);
+        assert_eq!(marks.positions(), &[1, 2]);
         assert_eq!(marks.current, Some(1));
+        assert!(t.search_next(false));
+        t.toggle_command_fold(1);
+        let folded = t.snapshot();
+        let tick = folded.search_markers.rows[0];
+        assert_eq!(tick.line_id, marks.rows[1].line_id);
+        assert!(t.select_search_marker(folded.search.query_id, tick.line_id));
+        assert_eq!(t.search_status().current, Some(1));
     }
 
     #[test]

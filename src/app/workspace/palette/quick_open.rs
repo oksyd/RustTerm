@@ -14,6 +14,7 @@ type ListOrder = HashMap<Uuid, (usize, usize)>;
 struct SessionRank {
     destination: DestinationRank,
     previous_target: bool,
+    unmatched_number: bool,
     inactive: bool,
     label: ConnectionRank,
 }
@@ -107,7 +108,7 @@ pub(super) fn connection_items(
     ranked_connections(
         config,
         recent,
-        query,
+        &connection_query(query),
         scope,
         &group_paths(config),
         &HashSet::new(),
@@ -122,7 +123,6 @@ fn ranked_connections(
     groups: &Groups,
     excluded: &HashSet<Uuid>,
 ) -> Vec<Item> {
-    let query = query.trim().to_lowercase();
     let initial_list = scope == PaletteScope::Connections && query.is_empty();
     let recent: HashMap<_, _> =
         if initial_list && config.settings.quick_open_order == QuickOpenOrder::RecentlyUsed {
@@ -149,13 +149,13 @@ fn ranked_connections(
             detail.push_str(" · ");
             detail.push_str(path);
         }
-        if !matches_connection(&query, profile, &profile.name, &detail) {
+        if !matches_connection(query, profile, &profile.name, &detail) {
             continue;
         }
         matches.push((
             (
-                ConnectionRank::profile(profile, &query)
-                    .with_group(group.map(|(_, path)| path.as_str()), &query),
+                ConnectionRank::profile(profile, query)
+                    .with_group(group.map(|(_, path)| path.as_str()), query),
                 recent.get(&profile.id).copied().unwrap_or(usize::MAX),
                 if initial_list {
                     group.map_or(0, |(index, _)| *index)
@@ -233,7 +233,6 @@ impl Workspace {
         window: &Window,
         cx: &App,
     ) -> Vec<Item> {
-        let query = query.trim().to_lowercase();
         let initial = profile.is_none() && query.is_empty();
         let current = self.window_focus(window);
         let by_visit =
@@ -284,7 +283,8 @@ impl Workspace {
                 if let Some(original) = self.original_name_if_aliased(pane) {
                     detail.insert_str(0, &format!("{original} · "));
                 }
-                if let Some(path) = self.session_directory(pane, &opened.connection, cx) {
+                let directory = self.session_directory(pane, &opened.connection, cx);
+                if let Some(path) = &directory {
                     detail.insert_str(0, &format!("{path} · "));
                 }
                 if profile.is_none() && self.pane_profiles.previous_target(pane) {
@@ -293,7 +293,7 @@ impl Workspace {
                         &format!("{} · ", tr(i18n_key::WORKSPACE_PREVIOUS_TARGET)),
                     );
                 }
-                if !matches_connection(&query, opened, &name, &detail) {
+                if !matches_connection(query, opened, &name, &detail) {
                     return None;
                 }
                 let item = Item {
@@ -312,8 +312,12 @@ impl Workspace {
                 } else {
                     None
                 };
+                let mut session = self.session_rank(&item, query, window, cx);
+                session.label = session
+                    .label
+                    .with_session_details(directory.as_deref(), query);
                 let rank = (
-                    self.session_rank(&item, &query, window, cx),
+                    session,
                     initial && pane == current,
                     Reverse(visited),
                     list_order
@@ -348,6 +352,7 @@ impl Workspace {
             return SessionRank {
                 destination: profile.with_group(group, query),
                 previous_target: false,
+                unmatched_number: true,
                 inactive: true,
                 label: ConnectionRank::Name,
             };
@@ -362,6 +367,7 @@ impl Workspace {
         SessionRank {
             destination: profile.min(name).with_group(group, query),
             previous_target: self.pane_profiles.previous_target(pane),
+            unmatched_number: !self.session_names.matches_number(pane, query),
             inactive,
             label: name,
         }
@@ -402,13 +408,12 @@ impl Workspace {
             }
         }
         let saved = self.saved_matches(PaletteScope::Connections, query, window, singletons);
-        let query = query.trim().to_lowercase();
         // A direct name or suffix match beats incidental matches in addresses.
         // On ties, prefer the live session and keep the new-session row explicit.
         let saved_first = saved.first().is_some_and(|first| {
             sessions.first().is_none_or(|best_session| {
-                self.session_rank(first, &query, window, cx)
-                    <= self.session_rank(best_session, &query, window, cx)
+                self.session_rank(first, query, window, cx)
+                    <= self.session_rank(best_session, query, window, cx)
             })
         });
         if saved_first {

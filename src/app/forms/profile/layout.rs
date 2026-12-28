@@ -220,6 +220,43 @@ impl ProfileForm {
             || super::super::has_pending_input(&self.inputs(cx), cx)
     }
 
+    // Changing the mode can hide the active field or reset its editor.
+    pub(super) fn mode_button(
+        label: &'static str,
+        selected: bool,
+        cx: &Context<Self>,
+        select: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        Self::navigation_button(
+            ui::choice_button(label, label, selected, true).debug_selector(move || label.into()),
+            cx,
+            select,
+        )
+    }
+
+    pub(super) fn navigation_button(
+        button: gpui::Stateful<gpui::Div>,
+        cx: &Context<Self>,
+        select: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        button
+            .capture_any_mouse_down(cx.listener(
+                |this, event: &gpui::MouseDownEvent, window, cx| {
+                    // Protect unfinished input before blur, but let a successful switch
+                    // move focus away from the field that is about to disappear.
+                    if event.button == gpui::MouseButton::Left && this.page_navigation_blocked(cx) {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    }
+                },
+            ))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if !this.page_navigation_blocked(cx) {
+                    select(this, window, cx);
+                }
+            }))
+    }
+
     pub(super) fn select_page(
         &mut self,
         advanced: bool,

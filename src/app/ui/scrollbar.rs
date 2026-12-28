@@ -5,14 +5,15 @@ use gpui::{
     RenderOnce, ScrollEvent, ScrollHandle, Subscription, Window, canvas, div, fill, point,
     prelude::*, px, rgb, size,
 };
+use rustterm::terminal::{SearchMarker, SearchMarkers};
 use std::rc::Rc;
-use std::sync::Arc;
 
 pub const SCROLLBAR_WIDTH: f32 = 12.;
 const THUMB_WIDTH: f32 = 6.;
 const MIN_THUMB: f32 = 20.;
 const INSET: f32 = 2.;
 type PositionChange = dyn Fn(f32, &mut Window, &mut App);
+type MarkerClick = dyn Fn(SearchMarker, &mut App);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollAxis {
@@ -122,7 +123,7 @@ impl Source {
 pub struct Scrollbars {
     id: ElementId,
     sources: [Option<Source>; 2],
-    vertical_markers: Option<(Arc<[usize]>, Option<usize>)>,
+    vertical_markers: Option<(SearchMarkers, Box<MarkerClick>)>,
 }
 
 /// Place after the tracked content, inside a relative viewport.
@@ -167,8 +168,12 @@ pub fn list_scrollbar(id: impl Into<ElementId>, list: ListState) -> Scrollbars {
 
 impl Scrollbars {
     /// Positions are sorted document rows in the same units as vertical scroll metrics.
-    pub fn with_vertical_markers(mut self, rows: Arc<[usize]>, current: Option<usize>) -> Self {
-        self.vertical_markers = Some((rows, current));
+    pub fn with_vertical_markers(
+        mut self,
+        markers: SearchMarkers,
+        on_click: impl Fn(SearchMarker, &mut App) + 'static,
+    ) -> Self {
+        self.vertical_markers = Some((markers, Box::new(on_click)));
         self
     }
 
@@ -320,20 +325,30 @@ fn track_bounds(
 }
 
 fn marker_slots(
-    rows: &[usize],
+    rows: &[SearchMarker],
     current: Option<usize>,
     content: f32,
     slots: usize,
-) -> impl Iterator<Item = (usize, bool)> {
+) -> impl Iterator<Item = (usize, SearchMarker, bool)> {
     let rows = if slots > 0 && content > 0. { rows } else { &[] };
     let slot = move |row: usize| {
         (((row as f32 + 0.5) / content * slots as f32) as usize).min(slots.saturating_sub(1))
     };
     let active = current.map(slot);
-    rows.chunk_by(move |a, b| slot(*a) == slot(*b))
+    rows.chunk_by(move |a, b| slot(a.row) == slot(b.row))
         .map(move |group| {
-            let index = slot(group[0]);
-            (index, active == Some(index))
+            let index = slot(group[0].row);
+            let selected = active == Some(index);
+            let marker = if selected {
+                group
+                    .iter()
+                    .find(|m| Some(m.row) == current)
+                    .copied()
+                    .unwrap_or(group[0])
+            } else {
+                group[0]
+            };
+            (index, marker, selected)
         })
 }
 
@@ -348,22 +363,20 @@ struct Bar {
     hitbox: Hitbox,
 }
 
-fn paint_markers(
+fn marker_ticks(
     track: Bounds<Pixels>,
     content: f32,
-    rows: &[usize],
+    rows: &[SearchMarker],
     current: Option<usize>,
-    mut paint: impl FnMut(Bounds<Pixels>, u32),
-) {
+) -> impl Iterator<Item = (Bounds<Pixels>, SearchMarker, bool)> {
     let length = f32::from(track.size.height) - 2. * INSET;
-    if length <= 0. {
-        return;
-    }
-    let colors = super::colors();
     // Leave space between ordinary ticks even when every row matches.
-    let slots = (length / 5.).floor().max(1.) as usize;
-    let mut current_bounds = None;
-    for (slot, active) in marker_slots(rows, current, content, slots) {
+    let slots = if length > 0. {
+        (length / 5.).floor().max(1.) as usize
+    } else {
+        0
+    };
+    marker_slots(rows, current, content, slots).map(move |(slot, marker, active)| {
         let center = (slot as f32 + 0.5) * length / slots as f32;
         let (width, height) = if active {
             (track.size.width, 5_f32)
@@ -376,6 +389,20 @@ fn paint_markers(
             point(track.right() - width, track.top() + px(INSET + top)),
             size(width, px(height)),
         );
+        (bounds, marker, active)
+    })
+}
+
+fn paint_markers(
+    track: Bounds<Pixels>,
+    content: f32,
+    rows: &[SearchMarker],
+    current: Option<usize>,
+    mut paint: impl FnMut(Bounds<Pixels>, u32),
+) {
+    let colors = super::colors();
+    let mut current_bounds = None;
+    for (bounds, _, active) in marker_ticks(track, content, rows, current) {
         if active {
             current_bounds = Some(bounds);
         } else {
@@ -539,20 +566,20 @@ impl RenderOnce for Scrollbars {
                         .corner_radii(px(3.)),
                     );
                     if bar.axis == ScrollAxis::Vertical
-                        && let Some((rows, current)) = &self.vertical_markers
+                        && let Some((markers, _)) = &self.vertical_markers
                     {
                         paint_markers(
                             bar.track,
                             bar.metrics.content,
-                            rows,
-                            *current,
+                            &markers.rows,
+                            markers.current,
                             |bounds, color| {
                                 window.paint_quad(fill(bounds, rgb(color)));
                             },
                         );
                     }
                 }
-                bind_mouse(bars, state, window);
+                bind_mouse(bars, state, self.vertical_markers, window);
             },
         )
         .absolute()
@@ -561,7 +588,12 @@ impl RenderOnce for Scrollbars {
     }
 }
 
-fn bind_mouse(bars: Vec<Bar>, state: Entity<State>, window: &mut Window) {
+fn bind_mouse(
+    bars: Vec<Bar>,
+    state: Entity<State>,
+    markers: Option<(SearchMarkers, Box<MarkerClick>)>,
+    window: &mut Window,
+) {
     let bars = Rc::new(bars);
     let down_bars = bars.clone();
     let down_state = state.clone();
@@ -594,6 +626,19 @@ fn bind_mouse(bars: Vec<Bar>, state: Entity<State>, window: &mut Window) {
             cx.notify();
         });
         if !on_thumb {
+            if bar.axis == ScrollAxis::Vertical
+                && let Some((markers, on_click)) = &markers
+                && let Some((_, marker, _)) = marker_ticks(
+                    bar.track,
+                    bar.metrics.content,
+                    &markers.rows,
+                    markers.current,
+                )
+                .find(|(tick, _, _)| tick.contains(&event.position))
+            {
+                on_click(marker, cx);
+                return;
+            }
             let direction = if position < bar.thumb.start { -1. } else { 1. };
             let offset = (bar.metrics.offset + direction * bar.metrics.viewport * 0.9)
                 .clamp(0., bar.thumb.maximum);
@@ -694,16 +739,28 @@ fn bind_mouse(bars: Vec<Bar>, state: Entity<State>, window: &mut Window) {
 mod tests {
     use super::*;
 
+    fn marker(row: usize) -> SearchMarker {
+        SearchMarker {
+            row,
+            line_id: row as u64,
+        }
+    }
+
     #[test]
     fn scrollbar_search_markers_merge_dense_rows_and_keep_the_active_hit() {
         let slots = |rows: &[usize], current, count| {
-            marker_slots(rows, current, 1000., count).collect::<Vec<_>>()
+            let rows: Vec<_> = rows.iter().copied().map(marker).collect();
+            marker_slots(&rows, current, 1000., count).collect::<Vec<_>>()
         };
         assert_eq!(
             slots(&[0, 1, 2, 505, 999], Some(1), 10),
-            [(0, true), (5, false), (9, false)]
+            [
+                (0, marker(1), true),
+                (5, marker(505), false),
+                (9, marker(999), false)
+            ]
         );
-        assert_eq!(slots(&[0, 999], None, 1), [(0, false)]);
+        assert_eq!(slots(&[0, 999], None, 1), [(0, marker(0), false)]);
         assert!(slots(&[0], None, 0).is_empty());
         assert!(slots(&[], None, 10).is_empty());
     }
@@ -713,7 +770,7 @@ mod tests {
         let track = Bounds::new(point(px(10.), px(20.)), size(px(SCROLLBAR_WIDTH), px(104.)));
         let colors = crate::app::ui::colors();
         let mut quads = Vec::new();
-        let rows: Vec<_> = (0..100).collect();
+        let rows: Vec<_> = (0..100).map(marker).collect();
         paint_markers(track, 100., &rows, Some(50), |bounds, color| {
             quads.push((bounds, color));
         });

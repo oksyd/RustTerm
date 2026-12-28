@@ -173,7 +173,10 @@ impl CommandHistoryView {
     ) -> bool {
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        let copy = key == "c" && mods == gpui::Modifiers::secondary_key(cx);
+        let copy = crate::app::clipboard::copy_shortcut(
+            &event.keystroke,
+            mods == gpui::Modifiers::secondary_key(cx),
+        );
         let enter = matches!(key, "enter" | "return") && !mods.modified();
         let space = key == "space" && !mods.modified() && self.menu.is_some();
         if self.menu.is_none()
@@ -347,8 +350,9 @@ impl CommandHistoryView {
             .w(width)
             .max_h(height)
             .track_focus(&self.menu_focus)
-            .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+            .on_mouse_down_out(cx.listener(|this, event, window, cx| {
                 this.close_menu(window, cx);
+                ui::popup::consume_dismiss_click(event, window, cx);
             }))
             .child(ui::scrollable(items, Some(self.menu_scroll.clone())));
         Some(

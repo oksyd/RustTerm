@@ -39,23 +39,115 @@ fn resizing_an_editor_keeps_a_visible_caret_without_interrupting_reading(
     input.read_with(cx, |field, _| assert!(field.scroll_y <= px(120.)));
 }
 
-#[gpui::test]
-fn sql_page_keys_navigate_completions_without_moving_the_query_caret(
-    app: &mut gpui::TestAppContext,
-) {
+fn sql_suggestions<'a>(
+    app: &'a mut gpui::TestAppContext,
+    height: f32,
+    text: &str,
+) -> (gpui::Entity<TextInput>, &'a mut gpui::VisualTestContext) {
     let (input, cx) = app.add_window_view(|window, cx| {
         let mut field = TextInput::new("", false, cx);
         field.set_sql_dialect(rustterm::config::SqlEngine::Postgres, cx);
-        field.set_sql_completions((0..15).map(|i| format!("customer_{i:02}")).collect(), cx);
-        field.set_value("SELECT * FROM cust\nWHERE active", cx);
+        field.set_multiline_height(height, cx);
+        field.set_sql_completions((0..30).map(|i| format!("customer_{i:02}")).collect(), cx);
+        field.set_value(text, cx);
         window.activate_window();
         field.focus_handle().focus(window, cx);
         field
     });
     cx.run_until_parked();
-    cx.simulate_keystrokes("ctrl-home end ctrl-space pagedown pagedown pageup enter");
+    cx.simulate_keystrokes("ctrl-home end ctrl-space");
+    cx.run_until_parked();
+    (input, cx)
+}
+
+#[gpui::test]
+fn sql_page_keys_navigate_completions_without_moving_the_query_caret(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, cx) = sql_suggestions(app, 180., "SELECT * FROM cust\nWHERE active");
+    cx.simulate_keystrokes("pagedown pagedown pageup enter");
     input.read_with(cx, |field, _| {
         assert_eq!(field.value(), "SELECT * FROM customer_06\nWHERE active")
+    });
+}
+
+#[gpui::test]
+fn sql_wheel_reaches_more_candidates_without_scrolling_the_query(app: &mut gpui::TestAppContext) {
+    let query = format!("SELECT * FROM cust{}", "\n-- comment".repeat(20));
+    let (input, cx) = sql_suggestions(app, 180., &query);
+    let menu = cx.debug_bounds("sql-completion-menu").unwrap();
+    let scroll = |cx: &mut gpui::VisualTestContext| {
+        cx.simulate_event(gpui::ScrollEvent {
+            position: menu.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-168.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+    scroll(cx);
+    assert!(cx.debug_bounds("sql-completion-8").is_some());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| assert_eq!(field.value(), query));
+    assert!(cx.debug_bounds("sql-completion-0").is_some());
+    scroll(cx);
+    let target = cx
+        .debug_bounds("sql-completion-8")
+        .filter(|bounds| ui::fully_visible(*bounds, menu))
+        .expect("scrolling the suggestions should reveal the ninth item");
+    input.read_with(cx, |field, _| assert_eq!(field.scroll_y, px(0.)));
+    cx.simulate_click(target.center(), Default::default());
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), query.replacen("cust", "customer_08", 1))
+    });
+}
+
+#[gpui::test]
+fn compact_sql_completion_pages_fit_below_the_current_line(app: &mut gpui::TestAppContext) {
+    let (input, cx) = sql_suggestions(app, 90., "SELECT * FROM cust");
+    let menu = cx.debug_bounds("sql-completion-menu").unwrap();
+    let bounds = input.read_with(cx, |field, _| field.bounds.unwrap());
+    assert!(
+        menu.top() >= bounds.top() + px(20.),
+        "menu covers the current line"
+    );
+    assert!(menu.bottom() <= bounds.bottom() + px(5.));
+    cx.simulate_keystrokes("pagedown tab");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), "SELECT * FROM customer_02")
+    });
+}
+
+#[gpui::test]
+fn sql_suggestions_close_on_blur(app: &mut gpui::TestAppContext) {
+    let (input, cx) = sql_suggestions(app, 180., "SELECT * FROM cust");
+    assert!(cx.debug_bounds("sql-completion-menu").is_some());
+    cx.update(|window, cx| window.blur(cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sql-completion-menu").is_none());
+    cx.update(|window, cx| input.read(cx).focus_handle().focus(window, cx));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("sql-completion-menu").is_none());
+}
+
+#[gpui::test]
+fn scrolling_the_query_dismisses_suggestions_and_returns_enter_to_the_editor(
+    app: &mut gpui::TestAppContext,
+) {
+    let query = format!("SELECT * FROM cust{}", "\n-- comment".repeat(20));
+    let (input, cx) = sql_suggestions(app, 180., &query);
+    let bounds = input.read_with(cx, |field, _| field.bounds.unwrap());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: bounds.origin + gpui::point(px(5.), px(5.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-280.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| assert!(field.scroll_y > px(0.)));
+    cx.simulate_keystrokes("enter");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), query.replacen("cust", "cust\n", 1))
     });
 }
 
@@ -118,13 +210,32 @@ fn preview_pages_from_the_viewport_without_losing_selected_text(app: &mut gpui::
     let start = input.read_with(cx, |field, _| field.scroll_y);
     assert!(start > px(0.));
     cx.simulate_keystrokes("pagedown");
-    input.read_with(cx, |field, _| {
+    let page = input.read_with(cx, |field, _| {
         assert!(field.scroll_y > start);
         assert!(field.scroll_y - start < field.bounds.unwrap().size.height);
         assert_eq!(field.selected_text(), Some("record"));
+        field.scroll_y
     });
-    cx.simulate_keystrokes("pageup");
+    cx.simulate_keystrokes("down");
+    input.read_with(cx, |field, _| {
+        assert_eq!(
+            field.scroll_y,
+            page + field.line_height(field.bounds.unwrap())
+        );
+        assert_eq!(field.selected_text(), Some("record"));
+    });
+    cx.simulate_keystrokes("up pageup ctrl-c");
     input.read_with(cx, |field, _| assert_eq!(field.scroll_y, start));
+    assert_eq!(
+        cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .as_deref(),
+        Some("record")
+    );
+
+    cx.simulate_keystrokes("ctrl-home down shift-end");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selection(), 7..13);
+    });
 }
 
 #[gpui::test]
@@ -156,6 +267,37 @@ fn preview_reveals_short_lines_after_scrolling_past_a_wide_line(app: &mut gpui::
                     "no visible row can be reached horizontally"
                 );
             }
+        });
+    }
+}
+
+#[gpui::test]
+fn copying_a_selection_across_a_short_line_preserves_the_caret_column(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let field = TextInput::read_only_preview("abcd\nx\n12345", cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.run_until_parked();
+    for copy in ["ctrl-c", "shift-f10 enter"] {
+        cx.cx
+            .write_to_clipboard(ClipboardItem::new_string("old".into()));
+        cx.simulate_keystrokes("ctrl-home end shift-down");
+        for key in copy.split_whitespace() {
+            cx.simulate_keystrokes(key);
+        }
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                .as_deref(),
+            Some("\nx"),
+            "{copy}"
+        );
+        cx.simulate_keystrokes("shift-down");
+        input.read_with(cx, |field, _| {
+            assert_eq!(field.selected_text(), Some("\nx\n1234"), "{copy}")
         });
     }
 }

@@ -1,6 +1,5 @@
 use super::super::{column, hint, parse_value, row};
 use super::ProfileForm;
-use crate::app::ui;
 use gpui::{AnyElement, App, Context, div, prelude::*};
 use rustterm::{
     config::{Connection, ElasticsearchAuth, ElasticsearchConfig, Profile},
@@ -42,7 +41,7 @@ pub(super) fn initial_fields(
 impl ProfileForm {
     pub(super) fn elasticsearch_uses_ca(&self, cx: &App) -> bool {
         let endpoint = self.fields.field(msg::ES_ENDPOINT).read(cx).value();
-        url::Url::parse(endpoint).is_ok_and(|url| url.scheme() == "https")
+        url::Url::parse(endpoint.trim()).is_ok_and(|url| url.scheme() == "https")
     }
 
     pub(super) fn elasticsearch_config(
@@ -52,7 +51,7 @@ impl ProfileForm {
     ) -> anyhow::Result<ElasticsearchConfig> {
         let get = |key| self.fields.get(key, cx);
         let mut config = ElasticsearchConfig {
-            endpoint: get(msg::ES_ENDPOINT),
+            endpoint: get(msg::ES_ENDPOINT).trim().to_owned(),
             auth: self.es_auth,
             username: if self.es_auth == ElasticsearchAuth::Basic {
                 get(msg::WORKSPACE_USERNAME)
@@ -92,31 +91,18 @@ impl ProfileForm {
     pub(super) fn elasticsearch_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let choices = div().flex().flex_wrap().gap_2().children(
             [
-                ("es-auth-none", msg::ES_AUTH_NONE, ElasticsearchAuth::None),
-                (
-                    "es-auth-basic",
-                    msg::ES_AUTH_BASIC,
-                    ElasticsearchAuth::Basic,
-                ),
-                (
-                    "es-auth-api-key",
-                    msg::ES_AUTH_API_KEY,
-                    ElasticsearchAuth::ApiKey,
-                ),
+                (msg::ES_AUTH_NONE, ElasticsearchAuth::None),
+                (msg::ES_AUTH_BASIC, ElasticsearchAuth::Basic),
+                (msg::ES_AUTH_API_KEY, ElasticsearchAuth::ApiKey),
             ]
-            .map(|(id, label, auth)| {
-                ui::choice_button(id, label, self.es_auth == auth, true)
-                    .tab_index(0)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.native_pending || this.prompts.is_blocked() {
-                            return;
-                        }
-                        if this.es_auth != auth {
-                            this.credentials.reset(cx);
-                            this.es_auth = auth;
-                            cx.notify();
-                        }
-                    }))
+            .map(|(label, auth)| {
+                Self::mode_button(label, self.es_auth == auth, cx, move |this, _, cx| {
+                    if this.es_auth != auth {
+                        this.credentials.reset(cx);
+                        this.es_auth = auth;
+                        cx.notify();
+                    }
+                })
             }),
         );
         column()

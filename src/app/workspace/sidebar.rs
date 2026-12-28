@@ -7,7 +7,7 @@ use super::{
     },
 };
 use crate::app::connection_kind::ConnectionKind;
-use crate::app::route_labels::RouteLabels;
+use crate::app::route_labels::{RouteLabels, connection_query, matches_terms};
 use crate::app::ui;
 use crate::app::ui::{Icon, icon, icon_button};
 use crate::app::workspace::targets::PaneProfiles;
@@ -272,7 +272,7 @@ fn library_sections<'a>(
                 count: profiles.len(),
                 matched: !profiles.is_empty()
                     || (kind.is_none()
-                        && (query.is_empty() || path.to_lowercase().contains(query))),
+                        && (query.is_empty() || matches_terms(&path.to_lowercase(), query))),
                 collapsed: collapsed.contains(&id),
                 path,
                 profiles,
@@ -389,7 +389,7 @@ impl Workspace {
         kind: Option<ConnectionKind>,
         cx: &mut Context<Self>,
     ) {
-        let query = self.session_filter.read(cx).value().trim().to_lowercase();
+        let query = connection_query(self.session_filter.read(cx).value());
         if self.connection_type == kind && self.connection_query == query {
             return;
         }
@@ -708,6 +708,37 @@ impl Workspace {
         window.prevent_default();
         cx.notify();
         true
+    }
+
+    // Use visible siblings, not config order. Removing a group also reparents
+    // its children, so the same row number may belong to a different branch.
+    pub(super) fn selection_after_deleting(&self, item: LibraryItem) -> Option<LibraryItem> {
+        if self.library_selection != Some(item) {
+            return self.library_selection;
+        }
+        let rows = self.library_rows();
+        let index = self.library_index(&rows, None)?;
+        rows[index + 1..]
+            .iter()
+            .chain(rows[..index].iter().rev())
+            .find(|row| {
+                row.parent == rows[index].parent
+                    && matches!(
+                        (item, row.item),
+                        (LibraryItem::Profile(_), LibraryItem::Profile(_))
+                            | (LibraryItem::Group(_), LibraryItem::Group(Some(_)))
+                    )
+            })
+            .map(|row| row.item)
+            .or_else(|| item.parent(&self.config))
+    }
+
+    pub(super) fn select_visible_library_item(&mut self, selection: Option<LibraryItem>) {
+        if self.library_selection != selection {
+            let rows = self.library_rows();
+            let index = rows.iter().position(|row| Some(row.item) == selection);
+            self.reveal_library_row(&rows, index);
+        }
     }
 
     pub(super) fn reveal_library_item(&mut self, item: LibraryItem) {
@@ -1482,6 +1513,61 @@ mod tests {
         owner.read_with(cx, |ws, _| assert_eq!(ws.library_rows().len(), 1));
         cx.simulate_keystrokes("right");
         owner.read_with(cx, |ws, _| assert!(ws.library_rows().len() > 1));
+    }
+
+    #[gpui::test]
+    fn library_delete_keeps_the_nearest_filtered_connection_and_requires_a_fresh_press(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let mut config = long_library();
+        let [first, middle, last] = [48, 50, 52].map(|index| {
+            let profile = &mut config.profiles[index];
+            profile.name = format!("Build {index}");
+            profile.id
+        });
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        cx.simulate_input("Build");
+        cx.simulate_keystrokes("down");
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.run_until_parked();
+        for (answer, expected) in [
+            (i18n_key::COMMON_CANCEL, Some(middle)),
+            (i18n_key::WORKSPACE_DELETE_PROFILE_ONLY, Some(last)),
+            (i18n_key::WORKSPACE_DELETE_PROFILE_ONLY, Some(first)),
+            (i18n_key::WORKSPACE_DELETE_PROFILE_ONLY, None),
+        ] {
+            cx.simulate_keystrokes("delete");
+            cx.cx.simulate_prompt_answer(tr(answer));
+            cx.run_until_parked();
+            repeat_key(cx, "delete");
+            assert!(!cx.cx.has_pending_prompt());
+            owner.read_with(cx, |ws, cx| {
+                assert_eq!(ws.session_filter.read(cx).value(), "Build");
+                assert_eq!(ws.library_selection, expected.map(LibraryItem::Profile));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn library_delete_keeps_the_next_group_selected_when_children_move_up(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let config = library();
+        let next = config.groups[2].id;
+        let child = config.groups[3].id;
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("home left delete");
+        cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_DELETE));
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.library_selection, Some(LibraryItem::Group(Some(next))));
+            assert_eq!(ws.config.profiles.len(), 2);
+        });
+        cx.simulate_keystrokes("down");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.library_selection, Some(LibraryItem::Group(Some(child))));
+        });
     }
 
     #[gpui::test]
@@ -2892,6 +2978,67 @@ mod tests {
     }
 
     #[gpui::test]
+    fn library_drop_after_the_last_group_keeps_both_branches_at_the_same_level(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let config = library();
+        let moved = config.groups[0].id;
+        let child = config.groups[1].id;
+        let other = config.groups[2].id;
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        let target = cx.debug_bounds("group-name-2").unwrap();
+        cx.simulate_click(target.center(), Default::default());
+        cx.simulate_keystrokes("left");
+        let from = cx.debug_bounds("group-name-0").unwrap().center();
+        let target = cx.debug_bounds("group-row-2").unwrap();
+        drag_library_row(
+            cx,
+            from,
+            gpui::point(target.center().x, target.bottom() - px(2.)),
+        );
+        owner.read_with(cx, |ws, _| {
+            let headings: Vec<_> = ws
+                .library_rows()
+                .into_iter()
+                .filter_map(|row| match row.item {
+                    LibraryItem::Group(Some(id)) => Some((id, row.parent)),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                headings,
+                [(other, None), (moved, None), (child, Some(moved))]
+            );
+            assert_eq!(ws.library_selection, Some(LibraryItem::Group(Some(moved))));
+        });
+    }
+
+    #[gpui::test]
+    fn filtered_drop_after_a_group_keeps_hidden_siblings_in_order(app: &mut gpui::TestAppContext) {
+        let mut config = library();
+        config.groups.push(Group::new("Other"));
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        cx.simulate_input("company");
+        let from = cx.debug_bounds("group-name-0").unwrap().center();
+        let target = cx.debug_bounds("group-row-2").unwrap();
+        drag_library_row(
+            cx,
+            from,
+            gpui::point(target.center().x, target.bottom() - px(2.)),
+        );
+        owner.read_with(cx, |ws, _| {
+            let roots: Vec<_> = ws
+                .config
+                .groups
+                .iter()
+                .filter(|group| group.parent.is_none())
+                .map(|group| group.name.as_str())
+                .collect();
+            assert_eq!(roots, ["Company B", "Company A", "Other"]);
+        });
+    }
+
+    #[gpui::test]
     fn library_drop_on_a_groups_upper_edge_also_accepts_connections(
         app: &mut gpui::TestAppContext,
     ) {
@@ -3087,7 +3234,12 @@ mod tests {
             normal: HashSet::from([Some(config.groups[0].id), Some(config.groups[1].id)]),
             ..Default::default()
         };
-        for query in ["company a", "app server", "company a / project"] {
+        for query in [
+            "company a",
+            "app server",
+            "company a / project",
+            "company a/project",
+        ] {
             let sections = library_sections(&config, &collapsed, query, None);
             assert_eq!(sections.len(), 2);
             assert_eq!(sections[0].name, "Company A");
@@ -3101,6 +3253,17 @@ mod tests {
         assert_eq!(collapsed.normal.len(), 2); // Searching never changes saved collapse choices.
         assert!(library_sections(&config, &collapsed, "missing", None).is_empty());
     }
+
+    #[test]
+    fn a_group_is_searchable_by_path_before_adding_a_connection() {
+        let mut config = library();
+        config.profiles.clear();
+        let sections =
+            library_sections(&config, &LibraryFolds::default(), "company a/project", None);
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[1].path, "Company A / Project");
+    }
+
     #[test]
     fn type_filter_preserves_group_paths_and_reveals_collapsed_matches() {
         let mut config = library();

@@ -82,6 +82,12 @@ impl SessionNames {
         }
     }
 
+    pub fn matches_number(&self, id: usize, query: &str) -> bool {
+        query
+            .split_whitespace()
+            .any(|term| term.starts_with(':') && term == self.suffix(id))
+    }
+
     pub fn contains(&self, id: usize) -> bool {
         self.panes.contains_key(&id)
     }
@@ -134,6 +140,9 @@ mod tests {
         assert_eq!(names.name(3, "deploy"), "deploy:3");
         assert_eq!(names.name(2, "deploy"), "logs");
         assert_eq!(names.original(2, "deploy"), "deploy:2");
+        assert!(names.matches_number(2, "deploy :2"));
+        assert!(!names.matches_number(2, "deploy:2 :22"));
+        assert!(!names.matches_number(1, "deploy :1"));
         for invalid in ["two\nlines", "abc\u{202e}def", &"a".repeat(65)] {
             names.set_alias(2, invalid);
             assert_eq!(names.name(2, "deploy"), "logs");

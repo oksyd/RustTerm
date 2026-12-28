@@ -34,23 +34,24 @@ impl ProfileForm {
         let Some(permit) = self.prompts.acquire() else {
             return;
         };
-        let (alias, port) = match self.inline_endpoint(cx) {
-            Some((host, port)) => (host, Some(port)),
-            None => (
-                self.host_text(cx).to_owned(),
-                self.fields.get(key::WORKSPACE_PORT, cx).parse().ok(),
-            ),
+        let (alias, port) = match self.host_and_port(cx) {
+            Ok(endpoint) => endpoint,
+            Err(error) => {
+                self.reveal_validation_error(&error, window, cx);
+                return;
+            }
         };
         let user = self.fields.get(key::WORKSPACE_USERNAME, cx);
         let stamp = (self.change_stamp(cx), self.credential_dirty(cx));
         self.native_pending = true;
         self.ssh_import_error = None;
         cx.notify();
-        let task = cx
-            .background_executor()
-            .spawn(async move { OpenSshSettings::read(&path, &alias, &user, port) });
+        let task = cx.background_executor().spawn(async move {
+            let settings = OpenSshSettings::read(&path, &alias, &user, Some(port));
+            (settings, (alias, port))
+        });
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let (result, endpoint) = task.await;
             let review = cx.update(|window, cx| {
                 this.upgrade()?.update(cx, |form, cx| {
                     form.native_pending = false;
@@ -63,7 +64,8 @@ impl ProfileForm {
                             Some(Message::new(key::CONNECTIONS_SSH_IMPORT_RETRY));
                         return None;
                     }
-                    let changes = match result.and_then(|settings| Changes::new(settings, form, cx))
+                    let changes = match result
+                        .and_then(|settings| Changes::new(settings, endpoint, form, cx))
                     {
                         Ok(changes) => changes,
                         Err(error) => {
@@ -124,11 +126,12 @@ struct Changes {
 impl Changes {
     fn new(
         settings: OpenSshSettings,
+        (host, port): (String, u16),
         form: &ProfileForm,
         cx: &App,
     ) -> rustterm::config::Result<Self> {
         let mut changes = Self::default();
-        if let Some((host, port)) = form.inline_endpoint(cx) {
+        if form.has_inline_port(cx) {
             let next_host = settings
                 .host
                 .as_deref()
@@ -146,11 +149,15 @@ impl Changes {
                 );
             }
         } else {
-            if let Some(host) = settings.host {
-                changes.field(form, key::WORKSPACE_HOST, host, cx);
+            if let Some(next_host) = settings.host
+                && next_host != host
+            {
+                changes.field(form, key::WORKSPACE_HOST, next_host, cx);
             }
-            if let Some(port) = settings.port {
-                changes.field(form, key::WORKSPACE_PORT, port.to_string(), cx);
+            if let Some(next_port) = settings.port
+                && next_port != port
+            {
+                changes.field(form, key::WORKSPACE_PORT, next_port.to_string(), cx);
             }
         }
         if let Some(user) = settings.username {

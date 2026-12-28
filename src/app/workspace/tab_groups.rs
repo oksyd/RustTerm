@@ -79,7 +79,7 @@ impl TabGroupColors {
 }
 
 /// A mixed workspace belongs to neither connection's group.
-fn tab_profile(tab: &Tab, profiles: &PaneProfiles) -> Option<Uuid> {
+pub(super) fn tab_profile(tab: &Tab, profiles: &PaneProfiles) -> Option<Uuid> {
     let leaves = tab.layout.leaves();
     let first = profiles.current(leaves.first()?)?;
     leaves
@@ -199,7 +199,7 @@ impl Workspace {
         let Some(host) = self.host_of_tab(id) else {
             return;
         };
-        let Some((host, profiles)) = self.host_and_profiles(host.window_id()) else {
+        let Some((host, profiles, _)) = self.host_and_sessions(host.window_id()) else {
             return;
         };
         let Some(tab) = host.tabs.iter_mut().find(|tab| tab.id == id) else {
@@ -244,7 +244,7 @@ impl Workspace {
         let Some(handle) = self.host_of_tab(from) else {
             return;
         };
-        let Some((host, profiles)) = self.host_and_profiles(handle.window_id()) else {
+        let Some((host, profiles, _)) = self.host_and_sessions(handle.window_id()) else {
             return;
         };
         if host.tabs.iter().any(|tab| tab.id == to) {

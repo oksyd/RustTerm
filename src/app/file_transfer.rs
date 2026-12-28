@@ -685,12 +685,13 @@ impl FileTransferView {
                 .is_some_and(|editor| editor.input.read(cx).has_pending_input())
     }
 
-    fn keep_editor_focus(&self, header: gpui::Div, cx: &App) -> gpui::Div {
-        header.when(self.editing_path(cx) || self.editor.is_some(), |header| {
-            header
-                .map(ui::preserve_input_focus)
+    fn keep_editor_focus<E: InteractiveElement>(&self, control: E, cx: &App) -> E {
+        if self.editing_path(cx) || self.editor.is_some() {
+            ui::preserve_input_focus(control)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        })
+        } else {
+            control
+        }
     }
 
     pub fn apply_settings(&mut self, cx: &mut Context<Self>) {
@@ -1335,14 +1336,24 @@ impl FileTransferView {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
+        let command =
+            (modifiers.control || modifiers.platform) && !modifiers.alt && !modifiers.shift;
+        let list_focused = self.search.query.read(cx).focus_handle().is_focused(window);
+        let searching = ui::speed_search::active(&self.search.query, window, cx);
+        if crate::app::clipboard::copy_shortcut(&event.keystroke, command)
+            && (self.menu.is_some() || (list_focused && !searching))
+        {
+            if !event.is_held {
+                self.copy_selection(window, cx);
+            }
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if let Some(menu) = self.menu.as_ref() {
             self.menu_key_down(menu.target, event, window, cx);
             return;
         }
-        let list_focused = self.search.query.read(cx).focus_handle().is_focused(window);
-        let searching = ui::speed_search::active(&self.search.query, window, cx);
-        let command =
-            (modifiers.control || modifiers.platform) && !modifiers.alt && !modifiers.shift;
         if crate::app::text_input::alt_gr_text(&event.keystroke).is_some() {
             return;
         }
@@ -1396,7 +1407,10 @@ impl FileTransferView {
             if !event.is_held {
                 self.activate_listing(true, window, cx);
             }
-        } else if list_focused && key == "f5" && modifiers == gpui::Modifiers::default() {
+        } else if key == "f5"
+            && modifiers == gpui::Modifiers::default()
+            && (list_focused || self.path_controls.contains_focused(window, cx))
+        {
             if !event.is_held && !self.loading {
                 self.refresh_directory(cx);
             }
@@ -1575,6 +1589,8 @@ impl FileTransferView {
                     navigation_unavailable.unwrap_or(i18n_key::TERMINAL_REFRESH_F5),
                     navigation_unavailable.is_none(),
                 )
+                .debug_selector(|| "sftp-refresh".into())
+                .map(|button| self.keep_editor_focus(button, cx))
                 .on_click(cx.listener(|this, _, _, cx| this.refresh_directory(cx))),
             )
             .child(ui::speed_search::field(

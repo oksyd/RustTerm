@@ -79,6 +79,7 @@ fn select_context_target(
 enum FileAction {
     Travel(NavigationDirection),
     Upload,
+    UploadIntoFolder,
     NewFolder,
     Download,
     CopyPath,
@@ -106,9 +107,12 @@ impl FileAction {
         };
         let mut rest = selected.peekable();
         let single = rest.peek().is_none();
-        let mut actions = Vec::with_capacity(4);
+        let mut actions = Vec::with_capacity(5);
         if !first.is_symlink && rest.all(|entry| !entry.is_symlink) {
             actions.push(Self::Download);
+            if single && first.is_dir {
+                actions.push(Self::UploadIntoFolder);
+            }
         }
         actions.push(Self::CopyPath);
         if single {
@@ -125,6 +129,7 @@ impl FileAction {
                 (Icon::ChevronRight, i18n_key::SFTP_FORWARD)
             }
             Self::Upload => (Icon::Upload, i18n_key::TERMINAL_UPLOAD),
+            Self::UploadIntoFolder => (Icon::Upload, i18n_key::SFTP_UPLOAD_INTO_FOLDER),
             Self::NewFolder => (Icon::Folder, i18n_key::TERMINAL_NEW_FOLDER),
             Self::Download => (Icon::Download, i18n_key::TERMINAL_DOWNLOAD),
             Self::CopyPath => (Icon::Copy, i18n_key::SFTP_COPY_REMOTE_PATH),
@@ -145,7 +150,12 @@ impl FileAction {
     ) {
         match self {
             Self::Travel(direction) => view.travel(direction, cx),
-            Self::Upload => view.choose_upload(window, cx),
+            Self::Upload => view.choose_upload(view.directory.clone(), window, cx),
+            Self::UploadIntoFolder => {
+                if let Some(folder) = view.selected.first().and_then(|&i| view.entries.get(i)) {
+                    view.choose_upload(folder.path.clone(), window, cx);
+                }
+            }
             Self::NewFolder => view.begin_name(false, window, cx),
             Self::Download => view.download_selection(window, cx),
             Self::CopyPath => copy_remote_paths(&view.entries, &view.selected, cx),
@@ -173,6 +183,16 @@ fn copy_remote_paths(entries: &[SftpEntry], selected: &BTreeSet<usize>, cx: &mut
 }
 
 impl FileTransferView {
+    pub(super) fn copy_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.menu {
+            if matches!(menu.target, FileMenu::Listing { .. }) && !self.selected.is_empty() {
+                self.activate_action(menu.target, FileAction::CopyPath, window, cx);
+            }
+        } else if self.listing_unavailable().is_none() {
+            copy_remote_paths(&self.entries, &self.selected, cx);
+        }
+    }
+
     pub(super) fn history_buttons(&self, cx: &Context<Self>) -> [gpui::Stateful<gpui::Div>; 2] {
         FileAction::HISTORY.map(|direction| {
             let action = FileAction::Travel(direction);
@@ -361,6 +381,14 @@ impl FileTransferView {
             })
             .child(ui::icon(icon).size(px(14.)))
             .child(div().flex_1().min_w_0().truncate().child(tr(label)))
+            .when(action == FileAction::CopyPath, |row| {
+                row.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(ui::colors().muted))
+                        .child("Ctrl+C"),
+                )
+            })
             .when_some(reason, |row, reason| {
                 row.tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(reason).into())).into())
             })
@@ -422,9 +450,10 @@ impl FileTransferView {
             let popup = surface
                 .w(bounds.size.width)
                 .max_h(bounds.size.height)
-                .on_mouse_down_out(
-                    cx.listener(|this, _, window, cx| this.dismiss_menu(window, cx)),
-                );
+                .on_mouse_down_out(cx.listener(|this, event, window, cx| {
+                    this.dismiss_menu(window, cx);
+                    ui::popup::consume_dismiss_click(event, window, cx);
+                }));
             return gpui::anchored()
                 .position(bounds.origin)
                 .child(popup)
@@ -548,7 +577,7 @@ mod tests {
 
     #[test]
     fn context_menu_offers_actions_for_the_chosen_entries() {
-        use FileAction::{CopyPath, Delete, Download, Rename};
+        use FileAction::{CopyPath, Delete, Download, Rename, UploadIntoFolder};
         let file = SftpEntry {
             name: "a.txt".into(),
             path: "/a.txt".into(),
@@ -565,20 +594,30 @@ mod tests {
             is_symlink: true,
             ..file.clone()
         };
-        for entry in [&file, &dir] {
+        let dir_link = SftpEntry {
+            is_symlink: true,
+            ..dir.clone()
+        };
+        assert_eq!(
+            FileAction::for_selection([&dir].into_iter()),
+            [Download, UploadIntoFolder, CopyPath, Rename, Delete]
+        );
+        assert_eq!(
+            FileAction::for_selection([&file].into_iter()),
+            [Download, CopyPath, Rename, Delete]
+        );
+        for entry in [&link, &dir_link] {
             assert_eq!(
                 FileAction::for_selection([entry].into_iter()),
-                [Download, CopyPath, Rename, Delete]
+                [CopyPath, Rename, Delete]
             );
         }
-        assert_eq!(
-            FileAction::for_selection([&link].into_iter()),
-            [CopyPath, Rename, Delete]
-        );
-        assert_eq!(
-            FileAction::for_selection([&file, &dir].into_iter()),
-            [Download, CopyPath, Delete]
-        );
+        for entries in [[&dir, &file], [&file, &dir]] {
+            assert_eq!(
+                FileAction::for_selection(entries.into_iter()),
+                [Download, CopyPath, Delete]
+            );
+        }
         assert_eq!(
             FileAction::for_selection([&file, &link].into_iter()),
             [CopyPath, Delete]

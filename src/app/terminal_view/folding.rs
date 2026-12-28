@@ -412,7 +412,9 @@ impl TerminalView {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                this.focus.focus(window, cx);
+                if !this.search_input.read(cx).focus_handle().is_focused(window) {
+                    this.focus.focus(window, cx);
+                }
                 if event.click_count() == 1 && marker.output_rows > 0 {
                     this.send(Command::ToggleCommandFold { id: marker.id }, cx);
                 }
@@ -425,6 +427,41 @@ impl TerminalView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn folding_output_keeps_typing_in_the_active_find_field(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        peer.write_all(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
+        )
+        .unwrap();
+        wait_for_terminal(&pane, cx, "foldable command", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.command_blocks.iter().any(|b| b.marker.output_rows > 0))
+        });
+        let toggle = pane.read_with(cx, |view, _| {
+            view.cell_origin(view.bounds.unwrap(), 0, 0)
+                + gpui::point(-view.cell_width, view.line_height * 0.5)
+        });
+        cx.simulate_click(toggle, Default::default());
+        wait_for_terminal(&pane, cx, "folded command", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.command_blocks.iter().any(|b| b.marker.collapsed))
+        });
+        cx.simulate_input("42");
+        pane.read_with(cx, |view, cx| {
+            assert_eq!(view.search_input.read(cx).value(), "error 42")
+        });
+    }
 
     #[gpui::test]
     fn a_pinned_command_click_cannot_jump_to_a_replacement_heading(app: &mut gpui::TestAppContext) {

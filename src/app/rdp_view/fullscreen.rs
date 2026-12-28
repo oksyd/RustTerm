@@ -421,10 +421,7 @@ impl RdpView {
                     _ => return false,
                 };
                 if !held && !self.toolbar_focus.escape_pressed {
-                    self.toggle_menu(page, window, cx);
-                    if key == "up" && self.menu_trigger() == Some(page) {
-                        self.select_last_menu_row();
-                    }
+                    self.open_menu_with_arrow(page, key, window, cx);
                 }
                 None
             }

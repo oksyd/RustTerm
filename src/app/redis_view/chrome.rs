@@ -32,16 +32,7 @@ enum MenuAction {
 
 impl RedisView {
     fn connection_address(&self) -> String {
-        let host = if self.config.host.contains(':') && !self.config.host.starts_with('[') {
-            format!("[{}]", self.config.host)
-        } else {
-            self.config.host.clone()
-        };
-        format!(
-            "{}://{host}:{}",
-            if self.config.tls { "rediss" } else { "redis" },
-            self.config.port
-        )
+        crate::app::route_labels::redis_uri(&self.config)
     }
 
     fn connection_detail(&self) -> String {

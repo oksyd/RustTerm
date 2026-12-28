@@ -216,19 +216,20 @@ impl TransferRow {
         let retry =
             connected && (failed || matches!(self.progress.state, SftpTransferState::Cancelled));
         let cancel = !waiting && !self.cancel_requested && !finished(&self.progress.state);
+        let can_change_focus = || {
+            view.session_unavailable().is_none()
+                && !view.editing_path(cx)
+                && !view.has_pending_input(cx)
+        };
         [
-            (waiting && view.session_unavailable().is_none()).then_some(Name),
+            (waiting && can_change_focus()).then_some(Name),
             waiting.then_some(Skip),
             cancel.then_some(Cancel),
             (retry && self.transfer.is_some()).then_some(Resume),
             retry.then_some(Restart),
             failed.then_some(Details),
             failed.then_some(Dismiss),
-            (self.uploaded_name().is_some()
-                && view.session_unavailable().is_none()
-                && !view.editing_path(cx)
-                && !view.has_pending_input(cx))
-            .then_some(ShowUpload),
+            (self.uploaded_name().is_some() && can_change_focus()).then_some(ShowUpload),
         ]
         .into_iter()
         .flatten()
@@ -732,8 +733,7 @@ impl FileTransferView {
         } else {
             (Icon::ChevronDown, i18n_key::SFTP_COLLAPSE_TRANSFERS)
         };
-        let mut header = self
-            .keep_editor_focus(div(), cx)
+        let mut header = div()
             .h(px(FILE_ROW_HEIGHT))
             .flex_shrink_0()
             .px(px(6.))
@@ -881,7 +881,8 @@ impl FileTransferView {
             self.select_transfer_page(page, None);
         }
         // Conflict decisions must remain available even when the row list is folded.
-        let dock = div()
+        let dock = self
+            .keep_editor_focus(div(), cx)
             .flex()
             .flex_col()
             .min_h_0()

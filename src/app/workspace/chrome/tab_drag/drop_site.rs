@@ -1,6 +1,9 @@
-/// A visible tab or folded group in window-local logical pixels.
+use rustterm::config::Uuid;
+
+/// A visible tab or group header in window-local logical pixels.
 pub(super) struct Slot {
     pub first: usize,
+    pub group: Option<Uuid>,
     pub left: f32,
     pub right: f32,
 }
@@ -10,8 +13,18 @@ pub(super) fn insertion(
     x: f32,
     pin_count: usize,
     pinned: bool,
+    profile: Option<Uuid>,
 ) -> (Option<usize>, f32) {
-    let hovered = slots.partition_point(|s| x >= s.left.midpoint(s.right));
+    // Only a member can land inside an automatic SSH group. For other
+    // connections its header and visible tabs form one drop target.
+    let mut hovered = 0;
+    for unit in slots.chunk_by(|a, b| a.group.is_some() && a.group == b.group && a.group != profile)
+    {
+        if x < unit[0].left.midpoint(unit[unit.len() - 1].right) {
+            break;
+        }
+        hovered += unit.len();
+    }
     let index = crate::app::workspace::tab_windows::tab_insertion_index(hovered, pin_count, pinned);
     if let Some(slot) = slots.get(index) {
         (Some(slot.first), slot.left)
@@ -67,23 +80,26 @@ mod tests {
         let tabs = [
             Slot {
                 first: 5,
+                group: None,
                 left: 100.,
                 right: 280.,
             },
             Slot {
                 first: 9,
+                group: None,
                 left: 280.,
                 right: 380.,
             },
             Slot {
                 first: 15,
+                group: None,
                 left: 380.,
                 right: 560.,
             },
         ];
-        assert_eq!(insertion(&tabs, 110., 0, false), (Some(5), 100.));
-        assert_eq!(insertion(&tabs, 250., 0, false), (Some(9), 280.));
-        assert_eq!(insertion(&tabs, 370., 0, false), (Some(15), 380.));
-        assert_eq!(insertion(&tabs, 750., 0, false), (None, 560.));
+        assert_eq!(insertion(&tabs, 110., 0, false, None), (Some(5), 100.));
+        assert_eq!(insertion(&tabs, 250., 0, false, None), (Some(9), 280.));
+        assert_eq!(insertion(&tabs, 370., 0, false, None), (Some(15), 380.));
+        assert_eq!(insertion(&tabs, 750., 0, false, None), (None, 560.));
     }
 }

@@ -436,8 +436,13 @@ pub fn parse_jump_hosts(text: &str, username: &str) -> Result<Vec<SshJumpHost>> 
             unbound_identity: false,
             agent_socket: None,
         };
-        hop.validate()
-            .map_err(|error| error.at_field(i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED))?;
+        hop.validate().map_err(|error| {
+            if user.is_none() && error.field() == Some(i18n_key::WORKSPACE_USERNAME) {
+                error
+            } else {
+                error.at_field(i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED)
+            }
+        })?;
         hops.push(hop);
         if hops.len() > 8 {
             return Err(

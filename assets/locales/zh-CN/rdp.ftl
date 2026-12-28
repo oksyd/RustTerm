@@ -731,7 +731,9 @@ rdp-file-route = RDP 文件无法保留此连接的 SSH、VPN 或代理路由。
 
 rdp-file-read-failed = 无法打开 RDP 文件，请选择不超过 1 MiB 的普通文件。
 
-rdp-file-exists = 同名文件已存在，请使用其他名称。
+rdp-file-extension = 请使用 .rdp 扩展名。
+
+rdp-file-exists = 名称已被占用，请换个名称。
 
 rdp-file-write-failed = 无法保存 RDP 文件。
 

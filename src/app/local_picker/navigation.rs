@@ -1,6 +1,6 @@
 //! Per-dialog navigation remembers where the user was looking, never a
 //! listing or checked files that they might upload by accident.
-use super::{Directory, ListingState, Picker, PickerMode};
+use super::{Directory, FileSort, ListingState, Picker, PickerMode};
 use crate::app::ui::RowViewport;
 use gpui::{Context, NavigationDirection, Window};
 use std::{
@@ -12,7 +12,11 @@ use std::{
 
 pub(super) enum Visit {
     Browse,
-    Input(String, super::Control),
+    Input {
+        text: String,
+        next: super::Control,
+        refresh: bool,
+    },
     History(NavigationDirection),
 }
 
@@ -27,10 +31,16 @@ pub(super) struct FolderPosition {
     cursor: Option<(OsString, bool)>,
     visible: Vec<(OsString, bool)>,
     viewport: RowViewport,
+    sort: FileSort,
 }
 
 impl FolderPosition {
-    fn capture(dir: &Directory, cursor: Option<usize>, viewport: RowViewport) -> Self {
+    fn capture(
+        dir: &Directory,
+        cursor: Option<usize>,
+        viewport: RowViewport,
+        sort: FileSort,
+    ) -> Self {
         let key = |row| {
             let entry = dir.row(row)?;
             Some((entry.path.file_name()?.to_owned(), entry.is_dir))
@@ -40,10 +50,15 @@ impl FolderPosition {
             cursor: cursor.and_then(key),
             visible: viewport.anchor_rows(dir.len()).filter_map(key).collect(),
             viewport,
+            sort,
         }
     }
 
-    pub(super) fn restore(&self, dir: &Directory) -> Option<(Option<usize>, f32)> {
+    pub(super) fn restore(
+        &self,
+        dir: &Directory,
+        sort: FileSort,
+    ) -> Option<(Option<usize>, Option<f32>)> {
         if self.path != dir.path {
             return None;
         }
@@ -55,9 +70,11 @@ impl FolderPosition {
             })
         };
         let cursor = self.cursor.as_ref().and_then(find);
-        let offset = self
-            .viewport
-            .restore(dir.len(), self.visible.iter().map(find));
+        // A different sort keeps the focused file, but invalidates the old viewport.
+        let offset = (self.sort == sort).then(|| {
+            self.viewport
+                .restore(dir.len(), self.visible.iter().map(find))
+        });
         Some((cursor, offset))
     }
 }
@@ -68,12 +85,14 @@ impl Directory {
         previous: &Self,
         cursor: Option<usize>,
         viewport: RowViewport,
-    ) -> Option<(Option<usize>, f32)> {
+        sort: FileSort,
+    ) -> Option<(Option<usize>, Option<f32>)> {
         // A file typed in the address bar takes precedence over the previous listing.
         if self.has_file_input() || self.path != previous.path {
             return None;
         }
-        let position = FolderPosition::capture(previous, cursor, viewport).restore(self)?;
+        let position =
+            FolderPosition::capture(previous, cursor, viewport, sort).restore(self, sort)?;
         self.restore_selection(previous, position.0);
         Some(position)
     }
@@ -99,6 +118,7 @@ impl FolderHistory {
         previous: &Directory,
         cursor: Option<usize>,
         viewport: RowViewport,
+        sort: FileSort,
         current: &Path,
         visit: &Visit,
     ) {
@@ -123,7 +143,7 @@ impl FolderHistory {
             push.remove(0);
         }
         push.push(Arc::new(FolderPosition::capture(
-            previous, cursor, viewport,
+            previous, cursor, viewport, sort,
         )));
     }
 }

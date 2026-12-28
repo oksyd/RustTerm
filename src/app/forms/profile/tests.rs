@@ -152,7 +152,11 @@ mod profile_picker {
         app: &mut gpui::TestAppContext,
     ) {
         for routes in [true, false] {
-            for query in ["production / office", "production office"] {
+            for query in [
+                "production / office",
+                "production office",
+                "production/office",
+            ] {
                 let (view, cx, expected) =
                     picker_for(app, routes, ["Preproduction", "Production", "West", "East"]);
                 cx.simulate_keystrokes("enter");
@@ -166,6 +170,28 @@ mod profile_picker {
                     );
                 });
             }
+        }
+    }
+
+    #[gpui::test]
+    fn profile_chooser_prefers_the_exact_project_when_searching_without_a_company(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for routes in [false, true] {
+            let (view, cx, expected) = picker(app, routes);
+            view.update(cx, |form, _| {
+                form.groups[1].1 = "North / Office-old".into();
+            });
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input("office");
+            cx.simulate_keystrokes("enter");
+            view.read_with(cx, |form, _| {
+                assert_eq!(
+                    if routes { form.ssh_profile } else { form.group },
+                    Some(expected),
+                    "routes={routes}"
+                );
+            });
         }
     }
 
@@ -252,8 +278,18 @@ mod profile_picker {
                 ssh.host = host.to_owned();
                 ssh.port = 22;
             }
+            if let rustterm::config::Connection::Ssh(ssh) = &mut form.ssh_profiles[3].connection {
+                ssh.username = "User".into();
+                ssh.host = "192.0.2.10".into();
+            }
         });
-        for (query, index) in [("192.0.2.1", 1), ("[2001:db8::42]:22", 2)] {
+        for (query, index) in [
+            ("192.0.2.1", 1),
+            ("ssh://user@[2001:db8::42]", 2),
+            ("ssh://user@192.0.2.10:22", 0),
+            ("ssh://User@192.0.2.10", 3),
+            ("[2001:db8::42]:22", 2),
+        ] {
             cx.simulate_keystrokes("enter");
             cx.simulate_input(query);
             cx.simulate_keystrokes("enter");
@@ -265,6 +301,26 @@ mod profile_picker {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn tunnel_search_prefers_the_whole_port_after_a_colon(app: &mut gpui::TestAppContext) {
+        let (view, cx, expected) = picker(app, true);
+        view.update(cx, |form, _| {
+            for (profile, port) in form.ssh_profiles.iter_mut().zip([2222, 22, 2200]) {
+                let rustterm::config::Connection::Ssh(ssh) = &mut profile.connection else {
+                    panic!("expected SSH");
+                };
+                ssh.port = port;
+            }
+        });
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("gateway :22");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            view.read_with(cx, |form, _| form.ssh_profile),
+            Some(expected)
+        );
     }
 
     #[gpui::test]
@@ -549,6 +605,59 @@ mod profile_picker {
             assert!(!v.is_dirty(cx));
             assert!(v.tunnel_focus.is_focused(window));
         });
+    }
+
+    #[gpui::test]
+    fn tab_reveals_the_group_and_route_before_opening_the_picker(app: &mut gpui::TestAppContext) {
+        use crate::app::ui::fully_visible;
+
+        for (routes, label, trigger) in [
+            (false, i18n_key::COMMON_NAME, "profile-group"),
+            (
+                true,
+                i18n_key::WORKSPACE_CONNECTION_TIMEOUT_SECONDS,
+                "ssh-tunnel",
+            ),
+        ] {
+            let (view, cx, _) = picker(app, routes);
+            cx.simulate_resize(size(px(850.), px(248.)));
+            let (scroll, neighbor) = view.read_with(cx, |form, cx| {
+                (
+                    form.scroll_handle().unwrap(),
+                    form.fields.field(label).read(cx).focus_handle(),
+                )
+            });
+            cx.run_until_parked();
+            // A focused picker must not fight a manual scroll away from it.
+            cx.update(|window, _| {
+                if routes {
+                    scroll.scroll_to_bottom();
+                } else {
+                    scroll.set_offset(Default::default());
+                }
+                window.refresh();
+            });
+            cx.run_until_parked();
+            assert!(
+                !fully_visible(cx.debug_bounds(trigger).unwrap(), scroll.bounds()),
+                "{trigger}"
+            );
+            cx.update(|window, cx| neighbor.focus(window, cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                if routes {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            });
+            cx.run_until_parked();
+            let button = cx.debug_bounds(trigger).unwrap();
+            assert!(fully_visible(button, scroll.bounds()), "{trigger}");
+            cx.simulate_keystrokes("enter");
+            let popup = cx.debug_bounds("profile-picker").unwrap();
+            assert!(popup.bottom() <= button.top() || popup.top() >= button.bottom());
+        }
     }
 
     #[gpui::test]
@@ -934,6 +1043,42 @@ fn malformed_inline_port_points_to_the_edited_address(app: &mut gpui::TestAppCon
 }
 
 #[gpui::test]
+fn ssh_jump_username_errors_follow_the_edited_field(app: &mut gpui::TestAppContext) {
+    let (view, cx) = profile_form(app, ConnectionKind::Ssh.into());
+    view.update_in(cx, |form, window, cx| {
+        form.fields
+            .field(i18n_key::WORKSPACE_HOST)
+            .update(cx, |input, cx| input.set_value("target.example", cx));
+        let username = form.fields.field(i18n_key::WORKSPACE_USERNAME).clone();
+        let jumps = form
+            .fields
+            .field(i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED)
+            .clone();
+        form.select_page(true, window, cx);
+        jumps.update(cx, |input, cx| input.set_value("jump.example", cx));
+        let error = form.profile(&[], cx).unwrap_err();
+        assert!(form.reveal_validation_error(&error, window, cx));
+        assert!(form.inputs(cx).contains(&username));
+        assert!(username.read(cx).focus_handle().is_focused(window));
+        assert!(username.read(cx).validation_message().is_some());
+
+        username.update(cx, |input, cx| input.set_value("alice", cx));
+        let profile = form.profile(&[], cx).unwrap();
+        let rustterm::config::Connection::Ssh(ssh) = profile.connection else {
+            unreachable!()
+        };
+        assert_eq!(ssh.jump_hosts[0].username, "alice");
+
+        jumps.update(cx, |input, cx| input.set_value("@jump.example", cx));
+        let error = form.profile(&[], cx).unwrap_err();
+        assert!(form.reveal_validation_error(&error, window, cx));
+        assert!(form.inputs(cx).contains(&jumps));
+        assert!(jumps.read(cx).focus_handle().is_focused(window));
+        assert!(jumps.read(cx).validation_message().is_some());
+    });
+}
+
+#[gpui::test]
 fn proxy_probe_uses_the_first_network_hop_without_target_credentials(
     app: &mut gpui::TestAppContext,
 ) {
@@ -1053,6 +1198,159 @@ fn database_forms_reveal_rejected_edits_in_display_order(app: &mut gpui::TestApp
 }
 
 #[gpui::test]
+fn collapsing_rdp_startup_options_keeps_the_pending_path_paste(app: &mut gpui::TestAppContext) {
+    let (form, cx) = profile_form(app, ConnectionKind::Rdp.into());
+    cx.simulate_resize(size(px(960.), px(800.)));
+    let field = form.update_in(cx, |form, window, cx| {
+        window.activate_window();
+        form.reveal_rdp_field(i18n_key::RDP_STARTUP_DIRECTORY);
+        cx.notify();
+        form.fields.field(i18n_key::RDP_STARTUP_DIRECTORY).clone()
+    });
+    cx.run_until_parked();
+    let copy = cx.update(|window, cx| {
+        field.read(cx).focus_handle().focus(window, cx);
+        crate::app::clipboard::SelectionBuffer::Clipboard.request(cx)
+    });
+    cx.simulate_keystrokes("ctrl-v");
+    assert!(field.read_with(cx, |input, _| input.is_pasting()));
+    let toggle = cx.debug_bounds("rdp-startup-options").unwrap().center();
+    cx.simulate_click(toggle, Default::default());
+    cx.run_until_parked();
+    cx.update(|_, cx| copy.publish(r"C:\Work".into(), cx));
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        assert_eq!(field.read(cx).value(), r"C:\Work");
+        assert!(field.read(cx).focus_handle().is_focused(window));
+    });
+    cx.simulate_click(toggle, Default::default());
+    cx.run_until_parked();
+    form.read_with(cx, |form, cx| assert!(!form.inputs(cx).contains(&field)));
+}
+
+#[gpui::test]
+fn switching_connection_modes_keeps_an_in_progress_paste_in_its_field(
+    app: &mut gpui::TestAppContext,
+) {
+    for (kind, field, choice, value) in [
+        (
+            ConnectionKind::Pve,
+            i18n_key::PVE_USERNAME,
+            i18n_key::PVE_AUTH_API_TOKEN,
+            "operator",
+        ),
+        (
+            ConnectionKind::Redis,
+            i18n_key::REDIS_DATABASE_INDEX,
+            i18n_key::REDIS_CLUSTER,
+            "5",
+        ),
+        (
+            ConnectionKind::Rdp,
+            i18n_key::RDP_REMOTE_APP_PROGRAM,
+            "rdp-session-mode-0",
+            "editor",
+        ),
+        (
+            ConnectionKind::Ssh,
+            i18n_key::CONNECTIONS_PRIVATE_KEY_PATH,
+            i18n_key::WORKSPACE_PASSWORD,
+            "identity",
+        ),
+        (
+            ConnectionKind::Elasticsearch,
+            i18n_key::WORKSPACE_USERNAME,
+            i18n_key::ES_AUTH_NONE,
+            "operator",
+        ),
+    ] {
+        let (form, cx) = profile_form(app, kind.into());
+        cx.simulate_resize(size(px(960.), px(800.)));
+        let input = form.read_with(cx, |form, _| form.fields.field(field).clone());
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        if let Some(initial) = match kind {
+            ConnectionKind::Rdp => Some("rdp-session-mode-1"),
+            ConnectionKind::Ssh => Some(i18n_key::COMMON_PRIVATE_KEY),
+            ConnectionKind::Elasticsearch => Some(i18n_key::ES_AUTH_BASIC),
+            _ => None,
+        } {
+            let button = cx.debug_bounds(initial).unwrap().center();
+            cx.simulate_click(button, Default::default());
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| input.read(cx).focus_handle().focus(window, cx));
+        cx.run_until_parked();
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        assert!(
+            input.read_with(cx, |field, _| field.is_pasting()),
+            "{kind:?} expected paste"
+        );
+        let button = cx.debug_bounds(choice).unwrap().center();
+        cx.simulate_click(button, Default::default());
+        cx.run_until_parked();
+        cx.update(|_, cx| copy.publish(value.into(), cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(
+                form.read(cx).inputs(cx).contains(&input),
+                "{kind:?} hid a pending edit"
+            );
+            assert!(input.read(cx).focus_handle().is_focused(window));
+            assert_eq!(input.read(cx).value(), value);
+        });
+        cx.simulate_click(button, Default::default());
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(!form.read(cx).inputs(cx).contains(&input));
+            assert!(
+                !input.read(cx).focus_handle().is_focused(window),
+                "{kind:?} kept focus on a hidden field"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn clickhouse_tls_port_change_keeps_the_port_undo_history(app: &mut gpui::TestAppContext) {
+    let (form, cx) = profile_form(app, ConnectionKind::ClickHouse.into());
+    cx.simulate_resize(size(px(960.), px(700.)));
+    let port = form.read_with(cx, |form, _| {
+        form.fields.field(i18n_key::WORKSPACE_PORT).clone()
+    });
+    cx.update(|window, cx| {
+        window.activate_window();
+        port.update(cx, |field, cx| {
+            field.set_value("9000", cx);
+            field.focus_handle().focus(window, cx);
+        });
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("8123");
+    let toggle = cx.debug_bounds("database-tls").unwrap();
+    cx.simulate_click(toggle.center(), Default::default());
+    cx.update(|window, cx| {
+        assert_eq!(port.read(cx).value(), "8443");
+        port.read(cx).focus_handle().focus(window, cx);
+    });
+    for (keys, expected) in [
+        ("ctrl-z", "8123"),
+        ("ctrl-z", "9000"),
+        ("ctrl-shift-z", "8123"),
+        ("ctrl-shift-z", "8443"),
+    ] {
+        cx.simulate_keystrokes(keys);
+        port.read_with(cx, |field, _| assert_eq!(field.value(), expected));
+    }
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("9000");
+    cx.simulate_click(toggle.center(), Default::default());
+    port.read_with(cx, |field, _| assert_eq!(field.value(), "9000"));
+}
+
+#[gpui::test]
 fn redis_cluster_uses_zero_without_erasing_the_single_node_database(
     app: &mut gpui::TestAppContext,
 ) {
@@ -1092,6 +1390,38 @@ fn redis_cluster_uses_zero_without_erasing_the_single_node_database(
             );
         });
     }
+}
+
+#[gpui::test]
+fn pasted_elasticsearch_url_keeps_the_raw_edit_and_uses_one_target(app: &mut gpui::TestAppContext) {
+    let (form, cx) = profile_form(app, ConnectionKind::Elasticsearch.into());
+    let url = "https://search.example:9200/cluster";
+    let pasted = format!("\u{3000}{url} ");
+    form.update_in(cx, |form, window, cx| {
+        window.activate_window();
+        form.focus(window, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(pasted.clone()));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    form.update_in(cx, |form, window, cx| {
+        form.select_page(true, window, cx);
+        assert!(
+            form.inputs(cx)
+                .contains(form.fields.field(i18n_key::ES_CA_FILE))
+        );
+        let saved = form.profile(&[], cx).unwrap();
+        assert_eq!(saved.name, "search.example:9200");
+        let rustterm::config::Connection::Elasticsearch(config) = saved.connection else {
+            panic!("expected Elasticsearch")
+        };
+        assert_eq!(config.endpoint, url);
+        assert_eq!(
+            form.proxy_test_target(cx).unwrap(),
+            ("search.example".into(), 9200)
+        );
+        assert_eq!(form.fields.get(i18n_key::ES_ENDPOINT, cx), pasted);
+    });
 }
 
 #[gpui::test]

@@ -167,6 +167,34 @@ mod tests {
     use gpui::{point, px};
 
     #[gpui::test]
+    fn ctrl_clicking_a_url_keeps_typing_in_find(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        let url = "https://example.org/logs";
+        peer.write_all(url.as_bytes()).unwrap();
+        wait_for_terminal(&pane, cx, "log URL", |view, _| {
+            !view.resize.is_pending() && view.link_at_cell(8, 0).is_some()
+        });
+        let hit = pane.read_with(cx, |view, _| {
+            view.cell_origin(view.bounds.unwrap(), 0, 8) + point(px(1.), px(1.))
+        });
+        cx.simulate_click(hit, Modifiers::control());
+        assert_eq!(cx.cx.opened_url().as_deref(), Some(url));
+        cx.simulate_input("42");
+        pane.read_with(cx, |view, cx| {
+            assert_eq!(view.search_input.read(cx).value(), "error 42");
+        });
+        cx.simulate_click(hit, Modifiers::default());
+        cx.update(|window, cx| assert!(pane.read(cx).focus.is_focused(window)));
+    }
+
+    #[gpui::test]
     async fn ctrl_click_opens_a_link_without_losing_the_selected_text(
         app: &mut gpui::TestAppContext,
     ) {

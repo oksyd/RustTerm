@@ -80,12 +80,26 @@ struct InputLine {
     shaped: ShapedLine,
 }
 
+impl InputLine {
+    fn contains_caret(&self, offset: usize) -> bool {
+        (self.range.start..=self.range.end).contains(&offset)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputSize {
     Inline,
     Compact,
     Normal,
     Large,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextMode {
+    Plain,
+    Literal,
+    LocalPath,
+    TerminalPaste,
 }
 
 pub struct TextInput {
@@ -101,8 +115,7 @@ pub struct TextInput {
     size: InputSize,
     multiline: bool,
     multiline_height: f32,
-    literal: bool,
-    terminal_paste: bool,
+    mode: TextMode,
     reveal_cursor: bool,
     anchor: usize,
     cursor: usize,
@@ -149,8 +162,7 @@ impl TextInput {
             size: InputSize::Normal,
             multiline: false,
             multiline_height: 180.,
-            literal: false,
-            terminal_paste: false,
+            mode: TextMode::Plain,
             reveal_cursor: true,
             anchor: 0,
             cursor: 0,
@@ -234,7 +246,7 @@ impl TextInput {
         if self.password {
             return;
         }
-        self.literal = true;
+        self.mode = TextMode::Literal;
         self.multiline = true;
         if self.size == InputSize::Inline {
             self.size = InputSize::Normal;
@@ -274,9 +286,13 @@ impl TextInput {
         self.edit_text(self.selection(), text, cx);
     }
 
-    /// A user-chosen value is one edit. Keep the prior text and caret for Undo.
-    pub(super) fn choose_value(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Replace the entire value as one edit, retaining the prior selection for Undo.
+    pub(super) fn replace_value(&mut self, text: &str, cx: &mut Context<Self>) {
         self.edit_text(0..self.content.len(), text, cx);
+    }
+
+    pub(super) fn choose_value(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_value(text, cx);
         self.focus.focus(window, cx);
     }
 
@@ -525,7 +541,7 @@ impl TextInput {
     }
     pub fn set_terminal_paste(&mut self, cx: &mut Context<Self>) {
         self.set_literal(true, cx);
-        self.terminal_paste = true;
+        self.mode = TextMode::TerminalPaste;
     }
 
     /// Literal data rejects unsupported control characters instead of normalizing them.
@@ -535,7 +551,7 @@ impl TextInput {
             // A single-line editor must never restore multiline snapshots.
             self.history = History::default();
         }
-        self.literal = true;
+        self.mode = TextMode::Literal;
         self.multiline = multiline && !self.password;
         if self.size == InputSize::Inline {
             self.size = InputSize::Normal;
@@ -554,14 +570,19 @@ impl TextInput {
         self.size = InputSize::Inline;
     }
 
+    pub(super) fn set_local_path(&mut self, cx: &mut Context<Self>) {
+        self.set_inline_literal(cx);
+        self.mode = TextMode::LocalPath;
+    }
+
     fn prepare(&self, text: &str) -> Option<Zeroizing<String>> {
-        if self.terminal_paste && text.contains('\r') {
-            let text = normalize_line_endings(text);
-            supports_literal_text(&text, true).then(|| Zeroizing::new(text))
-        } else if self.literal {
-            literal_text(text, self.multiline)
-        } else {
-            Some(prepare_text(text, self.password))
+        match self.mode {
+            TextMode::Plain => Some(prepare_text(text, self.password)),
+            TextMode::TerminalPaste if text.contains('\r') => {
+                let text = normalize_line_endings(text);
+                supports_literal_text(&text, true).then(|| Zeroizing::new(text))
+            }
+            _ => literal_text(text, self.multiline),
         }
     }
 
@@ -665,7 +686,7 @@ impl TextInput {
     }
 
     fn unsupported_text(&self) -> &'static str {
-        if self.terminal_paste {
+        if self.mode == TextMode::TerminalPaste {
             i18n_key::COMMON_COMMANDS_WITH_CONTROL_CHARACTERS_CANNOT_BE_INSERTED
         } else {
             i18n_key::REDIS_THIS_TEXT_CONTAINS_CONTROL_CHARACTERS_USE_ESCAPED_TEXT_TO_PRESERVE
@@ -819,7 +840,7 @@ impl TextInput {
             && !modifiers.platform
             && matches!(key, "left" | "right" | "backspace" | "delete");
         let submit = if command {
-            self.literal
+            self.mode != TextMode::Plain
         } else {
             !self.multiline
         };
@@ -1109,17 +1130,26 @@ impl TextInput {
         }
     }
 
+    fn visible_lines(&self, bounds: Bounds<Pixels>) -> impl Iterator<Item = &InputLine> {
+        let bottom = self.scroll_y + bounds.size.height;
+        let height = self.line_height(bounds);
+        self.layout
+            .iter()
+            .take_while(move |line| height * (line.row as f32) < bottom)
+    }
+
     fn horizontal_scroll_limit(&self, bounds: Bounds<Pixels>) -> Pixels {
         if self.content.is_empty() {
             return px(0.);
         }
+        let marker = if self.mode == TextMode::TerminalPaste {
+            px(16.)
+        } else {
+            px(0.)
+        };
         let width = self
-            .layout
-            .iter()
-            .take_while(|line| {
-                self.line_height(bounds) * (line.row as f32) < self.scroll_y + bounds.size.height
-            })
-            .map(|line| line.shaped.width + if self.terminal_paste { px(16.) } else { px(0.) })
+            .visible_lines(bounds)
+            .map(|line| line.shaped.width + marker)
             .max()
             .unwrap_or(px(0.));
         (width + px(3.) - bounds.size.width).max(px(0.))
@@ -1139,10 +1169,17 @@ impl TextInput {
         if x != self.scroll_x || y != self.scroll_y {
             self.scroll_x = x;
             self.scroll_y = y;
-            self.reveal_cursor = false;
-            cx.notify();
+            self.scrolled_by_user(cx);
             cx.stop_propagation();
         }
+    }
+
+    fn scrolled_by_user(&mut self, cx: &mut Context<Self>) {
+        self.reveal_cursor = false;
+        if let Some(editor) = &mut self.sql {
+            editor.completion = None;
+        }
+        cx.notify();
     }
 
     fn scroll_metrics(&self, axis: ui::ScrollAxis) -> ui::ScrollMetrics {
@@ -1189,8 +1226,7 @@ impl TextInput {
                         ui::ScrollAxis::Horizontal => input.scroll_x = offset,
                         ui::ScrollAxis::Vertical => input.scroll_y = offset,
                     }
-                    input.reveal_cursor = false;
-                    cx.notify();
+                    input.scrolled_by_user(cx);
                 });
             },
         )
@@ -1233,7 +1269,7 @@ impl TextInput {
                 let _ = line
                     .shaped
                     .paint(origin, height, gpui::TextAlign::Left, None, window, cx);
-                if self.terminal_paste
+                if self.mode == TextMode::TerminalPaste
                     && self.multiline
                     && self.content.as_bytes().get(line.range.end) == Some(&b'\n')
                 {
@@ -1272,10 +1308,7 @@ impl TextInput {
                         rgb(ui::colors().accent),
                     ));
                 }
-                if self.focus.is_focused(window)
-                    && line.range.start <= self.cursor
-                    && self.cursor <= line.range.end
-                {
+                if self.focus.is_focused(window) && line.contains_caret(self.cursor) {
                     let x = origin.x + self.line_x(line, self.cursor);
                     window.paint_quad(fill(
                         Bounds::new(point(x, origin.y), size(px(1.), height)),
@@ -1612,10 +1645,9 @@ impl EntityInputHandler for TextInput {
             .map(|range| from_utf16(&self.content, range))
             .or(self.marked.clone())
             .unwrap_or_else(|| self.selection());
-        // GPUI Wayland sends an explicit empty replacement of the marked range when
-        // composition is cancelled or the window loses focus. Restore the original
-        // selection instead of committing a deletion of the text it had replaced.
-        if explicit_range && text.is_empty() && self.marked.as_ref() == Some(&range) {
+        // IME cancellation replaces the preedit with empty text. Windows leaves
+        // the range implicit, while Wayland and X11 send the marked range.
+        if text.is_empty() && self.marked.as_ref() == Some(&range) {
             self.cancel_composition();
             cx.notify();
             return;
@@ -1647,7 +1679,7 @@ impl EntityInputHandler for TextInput {
             return;
         }
         if text.chars().any(char::is_control) {
-            if self.literal {
+            if self.mode != TextMode::Plain {
                 self.reject_edit(self.unsupported_text(), cx);
             }
             return;
@@ -1684,7 +1716,7 @@ impl EntityInputHandler for TextInput {
         let line = self
             .layout
             .iter()
-            .find(|line| line.range.start <= range.start && range.start <= line.range.end)?;
+            .find(|line| line.contains_caret(range.start))?;
         let left = (bounds.left() + self.line_x(line, range.start) - self.scroll_x)
             .clamp(bounds.left(), bounds.right());
         let right = (bounds.left() + self.line_x(line, range.end.min(line.range.end))

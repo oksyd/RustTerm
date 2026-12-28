@@ -1,4 +1,4 @@
-use super::{PADDING, SessionTool, TerminalView};
+use super::{PADDING, SessionTool, TerminalView, context_menu::Action};
 use crate::app::{
     pane::{PaneCommand, PaneEvent},
     text_input::alt_gr_text,
@@ -347,21 +347,39 @@ impl TerminalView {
         self.font_size = size;
     }
 
-    fn handle_search_shortcut(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        if crate::app::interaction::shortcut_action(&self.settings.shortcuts, &event.keystroke)
-            != Some(rustterm::config::ShortcutAction::Search)
-        {
-            return false;
+    fn is_find_shortcut(&self, key: &gpui::Keystroke) -> bool {
+        crate::app::interaction::shortcut_action(&self.settings.shortcuts, key)
+            == Some(rustterm::config::ShortcutAction::Search)
+    }
+
+    pub(super) fn context_shortcut(&self, key: &gpui::Keystroke) -> Option<Action> {
+        if self.is_find_shortcut(key) {
+            return Some(Action::Find);
         }
-        if self.window_state.shortcuts.consume(event, window, cx) {
-            self.open_search(window, cx);
+        let mods = key.modifiers;
+        if mods.alt || mods.platform {
+            return None;
         }
-        true
+        match (mods.control, mods.shift, key.key.as_str()) {
+            (true, true, "c" | "C") | (true, false, "insert") => Some(Action::Copy),
+            (true, true, "v" | "V") | (false, true, "insert") => Some(Action::Paste),
+            (true, true, "a" | "A") => Some(Action::SelectAll),
+            (false, true, "end") if self.snapshot.as_ref().is_some_and(|s| !s.alternate_screen) => {
+                Some(Action::Bottom)
+            }
+            _ => None,
+        }
+    }
+
+    fn history_scroll(&self, key: &str) -> Option<Command> {
+        let snapshot = self.snapshot.as_ref().filter(|s| !s.alternate_screen)?;
+        let page = i32::from(snapshot.rows.saturating_sub(1).max(1));
+        match key {
+            "pageup" | "page-up" => Some(Command::Scroll(page)),
+            "pagedown" | "page-down" => Some(Command::Scroll(-page)),
+            "home" => Some(Command::ScrollTo(usize::MAX)),
+            _ => None,
+        }
     }
 
     pub(super) fn search_key(
@@ -383,7 +401,10 @@ impl TerminalView {
         if input_focused {
             self.search_seed = super::search::Seed::Idle;
         }
-        if self.handle_search_shortcut(event, window, cx) {
+        if self.is_find_shortcut(&event.keystroke) {
+            if self.window_state.shortcuts.consume(event, window, cx) {
+                self.open_search(window, cx);
+            }
             return;
         }
         if let Some(command @ PaneCommand::NewTab) = PaneCommand::from_key(&event.keystroke) {
@@ -402,8 +423,19 @@ impl TerminalView {
                 cx.notify();
             }
             "f3" => self.next_match(modifiers.shift, cx),
-            "enter" | "return" if input_focused && modifiers.shift => {
-                self.next_match(true, cx);
+            "enter" | "return" if input_focused => {
+                // A held Enter may have started in the editor's Paste menu.
+                if !event.is_held || self.search_enter_pressed {
+                    self.search_enter_pressed = true;
+                    self.next_match(modifiers.shift, cx);
+                }
+            }
+            key if input_focused && !modifiers.shift => {
+                // Home and End still move the caret in the single-line query.
+                let Some(page @ Command::Scroll(_)) = self.history_scroll(key) else {
+                    return;
+                };
+                self.send(page, cx);
             }
             _ => return,
         }
@@ -509,7 +541,10 @@ impl TerminalView {
         if self.composing() || self.paste_preview.is_some() {
             return;
         }
-        if self.handle_search_shortcut(event, window, cx) {
+        if let Some(action) = self.context_shortcut(&event.keystroke) {
+            if self.window_state.shortcuts.consume(event, window, cx) {
+                self.run_terminal_action(action, None, window, cx);
+            }
             return;
         }
         let key = &event.keystroke;
@@ -540,56 +575,15 @@ impl TerminalView {
             window.prevent_default();
             return;
         }
-        if !mods.alt
-            && mods.shift
-            && matches!(
-                (mods.control, key.key.as_str()),
-                (false, "insert") | (true, "v" | "V")
-            )
-        {
-            if self.window_state.shortcuts.consume(event, window, cx) {
-                self.paste(window, cx);
-            }
-            return;
-        }
-        if !mods.alt && key.key == "insert" {
-            if mods.control && !mods.shift {
-                self.copy_selection(cx);
-            } else {
-                self.send(
-                    Command::Key {
-                        key: key.key.clone(),
-                        ctrl: mods.control,
-                        alt: false,
-                        shift: mods.shift,
-                    },
-                    cx,
-                );
-            }
-            cx.stop_propagation();
-            window.prevent_default();
-            return;
-        }
         if mods.shift
             && !mods.control
             && !mods.alt
-            && let Some(snapshot) = &self.snapshot
-            && !snapshot.alternate_screen
+            && let Some(command) = self.history_scroll(&key.key)
         {
-            let page = i32::from(snapshot.rows.saturating_sub(1).max(1));
-            let command = match key.key.as_str() {
-                "pageup" | "page-up" => Some(Command::Scroll(page)),
-                "pagedown" | "page-down" => Some(Command::Scroll(-page)),
-                "home" => Some(Command::ScrollTo(usize::MAX)),
-                "end" => Some(Command::ScrollToBottom),
-                _ => None,
-            };
-            if let Some(command) = command {
-                self.send(command, cx);
-                cx.stop_propagation();
-                window.prevent_default();
-                return;
-            }
+            self.send(command, cx);
+            cx.stop_propagation();
+            window.prevent_default();
+            return;
         }
         if let Some(command) = PaneCommand::from_key(key) {
             self.dispatch_pane_command(command, event, window, cx);
@@ -604,17 +598,6 @@ impl TerminalView {
                         }) =>
                 {
                     self.navigate_command(key.key == "up", false, cx);
-                    cx.stop_propagation();
-                    window.prevent_default();
-                    return;
-                }
-                "c" => {
-                    self.copy_selection(cx);
-                    cx.stop_propagation();
-                    return;
-                }
-                "a" => {
-                    self.select(Command::SelectAll, cx);
                     cx.stop_propagation();
                     window.prevent_default();
                     return;
@@ -702,7 +685,8 @@ impl TerminalView {
 
     pub(super) fn commit_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         if self.accepts_text_input(window) && !text.is_empty() {
-            if self.production_protected() && text.contains(['\r', '\n']) {
+            // An IME can commit a whole snippet or just the Enter key.
+            if text.contains(['\r', '\n']) && (text.len() > 1 || self.production_protected()) {
                 self.paste_text(text.to_owned(), window, cx);
             } else {
                 self.send(Command::Input(text.as_bytes().to_vec()), cx);
@@ -1601,6 +1585,7 @@ mod tests {
             assert!(v.search_case);
             assert_eq!(v.search_input.read(cx).value(), "error500");
         });
+        cx.simulate_keystrokes("shift-left");
         cx.update(|window, cx| window.focus_next(cx));
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
@@ -1608,6 +1593,11 @@ mod tests {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });
         assert!(!view.read_with(cx, |v, _| v.search_case));
+        cx.run_until_parked();
+        cx.simulate_input("3");
+        view.read_with(cx, |v, cx| {
+            assert_eq!(v.search_input.read(cx).value(), "error503")
+        });
         let shell = view.read_with(cx, |v, _| v.bounds.unwrap().center());
         cx.simulate_click(shell, Default::default());
         cx.run_until_parked();
@@ -1617,7 +1607,7 @@ mod tests {
         cx.simulate_input("!");
         assert_eq!(
             view.read_with(cx, |v, cx| v.search_input.read(cx).value().to_owned()),
-            "error500!"
+            "error503!"
         );
     }
 

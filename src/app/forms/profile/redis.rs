@@ -1,6 +1,5 @@
 use super::super::{column, field_error, hint, parse_value, row};
 use super::ProfileForm;
-use crate::app::ui;
 use gpui::{AnyElement, App, Context, div, prelude::*};
 use rustterm::config::{Connection, Profile, RedisConfig, RedisTopology, Uuid};
 use rustterm::i18n::Message;
@@ -63,16 +62,16 @@ impl ProfileForm {
             (RedisTopology::Sentinel, i18n_key::REDIS_SENTINEL),
         ]
         .map(|(topology, label)| {
-            ui::choice_button(label, label, self.redis_topology == topology, true)
-                .debug_selector(move || label.into())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.native_pending || this.prompts.is_blocked() {
-                        return;
-                    }
+            Self::mode_button(
+                label,
+                self.redis_topology == topology,
+                cx,
+                move |this, _, cx| {
                     // Cluster forces DB 0 only in the submitted configuration.
                     this.redis_topology = topology;
                     cx.notify();
-                }))
+                },
+            )
         });
         column()
             .child(row(

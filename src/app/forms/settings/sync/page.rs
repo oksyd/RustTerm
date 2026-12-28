@@ -1,5 +1,4 @@
 use super::*;
-use gpui::Stateful;
 use i18n_key as key;
 use ui::ButtonStyle;
 
@@ -73,10 +72,10 @@ impl SettingsForm {
         action: SyncAction,
         style: ButtonStyle,
         cx: &Context<Self>,
-    ) -> Stateful<Div> {
+    ) -> FocusRow {
         let reason = self.sync_blocker(action, cx);
         let enabled = reason.is_none();
-        ui::text_button_enabled(id, label, style, enabled)
+        let button = ui::text_button_enabled(id, label, style, enabled)
             .when_some(reason, |button, reason| {
                 button.tooltip(ui::hint(reason.render()))
             })
@@ -84,7 +83,8 @@ impl SettingsForm {
             .when(enabled, |button| {
                 button
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(SettingsAction::Sync(action))))
-            })
+            });
+        self.focus_row(id, button)
     }
 
     fn repository_summary(&self, cx: &App) -> Div {

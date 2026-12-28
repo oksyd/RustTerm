@@ -1,35 +1,6 @@
 use super::*;
 use gpui::{Div, FontWeight};
 
-fn address(status: &ForwardStatus) -> Option<(String, bool, bool)> {
-    if status.rule.kind == ForwardKind::Remote {
-        return None;
-    }
-    let mut address = status.local_address?;
-    if address.ip().is_unspecified() {
-        address.set_ip(match address.ip() {
-            IpAddr::V4(_) => Ipv4Addr::LOCALHOST.into(),
-            IpAddr::V6(_) => std::net::Ipv6Addr::LOCALHOST.into(),
-        });
-    }
-    let scheme = if status.rule.kind == ForwardKind::Dynamic {
-        None
-    } else {
-        match status.rule.protocol {
-            ForwardProtocol::Tcp => None,
-            ForwardProtocol::Http => Some("http"),
-            ForwardProtocol::Https => Some("https"),
-        }
-    };
-    Some((
-        scheme.map_or_else(
-            || address.to_string(),
-            |scheme| format!("{scheme}://{address}"),
-        ),
-        scheme.is_some(),
-        !address.ip().is_loopback(),
-    ))
-}
 fn forward_route(rule: &PortForward, bound: Option<std::net::SocketAddr>) -> String {
     use rustterm::config::ssh::endpoint;
     let listener = endpoint(
@@ -513,18 +484,9 @@ impl TunnelPanel {
             );
         }
         if let Some((url, browser, lan)) = address(status) {
-            let copy = url.clone();
             actions = actions.child(
-                ui::icon_button(("port-copy", index), ui::Icon::Copy, key::PORTS_COPY).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        if !this.state.is_locked() {
-                            crate::app::clipboard::write(
-                                cx,
-                                ClipboardItem::new_string(copy.clone()),
-                            );
-                        }
-                    }),
-                ),
+                ui::icon_button(("port-copy", index), ui::Icon::Copy, key::PORTS_COPY)
+                    .on_click(cx.listener(move |this, _, _, cx| this.copy_listener(id, cx))),
             );
             if browser {
                 let open = url.clone();
@@ -732,6 +694,61 @@ impl TunnelPanel {
 mod tests {
     use super::*;
     use rustterm::config::ssh::parse_forwards;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn copy_in_collapsed_rules_uses_the_selected_listener(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().into())).unwrap();
+        let (_server, _, [session]) =
+            crate::app::test_ssh::with_options(dir.path(), "Ready", |options| {
+                options.forwards =
+                    parse_forwards("D 127.0.0.1:1080; L 127.0.0.1:8080 web:80").unwrap();
+                for rule in &mut options.forwards {
+                    rule.enabled = false;
+                }
+                options.forwards[1].protocol = ForwardProtocol::Http;
+            });
+        let controller = session.forwarding().unwrap();
+        let (_panel, ref mut cx) = crate::app::test_window(app, |window, cx| {
+            window.activate_window();
+            let mut panel = TunnelPanel::new(
+                vec![PortSource {
+                    id: Uuid::new_v4(),
+                    name: "Dev".into(),
+                    detail: None,
+                    controller: controller.clone(),
+                }],
+                controller,
+                WindowState::new(window, &paths),
+                cx,
+            );
+            let listener = &mut panel.statuses[1];
+            listener.enabled = true;
+            listener.state = ForwardState::Running;
+            listener.local_address = Some("127.0.0.1:8081".parse().unwrap());
+            panel.list_focus.focus(window, cx);
+            panel
+        });
+        assert!(cx.debug_bounds("port-rule-row-1").is_some());
+        for shortcut in ["ctrl-c", "ctrl-insert"] {
+            cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("old".into())));
+            cx.simulate_keystrokes("home down");
+            cx.simulate_keystrokes(shortcut);
+            assert!(cx.debug_bounds("port-edit").is_none());
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref(),
+                Some("http://127.0.0.1:8081")
+            );
+            cx.simulate_keystrokes("home ctrl-c");
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref(),
+                Some("http://127.0.0.1:8081")
+            );
+        }
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]

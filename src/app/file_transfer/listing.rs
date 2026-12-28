@@ -1,5 +1,5 @@
 use super::*;
-use rustterm::session::sftp_filename_parts as filename_parts;
+use rustterm::session::{FileNameKey, sftp_filename_parts as filename_parts};
 use ui::{
     file_sort::{Column, FileKey, FileSort, modified_time},
     speed_search::{self, nearest_match},
@@ -60,9 +60,9 @@ fn matching_files(files: &[SftpEntry], query: &str) -> Vec<usize> {
 }
 
 pub(super) fn sort_entries(entries: &mut [SftpEntry], sort: FileSort) {
-    fn key(file: &SftpEntry) -> FileKey<&str, u64> {
+    fn key(file: &SftpEntry) -> FileKey<FileNameKey<'_>, u64> {
         FileKey {
-            name: &file.name,
+            name: FileNameKey(&file.name),
             is_dir: file.is_dir,
             size: file.size,
             modified: file.modified,
@@ -148,12 +148,6 @@ impl FileTransferView {
         self.sort.select(column);
         sort_entries(&mut self.entries, self.sort);
         self.restore_position(position);
-        if let Some(row) = self.primary_selection().or(self.cursor) {
-            self.scroll
-                .scroll_to_item_strict(row, ScrollStrategy::Center);
-        } else {
-            self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
-        }
         self.sync_file_search(SearchChange::Listing, cx);
     }
 
@@ -652,6 +646,26 @@ mod tests {
         assert_eq!(speed_search::match_ranges(&files[0].name, "ΟΣ"), vec![0..4]);
         let files = [entry("log\nold.txt", false, 0, None)];
         assert_eq!(matching_files(&files, r"log\nold"), [0]);
+    }
+
+    #[test]
+    fn sftp_orders_numbered_files_by_value_even_when_sizes_tie() {
+        let mut files = [
+            entry("Log-2.txt", false, 10, None),
+            entry("log-10.txt", false, 10, None),
+            entry("log-1.txt", false, 10, None),
+            entry("z", true, 0, None),
+        ];
+        let mut sort = FileSort::default();
+        for (column, names) in [
+            (Column::Name, ["z", "log-10.txt", "Log-2.txt", "log-1.txt"]),
+            (Column::Name, ["z", "log-1.txt", "Log-2.txt", "log-10.txt"]),
+            (Column::Size, ["z", "log-1.txt", "Log-2.txt", "log-10.txt"]),
+        ] {
+            sort.select(column);
+            sort_entries(&mut files, sort);
+            assert_eq!(files.each_ref().map(|entry| entry.name.as_str()), names);
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@ impl SettingsForm {
         label: &'static str,
         description: Option<&'static str>,
         control: impl IntoElement,
-    ) -> SettingsRow {
+    ) -> FocusRow {
         self.focus_row(label, setting_row(label, description, control))
     }
 

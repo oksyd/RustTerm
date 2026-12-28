@@ -17,6 +17,7 @@ use russh_sftp::{
     protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode},
 };
 use std::{
+    cmp::Ordering,
     future::Future,
     io,
     path::{Path, PathBuf},
@@ -93,6 +94,48 @@ pub struct SftpEntry {
     pub is_symlink: bool,
     pub size: u64,
     pub modified: Option<u64>,
+}
+
+/// Shared display order for local and remote listings. The original spelling
+/// breaks ties so that case-sensitive names remain distinct across refreshes.
+#[derive(PartialEq, Eq)]
+pub struct FileNameKey<'a>(pub &'a str);
+
+impl Ord for FileNameKey<'_> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Compare digit runs by magnitude without parsing into a bounded integer.
+        fn number<'a>(s: &mut &'a str) -> (usize, &'a str, usize) {
+            let len = s.bytes().take_while(u8::is_ascii_digit).count();
+            let (digits, rest) = s.split_at(len);
+            *s = rest;
+            let significant = digits.trim_start_matches('0');
+            (significant.len(), significant, len)
+        }
+
+        let (mut left, mut right) = (self.0, other.0);
+        while let (Some(a), Some(b)) = (left.chars().next(), right.chars().next()) {
+            let order = if a.is_ascii_digit() && b.is_ascii_digit() {
+                number(&mut left).cmp(&number(&mut right))
+            } else {
+                left = &left[a.len_utf8()..];
+                right = &right[b.len_utf8()..];
+                if a == b {
+                    continue;
+                }
+                a.to_lowercase().cmp(b.to_lowercase())
+            };
+            if !order.is_eq() {
+                return order;
+            }
+        }
+        left.cmp(right).then_with(|| self.0.cmp(other.0))
+    }
+}
+
+impl PartialOrd for FileNameKey<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 /// Split a remote basename for display, editing and conflict naming on any client OS.
@@ -655,7 +698,9 @@ async fn list_directory(raw: &RawSftpSession, path: &str) -> Result<Vec<SftpEntr
     let closed = raw.close(handle).await;
     let mut entries = result?;
     closed?;
-    entries.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.cmp(&b.name)));
+    entries.sort_unstable_by(|a, b| {
+        (!a.is_dir, FileNameKey(&a.name)).cmp(&(!b.is_dir, FileNameKey(&b.name)))
+    });
     Ok(entries)
 }
 
@@ -1105,6 +1150,23 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numbered_names_keep_distinct_spellings_and_compare_long_runs_without_overflow() {
+        let names = [
+            "报告2-1",
+            "报告2-01",
+            "报告2-10",
+            "报告99999999999999999999",
+            "报告100000000000000000000",
+        ];
+        assert!(names.map(FileNameKey).is_sorted());
+        assert!(FileNameKey("log2") < FileNameKey("log02"));
+        assert_ne!(
+            FileNameKey("LOG2").cmp(&FileNameKey("log2")),
+            Ordering::Equal
+        );
+    }
 
     // SFTP handles are opaque and need not be UTF-8, even for text paths.
     fn test_handle(path: &str) -> SftpHandle {

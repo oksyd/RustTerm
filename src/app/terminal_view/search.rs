@@ -63,7 +63,7 @@ fn matches_query(
     status.scope == scope && status.case_sensitive == case_sensitive && status.query == query
 }
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Counts {
     matches: usize,
     current: Option<usize>,
@@ -73,6 +73,25 @@ struct Counts {
     waiting: bool,
     scanned: usize,
     total: usize,
+}
+
+enum FindStatus {
+    Inactive(&'static str),
+    Results(Counts),
+}
+
+impl FindStatus {
+    fn can_navigate(&self) -> bool {
+        // Enter during a scan queues a jump to the first available match.
+        matches!(self, Self::Results(counts) if counts.waiting || counts.matches > 0)
+    }
+
+    fn label(&self) -> String {
+        match self {
+            Self::Inactive(message) => (*message).to_owned(),
+            Self::Results(counts) => counts.label(),
+        }
+    }
 }
 
 impl Counts {
@@ -187,6 +206,10 @@ impl TerminalView {
 
     fn change_search_scope(&mut self, scope: Scope, window: &mut Window, cx: &mut Context<Self>) {
         self.search_scope = scope;
+        self.search_options_changed(window, cx);
+    }
+
+    fn search_options_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync_search(cx);
         self.search_input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
@@ -244,10 +267,9 @@ impl TerminalView {
     }
 
     pub(super) fn next_match(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        let input = self.search_input.read(cx);
         if self.search_origin.is_none()
             || self.chrome_blocked(cx)
-            || Self::search_query(input).is_none_or(str::is_empty)
+            || !self.find_status(cx).can_navigate()
         {
             return;
         }
@@ -344,6 +366,7 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.search_seed = Seed::Idle;
+        self.search_enter_pressed = false;
         let Some(origin) = self.search_origin.take() else {
             return;
         };
@@ -455,29 +478,34 @@ impl TerminalView {
             })
     }
 
-    pub(super) fn search_status_label(&self, cx: &Context<Self>) -> String {
+    fn find_status(&self, cx: &gpui::App) -> FindStatus {
         let Some(query) = Self::search_query(self.search_input.read(cx)) else {
-            return tr(i18n_key::TERMINAL_SEARCH_QUERY_TOO_LONG).into();
+            return FindStatus::Inactive(tr(i18n_key::TERMINAL_SEARCH_QUERY_TOO_LONG));
         };
         if query.is_empty() {
-            return String::new();
+            return FindStatus::Inactive("");
         }
         if let Scope::Retained(history) = &self.search_scope {
-            return history.counts.label();
+            return FindStatus::Results(history.counts);
         }
         let Some(snapshot) = &self.snapshot else {
-            return tr(i18n_key::TERMINAL_WAITING_FOR_TERMINAL).into();
+            return FindStatus::Inactive(tr(i18n_key::TERMINAL_WAITING_FOR_TERMINAL));
         };
         let status = &snapshot.search;
-        if !self.is_current_search(status, cx) {
-            return "…".into();
-        }
-        if status.scope_unavailable {
-            return tr(i18n_key::TERMINAL_SEARCH_COMMAND_EXPIRED).into();
-        }
         let mut counts = Counts::default();
-        counts.add(status, true);
-        counts.label()
+        if !matches_query(status, query, self.search_case, self.search_scope.local()) {
+            counts.waiting = true;
+        } else if status.scope_unavailable {
+            return FindStatus::Inactive(tr(i18n_key::TERMINAL_SEARCH_COMMAND_EXPIRED));
+        } else {
+            counts.add(status, true);
+        }
+        FindStatus::Results(counts)
+    }
+
+    #[cfg(test)]
+    pub(super) fn search_status_label(&self, cx: &Context<Self>) -> String {
+        self.find_status(cx).label()
     }
 }
 
@@ -486,6 +514,98 @@ mod tests {
     use super::super::test_support::{connected_pair, terminal};
     use super::*;
     use gpui::px;
+
+    #[gpui::test]
+    fn paging_from_find_keeps_the_query_selected_and_enter_navigates(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(format!("{}hit hit", "line\r\n".repeat(180)).as_bytes())
+            .unwrap();
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("hit");
+        wait_for_terminal(&pane, cx, "both matches", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| {
+                s.search.matches == 2 && s.display_offset == 0 && !view.resize.is_pending()
+            })
+        });
+        cx.simulate_keystrokes("home shift-end pageup");
+        wait_for_terminal(&pane, cx, "one page of earlier output", |view, _| {
+            view.snapshot.as_ref().unwrap().display_offset > 0
+        });
+        pane.read_with(cx, |view, _| {
+            let s = view.snapshot.as_ref().unwrap();
+            assert_eq!(s.display_offset, usize::from(s.rows - 1));
+        });
+        cx.simulate_keystrokes("pagedown");
+        wait_for_terminal(&pane, cx, "return to live output", |view, _| {
+            view.snapshot.as_ref().unwrap().display_offset == 0
+        });
+        cx.update(|window, cx| {
+            let input = pane.read(cx).search_input.read(cx);
+            assert!(input.focus_handle().is_focused(window));
+            assert_eq!(input.selected_text(), Some("hit"));
+        });
+        cx.simulate_keystrokes("enter");
+        wait_for_terminal(&pane, cx, "first match", |view, _| {
+            view.snapshot.as_ref().unwrap().search.current == Some(0)
+        });
+    }
+
+    #[gpui::test]
+    fn holding_enter_steps_through_find_results_in_both_directions(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(b"hit hit hit hit").unwrap();
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("old");
+        cx.cx
+            .write_to_clipboard(gpui::ClipboardItem::new_string("hit".into()));
+        cx.simulate_keystrokes("ctrl-a shift-f10");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("end up enter");
+        wait_for_terminal(&pane, cx, "four matches", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.search.matches == 4)
+        });
+        // The first repeat belongs to the edit menu that pasted the query.
+        for (key, presses, expected) in [
+            ("enter", &[true][..], None),
+            ("enter", &[false, true], Some(1)),
+            ("shift-enter", &[false, true], Some(3)),
+        ] {
+            let keystroke = gpui::Keystroke::parse(key).unwrap();
+            for &is_held in presses {
+                cx.simulate_event(gpui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held,
+                    prefer_character_input: false,
+                });
+            }
+            cx.simulate_event(gpui::KeyUpEvent { keystroke });
+            // Observe a command queued after all key events.
+            pane.update_in(cx, |view, _, cx| view.send(Command::SelectAll, cx));
+            wait_for_terminal(&pane, cx, "selection", |view, _| {
+                view.snapshot.as_ref().is_some_and(|s| s.has_selection)
+            });
+            pane.read_with(cx, |view, _| {
+                let current = view.snapshot.as_ref().unwrap().search.current;
+                assert_eq!(current, expected, "{key}");
+            });
+            pane.update_in(cx, |view, _, cx| view.send(Command::ClearSelection, cx));
+            wait_for_terminal(&pane, cx, "cleared selection", |view, _| {
+                view.snapshot.as_ref().is_some_and(|s| !s.has_selection)
+            });
+        }
+    }
 
     #[gpui::test]
     fn unfinished_or_rejected_find_replacement_keeps_the_viewport_until_a_valid_edit(
@@ -765,24 +885,92 @@ mod tests {
             cx.background_executor
                 .advance_clock(Duration::from_millis(30));
         }
-        let input = cx.debug_bounds("terminal-search-input").unwrap();
-        assert!(
-            input.size.width >= px(120.),
-            "query field collapsed to {input:?}"
-        );
-        for button in [
-            "search-retained-runs",
-            "terminal-search-case",
-            "terminal-search-prev",
-            "terminal-search-next",
-            "terminal-search-close",
-        ] {
-            let bounds = cx.debug_bounds(button).unwrap();
+        let assert_fit = |cx: &mut gpui::VisualTestContext, width| {
+            let input = cx.debug_bounds("terminal-search-input").unwrap();
             assert!(
-                bounds.size.width >= px(24.) && bounds.right() <= px(320.),
-                "{button} {bounds:?}"
+                input.size.width >= px(120.),
+                "query field collapsed to {input:?}"
+            );
+            for button in [
+                "terminal-search-command",
+                "search-retained-runs",
+                "terminal-search-case",
+                "terminal-search-prev",
+                "terminal-search-next",
+                "terminal-search-close",
+            ] {
+                let bounds = cx.debug_bounds(button).unwrap();
+                assert!(
+                    bounds.size.width >= px(24.) && bounds.right() <= px(width),
+                    "{button} {bounds:?}"
+                );
+            }
+        };
+        assert_fit(cx, 320.);
+
+        // A wider split shows text labels. A long status must still leave room to edit.
+        let command = cx.debug_bounds("terminal-search-command").unwrap();
+        cx.simulate_click(command.center(), Default::default());
+        cx.simulate_resize(gpui::size(px(536.), px(420.)));
+        peer.write_all(b"\x1bc").unwrap();
+        super::super::test_support::wait_for_terminal(&pane, cx, "expired command", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.search.scope_unavailable)
+        });
+        assert_fit(cx, 536.);
+    }
+
+    #[gpui::test]
+    fn find_tab_skips_unavailable_arrows_and_reaches_matches_when_output_arrives(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        let activate_after_case = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                window.focus_next(cx);
+                window.focus_next(cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+            cx.run_until_parked();
+        };
+        for query in ["", "build"] {
+            cx.simulate_keystrokes("ctrl-shift-f");
+            if !query.is_empty() {
+                cx.simulate_input(query);
+                wait_for_terminal(&pane, cx, "no matches", |view, _| {
+                    view.snapshot.as_ref().is_some_and(|s| {
+                        s.search.query == query && s.search.complete && s.search.matches == 0
+                    })
+                });
+            }
+            activate_after_case(cx);
+            assert!(
+                cx.debug_bounds("terminal-search-close").is_none(),
+                "{query:?} stopped on an unavailable arrow"
             );
         }
+        cx.simulate_keystrokes("ctrl-shift-f");
+        peer.write_all(b"build build").unwrap();
+        wait_for_terminal(&pane, cx, "live hits", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.search.matches == 2)
+        });
+        activate_after_case(cx);
+        wait_for_terminal(&pane, cx, "previous match", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| s.search.current == Some(1))
+        });
     }
 
     #[gpui::test]

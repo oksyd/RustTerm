@@ -84,13 +84,18 @@ impl ProfileForm {
         .on_click(cx.listener(|this, _, _, cx| {
             this.database_tls = !this.database_tls;
             if this.kind == ConnectionKind::ClickHouse {
-                let old = if this.database_tls { "8123" } else { "8443" };
-                if this.fields.get(i18n_key::WORKSPACE_PORT, cx) == old {
-                    let port = if this.database_tls { "8443" } else { "8123" };
-                    this.fields
-                        .field(i18n_key::WORKSPACE_PORT)
-                        .update(cx, |field, cx| field.set_value(port, cx));
-                }
+                let (old, port) = if this.database_tls {
+                    ("8123", "8443")
+                } else {
+                    ("8443", "8123")
+                };
+                this.fields
+                    .field(i18n_key::WORKSPACE_PORT)
+                    .update(cx, |field, cx| {
+                        if field.value() == old && field.submission_blocker().is_none() {
+                            field.replace_value(port, cx);
+                        }
+                    });
             }
             cx.notify();
         }))

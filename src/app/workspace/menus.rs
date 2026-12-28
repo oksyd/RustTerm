@@ -139,6 +139,7 @@ pub(super) enum MenuAction {
 struct MenuItem {
     label: std::borrow::Cow<'static, str>,
     details: Vec<String>,
+    group_line: Option<usize>,
     shortcut: &'static str,
     action: MenuAction,
 }
@@ -201,6 +202,7 @@ impl MenuItem {
         Self {
             label: std::borrow::Cow::Borrowed(label),
             details: Vec::new(),
+            group_line: None,
             shortcut,
             action,
         }
@@ -431,11 +433,15 @@ impl Workspace {
         let tabs = self.window_tabs(host).0;
         let routes = crate::app::route_labels::RouteLabels::new(&self.config);
         let groups = std::cell::LazyCell::new(|| self.tab_group_paths());
-        let row = |tab, pane, label: String, detailed: bool| MenuItem {
-            label: label.into(),
-            details: self.tab_details(pane, detailed.then(|| &*groups), &routes, cx),
-            shortcut: "",
-            action: MenuAction::ActivateTab { tab, pane },
+        let row = |tab, pane, label: String, detailed: bool| {
+            let details = self.tab_details(pane, detailed.then(|| &*groups), &routes, cx);
+            MenuItem {
+                label: label.into(),
+                details: details.lines,
+                group_line: details.group_line,
+                shortcut: "",
+                action: MenuAction::ActivateTab { tab, pane },
+            }
         };
         // Search the split tree in layout order, including panes hidden by zoom
         // or a narrow window. Browsing still takes exactly one row per tab.
@@ -523,7 +529,8 @@ impl Workspace {
                 .recent_tabs(searching)
                 .map(|(id, label, details)| MenuItem {
                     label: label.into(),
-                    details: details.to_vec(),
+                    details,
+                    group_line: None,
                     shortcut: "",
                     action: MenuAction::ReopenClosedTab(id),
                 })
@@ -548,6 +555,7 @@ impl Workspace {
                 .map(|(id, pane, caption)| MenuItem {
                     label: caption.into(),
                     details: Vec::new(),
+                    group_line: None,
                     shortcut: "",
                     action: MenuAction::ShowNotice { id, pane },
                 })
@@ -558,12 +566,14 @@ impl Workspace {
                 .map(|entry| MenuItem {
                     label: entry.label.into(),
                     details: entry.details,
+                    group_line: None,
                     shortcut: "",
                     action: MenuAction::ShowTransfers(entry.target),
                 })
                 .chain(super::transfers::storage_label(cx).map(|label| MenuItem {
                     label: label.into(),
                     details: Vec::new(),
+                    group_line: None,
                     shortcut: "",
                     action: MenuAction::ReviewRdpFiles,
                 }))
@@ -779,7 +789,12 @@ impl Workspace {
     ) -> bool {
         // The parent is also rendered behind a submenu, but only the active
         // menu owns the selection.
-        let state = &mut self.ui_for_mut(window).menu;
+        let Some((host, profiles, names)) =
+            self.host_and_sessions(window.window_handle().window_id())
+        else {
+            return false;
+        };
+        let state = &mut host.ui.menu;
         if state.open != Some(menu) {
             return true;
         }
@@ -791,7 +806,7 @@ impl Workspace {
         };
         let had_query = state.match_indices().is_some();
         if items.len() >= minimum
-            && let Some(index) = state.tracked_index(menu, items, cx)
+            && let Some(index) = state.tracked_index(menu, items, profiles, names, cx)
         {
             // Entering or leaving search changes row heights even for the same selection.
             if state.index != index

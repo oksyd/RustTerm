@@ -1,4 +1,5 @@
-use rustterm::config::{AppConfig, Profile, RdpConfig, Uuid, VpnProfile};
+use rustterm::config::{AppConfig, Profile, RdpConfig, RedisConfig, SshConfig, Uuid, VpnProfile};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::cmp::Reverse;
 use std::collections::HashMap;
@@ -70,7 +71,44 @@ pub(super) fn host(host: &str, port: u16) -> String {
     }
 }
 
-pub(super) fn rdp_account(config: &RdpConfig) -> std::borrow::Cow<'_, str> {
+pub(super) fn ssh_login(config: &SshConfig) -> String {
+    format!("{}@{}", config.username, host(&config.host, config.port))
+}
+
+pub(super) fn ssh_target(login: &str) -> &str {
+    login.strip_suffix(":22").unwrap_or(login)
+}
+
+/// Free text ignores case. A pasted SSH destination identifies a specific account.
+pub(super) fn connection_query(text: &str) -> String {
+    let text = text.trim();
+    if let Some((scheme, login)) = text.split_once("://")
+        && scheme.eq_ignore_ascii_case("ssh")
+    {
+        return format!("ssh://{}", normalized_ssh_login(login));
+    }
+    text.to_lowercase()
+}
+
+fn normalized_ssh_login(login: &str) -> String {
+    match login.rsplit_once('@') {
+        Some((user, host)) => format!("{user}@{}", host.to_lowercase()),
+        None => login.to_lowercase(),
+    }
+}
+
+/// A copied SSH address omits port 22. It must not select the same login on port 2222.
+pub(super) fn matches_ssh_target(login: &str, authority: &str) -> bool {
+    let login = normalized_ssh_login(login);
+    login == authority || ssh_target(&login) == authority
+}
+
+pub(super) fn redis_uri(config: &RedisConfig) -> String {
+    let scheme = if config.tls { "rediss" } else { "redis" };
+    format!("{scheme}://{}", host(&config.host, config.port))
+}
+
+pub(super) fn rdp_account(config: &RdpConfig) -> Cow<'_, str> {
     match config.domain.as_deref() {
         Some(domain) if !domain.is_empty() && !config.username.is_empty() => {
             format!("{domain}\\{}", config.username).into()
@@ -99,20 +137,33 @@ pub(super) fn without_port(address: &str) -> &str {
     split_port(address).0
 }
 
+/// Keep both exact terms when the same name or database occurs on one host.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum LabelMatch {
+    NameAndDetail,
+    Detail,
+    Name,
+    Partial,
+}
+
 /// Prefer the complete destination when a connection or route search is accepted.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum ConnectionRank {
     Name,
     Login {
         partial_port: bool,
-        partial_name: bool,
+        label: LabelMatch,
     },
     Address {
         partial_port: bool,
-        partial_name: bool,
+        label: LabelMatch,
     },
-    NameAndAccount,
-    QualifiedName,
+    Port {
+        label: LabelMatch,
+        partial_account: bool,
+    },
+    LabelAndAccount(LabelMatch),
+    Label(LabelMatch),
     Account,
     Prefix,
     Substring,
@@ -127,10 +178,11 @@ impl ConnectionRank {
             return Self::Detail;
         }
         let name = name.to_lowercase();
+        let name = compact_path(&name, query);
         if name == query {
             Self::Name
         } else if query.contains(char::is_whitespace) && contains_label(query, &name) {
-            Self::QualifiedName
+            Self::Label(LabelMatch::Name)
         } else if name.starts_with(query) {
             Self::Prefix
         } else if name.contains(query) {
@@ -140,13 +192,36 @@ impl ConnectionRank {
         }
     }
 
+    /// A database or working directory can disambiguate a shared destination.
+    pub(super) fn with_session_details<'a>(
+        self,
+        details: impl IntoIterator<Item = &'a str>,
+        query: &str,
+    ) -> Self {
+        let named = Self::Label(LabelMatch::Name);
+        if self >= named
+            && !query.is_empty()
+            && details
+                .into_iter()
+                .any(|label| matches!(Self::name(label, query), Self::Name | Self::Label(_)))
+        {
+            Self::Label(if self == named {
+                LabelMatch::NameAndDetail
+            } else {
+                LabelMatch::Detail
+            })
+        } else {
+            self
+        }
+    }
+
     /// Prefer the full path, then the most complete group names in the query.
     pub(super) fn with_group(self, group: Option<&str>, query: &str) -> DestinationRank {
         let Some(path) = group.filter(|_| !query.is_empty()) else {
             return (self, true, Reverse(0));
         };
         let path = path.to_lowercase();
-        let exact = contains_label(query, &path);
+        let exact = contains_label(query, &compact_path(&path, query));
         let matched = path
             .split(" / ")
             .filter(|name| contains_label(query, name))
@@ -159,7 +234,10 @@ impl ConnectionRank {
             return self;
         }
         // For a shared login or host, prefer the requested port before comparing names.
-        let partial_name = self != Self::QualifiedName;
+        let label = match self {
+            Self::Label(label) => label,
+            _ => LabelMatch::Partial,
+        };
         let login = address.to_lowercase();
         let (login_host, port) = split_port(&login);
         let (user, host) = login_host.rsplit_once('@').unwrap_or(("", login_host));
@@ -174,7 +252,8 @@ impl ConnectionRank {
         let mut host_match = false;
         let mut partial_port = true;
         for term in query.split_whitespace() {
-            if term == port || term == address || term == login {
+            let port_term = term.strip_prefix(':').unwrap_or(term);
+            if term == address || term == login || (!port.is_empty() && port_term == port) {
                 partial_port = false;
             }
             if !user.is_empty() && (term == login || term == login_host) {
@@ -189,16 +268,29 @@ impl ConnectionRank {
         match (host_match, user_match) {
             (true, true) => Self::Login {
                 partial_port,
-                partial_name,
+                label,
             },
             (true, false) => Self::Address {
                 partial_port,
-                partial_name,
+                label,
             },
-            (false, true) if self == Self::QualifiedName => Self::NameAndAccount,
+            (false, _) if !partial_port => Self::Port {
+                label,
+                partial_account: !user_match,
+            },
+            (false, true) if label != LabelMatch::Partial => Self::LabelAndAccount(label),
             (false, true) => self.min(Self::Account),
             (false, false) => self,
         }
+    }
+}
+
+// Accept "Company/Project" for displayed breadcrumbs without splitting URLs or file paths.
+fn compact_path<'a>(text: &'a str, query: &str) -> Cow<'a, str> {
+    if query.contains('/') && !query.contains(" / ") && text.contains(" / ") {
+        text.replace(" / ", "/").into()
+    } else {
+        text.into()
     }
 }
 
@@ -226,6 +318,7 @@ fn contains_label(query: &str, label: &str) -> bool {
 
 /// Both arguments are normalized to lowercase by the caller.
 pub(super) fn matches_terms(text: &str, query: &str) -> bool {
+    let text = compact_path(text, query);
     if text.contains(query) {
         return true;
     }

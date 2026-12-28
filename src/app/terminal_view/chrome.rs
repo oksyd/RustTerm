@@ -207,12 +207,14 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.menu.as_ref().is_some_and(|menu| menu.return_to_search)
-            && self.search_origin.is_some()
+        let query = self.search_input.read(cx).focus_handle();
+        if self.search_origin.is_some()
             && !self.window_state.is_locked()
+            && (query.is_focused(window)
+                || self.menu.as_ref().is_some_and(|menu| menu.return_to_search))
         {
             self.dismiss_menu();
-            self.search_input.read(cx).focus_handle().focus(window, cx);
+            query.focus(window, cx);
             cx.notify();
         } else {
             self.close_menu(window, cx);
@@ -504,7 +506,7 @@ impl TerminalView {
         let repeat =
             self.local_keys_down
                 .navigation_repeat(event, self.menu.is_some() || !shell, cx);
-        let Some(menu) = self.menu.as_mut() else {
+        let Some(menu) = self.menu.as_ref() else {
             if repeat && (shell || key == "escape") {
                 cx.stop_propagation();
                 window.prevent_default();
@@ -515,7 +517,22 @@ impl TerminalView {
         window.prevent_default();
         // Keep the cancellation pending until Escape is released, regardless of
         // overlapping keyboard activation, navigation or mouse gestures.
-        if menu.cancelling() || !ui::popup::accepts_modifiers(&event.keystroke) {
+        if menu.cancelling() {
+            return;
+        }
+        if menu.context.is_some()
+            && menu.pressed.is_none()
+            && !repeat
+            && window.is_window_active()
+            && self.menu_focus.is_focused(window)
+            && let Some(action) = self.context_shortcut(&event.keystroke)
+        {
+            if self.window_state.shortcuts.press(event, cx) {
+                self.context_menu_action(action, window, cx);
+            }
+            return;
+        }
+        if !ui::popup::accepts_modifiers(&event.keystroke) {
             return;
         }
         if let Some(activation) = MenuKey::from_key(key) {
@@ -528,7 +545,9 @@ impl TerminalView {
             {
                 menu.pressed = Some((activation, self.window_state.prompts.lock_epoch()));
             }
-        } else if matches!(key, "up" | "down" | "tab" | "home" | "end") {
+        } else if matches!(key, "up" | "down" | "tab" | "home" | "end")
+            && let Some(menu) = &mut self.menu
+        {
             menu.pressed = None;
             if menu.context.is_some() {
                 self.navigate_context_menu(event);
@@ -562,6 +581,9 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         self.local_keys_down.release(&event.keystroke.key);
+        if matches!(event.keystroke.key.as_str(), "enter" | "return") {
+            self.search_enter_pressed = false;
+        }
         let Some(menu) = self.menu.as_mut() else {
             return;
         };
@@ -778,6 +800,8 @@ impl TerminalView {
                         (!terminal_visible)
                             .then_some(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST),
                     )
+                    .debug_selector(|| "terminal-return-to-live".into())
+                    .map(ui::preserve_input_focus)
                     .when(!self.compact_header, |button| {
                         button
                             .w_auto()
@@ -1065,8 +1089,6 @@ pub(super) fn pane_button(
         "more" => i18n_key::WORKSPACE_PANE_ACTIONS,
         "live" => i18n_key::TERMINAL_RETURN_TO_LIVE_CONNECTION,
         "feedback-dismiss" => i18n_key::TERMINAL_DISMISS_NOTICE,
-        "prev" => i18n_key::TERMINAL_PREVIOUS_MATCH,
-        "next" => i18n_key::TERMINAL_NEXT_MATCH,
         "search-close" => i18n_key::TERMINAL_CLOSE_SEARCH_ESCAPE,
         _ => i18n_key::TERMINAL_TERMINAL_ACTION,
     };
@@ -1190,6 +1212,57 @@ mod menu_tests {
         cx.simulate_keystrokes("space");
         release(cx, "space");
         assert!(close_requested());
+    }
+
+    #[gpui::test]
+    fn context_shortcuts_copy_selected_output_and_open_find(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(b"release started").unwrap();
+        wait_for_terminal(&pane, cx, "output", |view, _| {
+            view.snapshot.as_ref().is_some_and(|s| s.has_content)
+        });
+        cx.simulate_keystrokes("shift-f10 ctrl-shift-a");
+        assert!(pane.read_with(cx, |view, _| view.menu.is_none()));
+        wait_for_terminal(&pane, cx, "selected output", |view, _| {
+            view.snapshot.as_ref().unwrap().has_selection
+        });
+        cx.simulate_keystrokes("shift-f10 ctrl-shift-c");
+        wait_for_terminal(&pane, cx, "copied output", |_, cx| {
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .is_some_and(|text| text.trim_end() == "release started")
+        });
+        cx.simulate_keystrokes("shift-f10 ctrl-shift-f");
+        cx.update(|window, cx| {
+            let view = pane.read(cx);
+            assert!(view.menu.is_none());
+            assert!(view.search_input.read(cx).focus_handle().is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn context_shortcuts_paste_once_and_respect_cancellation(app: &mut gpui::TestAppContext) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("demo".into()))
+            });
+            cx.simulate_keystrokes("shift-f10 escape ctrl-shift-v");
+            release(cx, "escape");
+            for shortcut in ["ctrl-shift-v", "shift-insert"] {
+                cx.simulate_keystrokes("shift-f10 ctrl-v");
+                assert!(pane.read_with(cx, |view, _| view.menu.is_some()));
+                cx.simulate_keystrokes(shortcut);
+                assert!(pane.read_with(cx, |view, _| view.menu.is_none()));
+                crate::app::repeat_key(cx, shortcut);
+                release(cx, shortcut);
+            }
+            cx.simulate_keystrokes("ctrl-c ctrl-a ctrl-v insert");
+        });
+        assert_eq!(sent, b"demodemo\x03\x01\x16\x1b[2~");
     }
 
     #[gpui::test]
@@ -1436,6 +1509,43 @@ mod menu_tests {
         cx.simulate_input("500");
         pane.read_with(cx, |pane, cx| {
             assert_eq!(pane.search_input.read(cx).value(), "error 500")
+        });
+    }
+
+    #[gpui::test]
+    fn live_button_keeps_typing_in_find_after_browsing_history(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (previous, _peer1) = connected_pair();
+        let (current, _peer2) = connected_pair();
+        let (pane, ref mut cx) = terminal(app, previous, &dir);
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.reconnect(current, cx);
+            view.choose_run(0, window, cx);
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        let live = cx.debug_bounds("terminal-return-to-live").unwrap();
+        cx.simulate_click(live.center(), Default::default());
+        cx.simulate_input("42");
+        pane.read_with(cx, |view, cx| {
+            assert!(!view.viewing_archive());
+            assert_eq!(view.search_input.read(cx).value(), "error 42");
+        });
+
+        pane.update_in(cx, |view, window, cx| {
+            view.choose_run(0, window, cx);
+            view.focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+        let live = cx.debug_bounds("terminal-return-to-live").unwrap();
+        cx.simulate_click(live.center(), Default::default());
+        cx.update(|window, cx| {
+            let view = pane.read(cx);
+            assert!(!view.viewing_archive());
+            assert!(view.focus.is_focused(window));
         });
     }
 

@@ -272,19 +272,23 @@ impl Workspace {
     }
 
     pub(super) fn host_by_id_mut(&mut self, id: WindowId) -> Option<&mut SessionWindow> {
-        self.host_and_profiles(id).map(|(host, _)| host)
+        self.host_and_sessions(id).map(|(host, ..)| host)
     }
 
-    pub(super) fn host_and_profiles(
+    pub(super) fn host_and_sessions(
         &mut self,
         id: WindowId,
-    ) -> Option<(&mut SessionWindow, &targets::PaneProfiles)> {
+    ) -> Option<(
+        &mut SessionWindow,
+        &targets::PaneProfiles,
+        &session_names::SessionNames,
+    )> {
         let host = if id == self.primary.state.handle.window_id() {
             &mut self.primary
         } else {
             self.detached.get_mut(&id)?
         };
-        Some((host, &self.pane_profiles))
+        Some((host, &self.pane_profiles, &self.session_names))
     }
 
     pub(super) fn host(&self, window: &Window) -> &SessionWindow {
@@ -327,6 +331,11 @@ impl Workspace {
 
     pub(super) fn window_focus(&self, window: &Window) -> usize {
         self.host(window).focused()
+    }
+
+    fn should_focus_replacement(&self, window: &Window, cx: &App) -> bool {
+        // Closing or detaching a tab can reveal a shell while the user is filtering connections.
+        !self.sidebar_focus.contains_focused(window, cx)
     }
 
     pub(super) fn host_of_tab(&self, id: usize) -> Option<AnyWindowHandle> {
@@ -653,7 +662,7 @@ impl Workspace {
             return;
         }
         let order = self.config.settings.tab_switch_order;
-        let Some((origin, profiles)) = self.host_and_profiles(source_id) else {
+        let Some((origin, profiles, _)) = self.host_and_sessions(source_id) else {
             return;
         };
         let old_index = origin.active;
@@ -669,7 +678,7 @@ impl Workspace {
         } else {
             false
         };
-        let Some((target, profiles)) = self.host_and_profiles(destination) else {
+        let Some((target, profiles, _)) = self.host_and_sessions(destination) else {
             return;
         };
         let id = plan.install(&mut target.tabs, &mut target.active, before);
@@ -694,7 +703,11 @@ impl Workspace {
         }
         if source_id != destination {
             if activate_source {
-                let _ = with_window(source, window, cx, |w, cx| self.activate_pane(w, cx));
+                let _ = with_window(source, window, cx, |w, cx| {
+                    if self.should_focus_replacement(w, cx) {
+                        self.activate_pane(w, cx);
+                    }
+                });
             }
             self.remove_empty_host(source_id, window, cx);
         }
@@ -759,7 +772,7 @@ impl Workspace {
         }
         let order = self.config.settings.tab_switch_order;
         self.remember_closed_tabs(host_id, ids, cx);
-        let Some((host, profiles)) = self.host_and_profiles(host_id) else {
+        let Some((host, profiles, _)) = self.host_and_sessions(host_id) else {
             return;
         };
         let previous = host.focused();
@@ -771,7 +784,8 @@ impl Workspace {
             self.remove_empty_host(host_id, window, cx);
             self.sync_visibility(cx);
         } else {
-            self.sync_tab_selection(changed, window, cx);
+            let activate = changed && self.should_focus_replacement(window, cx);
+            self.sync_tab_selection(activate, window, cx);
         }
         self.mark_workspace_dirty(cx);
         cx.notify();

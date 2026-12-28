@@ -24,6 +24,35 @@ pub(super) fn capture_shortcut(stroke: &gpui::Keystroke) -> Option<ShortcutChord
     ShortcutChord::capture(&stroke.key, shortcut_modifiers(stroke)?)
 }
 
+/// Search an action and its visible bindings in settings and the command palette.
+pub(super) fn matches_shortcut(query: &str, label: &str, binding: &str) -> bool {
+    let label = label.to_lowercase();
+    let binding = binding.to_lowercase();
+    let query = compact_shortcut(query);
+    // S and F1 name complete keys. Keep longer prefixes like "Sp" searchable.
+    let exact = query.split_whitespace().filter(|term| {
+        let (prefix, key) = term.rsplit_once('+').unwrap_or(("", term));
+        (!prefix.is_empty() && key.len() == 1)
+            || key
+                .strip_prefix('f')
+                .is_some_and(|n| n.parse::<u8>().is_ok())
+    });
+    // Search each alternative independently so two different bindings can't form a hit.
+    binding.split(" / ").any(|binding| {
+        let chord = compact_shortcut(binding);
+        exact.clone().all(|term| chord.ends_with(term))
+            && crate::app::route_labels::matches_terms(&format!("{label} {chord}"), &query)
+    })
+}
+
+fn compact_shortcut(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.contains(" +") || text.contains("+ ") {
+        text.replace(" +", "+").replace("+ ", "+").into()
+    } else {
+        text.into()
+    }
+}
+
 pub(super) fn shortcut_action(
     shortcuts: &Shortcuts,
     stroke: &gpui::Keystroke,

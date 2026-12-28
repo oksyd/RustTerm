@@ -369,7 +369,6 @@ impl Workspace {
                                 busy,
                             )
                             .debug_selector(|| "delete-saved-command".into())
-                            .tab_index(0)
                             .on_click(cx.listener(
                                 |ws, _, window, cx| {
                                     ws.confirm_command(Confirmation::Delete, window, cx)
@@ -384,7 +383,7 @@ impl Workspace {
                             i18n_key::COMMON_CANCEL,
                             ui::ButtonStyle::Neutral,
                         )
-                        .tab_index(0)
+                        .track_focus(&panel.editor_cancel)
                         .on_click(
                             cx.listener(|ws, _, window, cx| ws.request_palette_close(window, cx)),
                         ),
@@ -397,7 +396,7 @@ impl Workspace {
                             busy,
                         )
                         .debug_selector(move || save_id.into())
-                        .tab_index(0)
+                        .track_focus(&panel.editor_save.clone().tab_stop(busy.is_none()))
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.write_command(conflict, window, cx)
                         })),

@@ -1,8 +1,8 @@
 use super::*;
 use crate::app::transfer::{Activity, Source as TransferSource};
 use gpui::{
-    AnyElement, AvailableSpace, CursorStyle, KeyDownEvent, MouseButton, canvas, div, point, px,
-    rgb, size,
+    AnyElement, AvailableSpace, ClickEvent, CursorStyle, Div, KeyDownEvent, MouseButton, Stateful,
+    canvas, div, point, px, rgb, size,
 };
 use rustterm::config::RdpSharedFolder;
 use rustterm::i18n::messages as i18n_key;
@@ -28,7 +28,7 @@ pub(super) struct OpenMenu {
     trigger: Page,
     transfer: Option<TransferSource>,
     pub(super) resume: Option<control::ResumeControl>,
-    from_toolbar: bool,
+    opener: Option<FocusHandle>,
     pressed_key: Option<String>,
 }
 
@@ -209,6 +209,8 @@ impl RdpView {
         cx: &mut Context<Self>,
     ) {
         let could_share = self.can_share_session_folder();
+        let previous =
+            (self.menu_page == Page::SharedFolders).then(|| self.menu_rows().collect::<Vec<_>>());
         self.shares.enabled = enabled && self.config.remote_app.is_none();
         self.shares.folders = folders;
         if !self.shares.enabled {
@@ -218,17 +220,38 @@ impl RdpView {
             cx.emit(PaneEvent::Activity);
             cx.notify();
         }
-        if self.menu.is_some() {
-            // A held key must never remove a different drive after a list change.
-            if self.menu_page == Page::SharedFolders {
-                if self.shares.enabled {
-                    self.select_menu_item(Page::SharedFolders, 0);
-                } else {
-                    self.open_menu_page(Page::Actions, cx);
-                }
-            }
-            cx.notify();
+        if self.menu.is_none() {
+            return;
         }
+        if let Some(previous) = previous {
+            if self.shares.enabled {
+                self.reconcile_folder_rows(&previous);
+            } else {
+                self.open_menu_page(Page::Actions, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn reconcile_folder_rows(&mut self, previous: &[(usize, Action)]) {
+        let current: Vec<_> = self.menu_rows().collect();
+        let position =
+            |&(_, old): &(usize, Action)| current.iter().position(|&(_, action)| action == old);
+        let old_row = previous.iter().position(|&(id, _)| id == self.menu_index);
+        // Follow the drive ID and cancel any activation started before the refresh.
+        let index = old_row
+            .and_then(|row| position(&previous[row]))
+            .map(|row| current[row])
+            .filter(|&(_, action)| self.menu_action_enabled(action))
+            .map_or(0, |(index, _)| index);
+        self.set_menu_highlight(Page::SharedFolders, index);
+        self.restore_menu_scroll(
+            previous,
+            current.len(),
+            ui::metrics::ROW,
+            old_row.zip(self.selected_menu_row()),
+            position,
+        );
     }
 
     pub(super) fn can_share_session_folder(&self) -> bool {
@@ -365,26 +388,57 @@ impl RdpView {
     }
 
     pub(super) fn render_display_button(&self, cx: &mut Context<Self>) -> AnyElement {
-        ui::text_button(
+        let button = ui::text_button(
             ("rdp-display", self.index),
             self.display_label(),
             ui::ButtonStyle::Neutral,
         )
-        .tab_index(0)
         .flex_shrink_0()
         .whitespace_nowrap()
-        .when(
-            self.menu.is_some() && self.menu_page == Page::Display,
-            |button| button.bg(rgb(ui::colors().selected)),
+        .child(ui::icon(Icon::ChevronDown).size(px(12.)));
+        self.menu_button(button, Page::Display, cx)
+            .into_any_element()
+    }
+
+    pub(super) fn render_menu_button(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let button = ui::icon_button(
+            ("rdp-menu", self.index),
+            Icon::More,
+            i18n_key::RDP_REMOTE_DESKTOP_ACTIONS,
         )
-        .child(ui::icon(Icon::ChevronDown).size(px(12.)))
-        .child(self.menu_anchor(Page::Display, cx))
-        .on_mouse_down(MouseButton::Left, |_, window, cx| {
-            window.prevent_default();
-            cx.stop_propagation();
-        })
-        .on_click(cx.listener(|this, _, window, cx| this.toggle_menu(Page::Display, window, cx)))
-        .into_any_element()
+        .debug_selector(|| "rdp-actions".into());
+        self.menu_button(button, Page::Actions, cx)
+    }
+
+    fn menu_button(&self, button: Stateful<Div>, page: Page, cx: &Context<Self>) -> Stateful<Div> {
+        button
+            .when(self.menu_trigger() == Some(page), |button| {
+                button.bg(rgb(ui::colors().selected))
+            })
+            .child(self.menu_anchor(page, cx))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                // The fullscreen bar handles arrows together with its other navigation.
+                if !this.fullscreen
+                    && !event.is_held
+                    && let Some(key @ ("up" | "down")) = ui::popup::command_key(event)
+                    && this
+                        .menu_keys_down
+                        .insert(key.into(), event.keystroke.modifiers)
+                        .is_none()
+                {
+                    this.open_menu_with_arrow(page, key, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                let opener = window.focused(cx).filter(|_| event.is_keyboard());
+                this.toggle_menu_from(page, opener, window, cx);
+            }))
     }
 
     pub(super) fn display_label(&self) -> &'static str {
@@ -491,6 +545,16 @@ impl RdpView {
     }
 
     pub(super) fn toggle_menu(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_menu_from(page, None, window, cx);
+    }
+
+    fn toggle_menu_from(
+        &mut self,
+        page: Page,
+        opener: Option<FocusHandle>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.local_action_available(window)
             || (page == Page::Sessions && (!self.fullscreen || !self.can_switch_desktop()))
             || (page == Page::ConnectionInfo
@@ -503,19 +567,22 @@ impl RdpView {
         } else {
             if let Some(menu) = &mut self.menu {
                 menu.trigger = page;
+                if !self.fullscreen {
+                    menu.opener = opener;
+                }
             } else {
-                let from_toolbar = self.fullscreen && self.toolbar_focus.focused(window).is_some();
-                let resume = if from_toolbar {
-                    self.toolbar_focus.resume_remote.take()
-                } else {
-                    self.menu_control()
-                };
+                let (resume, opener) =
+                    if self.fullscreen && self.toolbar_focus.focused(window).is_some() {
+                        (self.toolbar_focus.resume_remote.take(), window.focused(cx))
+                    } else {
+                        (self.menu_control(), opener)
+                    };
                 self.release_control(cx);
                 self.menu = Some(OpenMenu {
                     trigger: page,
                     transfer: None,
                     resume,
-                    from_toolbar,
+                    opener,
                     pressed_key: None,
                 });
             }
@@ -595,7 +662,17 @@ impl RdpView {
         self.select_menu_item(page, index);
     }
 
-    pub(super) fn select_last_menu_row(&mut self) {
+    pub(super) fn open_menu_with_arrow(
+        &mut self,
+        page: Page,
+        key: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.toggle_menu_from(page, window.focused(cx), window, cx);
+        if key != "up" || self.menu_trigger() != Some(page) {
+            return;
+        }
         let last = if self.menu_page == Page::Sessions {
             self.desktop_sessions.len().checked_sub(1)
         } else {
@@ -634,6 +711,11 @@ impl RdpView {
         cx.notify();
     }
 
+    fn selected_menu_action(&self) -> Option<Action> {
+        self.menu_rows()
+            .find_map(|(index, action)| (index == self.menu_index).then_some(action))
+    }
+
     fn selected_menu_row(&self) -> Option<usize> {
         if self.menu_page == Page::Sessions {
             return Some(self.menu_index);
@@ -649,6 +731,31 @@ impl RdpView {
     fn scroll_to_menu_selection(&self) {
         if let Some(row) = self.selected_menu_row() {
             self.menu_scroll.scroll_to_item(row);
+        }
+    }
+
+    // A live list follows the keyboard selection only while it is on screen.
+    // Otherwise keep the visible rows in place, including a partial first row.
+    pub(super) fn restore_menu_scroll<T>(
+        &self,
+        previous: &[T],
+        count: usize,
+        height: f32,
+        selection: Option<(usize, usize)>,
+        position: impl Fn(&T) -> Option<usize>,
+    ) {
+        let scroll = &self.menu_scroll;
+        let follow = selection.filter(|&(old, _)| {
+            scroll
+                .bounds_for_item(old)
+                .is_some_and(|row| ui::fully_visible(row + scroll.offset(), scroll.bounds()))
+        });
+        let viewport = ui::RowViewport::read(scroll, height);
+        let visible = &previous[viewport.anchor_rows(previous.len())];
+        let offset = viewport.restore(count, visible.iter().map(position));
+        scroll.set_offset(point(px(0.), px(-offset)));
+        if let Some((_, index)) = follow {
+            scroll.scroll_to_item(index);
         }
     }
 
@@ -674,14 +781,11 @@ impl RdpView {
             .actions(self.fullscreen)
             .len()
             .saturating_sub(1);
-        let page = scroll.bounds().size.height;
         offset.y = match key {
             "up" if offset.y < px(0.) => offset.y + px(24.),
             "down" if offset.y < px(0.) || self.menu_index == last => offset.y - px(24.),
-            "pageup" | "page-up" => offset.y + page,
-            "pagedown" | "page-down" => offset.y - page,
             "end" => bottom,
-            _ => return false,
+            _ => return ui::prompt::page_body(scroll, key),
         }
         .clamp(bottom, px(0.));
         scroll.set_offset(offset);
@@ -1058,8 +1162,15 @@ impl RdpView {
             ui::popup::next_index(event, self.menu_index, &enabled)
         };
         if let Some(index) = next {
-            if event.keystroke.key == "home" {
-                self.menu_scroll.set_offset(Default::default());
+            match event.keystroke.key.as_str() {
+                "home" => self.menu_scroll.set_offset(Default::default()),
+                "end" if self.fullscreen && self.menu_page == Page::Display => {
+                    // Reveal the trailing summary first. The selection still takes
+                    // priority if the viewport cannot fit both.
+                    let bottom = -self.menu_scroll.max_offset().y;
+                    self.menu_scroll.set_offset(point(px(0.), bottom));
+                }
+                _ => {}
             }
             self.select_menu_item(self.menu_page, index);
             cx.notify();
@@ -1099,21 +1210,21 @@ impl RdpView {
             if is_back_key(key) && self.menu_page != menu.trigger {
                 self.back_to_actions(cx);
             } else if key == "escape" {
-                if self.fullscreen && (menu.from_toolbar || menu.trigger == Page::ConnectionInfo) {
+                if self.fullscreen
+                    && (menu.opener.is_some() || menu.trigger == Page::ConnectionInfo)
+                {
                     self.close_menu_to_toolbar(window, cx);
+                } else if let Some(button) = menu.opener.take() {
+                    self.dismiss_menu(cx);
+                    button.focus(window, cx);
                 } else {
                     self.close_menu(window, cx);
                 }
             } else if self.ensure_menu_selection_visible(cx) {
                 if self.menu_page == Page::Sessions {
                     self.activate_session_row(self.menu_index, window, cx);
-                } else {
-                    let action = self
-                        .menu_rows()
-                        .find_map(|(i, action)| (i == self.menu_index).then_some(action));
-                    if let Some(action) = action {
-                        self.run_menu_action(action, window, cx);
-                    }
+                } else if let Some(action) = self.selected_menu_action() {
+                    self.run_menu_action(action, window, cx);
                 }
             }
         }

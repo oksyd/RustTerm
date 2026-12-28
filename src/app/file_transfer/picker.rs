@@ -126,12 +126,13 @@ impl FileTransferView {
         }
     }
 
-    pub(super) fn choose_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.pick_transfer(
-            TransferRequest::UploadTo(self.directory.clone()),
-            window,
-            cx,
-        );
+    pub(super) fn choose_upload(
+        &mut self,
+        directory: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pick_transfer(TransferRequest::UploadTo(directory), window, cx);
     }
 
     pub(super) fn download_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {

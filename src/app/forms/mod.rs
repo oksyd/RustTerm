@@ -100,6 +100,53 @@ fn column() -> Div {
 fn row(label: &'static str, content: impl IntoElement) -> Div {
     ui::form_row(tr(label), content)
 }
+#[derive(gpui::IntoElement)]
+pub(super) struct FocusRow {
+    id: gpui::ElementId,
+    row: AnyElement,
+    reveal: bool,
+    scroll: gpui::ScrollHandle,
+}
+
+impl FocusRow {
+    pub(super) fn new(
+        id: impl Into<gpui::ElementId>,
+        row: impl IntoElement,
+        scroll: gpui::ScrollHandle,
+    ) -> Self {
+        Self {
+            id: id.into(),
+            row: row.into_any_element(),
+            reveal: false,
+            scroll,
+        }
+    }
+}
+
+impl gpui::RenderOnce for FocusRow {
+    fn render(self, window: &mut gpui::Window, cx: &mut App) -> impl IntoElement {
+        // Follow a newly focused control once, leaving subsequent scrolling to the user.
+        let (focus, reveal) = window.with_global_id(self.id, |id, window| {
+            window.with_element_state(id, |previous, window| {
+                let (focus, last) = previous.unwrap_or_else(|| (cx.focus_handle(), None));
+                let current = window.focused(cx).map(|handle| handle.downgrade());
+                let reveal = last != current && focus.contains_focused(window, cx);
+                ((focus.clone(), reveal), (focus, current))
+            })
+        });
+        div()
+            .track_focus(&focus)
+            .child(self.row)
+            .when(self.reveal || reveal, |row| {
+                row.on_children_prepainted(move |children, window, cx| {
+                    if let Some(bounds) = children.first() {
+                        ui::reveal_bounds(&self.scroll, *bounds, false, window, cx);
+                    }
+                })
+            })
+    }
+}
+
 fn hint(source: &'static str) -> Div {
     div()
         .text_size(px(11.))

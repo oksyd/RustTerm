@@ -184,13 +184,12 @@ impl RdpView {
         }
     }
 
-    fn connection_details(&self, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
-        let scroll = window
-            .use_keyed_state(("rdp-detail-scroll", self.index), cx, |_, _| {
-                gpui::ScrollHandle::new()
-            })
-            .read(cx)
-            .clone();
+    fn connection_details(
+        &self,
+        scroll: gpui::ScrollHandle,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> impl IntoElement + use<> {
         let mut diagnostic = |id: &'static str, row: usize, message: &Message| {
             // Follow Tab only on focus changes so wheel scrolling stays independent.
             let state = window.use_keyed_state((id, row), cx, |window, cx| {
@@ -272,6 +271,12 @@ impl RdpView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let previous_desktop = !self.images.is_empty();
+        let scroll = window
+            .use_keyed_state(("rdp-detail-scroll", self.index), cx, |_, _| {
+                gpui::ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
         let content = div()
             .id(("rdp-connection-state", self.index))
             .debug_selector(|| "rdp-connection-state".into())
@@ -300,7 +305,18 @@ impl RdpView {
                     .child(ui::icon(Icon::Desktop).size(px(20.)))
                     .child(self.status_text()),
             )
-            .child(self.connection_details(window, cx))
+            .child(self.connection_details(scroll.clone(), window, cx))
+            .on_key_down(
+                cx.listener(move |_, event: &gpui::KeyDownEvent, window, cx| {
+                    if let Some(key) = ui::popup::command_key(event)
+                        && ui::prompt::page_body(&scroll, key)
+                    {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }),
+            )
             .when(self.can_cancel_handshake(), |card| {
                 card.child(
                     ui::text_button(
@@ -396,6 +412,46 @@ mod tests {
         assert!(retry.top() >= details.bottom() && retry.right() <= dismiss.left());
         assert!(dismiss.right() <= px(width) && retry.bottom() <= px(height));
         cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, PaneEvent::Reconnect(0)))
+        );
+    }
+
+    #[gpui::test]
+    fn paging_a_long_rdp_failure_keeps_the_retry_button_focused(app: &mut gpui::TestAppContext) {
+        let (view, cx, _connection) = super::super::test_support::connected_desktop(app);
+        cx.simulate_resize(gpui::size(px(320.), px(200.)));
+        view.update_in(cx, |view, window, cx| {
+            view.disconnect_if_running(cx);
+            paused_diagnostics(view, cx);
+            view.error = Some(Message::from_error("Server unavailable\n".repeat(20)));
+            view.focus.focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.focus_prev(cx); // Dismiss
+            window.focus_prev(cx); // Retry
+        });
+        cx.run_until_parked();
+        let details = cx.debug_bounds("rdp-state-details").unwrap();
+        let initial = cx.debug_bounds("rdp-connection-error").unwrap();
+        assert!(initial.size.height > details.size.height);
+        cx.simulate_keystrokes("pagedown");
+        let next = cx.debug_bounds("rdp-connection-error").unwrap();
+        assert!(
+            next.top() < initial.top(),
+            "Page Down did not reveal more of the error"
+        );
+        assert!(next.top() + details.size.height > initial.top());
+        cx.simulate_keystrokes("pageup");
+        assert_eq!(cx.debug_bounds("rdp-connection-error").unwrap(), initial);
+        let mut events = cx.cx.events(&view);
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
         cx.run_until_parked();
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())

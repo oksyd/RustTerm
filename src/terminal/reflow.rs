@@ -255,11 +255,7 @@ impl Terminal {
             Some(ReflowMatch {
                 start: map.coordinate(self, start)?,
                 end: map.coordinate(self, end)?,
-                visible: self
-                    .viewport()
-                    .lines
-                    .iter()
-                    .any(|&line| line >= start.line && line <= end.line),
+                visible: self.viewport().overlaps(start.line, end.line),
             })
         });
         ReflowReading {

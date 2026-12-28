@@ -292,11 +292,12 @@ impl Picker {
     ) -> Option<AnyElement> {
         let panel = self.panel_bounds?;
         let trigger = self.locations_button?;
+        let places = self.menu.as_ref()?;
         let area = ui::popup::at_button(
             trigger,
             gpui::size(
                 px(222.).min((panel.size.width - px(48.)).max(px(1.))),
-                px(self.places.len().max(1) as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING),
+                px(places.entries.len().max(1) as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING),
             ),
             panel,
             false,
@@ -308,26 +309,23 @@ impl Picker {
             .top(area.top() - panel.top())
             .w(area.size.width)
             .max_h(area.size.height);
-        let mut rows = div()
-            .when_some(self.menu, |list, index| {
-                ui::reveal_on_resize(list, &self.places_scroll, index, cx)
-            })
+        if places.entries.is_empty() {
+            let message = if places.loading.is_some() {
+                key::TERMINAL_LOADING_FILES
+            } else {
+                key::PICKER_NO_LOCATIONS
+            };
+            return Some(
+                menu.child(div().px_3().child(tr(message)))
+                    .into_any_element(),
+            );
+        }
+        let mut rows = ui::reveal_on_resize(div(), &places.scroll, places.cursor, cx)
             .id("picker-places-rows")
             .min_h_0()
             .overflow_y_scroll()
-            .track_scroll(&self.places_scroll);
-        let current = self.directory.as_ref().and_then(|dir| {
-            self.places
-                .iter()
-                .enumerate()
-                .filter(|(_, place)| dir.path.starts_with(&place.path))
-                .max_by_key(|(_, place)| place.path.components().count())
-                .map(|(i, _)| i)
-        });
-        if self.places.is_empty() {
-            rows = rows.child(div().px_3().child(tr(key::TERMINAL_LOADING_FILES)));
-        }
-        for (i, place) in self.places.iter().enumerate() {
+            .track_scroll(&places.scroll);
+        for (i, place) in places.entries.iter().enumerate() {
             let (icon, label) = match place.kind {
                 PlaceKind::Home => (ui::Icon::Folder, tr(key::PICKER_HOME).to_owned()),
                 PlaceKind::Downloads => (ui::Icon::Download, tr(key::PICKER_DOWNLOADS).to_owned()),
@@ -336,7 +334,7 @@ impl Picker {
                 PlaceKind::Volume => (ui::Icon::Desktop, escaped_name(&place.label).into_owned()),
             };
             rows = rows.child(
-                ui::popup::row(("picker-place", i), true, self.menu == Some(i))
+                ui::popup::row(("picker-place", i), true, places.cursor == i)
                     .on_hover(Self::hover_hint(
                         escaped_name(&place.path.to_string_lossy()).into_owned(),
                         cx,
@@ -346,7 +344,9 @@ impl Picker {
                     })
                     .child(ui::icon(icon))
                     .child(div().flex_1().min_w_0().truncate().child(label))
-                    .when(current == Some(i), |d| d.child(ui::icon(ui::Icon::Check)))
+                    .when(places.current == Some(i), |d| {
+                        d.child(ui::icon(ui::Icon::Check))
+                    })
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.activate_place(i, window, cx)),
                     ),
@@ -693,7 +693,11 @@ impl Picker {
         let unavailable = target.as_ref().err().copied();
         let over_capacity = self.capacity_error(cx);
         let enabled = unavailable.is_none() && over_capacity.is_none();
-        let info = if self.purpose.mode().selects_sources() && count != 0 {
+        let name_error = unavailable
+            .filter(|reason| matches!(*reason, key::RDP_FILE_EXISTS | key::RDP_FILE_EXTENSION));
+        let info = if let Some(reason) = name_error {
+            Some(tr(reason).to_owned())
+        } else if self.purpose.mode().selects_sources() && count != 0 {
             self.directory
                 .as_ref()
                 .and_then(|dir| dir.selected_size())
@@ -763,7 +767,11 @@ impl Picker {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(c.muted))
+                            .text_color(rgb(if name_error.is_some() {
+                                c.danger
+                            } else {
+                                c.muted
+                            }))
                             .child(info.unwrap_or_default()),
                     )
                     .child(
@@ -1128,6 +1136,73 @@ mod tests {
         (view, cx)
     }
 
+    fn show_volumes(
+        picker: &Entity<Picker>,
+        cx: &mut VisualTestContext,
+        paths: &[&std::path::Path],
+    ) {
+        picker.update_in(cx, |picker, window, cx| {
+            picker.focus_control(super::Control::List, window, cx);
+            picker.show_places(
+                paths
+                    .iter()
+                    .map(|path| super::super::model::Place {
+                        path: path.to_path_buf(),
+                        kind: super::PlaceKind::Volume,
+                        label: path.display().to_string(),
+                    })
+                    .collect(),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("picker-places-menu").is_some());
+    }
+
+    #[gpui::test]
+    fn reopening_locations_cannot_enter_a_previous_volume_before_refresh(app: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let removed = dir.path().join("Old volume");
+        std::fs::create_dir(&removed).unwrap();
+        let (view, cx) = save_picker(app, dir.path());
+        show_volumes(&view, cx, &[&removed]);
+        cx.simulate_keystrokes("escape");
+        assert!(cx.debug_bounds("picker-places-menu").is_none());
+        // The new volume list is still being read when Enter arrives.
+        view.update_in(cx, |picker, window, cx| {
+            picker.open_places(cx);
+            picker.key(
+                &gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("enter").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |picker, _| {
+            assert_eq!(picker.directory.as_ref().unwrap().path, dir.path());
+        });
+        assert!(cx.debug_bounds("picker-places-menu").is_some());
+    }
+
+    #[gpui::test]
+    fn locations_enter_opens_the_closest_listed_ancestor(app: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let expected = dir.path().join("Disk");
+        let child = expected.join("child");
+        std::fs::create_dir_all(&child).unwrap();
+        let (view, cx) = save_picker(app, &child);
+        show_volumes(&view, cx, &[dir.path(), &expected]);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        view.read_with(cx, |picker, _| {
+            assert_eq!(picker.directory.as_ref().unwrap().path, expected);
+        });
+    }
+
     #[gpui::test]
     fn shrinking_the_picker_keeps_the_selected_volume_ready_for_enter(app: &mut TestAppContext) {
         use super::super::model::{Place, PlaceKind};
@@ -1155,7 +1230,7 @@ mod tests {
         cx.simulate_click(button.center(), Default::default());
         cx.run_until_parked();
         view.update_in(cx, |view, _, cx| {
-            view.places = places;
+            view.show_places(places);
             cx.notify();
         });
         cx.run_until_parked();
@@ -1278,6 +1353,46 @@ mod tests {
     }
 
     #[gpui::test]
+    fn picker_tab_resolves_the_corrected_path_while_the_old_lookup_is_pending(
+        app: &mut TestAppContext,
+    ) {
+        use super::super::{Control, Directory, PickerMode, Visit};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("reports");
+        std::fs::create_dir(&target).unwrap();
+        let (view, cx) = save_picker(app, dir.path());
+        view.update_in(cx, |view, window, cx| view.edit_path(window, cx));
+        cx.run_until_parked();
+        cx.simulate_input("report");
+        let stale = dir.path().join("report");
+        let (release, gate) = tokio::sync::oneshot::channel();
+        view.update_in(cx, |view, window, cx| {
+            view.load(
+                async move {
+                    gate.await.unwrap();
+                    Directory::open(&stale, PickerMode::SaveFile)
+                },
+                Visit::Input {
+                    text: "report".into(),
+                    next: Control::List,
+                    refresh: false,
+                },
+                window,
+                cx,
+            );
+        });
+        cx.simulate_input("s");
+        cx.simulate_keystrokes("tab");
+        release.send(()).unwrap();
+        cx.run_until_parked();
+        let accept = cx.debug_bounds("picker-accept").unwrap();
+        cx.simulate_click(accept.center(), Default::default());
+        view.read_with(cx, |view, _| {
+            assert_eq!(*view.output.borrow(), Some(vec![target.join("suggested")]));
+        });
+    }
+
+    #[gpui::test]
     fn delayed_path_lookup_preserves_a_rejected_filename_edit(app: &mut TestAppContext) {
         use super::super::{Control, Directory, PickerMode, Visit};
         let dir = tempfile::tempdir().unwrap();
@@ -1296,7 +1411,11 @@ mod tests {
                     gate.await.unwrap();
                     Directory::open(&file, PickerMode::SaveFile)
                 },
-                Visit::Input(path, Control::Name),
+                Visit::Input {
+                    text: path,
+                    next: Control::Name,
+                    refresh: false,
+                },
                 window,
                 cx,
             );
@@ -1334,10 +1453,11 @@ mod tests {
                         gate.await.unwrap();
                         Directory::open(&stale, PickerMode::SaveFile)
                     },
-                    super::super::Visit::Input(
-                        view.path_input.read(cx).value().to_owned(),
-                        super::super::Control::List,
-                    ),
+                    super::super::Visit::Input {
+                        text: view.path_input.read(cx).value().to_owned(),
+                        next: super::super::Control::List,
+                        refresh: false,
+                    },
                     w,
                     cx,
                 );

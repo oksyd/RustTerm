@@ -26,6 +26,12 @@ pub(super) enum Interaction {
 }
 
 impl Interaction {
+    pub(super) fn cancel_drag_or_paste(&mut self) {
+        if matches!(self, Self::Drag { .. } | Self::Pasting { .. }) {
+            *self = Self::Idle;
+        }
+    }
+
     pub(super) fn vertical_offset(
         &self,
         text: &str,
@@ -59,25 +65,33 @@ impl Interaction {
 impl TextInput {
     pub(super) fn move_vertical(&mut self, key: &str, extend: bool, cx: &mut Context<Self>) {
         let down = matches!(key, "down" | "pagedown" | "page-down");
-        let rows = if matches!(key, "up" | "down") {
-            1
-        } else {
+        let page = !matches!(key, "up" | "down");
+        // After scrolling past the caret, keep reading from the visible output.
+        let scroll_only = self.read_only
+            && !extend
+            && (page
+                || self.bounds.is_some_and(|bounds| {
+                    !self
+                        .visible_lines(bounds)
+                        .any(|line| line.contains_caret(self.cursor))
+                }));
+        let mut rows = 1;
+        if page || scroll_only {
             let Some(bounds) = self.bounds else { return };
-            // Keep a line of context and move the viewport with the caret.
             let height = self.line_height(bounds);
-            let rows = (f32::from(bounds.size.height) / f32::from(height))
-                .floor()
-                .max(2.)
-                - 1.;
-            let delta = height * rows;
+            if page {
+                // Leave one line of context between pages.
+                let visible = (f32::from(bounds.size.height) / f32::from(height)) as usize;
+                rows = visible.max(2) - 1;
+            }
+            let delta = height * rows as f32;
             self.scroll_y += if down { delta } else { -delta };
-            if self.read_only && !extend {
+            if scroll_only {
                 self.reveal_cursor = false;
                 cx.notify();
                 return;
             }
-            rows as usize
-        };
+        }
         let (target, column) =
             self.interaction
                 .vertical_offset(&self.content, self.cursor, down, rows);

@@ -67,11 +67,25 @@ pub enum SearchHighlight {
     Current,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMarker {
+    /// Projected position in the current scrollback, including folds.
+    pub row: usize,
+    /// The original line remains identifiable when older output is evicted.
+    pub line_id: u64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SearchMarkers {
-    /// Distinct visual rows measured from the top of the retained scrollback.
-    pub rows: Arc<[usize]>,
+    pub rows: Arc<[SearchMarker]>,
     pub current: Option<usize>,
+}
+
+#[cfg(test)]
+impl SearchMarkers {
+    fn positions(&self) -> Vec<usize> {
+        self.rows.iter().map(|mark| mark.row).collect()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -29,7 +29,15 @@ impl TerminalView {
             })
         };
         let query = self.search_input.read(cx).focus_handle();
-        let text = self.search_status_label(cx);
+        let status = self.find_status(cx);
+        let text = status.label();
+        let arrow = |id, glyph, label, backwards| {
+            ui::icon_button_enabled((id, self.index), glyph, label, status.can_navigate())
+                .w(px(24.))
+                .map(action)
+                .debug_selector(move || format!("terminal-search-{id}"))
+                .on_click(cx.listener(move |this, _, _, cx| this.next_match(backwards, cx)))
+        };
         div()
             .capture_key_down(cx.listener(Self::search_key))
             // The whole bar belongs to the query, including the icon, count and gaps.
@@ -59,10 +67,7 @@ impl TerminalView {
                 div()
                     .debug_selector(|| "terminal-search-input".into())
                     .flex_1()
-                    .min_w_0()
-                    .when(tight, |field| {
-                        field.min_w(px(120.).min((width - px(180.)).max(px(0.))))
-                    })
+                    .min_w(px(120.).min((width - px(180.)).max(px(0.))))
                     .child(self.search_input.clone()),
             )
             .when(!text.is_empty(), |bar| {
@@ -83,21 +88,32 @@ impl TerminalView {
                 self.render_search_scope(compact, cx)
                     .when(tight, |scopes| scopes.gap_0()),
             )
-            .child(self.search_case_button(cx).map(action))
             .child(
-                pane_button("prev", self.index, Icon::ChevronUp)
+                ui::choice_button(("case", self.index), "Aa", self.search_case, true)
+                    .debug_selector(|| "terminal-search-case".into())
+                    .h(px(24.))
+                    .min_w(px(28.))
+                    .px(px(2.))
+                    .text_size(px(11.))
                     .map(action)
-                    .debug_selector(|| "terminal-search-prev".into())
-                    .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| this.next_match(true, cx))),
+                    .tooltip(ui::hint(tr(i18n_key::TERMINAL_MATCH_CASE)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.search_case = !this.search_case;
+                        this.search_options_changed(window, cx);
+                    })),
             )
-            .child(
-                pane_button("next", self.index, Icon::ChevronDown)
-                    .map(action)
-                    .debug_selector(|| "terminal-search-next".into())
-                    .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| this.next_match(false, cx))),
-            )
+            .child(arrow(
+                "prev",
+                Icon::ChevronUp,
+                i18n_key::TERMINAL_PREVIOUS_MATCH,
+                true,
+            ))
+            .child(arrow(
+                "next",
+                Icon::ChevronDown,
+                i18n_key::TERMINAL_NEXT_MATCH,
+                false,
+            ))
             .child(
                 pane_button("search-close", self.index, Icon::Close)
                     .map(action)
@@ -109,38 +125,6 @@ impl TerminalView {
                         cx.notify();
                     })),
             )
-    }
-
-    fn search_case_button(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
-        div()
-            .id(("case", self.index))
-            .debug_selector(|| "terminal-search-case".into())
-            .tab_index(0)
-            .h(px(24.))
-            .min_w(px(28.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .cursor_pointer()
-            .text_size(px(11.))
-            .text_color(rgb(if self.search_case {
-                ui::colors().accent
-            } else {
-                ui::colors().muted
-            }))
-            .when(self.search_case, |d| d.bg(rgb(ui::colors().surface)))
-            .hover(|s| {
-                s.bg(rgb(ui::colors().surface))
-                    .text_color(rgb(ui::colors().text))
-            })
-            .tooltip(ui::hint(tr(i18n_key::TERMINAL_MATCH_CASE)))
-            .child("Aa")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.search_case = !this.search_case;
-                this.sync_search(cx);
-                cx.notify();
-            }))
     }
 
     fn render_search_scope(&self, compact: bool, cx: &Context<Self>) -> gpui::Div {

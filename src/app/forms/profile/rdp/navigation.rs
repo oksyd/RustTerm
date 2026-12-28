@@ -138,11 +138,15 @@ impl ProfileForm {
         if self.editing_vpn() {
             return self.vpn_editor_scroll();
         }
-        Some(if self.kind == super::super::ConnectionKind::Rdp {
+        Some(self.profile_page_scroll())
+    }
+
+    pub(in crate::app::forms::profile) fn profile_page_scroll(&self) -> ScrollHandle {
+        if self.kind == super::super::ConnectionKind::Rdp {
             self.rdp_view.page_scroll()
         } else {
             self.page_scroll[usize::from(self.advanced)].clone()
-        })
+        }
     }
 
     pub(in crate::app::forms::profile) fn rdp_inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
@@ -325,7 +329,7 @@ impl ProfileForm {
             ("rdp-profile-page", self.rdp_view.page as usize),
             tr(self.rdp_view.page.label()),
             body,
-            self.rdp_view.page_scroll(),
+            self.profile_page_scroll(),
             compact,
         )
         .into_any_element()
@@ -412,16 +416,13 @@ impl ProfileForm {
             tr(label),
             expanded,
             if expanded { None } else { summary },
-        )
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if this.native_pending || this.prompts.is_blocked() {
-                return;
-            }
+        );
+        let toggle = Self::navigation_button(toggle, cx, move |this, _, cx| {
             if !this.rdp_view.expanded.remove(id) {
                 this.rdp_view.expanded.insert(id);
             }
             cx.notify();
-        }));
+        });
         column()
             .child(toggle)
             .when(expanded, |body| body.child(content(cx)))

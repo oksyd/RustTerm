@@ -457,6 +457,13 @@ fn icon_button_control(
     icon_size: f32,
 ) -> Stateful<Div> {
     let label = label.into();
+    // Disabled buttons already dim their contents. Start from the same
+    // foreground as text buttons so fine icon strokes stay legible.
+    let foreground = if enabled {
+        palette.foreground
+    } else {
+        colors().text
+    };
     div()
         .id(id)
         .group("icon-button")
@@ -474,7 +481,7 @@ fn icon_button_control(
             s.bg(rgb(palette.focus_background))
                 .border_color(rgb(palette.focus_border))
         })
-        .text_color(rgb(palette.foreground))
+        .text_color(rgb(foreground))
         .when(enabled, |button| {
             button.cursor_pointer().hover(move |style| {
                 style
@@ -487,7 +494,7 @@ fn icon_button_control(
         .child(
             icon(glyph)
                 .size(px(icon_size))
-                .text_color(rgb(palette.foreground))
+                .text_color(rgb(foreground))
                 .when(enabled, |icon| {
                     icon.group_hover("icon-button", move |s| {
                         s.text_color(rgb(palette.hover_foreground))

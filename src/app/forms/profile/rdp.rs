@@ -440,21 +440,19 @@ impl ProfileForm {
                         .into_iter()
                         .enumerate()
                         .map(|(index, (value, label))| {
-                            ui::choice_button((id, index), label, selected == value, true)
-                                .debug_selector(move || format!("{id}-{index}"))
-                                .when(
-                                    self.rdp_view.page == RdpPage::Display,
-                                    ui::preserve_input_focus,
-                                )
-                                .whitespace_nowrap()
-                                .focus(|style| style.border_color(rgb(ui::colors().text)))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if this.native_pending || this.prompts.is_blocked() {
-                                        return;
-                                    }
-                                    select(this, value, window, cx);
-                                    cx.notify();
-                                }))
+                            let button =
+                                ui::choice_button((id, index), label, selected == value, true)
+                                    .debug_selector(move || format!("{id}-{index}"))
+                                    .when(
+                                        self.rdp_view.page == RdpPage::Display,
+                                        ui::preserve_input_focus,
+                                    )
+                                    .whitespace_nowrap()
+                                    .focus(|style| style.border_color(rgb(ui::colors().text)));
+                            Self::navigation_button(button, cx, move |this, window, cx| {
+                                select(this, value, window, cx);
+                                cx.notify();
+                            })
                         }),
                 ),
         )

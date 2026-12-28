@@ -192,41 +192,53 @@ impl SettingsForm {
                         None,
                         div().w(px(220.)).child(self.lock.confirm.clone()),
                     ))
-                    .when(self.lock.configured, |body| body.child(
-                        div().flex().justify_end().py_2().child(
-                            ui::text_button("cancel-lock-password", i18n_key::SETTINGS_CANCEL_PASSWORD_CHANGE, ui::ButtonStyle::Neutral)
-                                .tab_index(0)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if this.has_pending_input(cx) { return; }
-                                    this.lock.password_editing = false;
-                                    this.lock.password_pending = false;
-                                    for input in [&this.lock.password, &this.lock.confirm] {
-                                        input.update(cx, |input, cx| input.clear(cx));
-                                    }
-                                    this.refresh_lock_inputs(cx);
-                                    this.section_focus[SettingsSection::Security as usize].focus(window, cx);
-                                    cx.notify();
-                                })),
-                        ),
-                    ));
+                    .when(self.lock.configured, |body| {
+                        let cancel = ui::text_button(
+                            "cancel-lock-password",
+                            i18n_key::SETTINGS_CANCEL_PASSWORD_CHANGE,
+                            ui::ButtonStyle::Neutral,
+                        )
+                        .debug_selector(|| "cancel-lock-password".into())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.has_pending_input(cx) {
+                                return;
+                            }
+                            this.lock.password_editing = false;
+                            this.lock.password_pending = false;
+                            for input in [&this.lock.password, &this.lock.confirm] {
+                                input.update(cx, |input, cx| input.clear(cx));
+                            }
+                            this.refresh_lock_inputs(cx);
+                            this.section_focus[SettingsSection::Security as usize].focus(window, cx);
+                            cx.notify();
+                        }));
+                        body.child(self.focus_row(
+                            i18n_key::SETTINGS_CANCEL_PASSWORD_CHANGE,
+                            div().flex().justify_end().py_2().child(cancel),
+                        ))
+                    });
             } else {
-                body = body.child(setting_row(
+                let change = ui::text_button(
+                    "change-lock-password",
+                    i18n_key::SETTINGS_CHANGE_PASSWORD,
+                    ui::ButtonStyle::Neutral,
+                )
+                .debug_selector(|| "change-lock-password".into())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if this.has_pending_input(cx) {
+                        return;
+                    }
+                    this.lock.password_editing = true;
+                    this.lock.password.read(cx).focus_handle().focus(window, cx);
+                    cx.notify();
+                }));
+                body = body.child(self.focus_row(
                     i18n_key::SETTINGS_LOCK_PASSWORD,
-                    Some(i18n_key::SETTINGS_REQUIRED_WHEN_RUSTTERM_STARTS),
-                    ui::text_button(
-                        "change-lock-password",
-                        i18n_key::SETTINGS_CHANGE_PASSWORD,
-                        ui::ButtonStyle::Neutral,
-                    )
-                    .tab_index(0)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.has_pending_input(cx) {
-                            return;
-                        }
-                        this.lock.password_editing = true;
-                        this.lock.password.read(cx).focus_handle().focus(window, cx);
-                        cx.notify();
-                    })),
+                    setting_row(
+                        i18n_key::SETTINGS_LOCK_PASSWORD,
+                        Some(i18n_key::SETTINGS_REQUIRED_WHEN_RUSTTERM_STARTS),
+                        change,
+                    ),
                 ));
             }
             body = body
@@ -310,10 +322,10 @@ fn lock_idle_minutes(enabled: bool, automatic: bool, input: &str) -> Option<u32>
 mod tests {
     use super::*;
 
-    fn editing_idle_timeout(
+    fn security_page(
         app: &mut gpui::TestAppContext,
     ) -> (Entity<SettingsForm>, &mut gpui::VisualTestContext) {
-        let (form, cx) = app.add_window_view(|window, cx| {
+        app.add_window_view(|window, cx| {
             let settings = Settings {
                 check_updates: false,
                 ..Settings::default()
@@ -324,14 +336,60 @@ mod tests {
             };
             let updates = cx.new(|cx| Updates::new(&settings, cx));
             let mut form = SettingsForm::new(&settings, &lock, updates, window, cx);
+            window.activate_window();
             form.select_section(SettingsSection::Security, window, cx);
             form
-        });
+        })
+    }
+
+    #[gpui::test]
+    fn tab_reveals_both_password_actions_after_manual_scrolling(app: &mut gpui::TestAppContext) {
+        let (form, cx) = security_page(app);
+        cx.simulate_resize(gpui::size(px(850.), px(248.)));
+        cx.run_until_parked();
+        let scroll = form.read_with(cx, |form, _| form.scroll_handle());
+        for (button, editing) in [
+            ("change-lock-password", true),
+            ("cancel-lock-password", false),
+        ] {
+            // Tab past the lock toggle or the first password field.
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            cx.update(|window, _| {
+                scroll.scroll_to_bottom();
+                window.refresh();
+            });
+            cx.run_until_parked();
+            assert!(!ui::fully_visible(
+                cx.debug_bounds(button).unwrap(),
+                scroll.bounds()
+            ));
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+            assert!(
+                ui::fully_visible(cx.debug_bounds(button).unwrap(), scroll.bounds()),
+                "{button}"
+            );
+            cx.simulate_keystrokes("space");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+            });
+            cx.run_until_parked();
+            assert_eq!(
+                form.read_with(cx, |form, _| form.lock.password_editing),
+                editing
+            );
+        }
+    }
+
+    fn editing_idle_timeout(
+        app: &mut gpui::TestAppContext,
+    ) -> (Entity<SettingsForm>, &mut gpui::VisualTestContext) {
+        let (form, cx) = security_page(app);
         let (idle, current) = form.read_with(cx, |form, _| {
             (form.lock.idle.clone(), form.lock.current.clone())
         });
         cx.update(|window, cx| {
-            window.activate_window();
             idle.read(cx).focus_handle().focus(window, cx);
         });
         cx.run_until_parked();

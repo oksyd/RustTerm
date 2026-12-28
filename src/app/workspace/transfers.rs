@@ -324,6 +324,7 @@ impl Workspace {
                     button.child(self.session_label(target.pane, ""))
                 })
                 .child(div().min_w_0().truncate().child(metric))
+                .map(ui::preserve_input_focus)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if this.menu_in(window) == Some(menu) {
                         this.dismiss_menu(window, cx);
@@ -345,6 +346,79 @@ impl Workspace {
 mod tests {
     use super::*;
     use rustterm::config::{LocalConfig, Profile};
+
+    fn background_uploads(
+        owner: &gpui::Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (usize, [usize; 2], [std::net::TcpStream; 2]) {
+        let (first, peer_one, _) = crate::app::terminal_view::upload_request();
+        let (second, peer_two, _) = crate::app::terminal_view::upload_request();
+        owner.update_in(cx, |ws, window, cx| {
+            let home = ws.primary.focused();
+            let uploads = [("one", first), ("two", second)].map(|(name, session)| {
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(
+                    Profile::local(name, LocalConfig::default()),
+                    Ok(session),
+                    slot,
+                    window,
+                    cx,
+                );
+                ws.primary.focused()
+            });
+            ws.focus_pane(home, window, cx);
+            window.activate_window();
+            (home, uploads, [peer_one, peer_two])
+        })
+    }
+
+    #[gpui::test]
+    fn status_popups_leave_the_search_selection_and_paste_in_the_original_pane(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::NoticeSource;
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(px(1490.), px(780.)));
+        let (home, _, _peers) = background_uploads(&owner, cx);
+        owner.update_in(cx, |ws, window, cx| {
+            ws.notices.report(
+                NoticeSource::Workspace,
+                "save interrupted".to_owned().into(),
+            );
+            ws.notices
+                .report(NoticeSource::Sync, "sync interrupted".to_owned().into());
+            ws.panes[&home].open_search(window, cx);
+        });
+        cx.run_until_parked();
+        let search = cx.update(|window, cx| window.focused(cx).unwrap());
+        for id in ["background-transfers", "workspace-notice-count"] {
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input("error X");
+            let trigger = cx.debug_bounds(id).unwrap().center();
+            let paste =
+                cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+            cx.simulate_keystrokes("shift-left ctrl-v");
+            cx.simulate_click(trigger, Default::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("workspace-popup").is_none(), "{id}");
+            assert!(cx.update(|window, _| search.is_focused(window)), "{id}");
+            cx.update(|_, cx| paste.publish("4X".into(), cx));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("shift-left");
+            cx.simulate_click(trigger, Default::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("workspace-popup").is_some(), "{id}");
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.update(|window, _| search.is_focused(window)), "{id}");
+            assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), home);
+            cx.simulate_input("2");
+            cx.simulate_keystrokes("ctrl-a ctrl-c right");
+            let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+            assert_eq!(copied.as_deref(), Some("error 42"));
+        }
+    }
 
     #[gpui::test]
     fn transfer_status_follows_a_detached_tab_and_ignores_a_stale_click(
@@ -416,32 +490,7 @@ mod tests {
     ) {
         let (_dir, workspace, ref mut cx) =
             super::super::test_support::workspace(app, Default::default());
-        let (first, _peer1, _) = crate::app::terminal_view::upload_request();
-        let (second, _peer2, _) = crate::app::terminal_view::upload_request();
-        let (home, one, two) = workspace.update_in(cx, |ws, window, cx| {
-            let home = ws.primary.focused();
-            let slot = ws.reserve_pane(None, None);
-            ws.add_session(
-                Profile::local("one", LocalConfig::default()),
-                Ok(first),
-                slot,
-                window,
-                cx,
-            );
-            let one = ws.primary.focused();
-            let slot = ws.reserve_pane(None, None);
-            ws.add_session(
-                Profile::local("two", LocalConfig::default()),
-                Ok(second),
-                slot,
-                window,
-                cx,
-            );
-            let two = ws.primary.focused();
-            ws.focus_pane(home, window, cx);
-            window.activate_window();
-            (home, one, two)
-        });
+        let (home, [one, two], _peers) = background_uploads(&workspace, cx);
         cx.run_until_parked();
         let badge = cx.debug_bounds("background-transfers").unwrap();
         cx.simulate_click(badge.center(), Default::default());

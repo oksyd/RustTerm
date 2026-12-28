@@ -24,12 +24,15 @@ fn servers(hosts: [&str; 2]) -> AppConfig {
 }
 
 fn shared_server() -> AppConfig {
+    shared_server_with_users(["devops", "ops"])
+}
+
+fn shared_server_with_users(users: [&str; 2]) -> AppConfig {
     let mut config = servers(["db.example"; 2]);
-    for (profile, user) in config.profiles.iter_mut().zip(["devops", "ops"]) {
-        let Connection::Ssh(ssh) = &mut profile.connection else {
-            panic!("expected SSH");
-        };
-        ssh.username = user.into();
+    for (profile, user) in config.profiles.iter_mut().zip(users) {
+        if let Connection::Ssh(ssh) = &mut profile.connection {
+            ssh.username = user.into();
+        }
     }
     config
 }
@@ -143,6 +146,51 @@ fn same_name_connections_prefer_the_requested_group_over_a_suffix(app: &mut gpui
 }
 
 #[gpui::test]
+fn a_port_search_without_the_host_prefers_the_exact_port_over_an_open_session(
+    app: &mut gpui::TestAppContext,
+) {
+    let mut config = servers(["db.example"; 2]);
+    for profile in &mut config.profiles {
+        profile.name = "Gateway".into();
+    }
+    if let Connection::Ssh(backup) = &mut config.profiles[0].connection {
+        backup.port = 2222;
+    }
+    assert_filter_prefers_second(
+        app,
+        config.clone(),
+        &["Gateway 22", "deploy 22", "ssh 22", ":22", "Gateway :22"],
+    );
+    assert_saved_beats_active(app, config.clone(), "Gateway 22");
+    assert_saved_beats_active(app, config, "Gateway :22");
+}
+
+#[gpui::test]
+fn a_compact_group_path_finds_the_same_destination_in_the_tree_and_quick_open(
+    app: &mut gpui::TestAppContext,
+) {
+    let mut config = servers(["backup.example", "primary.example"]);
+    for (profile, company) in config
+        .profiles
+        .iter_mut()
+        .zip(["Preproduction", "Production"])
+    {
+        let company = Group::new(company);
+        let mut project = Group::new("Office");
+        project.parent = Some(company.id);
+        profile.group = Some(project.id);
+        profile.name = "Gateway".into();
+        config.groups.extend([company, project]);
+    }
+    assert_filter_prefers_second(
+        app,
+        config.clone(),
+        &["production/office", "production/office ssh"],
+    );
+    assert_saved_beats_active(app, config, "production/office gateway");
+}
+
+#[gpui::test]
 fn separate_port_terms_distinguish_an_exact_target_from_an_open_backup(
     app: &mut gpui::TestAppContext,
 ) {
@@ -202,6 +250,87 @@ fn same_name_connections_prefer_the_whole_account_over_a_suffix(app: &mut gpui::
     }
     assert_filter_prefers_second(app, config.clone(), &["Gateway ops", "ops Gateway"]);
     assert_saved_beats_active(app, config, "Gateway ops");
+}
+
+#[gpui::test]
+fn a_shared_database_does_not_mask_an_exact_profile_name(app: &mut gpui::TestAppContext) {
+    use rustterm::config::{Profile, SqlConfig};
+    let mut config = AppConfig::default();
+    config.settings.sidebar_visible = true;
+    config.profiles = ["api-backup", "api"]
+        .map(|name| {
+            Profile::mysql(
+                name,
+                SqlConfig {
+                    database: "orders".into(),
+                    ..SqlConfig::mysql()
+                },
+            )
+        })
+        .into();
+    assert_filter_prefers_second(app, config, &["api orders", "api 127.0.0.1 orders"]);
+}
+
+#[gpui::test]
+fn exact_database_wins_over_a_longer_name_in_the_tree_and_quick_open(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{Profile, RedisConfig, SqlConfig};
+    for (profiles, queries) in [
+        (
+            ["orders_backup", "orders"].map(|database| {
+                Profile::mysql(
+                    "Business",
+                    SqlConfig {
+                        database: database.into(),
+                        ..SqlConfig::mysql()
+                    },
+                )
+            }),
+            [
+                "orders",
+                "Business orders",
+                "MySQL orders",
+                "127.0.0.1 orders",
+                "root orders",
+                "Business 127.0.0.1 orders",
+                "Business root orders",
+            ],
+        ),
+        (
+            [10, 1].map(|database| {
+                Profile::redis(
+                    "Cache",
+                    RedisConfig {
+                        database,
+                        ..Default::default()
+                    },
+                )
+            }),
+            [
+                "DB 1",
+                "Cache 1",
+                "Redis 1",
+                "127.0.0.1 DB 1",
+                "6379 DB 1",
+                "Cache 6379 DB 1",
+                "Cache 127.0.0.1 DB 1",
+            ],
+        ),
+    ] {
+        let mut config = AppConfig::default();
+        config.settings.sidebar_visible = true;
+        config.profiles = profiles.into();
+        assert_filter_prefers_second(app, config.clone(), &queries);
+        for query in queries {
+            let items = connection_items(&config, &[], query, PaletteScope::Connections);
+            assert_eq!(items.len(), 2, "{query}");
+            assert!(
+                matches!(items[0].action, Action::Connect { index: 1, .. }),
+                "{query}"
+            );
+        }
+    }
 }
 
 #[gpui::test]
@@ -298,6 +427,125 @@ fn exact_login_in_saved_results_accepts_a_domain_and_bracketed_ipv6() {
 }
 
 #[test]
+fn copied_session_address_distinguishes_redis_tls_on_a_shared_endpoint() {
+    use rustterm::config::{Profile, RedisConfig};
+    let mut config = AppConfig::default();
+    for (name, tls) in [("plain", false), ("encrypted", true)] {
+        config.profiles.push(Profile::redis(
+            name,
+            RedisConfig {
+                host: "cache.test".into(),
+                port: 6380,
+                tls,
+                ..Default::default()
+            },
+        ));
+    }
+    for (query, expected) in [
+        ("redis://cache.test:6380", "plain"),
+        ("rediss://cache.test:6380", "encrypted"),
+    ] {
+        let rows = connection_items(&config, &[], query, PaletteScope::Connections);
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(rows[0].label, expected);
+    }
+}
+
+#[test]
+fn copied_session_addresses_find_only_the_same_protocol_login_and_port() {
+    use rustterm::config::{Profile, RdpConfig, TelnetConfig};
+    let mut config = servers(["2001:db8::1"; 2]);
+    let Connection::Ssh(backup) = &mut config.profiles[0].connection else {
+        panic!("expected SSH");
+    };
+    backup.port = 2222;
+    config.profiles.push(Profile::rdp(
+        "Desktop",
+        RdpConfig {
+            host: "desktop.test".into(),
+            domain: Some("Office".into()),
+            username: "Ops Admin".into(),
+            ..Default::default()
+        },
+    ));
+    config.profiles.push(Profile::telnet(
+        "Console",
+        TelnetConfig {
+            host: "2001:db8::1".into(),
+            port: 2222,
+            ..Default::default()
+        },
+    ));
+    for (query, expected) in [
+        ("ssh://deploy@[2001:db8::1]", "api"),
+        ("ssh://deploy@[2001:db8::1]:22", "api"),
+        ("ssh://deploy@[2001:db8::1]:2222", "api-backup"),
+        ("telnet://[2001:db8::1]:2222", "Console"),
+        (r"rdp://Office\Ops Admin@desktop.test:3389", "Desktop"),
+    ] {
+        let rows = connection_items(&config, &[], query, PaletteScope::Connections);
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(rows[0].label, expected);
+    }
+}
+
+#[gpui::test]
+fn copied_session_address_in_the_sidebar_selects_the_same_login(app: &mut gpui::TestAppContext) {
+    let config = shared_server_with_users(["Ops", "ops"]);
+    let exact = config.profiles[1].id;
+    let (_dir, owner, ref mut cx) = workspace(app, config);
+    cx.simulate_resize(gpui::size(px(1260.), px(780.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.session_filter.read(cx).focus_handle().focus(window, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+            "ssh://ops@db.example".into(),
+        ));
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-v");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.session_filter.read(cx).value(), "ssh://ops@db.example");
+        assert_eq!(ws.selected_library_profile(), Some(exact));
+    });
+}
+
+#[gpui::test]
+fn copied_ssh_address_preserves_the_login_across_saved_and_open_sessions(
+    app: &mut gpui::TestAppContext,
+) {
+    let config = shared_server_with_users(["Ops", "ops"]);
+    let exact = config.profiles[1].id;
+    let (_dir, owner, ref mut cx) = workspace(app, config);
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.pane_profiles.bind(
+            ws.primary.focused(),
+            ws.config.profiles[0].clone(),
+            &ws.config.profiles,
+        );
+        ws.toggle_palette(PaletteScope::Connections, window, cx);
+    });
+    for (query, count) in [
+        ("ops", 3),
+        ("SSH://Ops@DB.EXAMPLE", 2),
+        ("ssh://OPS@db.example", 0),
+        ("ssh://ops@db.example:22", 1),
+    ] {
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(query);
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.palette_items(window, cx).len(), count, "{query}");
+        });
+    }
+    owner.update_in(cx, |ws, window, cx| {
+        assert!(matches!(ws.palette_selection(window, cx), Some(Action::Connect { id, .. }) if id == exact));
+    });
+}
+
+#[test]
 fn exact_destination_wins_over_a_longer_host_or_port_in_saved_results() {
     for (hosts, query) in [
         (["192.0.2.80", "192.0.2.8"], "192.0.2.8"),
@@ -306,6 +554,7 @@ fn exact_destination_wins_over_a_longer_host_or_port_in_saved_results() {
         (["db.example.net", "db.example"], "deploy@db.example"),
         (["2001:db8::10", "2001:db8::1"], "2001:db8::1"),
         (["db.example", "db.example"], "db.example:22"),
+        (["db.example", "db.example"], "db.example :22"),
     ] {
         let mut config = servers(hosts);
         if let Connection::Ssh(backup) = &mut config.profiles[0].connection {
@@ -470,7 +719,10 @@ fn live_desktop_search_and_tooltip_never_claim_a_reassigned_route(app: &mut gpui
         }
         ws.pane_profiles.refresh(&ws.config.profiles);
         assert!(!ws.tab_tooltip(tab, cx).unwrap().contains("West VPN"));
-        assert!(ws.session_items(None, "West VPN", window, cx).is_empty());
+        assert!(
+            ws.session_items(None, &connection_query("West VPN"), window, cx)
+                .is_empty()
+        );
     });
 }
 

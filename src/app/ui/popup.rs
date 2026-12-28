@@ -7,6 +7,18 @@ use gpui::{
 pub const PADDING: f32 = 5.;
 pub const GAP: f32 = 4.;
 
+/// A right click may open the menu for another row. Other presses only dismiss it.
+pub fn consume_dismiss_click(
+    event: &gpui::MouseDownEvent,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    if event.button != gpui::MouseButton::Right {
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+}
+
 /// Measure a trigger in window coordinates, including after a resize or dock change.
 pub fn measure_button<T: 'static>(
     cx: &gpui::Context<T>,

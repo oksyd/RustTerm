@@ -1,6 +1,9 @@
 use super::{InputEvent, TextInput};
 use crate::app::ui;
-use gpui::{AnyElement, Context, IntoElement, MouseButton, TextRun, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, Context, IntoElement, ScrollStrategy, TextRun, UniformListScrollHandle, div,
+    prelude::*, px, rgb, uniform_list,
+};
 use rustterm::{
     config::SqlEngine,
     database::sql::{KEYWORDS, Kind, Token, lex},
@@ -8,11 +11,13 @@ use rustterm::{
 use std::ops::Range;
 
 const COMPLETION_ROWS: usize = 6;
+const ROW_HEIGHT: f32 = 24.;
 
 pub(super) struct Completion {
     pub range: Range<usize>,
     pub items: Vec<(String, String)>,
     pub selected: usize,
+    scroll: UniformListScrollHandle,
 }
 
 pub(super) struct Editor {
@@ -95,6 +100,7 @@ impl Editor {
             range,
             items,
             selected: 0,
+            scroll: UniformListScrollHandle::new(),
         });
     }
 }
@@ -126,7 +132,14 @@ impl TextInput {
         match key {
             "enter" | "tab" => {
                 let index = completion.selected;
-                self.accept_sql_completion(index, cx);
+                if ui::ensure_uniform_selection_visible(
+                    &completion.scroll,
+                    index,
+                    px(ROW_HEIGHT),
+                    cx,
+                ) {
+                    self.accept_sql_completion(index, cx);
+                }
             }
             "escape" => editor.completion = None,
             "home" | "end" => return false,
@@ -135,11 +148,14 @@ impl TextInput {
                     key,
                     Some(completion.selected),
                     completion.items.len(),
-                    COMPLETION_ROWS,
+                    ui::page_rows(&completion.scroll, ROW_HEIGHT),
                 ) else {
                     return false;
                 };
                 completion.selected = index;
+                completion
+                    .scroll
+                    .scroll_to_item(index, ScrollStrategy::Nearest);
             }
         }
         cx.notify();
@@ -203,68 +219,87 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let completion = self.sql.as_ref()?.completion.as_ref()?;
+        if !self.accepts_text(window) {
+            return None;
+        }
         let bounds = self.bounds?;
         let line = self
             .layout
             .iter()
             .find(|line| line.range.start <= self.cursor && self.cursor <= line.range.end)?;
-        let height = (completion.items.len().min(COMPLETION_ROWS) * 24 + 8) as f32;
-        let first = completion.selected.saturating_sub(COMPLETION_ROWS - 1);
         let left = (f32::from(self.line_x(line, self.cursor) - self.scroll_x) + 9.)
             .clamp(0., (f32::from(bounds.size.width) - 260.).max(0.));
-        let top = (line.row as f32 * 20. - f32::from(self.scroll_y) + 25.)
-            .clamp(5., (self.multiline_height - 5. - height).max(5.));
+        let line_height = f32::from(self.line_height(bounds));
+        let line_top = line.row as f32 * line_height - f32::from(self.scroll_y) + 5.;
+        let line_bottom = line_top + line_height;
+        let below = self.multiline_height - line_bottom - 2.;
+        let available = line_top.max(below);
+        let rows = completion
+            .items
+            .len()
+            .min(COMPLETION_ROWS)
+            .min(((available - 2.) / ROW_HEIGHT) as usize);
+        let height = rows as f32 * ROW_HEIGHT + 2.;
+        let top = if below >= height {
+            line_bottom
+        } else {
+            line_top - height
+        };
+
+        let scroll = &completion.scroll;
+        ui::keep_uniform_selection_visible(scroll, Some(completion.selected), px(ROW_HEIGHT));
+        let list = uniform_list(
+            "sql-suggestions",
+            completion.items.len(),
+            cx.processor(|this, range: Range<usize>, _, cx| {
+                range
+                    .filter_map(|index| this.completion_row(index, cx))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .track_scroll(scroll)
+        .map(ui::preserve_scroll_axes)
+        .min_h_0()
+        .flex_1();
         Some(
-            div()
-                .id("sql-completion-menu")
-                .absolute()
-                .left(px(left))
-                .top(px(top))
-                .w(px(260.))
-                .max_w_full()
-                .py(px(4.))
-                .bg(rgb(ui::colors().raised))
-                .border_1()
-                .border_color(rgb(ui::colors().border))
-                .rounded(px(4.))
-                .when(
-                    ui::RenderPolicy::for_window(window, cx).shadows(),
-                    |popup| popup.shadow_md(),
-                )
-                .occlude()
-                .on_mouse_down(MouseButton::Left, |_, window, cx| {
-                    window.prevent_default();
-                    cx.stop_propagation();
-                })
-                .on_scroll(|_, _, cx| cx.stop_propagation())
-                .children(
-                    completion
-                        .items
-                        .iter()
-                        .enumerate()
-                        .skip(first)
-                        .take(COMPLETION_ROWS)
-                        .map(|(index, (label, _))| {
-                            div()
-                                .id(("sql-completion", index))
-                                .h(px(24.))
-                                .px_2()
-                                .flex()
-                                .items_center()
-                                .text_size(px(12.))
-                                .text_color(rgb(ui::colors().text))
-                                .cursor_pointer()
-                                .when(index == completion.selected, |row| {
-                                    row.bg(rgb(ui::colors().selected))
-                                })
-                                .hover(|style| style.bg(rgb(ui::colors().hover)))
-                                .child(div().min_w_0().truncate().child(label.clone()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.accept_sql_completion(index, cx)
-                                }))
-                        }),
-                )
-                .into_any_element(),
+            ui::popup::surface(
+                ui::RenderPolicy::for_window(window, cx),
+                "sql-completion-menu",
+            )
+            .debug_selector(|| "sql-completion-menu".into())
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(260.))
+            .max_w_full()
+            .py_0()
+            .h(px(height))
+            .child(list)
+            .when(rows < completion.items.len(), |menu| {
+                menu.pr(px(ui::SCROLLBAR_WIDTH)).child(ui::scrollbars(
+                    "sql-completion-scroll",
+                    None,
+                    Some(scroll.0.borrow().base_handle.clone()),
+                ))
+            })
+            .into_any_element(),
+        )
+    }
+
+    fn completion_row(&self, index: usize, cx: &Context<Self>) -> Option<AnyElement> {
+        let completion = self.sql.as_ref()?.completion.as_ref()?;
+        let (label, _) = completion.items.get(index)?;
+        Some(
+            ui::popup::row(
+                ("sql-completion", index),
+                true,
+                index == completion.selected,
+            )
+            .debug_selector(move || format!("sql-completion-{index}"))
+            .h(px(ROW_HEIGHT))
+            .child(div().min_w_0().truncate().child(label.clone()))
+            .on_click(cx.listener(move |this, _, _, cx| this.accept_sql_completion(index, cx)))
+            .into_any_element(),
         )
     }
 }

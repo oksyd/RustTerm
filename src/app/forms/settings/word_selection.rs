@@ -94,7 +94,8 @@ impl Render for WordSelectionPreview {
 impl SettingsForm {
     pub(super) fn word_selection_settings(&self, cx: &Context<Self>) -> Div {
         let field = self.fields.field(key::SETTINGS_WORD_DELIMITERS);
-        let customized = field.read(cx).value() != default_word_delimiters();
+        let input = field.read(cx);
+        let can_reset = input.edit_rejected() || input.value() != default_word_delimiters();
         column()
             .child(setting_row(
                 key::SETTINGS_WORD_DELIMITERS,
@@ -109,8 +110,9 @@ impl SettingsForm {
                             "word-delimiters-default",
                             ui::Icon::Refresh,
                             key::SETTINGS_SHORTCUT_DEFAULT,
-                            (!customized).then_some(key::SETTINGS_ALREADY_DEFAULT),
+                            (!can_reset).then_some(key::SETTINGS_ALREADY_DEFAULT),
                         )
+                        .debug_selector(|| "word-delimiters-default".into())
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.fields.field(key::SETTINGS_WORD_DELIMITERS).update(
                                 cx,

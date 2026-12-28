@@ -261,6 +261,29 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn terminal_multiline_text_commit_waits_for_review_before_reaching_the_shell(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            pane.update_in(cx, |view, window, cx| {
+                view.replace_text_in_range(None, "echo one\r\necho two\r\n", window, cx);
+            });
+            cx.run_until_parked();
+            pane.read_with(cx, |view, cx| {
+                let preview = view.paste_preview.as_ref().expect("review multiline text");
+                assert_eq!(preview.input.read(cx).value(), "echo one\necho two\n");
+            });
+            cx.simulate_keystrokes("escape");
+            pane.update_in(cx, |view, window, cx| {
+                view.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                view.replace_text_in_range(None, "你", window, cx);
+                view.replace_text_in_range(None, "\r", window, cx);
+            });
+        });
+        assert_eq!(sent, "你\r\n".as_bytes());
+    }
+
+    #[gpui::test]
     fn terminal_ime_keeps_pinyin_and_its_candidate_anchor_in_the_last_column(
         app: &mut gpui::TestAppContext,
     ) {

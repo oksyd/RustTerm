@@ -9,6 +9,29 @@ fn saved() -> QuickCommand {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn searching_the_command_palette_for_the_files_shortcut_opens_sftp(app: &mut gpui::TestAppContext) {
+    let (dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let (_server, _) = super::super::test_support::open_files(&owner, dir.path(), cx);
+    for query in ["Ctrl+Shift+S", "ctrl + shift + s"] {
+        owner.update_in(cx, |ws, window, cx| ws.close_utility_panel(window, cx));
+        cx.simulate_keystrokes("ctrl-shift-p");
+        cx.simulate_input(query);
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(
+                ws.active_files(window).is_some(),
+                "{query} did not open SFTP"
+            );
+            assert!(!ws.ui_for(window).palette.is_open());
+        });
+    }
+}
+
 #[gpui::test]
 fn saved_command_search_prefers_the_exact_name(app: &mut gpui::TestAppContext) {
     let config = AppConfig {
@@ -85,6 +108,48 @@ fn start_editor(ws: &mut Workspace, window: &mut Window, cx: &mut Context<Worksp
     window.activate_window();
     ws.toggle_palette(PaletteScope::Commands, window, cx);
     ws.edit_quick_command(Some(id), String::new(), window, cx);
+}
+
+#[gpui::test]
+fn command_editor_reverse_tab_reaches_the_last_available_action(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let cmd = saved();
+    for saving in [true, false] {
+        owner.update_in(cx, |ws, window, cx| {
+            ws.config.quick_commands = vec![cmd.clone()];
+            start_editor(ws, window, cx, cmd.id);
+            ws.modal_saving = saving;
+        });
+        cx.run_until_parked();
+        if !saving {
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input("List files");
+        }
+        for (keys, on_name) in [("shift-tab", false), ("tab", true)] {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let panel = &owner.read(cx).primary.ui.palette;
+                assert!(panel.focus.contains_focused(window, cx));
+                assert_eq!(
+                    panel.name.read(cx).focus_handle().is_focused(window),
+                    on_name
+                );
+            });
+        }
+        cx.simulate_keystrokes("shift-tab enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(
+                ws.config.quick_commands[0].name,
+                if saving { "List" } else { "List files" }
+            );
+            assert!(!ws.primary.ui.palette.is_open());
+        });
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -358,6 +423,21 @@ fn palette_page_keys_follow_the_visible_height_and_skip_headings(app: &mut gpui:
     assert!(last >= 59);
     cx.simulate_keystrokes("pagedown");
     assert_eq!(index(cx), last);
+    cx.simulate_keystrokes("home");
+    assert_eq!(index(cx), 0);
+    cx.simulate_keystrokes("end");
+    assert_eq!(index(cx), last);
+
+    // Once the user types, Home and End belong to the query again.
+    cx.simulate_input("sample-");
+    cx.simulate_keystrokes("home shift-end");
+    cx.update(|window, cx| {
+        let panel = &owner.read(cx).primary.ui.palette;
+        let input = panel.query.read(cx);
+        assert!(input.focus_handle().is_focused(window));
+        assert_eq!(input.selected_text(), Some("sample-"));
+        assert_eq!(panel.selected, Some(0));
+    });
 }
 
 #[gpui::test]

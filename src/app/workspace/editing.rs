@@ -1193,6 +1193,7 @@ impl Workspace {
                 if !valid {
                     return;
                 }
+                let selection = this.selection_after_deleting(LibraryItem::Profile(id));
                 let removed = match this.config.remove_profile(id) {
                     Ok(removed) => removed,
                     Err(error) => {
@@ -1204,9 +1205,7 @@ impl Workspace {
                         return;
                     }
                 };
-                if this.selected_library_profile() == Some(id) {
-                    this.library_selection = None;
-                }
+                this.select_visible_library_item(selection);
                 this.pane_profiles.refresh(&this.config.profiles);
                 this.regroup_tabs();
                 this.refresh_pve_links(cx);
@@ -1244,11 +1243,10 @@ impl Workspace {
                     if !valid {
                         return;
                     }
+                    let selection = this.selection_after_deleting(LibraryItem::Group(Some(id)));
                     this.config.remove_group(id);
                     this.library_folds.forget(id);
-                    if this.library_selection == Some(LibraryItem::Group(Some(id))) {
-                        this.library_selection = None;
-                    }
+                    this.select_visible_library_item(selection);
                     this.save(cx);
                     cx.notify();
                 });

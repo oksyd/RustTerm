@@ -415,6 +415,27 @@ fn edit_history_preserves_selection_and_groups_typing_separately_from_paste(
 }
 
 #[gpui::test]
+fn cancelling_ime_preserves_selected_text_and_undo_history(app: &mut gpui::TestAppContext) {
+    let (input, ref mut cx) = focused_input(app, "build ", false);
+    cx.simulate_input("旧");
+    cx.simulate_keystrokes("shift-left");
+    let mut events = cx.cx.events(&input);
+    for explicit_range in [false, true] {
+        input.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "xin", None, window, cx);
+            let marked = field.marked_text_range(window, cx).unwrap();
+            field.replace_text_in_range(explicit_range.then_some(marked), "", window, cx);
+            assert!(!field.is_composing());
+            assert_eq!(field.value(), "build 旧");
+            assert_eq!(field.selected_text(), Some("旧"));
+        });
+    }
+    assert!(events.try_recv().is_err());
+    cx.simulate_keystrokes("ctrl-z");
+    input.read_with(cx, |field, _| assert_eq!(field.value(), "build "));
+}
+
+#[gpui::test]
 fn edit_history_commits_ime_once_and_does_not_replay_cancelled_preedit(
     app: &mut gpui::TestAppContext,
 ) {

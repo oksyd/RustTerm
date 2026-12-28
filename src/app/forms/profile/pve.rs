@@ -1,6 +1,5 @@
 use super::super::{column, hint, parse_value, row};
 use super::ProfileForm;
-use crate::app::ui;
 use gpui::{AnyElement, App, Context, div, prelude::*};
 use rustterm::{
     config::{Connection, Profile, PveAuth, PveConfig},
@@ -113,7 +112,7 @@ impl ProfileForm {
     }
 
     fn set_pve_auth(&mut self, mode: AuthMode, cx: &mut Context<Self>) {
-        if self.pve_auth != mode && !self.native_pending && !self.prompts.is_blocked() {
+        if self.pve_auth != mode {
             self.credentials.reset(cx);
             self.pve_auth = mode;
             cx.notify();
@@ -127,10 +126,9 @@ impl ProfileForm {
                 (AuthMode::ApiToken, key::PVE_AUTH_API_TOKEN),
             ]
             .map(|(mode, label)| {
-                ui::choice_button(label, label, self.pve_auth == mode, true)
-                    .debug_selector(|| label.to_owned())
-                    .tab_index(0)
-                    .on_click(cx.listener(move |this, _, _, cx| this.set_pve_auth(mode, cx)))
+                Self::mode_button(label, self.pve_auth == mode, cx, move |this, _, cx| {
+                    this.set_pve_auth(mode, cx)
+                })
             }),
         );
         if self.pve_auth == AuthMode::Password {

@@ -156,9 +156,17 @@ impl SettingsForm {
             self.shortcut_editor.cancel();
             cx.notify();
         }
-        // Enter in a reference search must not submit settings.
-        if searching && matches!(stroke.key.as_str(), "enter" | "return") {
-            return true;
+        if searching {
+            // Enter in a reference search must not submit settings.
+            if matches!(stroke.key.as_str(), "enter" | "return") {
+                return true;
+            }
+            if !stroke.modifiers.modified()
+                && ui::prompt::page_body(&self.scroll_handle(), &stroke.key)
+            {
+                cx.notify();
+                return true;
+            }
         }
         if stroke.key == "escape" && !stroke.modifiers.modified() {
             if event.is_held {
@@ -508,19 +516,12 @@ fn shortcut_groups() -> [ReferenceGroup; 4] {
 }
 
 fn matches_shortcut(query: &str, group: &str, label: &str, binding: &str) -> bool {
-    if query.is_empty() {
-        return true;
-    }
-    let labels = format!("{} {}", tr(group), tr(label)).to_lowercase();
-    let binding = binding.to_lowercase();
-    if !query.contains(char::is_whitespace) {
-        return binding.contains(query) || labels.contains(query);
-    }
-    // Search each alternative independently so two different bindings can't form a hit.
-    let query = query.replace(" +", "+").replace("+ ", "+");
-    binding
-        .split(" / ")
-        .any(|chord| crate::app::route_labels::matches_terms(&format!("{labels} {chord}"), &query))
+    query.is_empty()
+        || crate::app::interaction::matches_shortcut(
+            query,
+            &format!("{} {}", tr(group), tr(label)),
+            binding,
+        )
 }
 
 fn reference_row(label: &'static str, binding: &'static str) -> Div {
@@ -683,6 +684,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn shortcut_filter_pages_reference_results_without_losing_the_selection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ref mut cx) = shortcut_dialog(app);
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_input("ctrl");
+        let filter = cx.debug_bounds("shortcut-filter").unwrap();
+        let first = cx.debug_bounds("shortcut-record-Palette").unwrap();
+        cx.simulate_keystrokes("ctrl-a pagedown pagedown pagedown pagedown");
+        cx.run_until_parked();
+        let shell = cx.debug_bounds("shortcut-Ctrl+R").unwrap();
+        assert!(ui::fully_visible(
+            shell,
+            cx.debug_bounds("settings-dialog").unwrap()
+        ));
+        assert_eq!(cx.debug_bounds("shortcut-filter"), Some(filter));
+        cx.simulate_keystrokes("pageup pageup pageup pageup");
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("shortcut-record-Palette"), Some(first));
+
+        cx.simulate_keystrokes("pagedown");
+        cx.simulate_input("ctrl shift b");
+        assert!(cx.debug_bounds("shortcut-record-Palette").is_none());
+        click(cx, "shortcut-record-Sidebar");
+        cx.simulate_keystrokes("alt-pagedown");
+        click(cx, "shortcut-filter");
+        cx.simulate_input("alt+pagedown");
+        assert!(cx.debug_bounds("shortcut-record-Sidebar").is_some());
+        assert!(cx.debug_bounds("shortcut-record-Palette").is_none());
+    }
+
+    #[gpui::test]
     fn shortcut_keyboard_tab_reveals_the_binding_after_scrolling(app: &mut gpui::TestAppContext) {
         let (form, cx) = shortcut_page(app);
         cx.simulate_resize(gpui::size(px(850.), px(360.)));
@@ -736,6 +769,23 @@ mod tests {
     }
 
     #[test]
+    fn shortcut_search_accepts_the_displayed_mouse_binding_and_plus_key() {
+        let wheel = tr(key::TERMINAL_ZOOM_WHEEL);
+        assert!(matches_shortcut(
+            &wheel.to_lowercase(),
+            key::CONNECTIONS_TERMINAL,
+            key::TERMINAL_ZOOM_FONT,
+            wheel
+        ));
+        assert!(matches_shortcut(
+            "ctrl + +",
+            key::CONNECTIONS_TERMINAL,
+            key::WORKSPACE_INCREASE_DECREASE_RESET_FONT_SIZE,
+            "Ctrl++ / Ctrl+- / Ctrl+0"
+        ));
+    }
+
+    #[test]
     fn shortcut_search_understands_spaced_combinations_and_alternate_terminal_bindings() {
         let finds = |q: &str| {
             shortcut_groups().into_iter().any(|(group, items)| {
@@ -754,6 +804,46 @@ mod tests {
             assert!(finds(query), "{query}");
         }
         assert!(!finds("ctrl shift f23"));
+        for query in ["shift+f1", "shift f1", "f1"] {
+            assert!(!finds(query), "{query} also matched F10");
+        }
+        assert!(finds("f10"));
+    }
+
+    #[gpui::test]
+    fn shortcut_search_distinguishes_a_key_from_a_longer_key_name(app: &mut gpui::TestAppContext) {
+        let (_form, cx) = shortcut_page(app);
+        for (query, target, other) in [
+            (
+                "Ctrl+Shift+S",
+                "shortcut-Ctrl+Shift+S",
+                "shortcut-record-QuickOpen",
+            ),
+            (
+                "ctrl + shift + t",
+                "shortcut-Ctrl+Shift+T",
+                "shortcut-Ctrl+Shift+Tab",
+            ),
+            (
+                "ctrl+shift+sp",
+                "shortcut-record-QuickOpen",
+                "shortcut-Ctrl+Shift+S",
+            ),
+            (
+                "ctrl+shift+space",
+                "shortcut-record-QuickOpen",
+                "shortcut-Ctrl+Shift+S",
+            ),
+        ] {
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(query);
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(target).is_some(), "{query} missed {target}");
+            assert!(
+                cx.debug_bounds(other).is_none(),
+                "{query} also matched {other}"
+            );
+        }
     }
 
     #[gpui::test]

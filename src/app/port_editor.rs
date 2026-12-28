@@ -1,5 +1,5 @@
 use super::{
-    forms::{Fields, field_error, rejected_input, validation_details},
+    forms::{Fields, FocusRow, field_error, rejected_input, validation_details},
     interaction::PromptGate,
     text_input::{InputEvent, TextInput},
     ui,
@@ -35,10 +35,9 @@ pub(super) struct PortDraft {
     enabled: bool,
 }
 
-#[derive(Default)]
-struct Dock {
-    scroll: gpui::ScrollHandle,
-    source_missing: bool,
+enum Location {
+    Profile,
+    Dock { source_missing: bool },
 }
 
 pub struct PortEditor {
@@ -49,7 +48,8 @@ pub struct PortEditor {
     initial: (ForwardKind, ForwardProtocol, bool),
     fields: Fields,
     prompts: PromptGate,
-    dock: Option<Dock>,
+    location: Location,
+    scroll: gpui::ScrollHandle,
     automatic: Option<AutoForwardRule>,
     interfaces: Vec<(String, IpAddr)>,
     error: Option<String>,
@@ -80,7 +80,12 @@ pub fn local_addresses() -> Vec<(String, IpAddr)> {
 }
 
 impl PortEditor {
-    pub fn new(rule: Option<PortForward>, prompts: PromptGate, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        rule: Option<PortForward>,
+        prompts: PromptGate,
+        profile_scroll: Option<gpui::ScrollHandle>,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let rule = rule.unwrap_or(PortForward {
             id: Uuid::new_v4(),
             name: String::new(),
@@ -102,10 +107,20 @@ impl PortEditor {
             ],
             cx,
         );
+        let (location, scroll) = match profile_scroll {
+            Some(page) => (Location::Profile, page),
+            None => (
+                Location::Dock {
+                    source_missing: false,
+                },
+                gpui::ScrollHandle::new(),
+            ),
+        };
         let subscriptions = fields
             .inputs()
             .iter()
             .map(|input| {
+                input.update(cx, |field, _| field.set_scroll_container(scroll.clone()));
                 cx.subscribe(input, |this, input, event, cx| match event {
                     InputEvent::Rejected(reason) => {
                         input.update(cx, |field, cx| field.show_rejection(reason, cx))
@@ -123,7 +138,8 @@ impl PortEditor {
             initial: (rule.kind, rule.protocol, rule.enabled),
             fields,
             prompts,
-            dock: None,
+            location,
+            scroll,
             automatic: None,
             interfaces: local_addresses(),
             error: None,
@@ -158,6 +174,7 @@ impl PortEditor {
                 enabled: policy.enabled,
             }),
             prompts,
+            None,
             cx,
         );
         if policy.local_port.is_none() {
@@ -240,6 +257,10 @@ impl PortEditor {
         cx.notify();
     }
 
+    fn focus_row(&self, id: impl Into<gpui::ElementId>, row: impl IntoElement) -> FocusRow {
+        FocusRow::new(id, row, self.scroll.clone())
+    }
+
     fn option_row(cx: &Context<Self>) -> gpui::Div {
         div().flex().gap_1().capture_any_mouse_down(cx.listener(
             |this, event: &gpui::MouseDownEvent, window, cx| {
@@ -260,26 +281,20 @@ impl PortEditor {
         });
     }
 
-    pub(super) fn dock(mut self, cx: &mut Context<Self>) -> Self {
-        let dock = Dock::default();
-        for field in self.fields.inputs() {
-            field.update(cx, |field, _| {
-                field.set_scroll_container(dock.scroll.clone())
-            });
-        }
-        self.dock = Some(dock);
-        self
-    }
-
     fn source_missing(&self) -> bool {
-        self.dock.as_ref().is_some_and(|dock| dock.source_missing)
+        matches!(
+            self.location,
+            Location::Dock {
+                source_missing: true
+            }
+        )
     }
 
     pub(super) fn set_source_missing(&mut self, missing: bool, cx: &mut Context<Self>) {
-        if let Some(dock) = &mut self.dock
-            && dock.source_missing != missing
+        if let Location::Dock { source_missing } = &mut self.location
+            && *source_missing != missing
         {
-            dock.source_missing = missing;
+            *source_missing = missing;
             cx.notify();
         }
     }
@@ -467,7 +482,8 @@ impl Render for PortEditor {
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.enabled = !this.enabled;
                     this.changed(cx);
-                })),
+                }))
+                .map(|button| self.focus_row("port-enabled", button)),
             );
             body = body.child(
                 Self::option_row(cx).flex_wrap().children(
@@ -479,24 +495,17 @@ impl Render for PortEditor {
                     .into_iter()
                     .enumerate()
                     .map(|(index, (kind, label))| {
-                        ui::text_button(
-                            ("port-kind", index),
-                            label,
-                            if self.kind == kind {
-                                ui::ButtonStyle::Primary
-                            } else {
-                                ui::ButtonStyle::Neutral
-                            },
-                        )
-                        .debug_selector(move || label.into())
-                        .when(
-                            kind != ForwardKind::Dynamic || !target_focused,
-                            ui::preserve_input_focus,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.kind = kind;
-                            this.changed(cx);
-                        }))
+                        ui::choice_button(("port-kind", index), label, self.kind == kind, true)
+                            .debug_selector(move || label.into())
+                            .when(
+                                kind != ForwardKind::Dynamic || !target_focused,
+                                ui::preserve_input_focus,
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.kind = kind;
+                                this.changed(cx);
+                            }))
+                            .map(|button| self.focus_row(label, button))
                     }),
                 ),
             );
@@ -527,7 +536,8 @@ impl Render for PortEditor {
                         .debug_selector(|| "port-loopback".into())
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.choose_bind_address("127.0.0.1", window, cx);
-                        })),
+                        }))
+                        .map(|button| self.focus_row("port-loopback", button)),
                     )
                     .children(
                         self.interfaces
@@ -535,20 +545,17 @@ impl Render for PortEditor {
                             .enumerate()
                             .map(|(index, (name, ip))| {
                                 let address = ip.to_string();
-                                div()
-                                    .id(("port-interface", index))
-                                    .px_2()
-                                    .py_1()
-                                    .rounded_sm()
-                                    .border_1()
-                                    .border_color(rgb(ui::colors().border))
-                                    .text_size(px(11.))
-                                    .cursor_pointer()
-                                    .tab_index(0)
-                                    .child(format!("{name} · {ip}"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.choose_bind_address(&address, window, cx);
-                                    }))
+                                ui::text_button_control(
+                                    ("port-interface", index),
+                                    format!("{name} · {ip}"),
+                                    ui::ButtonStyle::Neutral,
+                                    true,
+                                )
+                                .text_size(px(11.))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.choose_bind_address(&address, window, cx);
+                                }))
+                                .map(|button| self.focus_row(("port-interface", index), button))
                             }),
                     ),
             );
@@ -600,24 +607,18 @@ impl Render for PortEditor {
                     .into_iter()
                     .enumerate()
                     .map(|(index, (protocol, label))| {
-                        div()
-                            .id(("port-protocol", index))
-                            .debug_selector(move || label.into())
-                            .px_2()
-                            .py_1()
-                            .cursor_pointer()
-                            .tab_index(0)
-                            .rounded_sm()
-                            .bg(rgb(if self.protocol == protocol {
-                                ui::colors().selected
-                            } else {
-                                ui::colors().surface
-                            }))
-                            .child(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.protocol = protocol;
-                                this.changed(cx);
-                            }))
+                        ui::choice_button(
+                            ("port-protocol", index),
+                            label,
+                            self.protocol == protocol,
+                            true,
+                        )
+                        .debug_selector(move || label.into())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.protocol = protocol;
+                            this.changed(cx);
+                        }))
+                        .map(|button| self.focus_row(label, button))
                     }),
                 ),
             );
@@ -651,9 +652,9 @@ impl Render for PortEditor {
                 .debug_selector(|| "port-editor-cancel".into())
                 .on_click(cx.listener(|this, _, window, cx| this.cancel(window, cx))),
             );
-        let Some(dock) = &self.dock else {
-            return fields.child(actions);
-        };
+        if matches!(self.location, Location::Profile) {
+            return fields.child(self.focus_row("port-editor-actions", actions));
+        }
         div()
             .debug_selector(|| "port-editor-panel".into())
             .flex_1()
@@ -667,7 +668,7 @@ impl Render for PortEditor {
                     .min_h_0()
                     .overflow_y_scroll()
                     .child(fields),
-                Some(dock.scroll.clone()),
+                Some(self.scroll.clone()),
             ))
             .child(actions.flex_shrink_0().p_2().justify_end())
     }
@@ -681,7 +682,12 @@ fn dynamic_rules_keep_a_temporary_destination_only_while_editing(app: &mut gpui:
         .remove(0);
     let (editor, ref mut cx) = crate::app::test_window(app, |window, cx| {
         window.activate_window();
-        let mut editor = PortEditor::new(Some(original.clone()), PromptGate::default(), cx);
+        let mut editor = PortEditor::new(
+            Some(original.clone()),
+            PromptGate::default(),
+            Some(Default::default()),
+            cx,
+        );
         editor.interfaces.clear();
         editor
     });
@@ -740,7 +746,7 @@ fn replace_port_after_click(
 ) -> PortForward {
     let (editor, ref mut cx) = crate::app::test_window(app, |window, cx| {
         window.activate_window();
-        let mut editor = PortEditor::new(None, PromptGate::default(), cx);
+        let mut editor = PortEditor::new(None, PromptGate::default(), Some(Default::default()), cx);
         editor.interfaces.clear();
         editor
             .fields
@@ -766,6 +772,49 @@ fn replace_port_after_click(
         panic!("expected a valid port rule");
     };
     *rule
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn tab_reveals_the_port_protocol_after_the_editor_was_scrolled(app: &mut gpui::TestAppContext) {
+    let (editor, ref mut cx) = crate::app::test_window(app, |window, cx| {
+        window.activate_window();
+        let mut editor = PortEditor::new(None, PromptGate::default(), None, cx);
+        editor.interfaces.clear();
+        editor
+    });
+    cx.simulate_resize(gpui::size(px(320.), px(220.)));
+    cx.run_until_parked();
+    let scroll = editor.update_in(cx, |editor, window, cx| {
+        editor
+            .fields
+            .field(key::PORTS_TARGET_PORT)
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
+        editor.scroll.clone()
+    });
+    cx.run_until_parked();
+    scroll.set_offset(Default::default());
+    cx.update(|window, _| window.refresh());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("TCP").unwrap().top() > scroll.bounds().bottom());
+    for option in ["TCP", "HTTP"] {
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        assert!(
+            ui::fully_visible(cx.debug_bounds(option).unwrap(), scroll.bounds()),
+            "{option} is offscreen"
+        );
+    }
+    cx.simulate_keystrokes("enter");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    cx.run_until_parked();
+    editor.read_with(cx, |editor, _| {
+        assert_eq!(editor.protocol, ForwardProtocol::Http)
+    });
 }
 
 #[cfg(test)]
@@ -797,7 +846,7 @@ fn switching_to_dynamic_keeps_the_selected_bind_port_editable(app: &mut gpui::Te
 fn choosing_a_bind_address_is_one_undoable_edit(app: &mut gpui::TestAppContext) {
     let (editor, ref mut cx) = crate::app::test_window(app, |window, cx| {
         window.activate_window();
-        let mut editor = PortEditor::new(None, PromptGate::default(), cx);
+        let mut editor = PortEditor::new(None, PromptGate::default(), Some(Default::default()), cx);
         editor.interfaces.clear();
         editor
             .fields

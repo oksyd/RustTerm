@@ -85,6 +85,11 @@ pub struct Startup {
     exit_update: ExitUpdate,
 }
 
+fn is_rdp_file(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|s| s.eq_ignore_ascii_case("rdp"))
+}
+
 struct Options {
     rdp_file: Option<PathBuf>,
     activate_existing: bool,
@@ -161,9 +166,7 @@ impl Options {
                 }
                 _ if !arg.starts_with('-')
                     && options.rdp_file.is_none()
-                    && std::path::Path::new(&arg)
-                        .extension()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("rdp")) =>
+                    && is_rdp_file(std::path::Path::new(&arg)) =>
                 {
                     options.rdp_file = Some(PathBuf::from(arg));
                 }

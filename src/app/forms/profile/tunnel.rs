@@ -3,7 +3,7 @@ use super::super::{column, hint, row};
 use super::picker::{Choice, Field};
 use super::vpn::VpnKind;
 use super::{ConnectionKind, ProfileForm};
-use crate::app::route_labels::{RouteLabels, host};
+use crate::app::route_labels::{RouteLabels, ssh_login};
 use gpui::{AnyElement, Context, prelude::*};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{
@@ -38,7 +38,7 @@ impl Route<'_> {
             },
             Self::Ssh(profile) => match &profile.connection {
                 Connection::Ssh(ssh) => {
-                    let address = format!("{}@{}", ssh.username, host(&ssh.host, ssh.port));
+                    let address = ssh_login(ssh);
                     let route = labels
                         .vpn(profile)
                         .map_or_else(String::new, |vpn| format!("{vpn} → SSH · "));

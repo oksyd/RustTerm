@@ -1,5 +1,8 @@
 use super::*;
-use crate::app::local_picker::{self, Purpose};
+use crate::app::{
+    is_rdp_file,
+    local_picker::{self, Purpose},
+};
 use rustterm::config::{Connection, RdpConfig};
 use std::{
     fs,
@@ -7,14 +10,9 @@ use std::{
     path::Path,
 };
 
-fn valid_extension(path: &Path) -> bool {
-    path.extension()
-        .is_some_and(|s| s.eq_ignore_ascii_case("rdp"))
-}
-
 fn read(path: &Path) -> Result<Profile, Message> {
     let failed = || Message::new(i18n_key::RDP_FILE_READ_FAILED);
-    if !valid_extension(path) || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+    if !is_rdp_file(path) || !fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
         return Err(failed());
     }
     let mut options = fs::OpenOptions::new();
@@ -48,7 +46,7 @@ fn read(path: &Path) -> Result<Profile, Message> {
 
 fn save(path: &Path, bytes: &[u8]) -> Result<(), Message> {
     let failed = || Message::new(i18n_key::RDP_FILE_WRITE_FAILED);
-    if !valid_extension(path) {
+    if !is_rdp_file(path) {
         return Err(failed());
     }
     let mut file =
@@ -137,11 +135,6 @@ impl Workspace {
                 .background_executor()
                 .spawn(async move {
                     if let Some(bytes) = output {
-                        let path = if path.extension().is_none() {
-                            path.with_extension("rdp")
-                        } else {
-                            path
-                        };
                         save(&path, &bytes).map(|_| None)
                     } else {
                         read(&path).map(Some)

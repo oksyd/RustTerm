@@ -92,7 +92,7 @@ impl Workspace {
         TabPreview {
             tab: tab.id,
             pane: tab.focused,
-            detail: detail.join("  ·  ").into(),
+            detail: detail.lines.join("  ·  ").into(),
         }
     }
 

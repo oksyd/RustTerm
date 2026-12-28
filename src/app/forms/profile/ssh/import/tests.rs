@@ -87,6 +87,43 @@ fn importing_an_inline_alias_preserves_the_explicit_port_until_a_change_is_appro
 }
 
 #[gpui::test]
+fn saving_an_imported_jump_preserves_its_identity_file_until_the_host_changes(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = form(app, false);
+    read(
+        &view,
+        cx,
+        "User alice\nProxyJump gateway\nHost gateway\nHostName Gateway.Example\nUser bob\nIdentityFile work-key",
+    );
+    view.update(cx, |form, cx| {
+        form.fields
+            .field(key::COMMON_NAME)
+            .update(cx, |input, cx| input.set_value("Work", cx));
+        let saved = form.profile(&[], cx).unwrap();
+        let rustterm::config::Connection::Ssh(ssh) = saved.connection else {
+            panic!("expected an SSH profile");
+        };
+        assert_eq!(ssh.jump_hosts.len(), 1);
+        assert_eq!(
+            ssh.jump_hosts[0].identity_file.as_deref(),
+            Some(std::path::Path::new("work-key"))
+        );
+        for address in [
+            "bob@other.example",
+            "alice@gateway.example",
+            "bob@gateway.example:2222",
+        ] {
+            form.fields
+                .field(key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED)
+                .update(cx, |input, cx| input.set_value(address, cx));
+            let changed = form.ssh_config(&[], cx).unwrap();
+            assert!(changed.jump_hosts[0].identity_file.is_none(), "{address}");
+        }
+    });
+}
+
+#[gpui::test]
 fn invalid_merged_forwards_leave_all_fields_untouched(app: &mut gpui::TestAppContext) {
     let (view, cx) = form(app, true);
     let before = view.update(cx, |form, cx| {
@@ -267,7 +304,7 @@ fn changing_identity_requires_consent_even_on_a_new_unsaved_connection(
             .update(cx, |edit, cx| edit.set_value("alice", cx));
         form.fields
             .field(key::WORKSPACE_PORT)
-            .update(cx, |edit, cx| edit.set_value("2222", cx));
+            .update(cx, |edit, cx| edit.set_value(" 2222 ", cx));
         form.credentials
             .input
             .update(cx, |edit, cx| edit.set_value("unsaved", cx));
@@ -279,11 +316,66 @@ fn changing_identity_requires_consent_even_on_a_new_unsaved_connection(
     apply(cx);
     view.read_with(cx, |form, cx| {
         assert_eq!(form.ssh_auth, SshAuthentication::PrivateKey);
+        assert_eq!(form.fields.get(key::WORKSPACE_PORT, cx), " 2222 ");
+        assert_eq!(form.proxy_test_target(cx).unwrap(), ("target".into(), 2222));
         assert_eq!(
             form.fields.get(key::CONNECTIONS_PRIVATE_KEY_PATH, cx),
             "key-alice-2222"
         );
         assert!(form.credentials.input.read(cx).value().is_empty());
+    });
+}
+
+#[gpui::test]
+fn invalid_port_cannot_import_an_identity_for_the_default_port(app: &mut gpui::TestAppContext) {
+    let (view, cx) = form(app, false);
+    view.update(cx, |form, cx| {
+        form.fields
+            .field(key::WORKSPACE_PORT)
+            .update(cx, |edit, cx| edit.set_value("65536", cx));
+    });
+    read_config(&view, cx, "User alice\nIdentityFile key-%p");
+    assert!(!cx.cx.has_pending_prompt());
+    view.read_with(cx, |form, cx| {
+        assert!(
+            form.fields
+                .get(key::CONNECTIONS_PRIVATE_KEY_PATH, cx)
+                .is_empty()
+        );
+        let port = form.fields.field(key::WORKSPACE_PORT).read(cx);
+        assert_eq!(port.value(), "65536");
+        assert!(port.validation_message().is_some());
+    });
+}
+
+#[gpui::test]
+fn reimporting_the_pasted_endpoint_preserves_the_draft_password(app: &mut gpui::TestAppContext) {
+    let (view, cx) = form(app, true);
+    view.update(cx, |form, cx| {
+        form.fields
+            .field(key::WORKSPACE_HOST)
+            .update(cx, |edit, cx| edit.set_value(" target ", cx));
+        form.fields
+            .field(key::WORKSPACE_PORT)
+            .update(cx, |edit, cx| edit.set_value(" 2202 ", cx));
+        form.credentials
+            .input
+            .update(cx, |edit, cx| edit.set_value("unsaved", cx));
+    });
+    read(
+        &view,
+        cx,
+        "HostName target\nPort 2202\nServerAliveInterval 30",
+    );
+    let (_, detail) = cx.cx.pending_prompt().unwrap();
+    assert!(detail.contains("45 → 30"));
+    assert!(!detail.contains("target"));
+    assert!(!detail.contains("2202"));
+    apply(cx);
+    view.read_with(cx, |form, cx| {
+        assert_eq!(form.fields.get(key::WORKSPACE_HOST, cx), " target ");
+        assert_eq!(form.fields.get(key::WORKSPACE_PORT, cx), " 2202 ");
+        assert_eq!(form.credentials.input.read(cx).value(), "unsaved");
     });
 }
 

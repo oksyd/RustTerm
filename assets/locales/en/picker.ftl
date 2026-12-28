@@ -9,6 +9,7 @@ picker-download-items =
        *[other] Download { $count } items
     }
 picker-computer = This PC
+picker-no-locations = No locations available.
 picker-home = Home
 picker-downloads = Downloads
 picker-filesystem = File system

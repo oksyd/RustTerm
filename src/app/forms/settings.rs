@@ -11,7 +11,7 @@ mod validation;
 mod word_selection;
 use crate::app::updates::Updates;
 
-use super::{Fields, column, field_error, hint, parse_value};
+use super::{Fields, FocusRow, column, field_error, hint, parse_value};
 use crate::app::{
     text_input::{InputEvent, TextInput},
     ui::{self, Icon},
@@ -574,52 +574,15 @@ impl SettingsForm {
         description: Option<&'static str>,
         selected: bool,
         change: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> SettingsRow {
+    ) -> FocusRow {
         self.focus_row(
             id,
             ui::toggle_row(id, tr(label), description.map(tr), selected).on_click(change),
         )
     }
 
-    fn focus_row(&self, id: &'static str, row: impl IntoElement) -> SettingsRow {
-        SettingsRow {
-            id,
-            row: row.into_any_element(),
-            reveal: false,
-            scroll: self.scroll_handle(),
-        }
-    }
-}
-
-#[derive(gpui::IntoElement)]
-struct SettingsRow {
-    id: &'static str,
-    row: gpui::AnyElement,
-    reveal: bool,
-    scroll: ScrollHandle,
-}
-
-impl gpui::RenderOnce for SettingsRow {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        // Follow a newly focused control once, leaving subsequent scrolling to the user.
-        let (focus, reveal) = window.with_global_id(self.id.into(), |id, window| {
-            window.with_element_state(id, |previous, window| {
-                let (focus, last) = previous.unwrap_or_else(|| (cx.focus_handle(), None));
-                let current = window.focused(cx).map(|handle| handle.downgrade());
-                let reveal = last != current && focus.contains_focused(window, cx);
-                ((focus.clone(), reveal), (focus, current))
-            })
-        });
-        div()
-            .track_focus(&focus)
-            .child(self.row)
-            .when(self.reveal || reveal, |row| {
-                row.on_children_prepainted(move |children, window, cx| {
-                    if let Some(bounds) = children.first() {
-                        ui::reveal_bounds(&self.scroll, *bounds, false, window, cx);
-                    }
-                })
-            })
+    fn focus_row(&self, id: &'static str, row: impl IntoElement) -> FocusRow {
+        FocusRow::new(id, row, self.scroll_handle())
     }
 }
 
@@ -827,6 +790,33 @@ mod tests {
         let bounds = cx.debug_bounds(label).expect(label);
         cx.simulate_click(bounds.center(), Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn word_delimiters_reset_recovers_from_a_rejected_paste(app: &mut gpui::TestAppContext) {
+        let (form, cx) = appearance_page(app);
+        cx.run_until_parked();
+        click(cx, SettingsSection::Terminal.label());
+        cx.update(|window, cx| {
+            form.read(cx)
+                .fields
+                .field(i18n_key::SETTINGS_WORD_DELIMITERS)
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+        });
+        cx.run_until_parked();
+        crate::app::text_input::paste_oversized_text(cx);
+        assert!(cx.debug_bounds("input-validation-error").is_some());
+        click(cx, "word-delimiters-default");
+        assert!(cx.debug_bounds("input-validation-error").is_none());
+        form.read_with(cx, |form, cx| {
+            assert_eq!(
+                form.settings(cx).unwrap().word_delimiters,
+                form.initial.word_delimiters
+            );
+            assert!(!form.is_dirty(cx));
+        });
     }
 
     #[gpui::test]

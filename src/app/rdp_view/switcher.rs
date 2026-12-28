@@ -28,7 +28,12 @@ fn distinguish_desktops(sessions: &mut [DesktopSession], context: impl Fn(usize)
     for (title, rows) in names.into_iter().filter(|(_, rows)| rows.len() > 1) {
         let labels: Vec<_> = rows
             .iter()
-            .map(|&row| context(sessions[row].pane))
+            .map(|&row| {
+                let session = &sessions[row];
+                let mut labels = context(session.pane);
+                labels.push(ui::display_name(&session.target));
+                labels
+            })
             .collect();
         // A shorter group suffix may also belong to another, more deeply nested group.
         let mut counts = std::collections::HashMap::new();
@@ -161,23 +166,7 @@ impl RdpView {
     ) {
         if self.menu_page == menu::Page::Sessions && self.menu.is_some() {
             if self.can_switch_desktop() {
-                let selected = previous.get(self.menu_index);
-                let index = self
-                    .desktop_sessions
-                    .iter()
-                    .position(|session| selected.is_some_and(|old| old.pane == session.pane))
-                    .unwrap_or_else(|| self.current_session_row());
-                let moved = index != self.menu_index;
-                if selected.is_some_and(|old| old.instance == self.desktop_sessions[index].instance)
-                {
-                    // The same desktop moved. Keep the activation pending until key-up.
-                    self.menu_index = index;
-                } else {
-                    self.set_menu_highlight(menu::Page::Sessions, index);
-                }
-                if moved {
-                    self.menu_scroll.scroll_to_item(index);
-                }
+                self.reconcile_session_rows(previous);
             } else {
                 // A background window closing must not redirect the next key to the desktop.
                 self.close_menu_to_toolbar(window, cx);
@@ -192,6 +181,33 @@ impl RdpView {
             self.toolbar_focus
                 .handle(fullscreen::ToolbarButton::Actions)
                 .focus(window, cx);
+        }
+    }
+
+    fn reconcile_session_rows(&mut self, previous: &[DesktopSession]) {
+        let position = |old: &DesktopSession| {
+            self.desktop_sessions
+                .iter()
+                .position(|row| row.pane == old.pane)
+        };
+        let selected = previous.get(self.menu_index);
+        let index = selected
+            .and_then(position)
+            .unwrap_or_else(|| self.current_session_row());
+
+        self.restore_menu_scroll(
+            previous,
+            self.desktop_sessions.len(),
+            ROW_HEIGHT,
+            Some((self.menu_index, index)),
+            position,
+        );
+
+        if selected.is_some_and(|old| old.instance == self.desktop_sessions[index].instance) {
+            // The same desktop moved. Keep the activation pending until key-up.
+            self.menu_index = index;
+        } else {
+            self.set_menu_highlight(menu::Page::Sessions, index);
         }
     }
 
@@ -379,14 +395,17 @@ fn fullscreen_desktop_labels_distinguish_same_named_groups_and_tunnels(
         profile.group = group;
         profile
     };
-    let account = |user: &str, domain: &str| {
-        let mut profile = desktop("Shared", None, None);
-        let rustterm::config::Connection::Rdp(rdp) = &mut profile.connection else {
-            panic!("expected desktop");
-        };
-        rdp.username = user.into();
-        rdp.domain = Some(domain.into());
-        profile
+    let account = |user: &str, domain: &str, port: u16| {
+        Profile::rdp(
+            "Shared",
+            RdpConfig {
+                host: "127.0.0.1".into(),
+                username: user.into(),
+                domain: Some(domain.into()),
+                port,
+                ..Default::default()
+            },
+        )
     };
     let profiles = [
         desktop("Desktop", Some(prod.id), None),
@@ -394,9 +413,10 @@ fn fullscreen_desktop_labels_distinguish_same_named_groups_and_tunnels(
         desktop("Desktop", Some(test.id), None),
         desktop("Lab", None, Some(blue.id)),
         desktop("Office", Some(east.id), None),
-        account("support", "East"),
-        account("support", "West"),
-        account("operator", "West"),
+        account("support", "East", 3389),
+        account("support", "West", 3389),
+        account("operator", "West", 3389),
+        account("support", "West", 3390),
         desktop("Lab", None, Some(green.id)),
     ];
     let config = AppConfig {
@@ -428,8 +448,9 @@ fn fullscreen_desktop_labels_distinguish_same_named_groups_and_tunnels(
                 "Blue · Lab",
                 "Office",
                 r"East\support · Shared",
-                r"West\support · Shared",
+                r"West\support@127.0.0.1:3389 · Shared",
                 "operator · Shared",
+                "127.0.0.1:3390 · Shared",
                 "Green · Lab",
             ]
         );
