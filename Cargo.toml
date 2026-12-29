@@ -103,6 +103,7 @@ semver = "1.0.28"
 serde = { version = "1.0.230", default-features = false, features = ["alloc", "derive", "std"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["std", "raw_value"] }
 sha2 = { version = "0.11.3", default-features = false }
+smol_str = { version = "0.3.7", default-features = false }
 smoltcp = { version = "0.14", default-features = false, features = ["std", "async", "medium-ip", "proto-ipv4", "socket-tcp", "socket-udp", "socket-dns", "dns-max-result-count-4", "dns-max-server-count-4"] }
 socket2 = { version = "0.6.7", default-features = false, features = ["all"] }
 sspi = { version = "0.24.0", default-features = false }
@@ -118,6 +119,7 @@ tokio-util = { version = "0.7.20", default-features = false, features = ["codec"
 toml = "1.2.3"
 unic-langid = { version = "0.9.6", default-features = false, features = ["likelysubtags"] }
 unicode-segmentation = { version = "1.14.0", default-features = false }
+unicode-width = { version = "0.2.3", default-features = false }
 ureq = { version = "3.6.0", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 url = { version = "2.5.9", default-features = false, features = ["std"] }
 uuid = { version = "1.30.0", default-features = false, features = ["v4", "v5", "serde"] }

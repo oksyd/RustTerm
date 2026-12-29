@@ -2562,6 +2562,36 @@ fn folder_history_discards_forward_only_after_opening_another_folder(app: &mut T
 }
 
 #[gpui::test]
+fn folder_history_forgets_an_exhausted_direction_without_losing_the_other(
+    app: &mut TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let [first, current, removed] =
+        ["first", "current", "removed"].map(|name| root.path().join(name));
+    for path in [&first, &current, &removed] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::DownloadDirectory, "test", w, cx));
+    for path in [&first, &current, &removed] {
+        enter_path(cx, path);
+    }
+    cx.simulate_keystrokes("alt-left");
+    cx.run_until_parked();
+    std::fs::remove_dir(&removed).unwrap();
+    cx.simulate_keystrokes("alt-right");
+    cx.run_until_parked();
+    // An unrelated folder later reusing that name is not a new visit.
+    std::fs::create_dir(&removed).unwrap();
+    for key in ["alt-right", "alt-left"] {
+        cx.simulate_keystrokes(key);
+        cx.run_until_parked();
+    }
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![first])));
+}
+
+#[gpui::test]
 fn folder_history_skips_a_removed_folder_without_using_it_as_a_filename(app: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let [one, two, three] = ["one", "two", "three"].map(|name| dir.path().join(name));

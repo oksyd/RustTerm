@@ -11,6 +11,21 @@ pub(super) struct GridId {
     revision: usize,
 }
 
+struct AppliedFilter {
+    revision: usize,
+    sort: Option<(usize, bool)>,
+    needle: String,
+}
+
+impl AppliedFilter {
+    fn narrows(&self, previous: &Self) -> bool {
+        self.revision == previous.revision
+            && self.sort == previous.sort
+            && self.needle.len() > previous.needle.len()
+            && self.needle.contains(&previous.needle)
+    }
+}
+
 pub(super) struct Document {
     pub id: u64,
     pub title: Message,
@@ -24,6 +39,8 @@ pub(super) struct Document {
     pub result_index: usize,
     pub result_revision: usize,
     pub visible_rows: Vec<usize>,
+    pub row_hint: usize,
+    applied_filter: Option<AppliedFilter>,
     pub sort: Option<(usize, bool)>,
     pub selected_cell: Option<(usize, usize)>,
     pub column_widths: Vec<Vec<sizing::ColumnWidth>>,
@@ -52,7 +69,7 @@ impl Document {
     pub fn new(
         id: u64,
         title: impl Into<Message>,
-        engine: SqlEngine,
+        completions: &SqlCompletions,
         cx: &mut Context<DatabaseView>,
     ) -> Self {
         let sql_input = cx.new(|cx| {
@@ -61,7 +78,7 @@ impl Document {
                 false,
                 cx,
             );
-            input.set_sql_dialect(engine, cx);
+            input.set_sql_editor(completions.clone(), cx);
             input
         });
         let row_limit = cx.new(|cx| {
@@ -86,6 +103,8 @@ impl Document {
             result_index: 0,
             result_revision: 0,
             visible_rows: Vec::new(),
+            row_hint: 0,
+            applied_filter: None,
             sort: None,
             selected_cell: None,
             column_widths: Vec::new(),
@@ -247,13 +266,17 @@ impl Document {
     }
 
     pub fn filter_rows(&mut self, cx: &App) {
-        let needle = self.result_filter.read(cx).value().to_lowercase();
-        let mut visible_rows = self
-            .current_result()
-            .map(|result| results::visible_rows(result, &needle, self.sort))
-            .unwrap_or_default();
+        let filter = AppliedFilter {
+            revision: self.result_revision,
+            sort: self.sort,
+            needle: self.result_filter.read(cx).value().to_lowercase(),
+        };
+        let result = self
+            .output
+            .as_ref()
+            .and_then(|out| out.results.get(self.result_index));
         let valid_cell = |&(row, column): &(usize, usize)| {
-            self.current_result()
+            result
                 .and_then(|result| result.rows.get(row))
                 .is_some_and(|row| column < row.len())
         };
@@ -263,16 +286,34 @@ impl Document {
             .as_ref()
             .and_then(TableWorkspace::editing_cell)
             .filter(valid_cell);
+        // An unfinished edit may pin a non-matching row at a temporary position.
+        // Only refine a real set of matches with the same order and grid revision.
+        let refine = editing.is_none()
+            && self
+                .applied_filter
+                .as_ref()
+                .is_some_and(|old| filter.narrows(old));
+        let mut visible_rows = match result {
+            Some(result) if refine => {
+                let mut rows = std::mem::take(&mut self.visible_rows);
+                results::retain_matching_rows(result, &filter.needle, &mut rows);
+                rows
+            }
+            Some(result) => results::visible_rows(result, &filter.needle, self.sort),
+            None => Vec::new(),
+        };
+        self.applied_filter =
+            (result.is_some() && editing.is_none() && !filter.needle.is_empty()).then_some(filter);
         self.selected_cell =
             retain_filter_selection(&mut visible_rows, &self.visible_rows, selected, editing);
         self.visible_rows = visible_rows;
         self.value_view = None;
-        let visible = self
+        self.row_hint = self
             .selected_cell
             .and_then(|(row, _)| self.visible_rows.iter().position(|index| *index == row))
             .unwrap_or(0);
         self.result_scroll
-            .scroll_to_item(visible, gpui::ScrollStrategy::Top);
+            .scroll_to_item(self.row_hint, gpui::ScrollStrategy::Top);
     }
 }
 
@@ -356,13 +397,12 @@ impl DatabaseView {
         let document = Document::new(
             id,
             rustterm::msg!(i18n_key::DATABASE_QUERY_NUMBER, number = id),
-            self.engine(),
+            &self.completions,
             cx,
         );
         self.documents.push(document);
         self.select_document(self.documents.len() - 1, window, cx);
         self.update_editor_height(cx);
-        self.update_completions(cx);
     }
 
     pub(super) fn select_document(
@@ -502,14 +542,14 @@ impl DatabaseView {
             return;
         }
         let closing_active = index == self.active_document && self.page == WorkspacePage::Document;
-        self.documents.remove(index);
+        let closed = self.documents.remove(index);
         if self.documents.is_empty() {
             let id = self.next_document_id;
             self.next_document_id += 1;
             self.documents.push(Document::new(
                 id,
                 rustterm::msg!(i18n_key::DATABASE_QUERY_NUMBER, number = id),
-                self.engine(),
+                &self.completions,
                 cx,
             ));
             self.active_document = 0;
@@ -519,7 +559,9 @@ impl DatabaseView {
             self.active_document = self.active_document.min(self.documents.len() - 1);
         }
         self.update_editor_height(cx);
-        self.update_completions(cx);
+        if closed.table.is_some_and(|table| table.schema.is_some()) {
+            self.update_completions(cx);
+        }
         if closing_active {
             self.select_document(self.active_document, window, cx);
         } else {
@@ -555,10 +597,11 @@ impl DatabaseView {
                 );
             }
         }
+        self.completions = SqlCompletions::new(engine, names);
         for document in &self.documents {
-            document
-                .sql_input
-                .update(cx, |input, cx| input.set_sql_completions(names.clone(), cx));
+            document.sql_input.update(cx, |input, cx| {
+                input.set_sql_editor(self.completions.clone(), cx)
+            });
         }
     }
 

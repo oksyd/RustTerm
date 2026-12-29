@@ -18,6 +18,8 @@ use std::{
 pub(super) const MAX_LINE_BYTES: usize = 16 * 1024;
 const MAX_CACHE_BYTES: usize = 1024 * 1024;
 const MAX_CACHE_ENTRIES: usize = 256;
+#[cfg(test)]
+thread_local! { static ROW_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Span {
     range: Range<usize>,
@@ -93,6 +95,8 @@ impl Terminal {
             .highlight_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut text = String::new();
+        let mut map = Vec::new();
         while visible < snapshot.lines.len() {
             if reused[visible] {
                 visible += 1;
@@ -112,11 +116,18 @@ impl Terminal {
                     break;
                 }
             }
-            let mut text = String::new();
-            let mut map = Vec::new();
+            text.clear();
+            map.clear();
             let mut line = first;
             let mut overlong = estimated > MAX_LINE_BYTES;
             loop {
+                #[cfg(test)]
+                ROW_LOOKUPS.update(|n| n + 1);
+                let row = snapshot
+                    .lines
+                    .binary_search_by_key(&Line(line), |row| row.source_line)
+                    .ok()
+                    .filter(|&row| !reused[row]);
                 for column in 0..self.size.columns as usize {
                     let cell = &grid[Point::new(Line(line), Column(column))];
                     if cell
@@ -134,10 +145,7 @@ impl Terminal {
                             text.push(c);
                         }
                     }
-                    if let Ok(row) = snapshot
-                        .lines
-                        .binary_search_by_key(&Line(line), |row| row.source_line)
-                    {
+                    if let Some(row) = row {
                         map.push((row, line, column, start..text.len()));
                     }
                     if text.len() > MAX_LINE_BYTES {
@@ -156,36 +164,34 @@ impl Terminal {
             if !overlong {
                 let spans = cache.spans(&text, &self.theme);
                 let mut span_index = 0;
-                for (row, line, column, range) in map {
-                    if reused[row] {
-                        continue;
-                    }
+                for (row, line, column, range) in map.drain(..) {
                     while spans
                         .get(span_index)
                         .is_some_and(|span| span.range.end <= range.start)
                     {
                         span_index += 1;
                     }
+                    let Some(span) = spans.get(span_index) else {
+                        break;
+                    };
+                    if span.range.start >= range.end || snapshot.lines[row].cells[column].hidden {
+                        continue;
+                    }
                     let cell = &mut Arc::make_mut(&mut snapshot.lines[row].cells)[column];
-                    if !cell.hidden
-                        && let Some(span) = spans.get(span_index)
-                        && span.range.start < range.end
+                    let flags = grid[Point::new(Line(line), Column(column))].flags;
+                    if cell.default_foreground {
+                        cell.foreground = if flags.contains(Flags::DIM) {
+                            super::dim(span.color)
+                        } else {
+                            span.color
+                        };
+                    }
+                    if span.underline
+                        && !snapshot.alternate_screen
+                        && !snapshot.mouse_reporting
+                        && !flags.contains(Flags::INVERSE)
                     {
-                        let flags = grid[Point::new(Line(line), Column(column))].flags;
-                        if cell.default_foreground {
-                            cell.foreground = if flags.contains(Flags::DIM) {
-                                super::dim(span.color)
-                            } else {
-                                span.color
-                            };
-                        }
-                        if span.underline
-                            && !snapshot.alternate_screen
-                            && !snapshot.mouse_reporting
-                            && !flags.contains(Flags::INVERSE)
-                        {
-                            cell.underline = true;
-                        }
+                        cell.underline = true;
                     }
                 }
             }

@@ -17,8 +17,8 @@ pub(super) enum SelectionData {
 
 #[cfg(target_os = "linux")]
 const IMAGE_MIME_TYPES: [&str; 4] = ["image/png", "image/jpeg", "image/webp", "image/bmp"];
-#[cfg(target_os = "linux")]
-const RICH_TEXT_MIME_TYPES: [&str; 3] = ["text/html", "text/rtf", "application/rtf"];
+#[cfg(any(not(windows), test))]
+const RTF_MIME_TYPES: [&str; 2] = ["text/rtf", "application/rtf"];
 #[cfg(any(not(windows), test))]
 const TEXT_MIME_TYPES: [&str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"];
 const MAX_CONTENT_BYTES: usize = rustterm::rdp::MAX_CLIPBOARD_CONTENT_BYTES;
@@ -708,20 +708,24 @@ mod x11 {
                     return Ok(Some(SelectionData::Files(selection)));
                 }
                 Err(ReadError::Nonlocal) if mime == "text/uri-list" => {
-                    // A browser can attach the source URL to the pixels it copied.
-                    // Consume only the clipboard's image; never open that URL.
-                    let image = read_image(&mut fetch)?.ok_or(ReadError::Nonlocal)?;
-                    return Ok(Some(SelectionData::Content(image)));
+                    // Browsers attach source URLs to images and copied links.
+                    // Use the supplied pixels or text, never the URL as a file.
+                    if let Some(image) = read_image(&mut fetch)? {
+                        return Ok(Some(SelectionData::Content(image)));
+                    }
+                    if !web_links_only(&bytes) {
+                        return Err(ReadError::Nonlocal.into());
+                    }
+                    let content = content::read_text(&mut fetch)?;
+                    if content.text.is_none() {
+                        return Err(ReadError::Nonlocal.into());
+                    }
+                    return Ok(Some(SelectionData::Content(content)));
                 }
                 Err(error) => return Err(error.into()),
             }
         }
-        let mut content = rustrdp::ClipboardContent::default();
-        for mime in RICH_TEXT_MIME_TYPES.into_iter().chain(TEXT_MIME_TYPES) {
-            if let Some(bytes) = fetch(mime)? {
-                content::add_text_format(&mut content, mime, bytes)?;
-            }
-        }
+        let mut content = content::read_text(&mut fetch)?;
         if let Some(image) = read_image(&mut fetch)? {
             content.png = image.png;
             content.dib = image.dib;
@@ -730,6 +734,18 @@ mod x11 {
             return Err(ReadError::TooLarge.into());
         }
         Ok((!content.is_empty()).then_some(SelectionData::Content(content)))
+    }
+
+    fn web_links_only(bytes: &[u8]) -> bool {
+        std::str::from_utf8(bytes).is_ok_and(|list| {
+            list.lines()
+                .filter(|line| !line.is_empty() && !line.starts_with('#'))
+                .all(|line| {
+                    line.split_once("://").is_some_and(|(scheme, _)| {
+                        scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http")
+                    })
+                })
+        })
     }
 
     pub(super) fn read_file_paths(
@@ -780,6 +796,58 @@ impl std::error::Error for ReadError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn web_links_keep_the_explicit_text_when_file_transfer_is_enabled() {
+        let text = r#"curl "http://localhost:8080/test""#;
+        let read = |uris: &str, plain: Option<&str>| {
+            x11::read_selection(true, |mime| {
+                Ok(match mime {
+                    "text/uri-list" => Some(uris.as_bytes().to_vec()),
+                    "UTF8_STRING" => plain.map(|s| s.as_bytes().to_vec()),
+                    _ => None,
+                })
+            })
+        };
+        let urls = "# source\r\nhttp://127.0.0.1:8080/test\r\nhttps://example.org/\r\n";
+        let Some(SelectionData::Content(content)) = read(urls, Some(text)).unwrap() else {
+            panic!("lost the text accompanying a web link")
+        };
+        assert_eq!(content.text.as_deref(), Some(text));
+        for selection in [
+            read(urls, None),
+            read("file://server/share/a", Some(text)),
+            read("https://example.org/\nfile:///a", Some(text)),
+        ] {
+            assert_eq!(
+                selection.err().unwrap().downcast_ref::<ReadError>(),
+                Some(&ReadError::Nonlocal)
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn redundant_clipboard_aliases_cannot_break_a_complete_selection() {
+        let Some(SelectionData::Content(content)) = x11::read_selection(true, |mime| {
+            Ok(match mime {
+                "text/plain;charset=utf-8" => Some("示例".as_bytes().to_vec()),
+                "text/html" => Some(b"<b>example</b>".to_vec()),
+                "text/rtf" => Some(br"{\rtf1 example}".to_vec()),
+                "UTF8_STRING" | "text/plain" | "application/rtf" => {
+                    return Err(ReadError::TooLarge.into());
+                }
+                _ => None,
+            })
+        })
+        .unwrap() else {
+            panic!("lost the copied text")
+        };
+        assert_eq!(content.text.as_deref(), Some("示例"));
+        assert_eq!(content.html.as_deref(), Some("<b>example</b>"));
+        assert_eq!(content.rtf.as_deref(), Some(br"{\rtf1 example}".as_slice()));
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

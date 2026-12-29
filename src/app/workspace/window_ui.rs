@@ -277,6 +277,7 @@ impl Workspace {
     }
 
     pub(super) fn invalidate_connection_results(&mut self) {
+        self.library_cache = Default::default();
         self.primary.ui.palette.invalidate_connections();
         for host in self.detached.values_mut() {
             host.ui.palette.invalidate_connections();

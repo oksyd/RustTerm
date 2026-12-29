@@ -160,3 +160,51 @@ fn fullscreen_desktop_shows_pinned_toolbar_above_the_frame() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a Vulkan adapter and DejaVu fonts"]
+fn half_size_desktop_preserves_one_device_pixel_lines_at_tile_edges() -> Result<()> {
+    use super::desktop::{padded_bgra, paint_tile, tile_bounds};
+    use gpui::{Bounds, Context, Render, RenderImage, Window, canvas, point, prelude::*};
+
+    struct Screen(Arc<RenderImage>);
+    impl Render for Screen {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let image = self.0.clone();
+            canvas(
+                |_, _, _| (),
+                move |area, (), window, _| {
+                    for x in [0, 254] {
+                        let tile = Bounds::new(point(x, 0), size(254, 64));
+                        let core = tile_bounds(tile, area, (508, 64), window.scale_factor());
+                        paint_tile(window, core, tile.size, image.clone()).unwrap();
+                    }
+                },
+            )
+            .size_full()
+        }
+    }
+
+    let pixels = padded_bgra(size(254, 64), |_, row| {
+        for x in 0..254 {
+            let luma = if (2..252).contains(&x) { 0 } else { 255 };
+            row.extend_from_slice(&[luma, luma, luma, 255]);
+        }
+    })
+    .unwrap();
+    let mut app = headless();
+    let pane = app.open_window(size(px(127.), px(16.)), |_, cx| {
+        cx.new(|_| Screen(Arc::new(RenderImage::new([image::Frame::new(pixels)]))))
+    })?;
+    let frame = capture(&mut app, pane.into())?;
+    assert_eq!(frame.dimensions(), (254, 32));
+    for x in 0..254 {
+        let expected = if matches!(x, 0 | 126 | 127 | 253) {
+            255
+        } else {
+            0
+        };
+        assert_eq!(frame.get_pixel(x, 16)[0], expected, "x={x}");
+    }
+    Ok(())
+}

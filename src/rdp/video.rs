@@ -9,6 +9,8 @@ mod windows;
 #[cfg(windows)]
 pub(super) use windows::create;
 
+use rustrdp::graphics::Damage;
+
 #[derive(Clone, Copy)]
 struct FrameLayout {
     stride: usize,
@@ -48,28 +50,87 @@ impl FrameLayout {
         (self.aperture[2], self.aperture[3])
     }
 
-    // Both backends deliver a contiguous NV12 image in coded dimensions.
-    // Remove the coded margins and split only chroma. Preserve luma in place.
-    fn planar(self, pixels: &mut Vec<u8>, scratch: &mut Vec<u8>) {
-        let [x, y, w, h] = self.aperture.map(usize::from);
-        let visible_luma = w * h;
-        scratch.clear();
-        for row in y / 2..(y + h) / 2 {
-            let start = self.luma + row * self.stride + x;
-            scratch.extend_from_slice(&pixels[start..start + w]);
+    /// # Safety
+    /// The mapping must remain readable and immutable through this call, with
+    /// all visible samples initialized. Padding need not be initialized.
+    #[cfg(any(windows, target_os = "linux"))]
+    unsafe fn read_mapping(
+        self,
+        data: *const u8,
+        len: usize,
+        regions: Option<&[Damage]>,
+        pixels: &mut Vec<u8>,
+    ) -> Option<rustrdp::Avc420Output> {
+        if data.is_null() || self.bytes != len || len > isize::MAX as usize {
+            return None;
         }
-        if y != 0 || x != 0 || w != self.stride {
-            for row in 0..h {
-                let start = (y + row) * self.stride + x;
-                pixels.copy_within(start..start + w, row * w);
+        // The validated aperture and masks bound each span to one visible row.
+        self.planar(
+            |span| unsafe { std::slice::from_raw_parts(data.add(span.start), span.len()) },
+            regions,
+            pixels,
+        )
+    }
+
+    #[cfg(any(windows, test))]
+    fn with_pitch(self, pitch: i32, bytes: u32) -> Option<Self> {
+        let pitch = u16::try_from(pitch).ok()?;
+        if usize::from(pitch) < self.stride {
+            return None;
+        }
+        let height = u16::try_from(self.luma / self.stride).ok()?;
+        let mapped = Self::new((pitch, height), self.aperture)?;
+        (mapped.bytes() == bytes as usize).then_some(mapped)
+    }
+
+    // Read directly from mapped NV12. Keep I420 offsets stable across pictures.
+    // A chroma sample covers a 2x2 block even at an odd mask edge.
+    fn planar<'a>(
+        self,
+        read: impl Fn(std::ops::Range<usize>) -> &'a [u8],
+        regions: Option<&[Damage]>,
+        pixels: &mut Vec<u8>,
+    ) -> Option<rustrdp::Avc420Output> {
+        let (width, height) = self.visible();
+        let full = Damage {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        };
+        let regions = regions.unwrap_or(std::slice::from_ref(&full));
+        let [x, y, w, h] = self.aperture.map(usize::from);
+        pixels.resize(w * h + w * h / 2, 0);
+        let (luma, uv) = pixels.split_at_mut(w * h);
+        let (u, v) = uv.split_at_mut(w * h / 4);
+        for rect in regions {
+            let left = usize::from(rect.x);
+            let top = usize::from(rect.y);
+            let right = left + usize::from(rect.width);
+            let bottom = top + usize::from(rect.height);
+            if right > w || bottom > h || left >= right || top >= bottom {
+                return None;
+            }
+            for row in top..bottom {
+                let src = (y + row) * self.stride + x;
+                luma[row * w + left..row * w + right]
+                    .copy_from_slice(read(src + left..src + right));
+            }
+            let cols = left / 2..right.div_ceil(2);
+            for row in top / 2..bottom.div_ceil(2) {
+                let src = self.luma + (y / 2 + row) * self.stride + x;
+                let pairs = read(src + 2 * cols.start..src + 2 * cols.end)
+                    .as_chunks::<2>()
+                    .0;
+                let start = row * (w / 2) + cols.start;
+                let dst = start..start + cols.len();
+                for ((u, v), &[cb, cr]) in u[dst.clone()].iter_mut().zip(&mut v[dst]).zip(pairs) {
+                    *u = cb;
+                    *v = cr;
+                }
             }
         }
-        pixels.truncate(visible_luma + visible_luma / 2);
-        let (u, v) = pixels[visible_luma..].split_at_mut(visible_luma / 4);
-        for ((u, v), &[cb, cr]) in u.iter_mut().zip(v).zip(scratch.as_chunks::<2>().0) {
-            *u = cb;
-            *v = cr;
-        }
+        Some(rustrdp::Avc420Output::Picture(width, height))
     }
 }
 
@@ -77,13 +138,87 @@ impl FrameLayout {
 mod tests {
     use super::*;
     #[test]
+    fn mapped_nv12_converts_the_visible_aperture_without_staging() {
+        let mut output = Vec::new();
+        for aperture in [
+            [0, 0, 130, 16],
+            [0, 0, 128, 14],
+            [2, 4, 70, 6],
+            [0, 0, 2, 2],
+        ] {
+            let layout = FrameLayout::new((130, 16), aperture).unwrap();
+            let pixels: Vec<_> = (0..layout.bytes()).map(|n| (n % 251) as u8).collect();
+            let [x, y, w, h] = aperture.map(usize::from);
+            let mut expected = Vec::new();
+            for row in y..y + h {
+                let start = row * layout.stride + x;
+                expected.extend_from_slice(&pixels[start..start + w]);
+            }
+            for channel in 0..2 {
+                for row in y / 2..(y + h) / 2 {
+                    let start = layout.luma + row * layout.stride + x;
+                    expected.extend(pixels[start + channel..start + w].iter().step_by(2));
+                }
+            }
+            layout
+                .planar(|span| &pixels[span], None, &mut output)
+                .unwrap();
+            assert_eq!(output, expected);
+        }
+    }
+
+    #[test]
+    fn pitched_nv12_reads_only_visible_samples_inside_the_masks() {
+        let layout = FrameLayout::new((8, 6), [2, 2, 4, 2]).unwrap();
+        let src: Vec<u8> = (0..108).collect(); // 12-byte pitch, including four bytes of padding.
+        assert!(layout.with_pitch(-12, 108).is_none());
+        assert!(layout.with_pitch(12, 107).is_none());
+        assert!(layout.with_pitch(6, 54).is_none());
+        let layout = layout.with_pitch(12, 108).unwrap();
+        let mut pixels = vec![250; 12];
+        let masks = [
+            Damage {
+                x: 1,
+                y: 1,
+                width: 1,
+                height: 1,
+            },
+            Damage {
+                x: 3,
+                y: 0,
+                width: 1,
+                height: 1,
+            },
+        ];
+        let reads = std::cell::Cell::new(0);
+        layout
+            .planar(
+                |span| {
+                    reads.update(|count| count + span.len());
+                    &src[span]
+                },
+                Some(&masks),
+                &mut pixels,
+            )
+            .unwrap();
+        assert_eq!(
+            pixels,
+            [250, 250, 250, 29, 250, 39, 250, 250, 86, 88, 87, 89]
+        );
+        assert_eq!(reads.get(), 6);
+    }
+
+    #[test]
     fn dxgi_padding_and_display_aperture_do_not_move_the_chroma_or_visible_rows() {
         let layout = FrameLayout::new((8, 6), [2, 2, 4, 2]).unwrap();
-        let mut data: Vec<u8> = (0..48).chain(100..124).collect();
+        let data: Vec<u8> = (0..48).chain(100..124).collect();
         assert_eq!(layout.bytes(), data.len());
         assert_eq!(layout.visible(), (4, 2));
-        layout.planar(&mut data, &mut Vec::new());
-        assert_eq!(data, [18, 19, 20, 21, 26, 27, 28, 29, 110, 112, 111, 113]);
+        let mut output = Vec::new();
+        layout
+            .planar(|span| &data[span], None, &mut output)
+            .unwrap();
+        assert_eq!(output, [18, 19, 20, 21, 26, 27, 28, 29, 110, 112, 111, 113]);
         assert!(FrameLayout::new((8, 6), [2, 2, 8, 2]).is_none());
         assert!(FrameLayout::new((8, 6), [1, 0, 4, 2]).is_none());
     }

@@ -4,7 +4,7 @@ use alacritty_terminal::{
     index::Side,
     selection::{Selection, SelectionType},
 };
-use std::{ops::Range, time::Duration};
+use std::{ops::Range, sync::OnceLock, time::Duration};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandResult {
@@ -30,6 +30,11 @@ pub enum BlockCopy {
 }
 
 const MAX_BLOCKS: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    static CHECKED_HEADERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct FoldMarker {
@@ -59,6 +64,20 @@ pub struct CommandBlock {
 pub(super) struct Blocks {
     next_id: u64,
     items: Vec<Block>,
+    layout: OnceLock<BlockLayout>,
+}
+
+// Header stamps and folded ranges depend on grid contents and block state,
+// never on the scrolling offset or the selection.
+struct BlockLayout {
+    markers: Vec<BlockRange>,
+    projection: Projection,
+}
+
+impl Blocks {
+    pub(super) fn invalidate_layout(&mut self) {
+        self.layout.take();
+    }
 }
 
 struct Block {
@@ -94,7 +113,7 @@ struct ReflowAnchor {
     fingerprint: u64,
 }
 
-pub(super) struct Projection {
+struct Projection {
     hidden: Vec<Range<usize>>,
     total: usize,
     history: usize,
@@ -121,15 +140,15 @@ impl Projection {
     }
 }
 
-pub(super) struct Viewport {
+pub(super) struct Viewport<'a> {
     pub lines: Vec<Line>,
     pub history: usize,
     pub offset: usize,
-    markers: Vec<BlockRange>,
+    markers: &'a [BlockRange],
     raw_history: usize,
 }
 
-impl Viewport {
+impl Viewport<'_> {
     pub(super) fn project_search_markers(
         &self,
         rows: Arc<[SearchMarker]>,
@@ -221,34 +240,24 @@ impl Viewport {
     pub fn overlaps(&self, start: Line, end: Line) -> bool {
         self.lines.iter().any(|&line| line >= start && line <= end)
     }
-
-    pub fn runs(&self) -> Vec<(usize, Range<i32>)> {
-        let mut runs = Vec::new();
-        let mut start = 0;
-        while start < self.lines.len() {
-            let mut end = start + 1;
-            while end < self.lines.len() && self.lines[end].0 == self.lines[end - 1].0 + 1 {
-                end += 1;
-            }
-            runs.push((start, self.lines[start].0..self.lines[end - 1].0 + 1));
-            start = end;
-        }
-        runs
-    }
 }
 
 impl Terminal {
+    fn command_block(&self, id: u64) -> Option<&BlockRange> {
+        self.block_layout()
+            .markers
+            .iter()
+            .find(|block| block.marker.id == id)
+    }
+
     pub fn copy_command_block(&self, id: u64, part: BlockCopy) -> Option<String> {
-        let block = self
-            .block_ranges()
-            .into_iter()
-            .find(|b| b.marker.id == id)?;
+        let block = self.command_block(id)?;
         if matches!(part, BlockCopy::Command) {
             return (!block.details.command.is_empty()).then(|| block.details.command.clone());
         }
         let grid = self.term.grid();
         let mut text = String::new();
-        for row in block.output {
+        for row in block.output.clone() {
             let line = Line(row as i32 - grid.history_size() as i32);
             text.push_str(&self.row_text(line, 0..self.content_columns(line)));
             if !grid[line][Column(grid.columns() - 1)]
@@ -282,10 +291,7 @@ impl Terminal {
     }
 
     pub(super) fn command_block_range(&self, id: u64) -> Option<Range<usize>> {
-        self.block_ranges()
-            .into_iter()
-            .find(|b| b.marker.id == id)
-            .map(|b| b.header..b.output.end)
+        self.command_block(id).map(|b| b.header..b.output.end)
     }
 
     pub(super) fn sticky_command(&self, viewport: &Viewport) -> Option<CommandHeading> {
@@ -320,11 +326,7 @@ impl Terminal {
     }
 
     pub fn select_command_block(&mut self, id: u64) {
-        let Some(block) = self
-            .block_ranges()
-            .into_iter()
-            .find(|block| block.marker.id == id)
-        else {
+        let Some(block) = self.command_block(id) else {
             return;
         };
         let grid = self.term.grid();
@@ -355,6 +357,7 @@ impl Terminal {
 
     pub(super) fn clear_command_blocks(&mut self, screen_only: bool) {
         let history = self.term.grid().history_size();
+        self.blocks.invalidate_layout();
         self.blocks.items.retain(|block| {
             screen_only
                 && self
@@ -415,6 +418,7 @@ impl Terminal {
         map: &super::reflow::LogicalMap<'_>,
         previous: Vec<ReflowBlock>,
     ) -> Option<u64> {
+        self.blocks.invalidate_layout();
         self.blocks.items.clear();
         if previous.is_empty() || self.is_alternate() {
             return None;
@@ -465,7 +469,7 @@ impl Terminal {
         if let Some((id, screen_row)) = viewport_row
             && let Some(header) = self.main_tracker.positions.get(&id)
         {
-            let projection = self.projection(&self.block_ranges());
+            let projection = &self.block_layout().projection;
             let top = projection.physical(projection.visual(header).saturating_sub(screen_row));
             return self.main_tracker.id_at(top);
         }
@@ -505,6 +509,7 @@ impl Terminal {
     }
 
     pub(super) fn finish_command_block(&mut self) {
+        self.blocks.invalidate_layout();
         let grid = self.term.grid();
         let end = self
             .main_tracker
@@ -520,6 +525,17 @@ impl Terminal {
                 Arc::make_mut(&mut block.details).result = CommandResult::Unknown;
             }
         }
+    }
+
+    fn block_layout(&self) -> &BlockLayout {
+        self.blocks.layout.get_or_init(|| {
+            let markers = self.block_ranges();
+            let projection = self.projection(&markers);
+            BlockLayout {
+                markers,
+                projection,
+            }
+        })
     }
 
     fn block_ranges(&self) -> Vec<BlockRange> {
@@ -546,6 +562,8 @@ impl Terminal {
             let Some(start) = self.main_tracker.positions.get(&block.start) else {
                 continue;
             };
+            #[cfg(test)]
+            CHECKED_HEADERS.update(|n| n + 1);
             if !self.stamp_valid(block.header) {
                 continue;
             }
@@ -605,12 +623,14 @@ impl Terminal {
         projection.history.saturating_sub(top)
     }
 
-    pub(super) fn viewport(&self) -> Viewport {
+    pub(super) fn viewport(&self) -> Viewport<'_> {
         let grid = self.term.grid();
-        let markers = self.block_ranges();
-        let projection = self.projection(&markers);
+        let BlockLayout {
+            markers,
+            projection,
+        } = self.block_layout();
         let history = projection.history;
-        let offset = self.projected_offset(&projection);
+        let offset = self.projected_offset(projection);
         let start = history - offset;
         let rows = usize::from(self.size.rows)
             + usize::from(self.scroll_fraction > 0. && !self.is_alternate());
@@ -626,21 +646,12 @@ impl Terminal {
         }
     }
 
-    // Scrolling only needs the mapping between visible and physical rows.
-    fn scroll_projection(&self) -> Projection {
-        if self.blocks.items.iter().any(|block| block.collapsed) {
-            self.projection(&self.block_ranges())
-        } else {
-            self.projection(&[])
-        }
-    }
-
     pub fn scroll(&mut self, lines: i32) {
-        let projection = self.scroll_projection();
+        let projection = &self.block_layout().projection;
         let offset = self
-            .projected_offset(&projection)
+            .projected_offset(projection)
             .saturating_add_signed(lines as isize);
-        self.scroll_in_projection(&projection, offset);
+        self.scroll_projected(offset);
         self.finish_history_scroll();
     }
 
@@ -648,11 +659,11 @@ impl Terminal {
         if !lines.is_finite() || lines == 0. || self.is_alternate() {
             return;
         }
-        let projection = self.scroll_projection();
-        let position = (self.projected_offset(&projection) as f64 - self.scroll_fraction + lines)
+        let projection = &self.block_layout().projection;
+        let position = (self.projected_offset(projection) as f64 - self.scroll_fraction + lines)
             .clamp(0., projection.history as f64);
         let offset = position.ceil() as usize;
-        self.scroll_in_projection(&projection, offset);
+        self.scroll_projected(offset);
         self.scroll_fraction = (offset as f64 - position).clamp(0., 1.);
         self.finish_history_scroll();
     }
@@ -668,18 +679,12 @@ impl Terminal {
     }
 
     pub(super) fn scroll_projected(&mut self, offset: usize) {
-        let projection = self.scroll_projection();
-        self.scroll_in_projection(&projection, offset);
-    }
-
-    fn scroll_in_projection(&mut self, projection: &Projection, offset: usize) {
         self.scroll_fraction = 0.;
+        let projection = &self.block_layout().projection;
         let history = projection.history;
         let offset = offset.min(history);
-        if offset == 0 {
-            self.new_output = false;
-        }
         let raw_offset = if offset == 0 {
+            self.new_output = false;
             0
         } else {
             self.term
@@ -693,41 +698,36 @@ impl Terminal {
     }
 
     pub fn toggle_command_fold(&mut self, id: u64) {
-        if !self
-            .block_ranges()
-            .iter()
-            .any(|block| block.marker.id == id)
-        {
+        if self.command_block(id).is_none() {
             return;
         }
         if let Some(block) = self.blocks.items.iter_mut().find(|block| block.id == id) {
             block.collapsed = !block.collapsed;
+            self.blocks.invalidate_layout();
             self.version = self.version.wrapping_add(1);
         }
     }
 
     /// Open only the output containing the target and reuse the same row map for scrolling.
-    pub(super) fn expand_at(&mut self, line: Line) -> Projection {
+    pub(super) fn expand_at(&mut self, line: Line) {
         let row = (line.0 + self.term.grid().history_size() as i32) as usize;
-        let mut ranges = self.block_ranges();
-        if let Some(range) = ranges
-            .iter_mut()
+        if let Some(id) = self
+            .block_layout()
+            .markers
+            .iter()
             .find(|b| b.marker.collapsed && b.output.contains(&row))
-            && let Some(block) = self
-                .blocks
-                .items
-                .iter_mut()
-                .find(|b| b.id == range.marker.id)
+            .map(|b| b.marker.id)
+            && let Some(block) = self.blocks.items.iter_mut().find(|b| b.id == id)
         {
             block.collapsed = false;
-            range.marker.collapsed = false;
+            self.blocks.invalidate_layout();
         }
-        self.projection(&ranges)
     }
 
     pub(super) fn reveal_search_lines(&mut self, start: Line, end: Line) {
         self.scroll_fraction = 0.;
-        let projection = self.expand_at(start);
+        self.expand_at(start);
+        let projection = &self.block_layout().projection;
         let grid = self.term.grid();
         let top = projection.visual(grid.history_size() - grid.display_offset());
         let visual = |line: Line| projection.visual((grid.history_size() as i32 + line.0) as usize);
@@ -736,7 +736,7 @@ impl Terminal {
             .max((visual(end) + 1).saturating_sub(grid.screen_lines()))
             .min(visual(start));
         if next != top {
-            self.scroll_in_projection(&projection, projection.history.saturating_sub(next));
+            self.scroll_projected(projection.history.saturating_sub(next));
         }
         self.anchor_viewport();
     }
@@ -745,6 +745,48 @@ impl Terminal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scrolling_folds_reuses_validated_headers_until_grid_or_fold_changes() {
+        let mut terminal = Terminal::new(32, 8, 100);
+        for _ in 0..12 {
+            command(&mut terminal, "echo word", "word\r\n");
+        }
+        let before = terminal.snapshot();
+        let id = before.command_blocks.last().unwrap().marker.id;
+        terminal.toggle_command_fold(id);
+        let folded = terminal.snapshot();
+        assert!(folded.command_blocks.last().unwrap().marker.collapsed);
+        CHECKED_HEADERS.set(0);
+        terminal.scroll_fractional(1.5);
+        assert_eq!(terminal.snapshot().display_offset, 2);
+        terminal.scroll_to_bottom();
+        assert!(
+            terminal
+                .snapshot()
+                .command_blocks
+                .last()
+                .unwrap()
+                .marker
+                .collapsed
+        );
+        assert_eq!(CHECKED_HEADERS.get(), 0);
+        terminal.toggle_command_fold(id);
+        assert!(
+            !terminal
+                .snapshot()
+                .command_blocks
+                .last()
+                .unwrap()
+                .marker
+                .collapsed
+        );
+        command(&mut terminal, "echo next", "next\r\n");
+        assert_ne!(
+            terminal.snapshot().command_blocks.last().unwrap().marker.id,
+            id
+        );
+    }
 
     fn lines(terminal: &Terminal) -> Vec<String> {
         terminal
@@ -1037,6 +1079,23 @@ mod tests {
         assert_eq!(tick.line_id, marks.rows[1].line_id);
         assert!(t.select_search_marker(folded.search.query_id, tick.line_id));
         assert_eq!(t.search_status().current, Some(1));
+    }
+
+    #[test]
+    fn search_refresh_skips_archived_command_rows_after_unrelated_output() {
+        let mut terminal = Terminal::new(24, 4, 120);
+        command(&mut terminal, "first", "needle\r\n");
+        command(&mut terminal, "second", &"needle\r\n".repeat(64));
+        terminal.start_scoped_search("needle".into(), true, SearchScope::Command(2));
+        let initial = terminal.search_step(128);
+        assert!(initial.complete);
+        assert_eq!(initial.matches, 64);
+
+        command(&mut terminal, "third", "needle\r\n");
+        let refreshed = terminal.search_step(4);
+        assert!(refreshed.complete);
+        assert_eq!(refreshed.matches, 64);
+        assert_eq!(refreshed.scanned_rows, initial.total_rows);
     }
 
     #[test]

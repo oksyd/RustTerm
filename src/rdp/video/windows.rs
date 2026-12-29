@@ -1,12 +1,12 @@
 //! An MTA owns all Media Foundation and D3D interfaces for a graphics surface.
 //! The RDP protocol task can migrate between Tokio workers.
-use super::media_foundation;
+use super::{Damage, media_foundation};
 
 use rustrdp::{Avc420Decoder, Avc420Output, Limits};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 
-type Job = (Arc<[u8]>, Vec<u8>);
+type Job = (Arc<[u8]>, Vec<u8>, Option<Vec<Damage>>);
 
 struct Decoder {
     jobs: Option<mpsc::SyncSender<Job>>,
@@ -33,9 +33,9 @@ pub(in crate::rdp) fn create(limits: Limits) -> Option<Box<dyn Avc420Decoder>> {
             let Ok(mut decoder) = media_foundation::Decoder::open(&api, limits) else {
                 return;
             };
-            while let Ok((sample, mut pixels)) = requests.recv() {
+            while let Ok((sample, mut pixels, regions)) = requests.recv() {
                 let status = decoder
-                    .decode(&api, &sample, &mut pixels)
+                    .decode(&api, &sample, &mut pixels, regions.as_deref())
                     .unwrap_or(Avc420Output::Unavailable);
                 if results.send((status, pixels)).is_err() {
                     break;
@@ -52,10 +52,33 @@ pub(in crate::rdp) fn create(limits: Limits) -> Option<Box<dyn Avc420Decoder>> {
 
 impl Avc420Decoder for Decoder {
     fn decode(&mut self, sample: Arc<[u8]>, pixels: &mut Vec<u8>) -> Avc420Output {
+        self.submit(sample, pixels, None)
+    }
+
+    fn decode_regions(
+        &mut self,
+        sample: Arc<[u8]>,
+        pixels: &mut Vec<u8>,
+        regions: Vec<Damage>,
+    ) -> Avc420Output {
+        self.submit(sample, pixels, Some(regions))
+    }
+}
+
+impl Decoder {
+    fn submit(
+        &mut self,
+        sample: Arc<[u8]>,
+        pixels: &mut Vec<u8>,
+        regions: Option<Vec<Damage>>,
+    ) -> Avc420Output {
         let Some(jobs) = &self.jobs else {
             return Avc420Output::Unavailable;
         };
-        if jobs.send((sample, std::mem::take(pixels))).is_err() {
+        if jobs
+            .send((sample, std::mem::take(pixels), regions))
+            .is_err()
+        {
             return Avc420Output::Unavailable;
         }
         match self

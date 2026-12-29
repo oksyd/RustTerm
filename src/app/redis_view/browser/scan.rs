@@ -20,6 +20,7 @@ enum Progress {
 
 pub(in super::super) struct Scan {
     keys: Vec<Vec<u8>>,
+    key_bytes: usize,
     // Plain SCAN has no type metadata. Retain explicit inspections of keys
     // from this scan only. Sorted appends may change every row index.
     inspected: HashMap<Vec<u8>, KeyType>,
@@ -35,6 +36,7 @@ impl Default for Scan {
     fn default() -> Self {
         Self {
             keys: Vec::new(),
+            key_bytes: 0,
             inspected: HashMap::new(),
             pending_typed_insert: None,
             kind: None,
@@ -67,8 +69,9 @@ impl Scan {
     }
 
     pub(in super::super) fn replace(&mut self, page: KeyPage) {
-        self.keys.clear();
-        self.inspected.clear();
+        self.keys = Vec::new();
+        self.key_bytes = 0;
+        self.inspected = HashMap::new();
         self.pending_typed_insert = None;
         self.tree.focused_group = None;
         self.scroll.scroll_to_item_strict(0, ScrollStrategy::Top);
@@ -105,20 +108,23 @@ impl Scan {
     fn extend(&mut self, mut page: KeyPage) {
         page.keys.sort_unstable();
         page.keys.dedup();
-        let mut remaining =
-            MAX_KEY_BYTES.saturating_sub(self.keys.iter().map(Vec::len).sum::<usize>());
+        let mut remaining = MAX_KEY_BYTES - self.key_bytes;
         let mut count = MAX_KEYS.saturating_sub(self.keys.len());
+        let mut added = Vec::new();
         let mut limited = false;
         page.keys.retain(|key| {
-            if key_index(&self.keys, key).is_some() {
+            let Err(index) = self.keys.binary_search(key) else {
                 return false;
-            }
+            };
             if count == 0 || key.len() > remaining {
                 limited = true;
                 return false;
             }
             count -= 1;
             remaining -= key.len();
+            if !self.keys.is_empty() {
+                added.push(index + added.len());
+            }
             true
         });
         self.progress = match NonZeroU64::new(page.next_cursor) {
@@ -127,23 +133,53 @@ impl Scan {
             Some(next) => Progress::More(next),
             None => Progress::Complete,
         };
-        if page.keys.is_empty() && !self.keys.is_empty() {
-            return;
+        self.key_bytes = MAX_KEY_BYTES - remaining;
+        if self.keys.is_empty() {
+            self.keys = page.keys;
+            self.tree.replace(&self.keys);
+        } else if let Some(&first) = added.first() {
+            // The duplicate checks already located every insertion point.
+            // Move runs of key handles without comparing the key bytes again.
+            let mut tail = self.keys.split_off(first).into_iter();
+            self.keys.reserve(tail.len() + page.keys.len());
+            for (&index, key) in added.iter().zip(page.keys) {
+                self.keys
+                    .extend(tail.by_ref().take(index - self.keys.len()));
+                self.keys.push(key);
+            }
+            self.keys.extend(tail);
+            self.tree.inserted(&self.keys, &added);
         }
-        self.keys.extend(page.keys);
-        // Stable sort merges the two pre-sorted runs in linear time.
-        self.keys.sort();
-        self.tree.replace(&self.keys);
     }
 
     pub(in super::super) fn remove(&mut self, key: &[u8]) {
         if let Some(index) = key_index(&self.keys, key) {
-            self.inspected.remove(key);
-            self.preserving_position(|scan| {
-                scan.keys.remove(index);
-                scan.tree.replace(&scan.keys);
-            });
+            self.remove_sorted(&[(index, key)]);
         }
+    }
+
+    fn remove_sorted(&mut self, removed: &[(usize, &[u8])]) {
+        if removed.is_empty() {
+            return;
+        }
+        self.preserving_position(|scan| {
+            for &(_, key) in removed {
+                scan.inspected.remove(key);
+                scan.key_bytes -= key.len();
+            }
+            if let [(index, _)] = removed {
+                scan.keys.remove(*index);
+            } else {
+                let mut deleted = removed.iter().map(|&(i, _)| i).peekable();
+                let mut index = 0;
+                scan.keys.retain(|_| {
+                    let keep = deleted.next_if_eq(&index).is_none();
+                    index += 1;
+                    keep
+                });
+            }
+            scan.tree.removed(&scan.keys, removed);
+        });
     }
 
     pub(in super::super) fn apply_console_changes(&mut self, effect: CommandEffect) {
@@ -161,14 +197,14 @@ impl Scan {
                     self.insert_visible(to);
                 }
             }
-            CommandEffect::Delete(removed) => self.preserving_position(|scan| {
-                scan.inspected.retain(|key, _| !removed.contains(key));
-                let before = scan.keys.len();
-                scan.keys.retain(|key| !removed.contains(key));
-                if scan.keys.len() != before {
-                    scan.tree.replace(&scan.keys);
-                }
-            }),
+            CommandEffect::Delete(removed) => {
+                let mut deleted: Vec<_> = removed
+                    .iter()
+                    .filter_map(|key| key_index(&self.keys, key).map(|i| (i, key.as_slice())))
+                    .collect();
+                deleted.sort_unstable_by_key(|&(i, _)| i);
+                self.remove_sorted(&deleted);
+            }
         }
     }
 
@@ -189,15 +225,14 @@ impl Scan {
         let Err(index) = self.keys.binary_search(&key) else {
             return;
         };
-        if self.keys.len() == MAX_KEYS
-            || self.keys.iter().map(Vec::len).sum::<usize>() + key.len() > MAX_KEY_BYTES
-        {
+        if self.keys.len() == MAX_KEYS || key.len() > MAX_KEY_BYTES - self.key_bytes {
             self.progress = Progress::Limited;
             return;
         }
         self.preserving_position(|scan| {
+            scan.key_bytes += key.len();
             scan.keys.insert(index, key);
-            scan.tree.replace(&scan.keys);
+            scan.tree.inserted(&scan.keys, &[index]);
         });
     }
 
@@ -279,6 +314,184 @@ mod tests {
         scan.replace(page(&[b"other-db"], 0));
         scan.record_type(b"order:5", KeyType::Hash);
         assert_eq!(scan.keys(), [b"other-db".to_vec()]);
+    }
+
+    #[test]
+    fn a_small_new_scan_releases_the_previous_large_results_and_keeps_shared_folders() {
+        let mut scan = Scan::default();
+        for batch in 0..4 {
+            scan.append(KeyPage {
+                keys: (0..128)
+                    .map(|n| format!("group{batch}{n:03}:child:key").into_bytes())
+                    .collect(),
+                next_cursor: batch + 1,
+            });
+        }
+        for n in 0..128 {
+            scan.record_type(
+                format!("group0{n:03}:child:key").as_bytes(),
+                KeyType::String,
+            );
+        }
+        scan.toggle(0);
+        scan.replace(page(&[b"group0000:child:key", b"other"], 0));
+        assert_eq!(scan.keys().len(), 2);
+        assert_eq!(scan.tree.rows.len(), 2);
+        assert!(scan.tree.rows[0].namespace.unwrap().collapsed);
+        assert_eq!(scan.key_type(b"group0000:child:key"), None);
+        let retained = scan.keys.capacity() * size_of::<Vec<u8>>()
+            + scan.inspected.capacity() * size_of::<(Vec<u8>, KeyType)>()
+            + scan.tree.rows.capacity() * size_of::<tree::Row>();
+        assert!(
+            retained < 1024,
+            "retained {retained} bytes of list buffers for two keys"
+        );
+        scan.toggle(0);
+        assert_eq!(scan.tree.locate(0), Some(2));
+    }
+
+    #[test]
+    fn interleaved_binary_keys_match_a_fresh_scan_after_local_changes() {
+        let mut scan = Scan::default();
+        let mut expected = std::collections::BTreeSet::new();
+        for batch in [
+            page(&[b"a:b:1", b"a:z", b"a:b:c:d:e:f:g:h", b"\xff:x"], 1),
+            page(&[b"a:", b"a:b:2", b"a:b:1", b"a:b:c:d:e:f:g:i", b"\0"], 2),
+            page(&[b"a", b"::", b"a:", b"a::b", b"a:b:2", b"\xff:y"], 3),
+            page(&[b"", b"::", b":::", b"a:b:c:d:e:f:g:", b"\xff:"], 0),
+        ] {
+            expected.extend(batch.keys.iter().cloned());
+            scan.append(batch);
+            assert!(scan.keys.iter().eq(expected.iter()));
+            let mut fresh = tree::Tree::default();
+            fresh.replace(&scan.keys);
+            assert_eq!(scan.tree.rows, fresh.rows);
+        }
+        scan.apply_console_changes(CommandEffect::Rename {
+            from: b"a:z".to_vec(),
+            to: b"a:b:1".to_vec(),
+        });
+        scan.apply_console_changes(CommandEffect::Delete(
+            [b"a:b:2".to_vec(), b"unknown".to_vec()].into(),
+        ));
+        scan.insert(b"new:key".to_vec());
+        assert_eq!(
+            scan.key_bytes,
+            scan.keys.iter().map(Vec::len).sum::<usize>()
+        );
+        let mut fresh = tree::Tree::default();
+        fresh.replace(&scan.keys);
+        assert_eq!(scan.tree.rows, fresh.rows);
+    }
+
+    #[test]
+    fn local_deletions_and_renames_keep_unrelated_rows_and_scroll_position() {
+        let mut scan = Scan::default();
+        scan.replace(page(&[b"a:1", b"b:1", b"b:2", b"z:1", b"z:2"], 42));
+        scan.toggle(2);
+        let handle = scan.scroll.0.borrow().base_handle.clone();
+        handle.set_offset(gpui::point(px(0.), px(-2.25 * metrics::ROW)));
+        tree::ROWS_BUILT.set(0);
+        scan.apply_console_changes(CommandEffect::Delete(
+            [b"a:1".to_vec(), b"b:1".to_vec()].into(),
+        ));
+        assert_eq!(scan.tree.focused_group, Some(0));
+        assert_eq!(handle.offset().y, px(-0.25 * metrics::ROW));
+        let folder = scan.tree.rows[0].namespace.unwrap();
+        assert!(folder.collapsed);
+        assert_eq!(folder.count, 1);
+        assert_eq!(tree::ROWS_BUILT.get(), 0);
+        scan.apply_console_changes(CommandEffect::Rename {
+            from: b"z:1".to_vec(),
+            to: b"z:3".to_vec(),
+        });
+        assert_eq!(tree::ROWS_BUILT.get(), 1);
+        let rows = scan.tree.rows.clone();
+        scan.tree.replace(&scan.keys);
+        assert_eq!(rows, scan.tree.rows);
+        scan.switch_layout();
+        tree::ROWS_BUILT.set(0);
+        scan.remove(b"b:2");
+        scan.remove(b"z:3");
+        assert_eq!(scan.keys(), [b"z:2".to_vec()]);
+        assert_eq!(scan.tree.rows.len(), 1);
+        assert_eq!(tree::ROWS_BUILT.get(), 0);
+        scan.switch_layout();
+        scan.insert(b"b:3".to_vec());
+        assert!(!scan.tree.rows[0].namespace.unwrap().collapsed);
+        assert_eq!(scan.next(), 42);
+    }
+
+    #[test]
+    fn adding_siblings_under_one_root_only_projects_new_branches() {
+        let mut scan = Scan::default();
+        scan.replace(KeyPage {
+            keys: (0..100)
+                .map(|n| format!("app:tenant{n:02}:item:1").into_bytes())
+                .collect(),
+            next_cursor: 1,
+        });
+        scan.toggle(2);
+        tree::ROWS_BUILT.set(0);
+        scan.append(page(
+            &[
+                b"app:tenant00:item:0",
+                b"app:tenant42:item:3",
+                b"app:tenant42:item:4",
+                b"app:tenant99:new:1",
+            ],
+            2,
+        ));
+        let rebuilt = tree::ROWS_BUILT.get();
+        let rows = scan.tree.rows.clone();
+        scan.tree.replace(&scan.keys);
+        assert_eq!(rows, scan.tree.rows);
+        assert!(rebuilt <= 10, "rebuilt {rebuilt} rows");
+    }
+
+    #[test]
+    fn scattered_pages_leave_untouched_namespaces_intact() {
+        let mut scan = Scan::default();
+        scan.replace(KeyPage {
+            keys: (0..100)
+                .map(|n| format!("group{n:02}:item:1").into_bytes())
+                .collect(),
+            next_cursor: 1,
+        });
+        scan.toggle(3);
+        for flat in [false, true] {
+            if flat {
+                scan.switch_layout();
+            }
+            tree::ROWS_BUILT.set(0);
+            let additions = if flat {
+                page(
+                    &[b"group04:item:2", b"group80:item:3", b"group99:item:1"],
+                    0,
+                )
+            } else {
+                page(
+                    &[
+                        b"group01:item:0",
+                        b"group45:item:1",
+                        b"group45:item:2",
+                        b"group97:item:0",
+                        b"group97:item:3",
+                        b"x",
+                    ],
+                    2,
+                )
+            };
+            scan.append(additions);
+            let rebuilt = tree::ROWS_BUILT.get();
+            let rows = scan.tree.rows.clone();
+            scan.tree.replace(&scan.keys);
+            assert_eq!(rows, scan.tree.rows);
+            assert!(
+                rebuilt <= if flat { 2 } else { 11 },
+                "rebuilt {rebuilt} rows"
+            );
+        }
     }
 
     #[test]

@@ -103,7 +103,7 @@ fn desktop_frame(sequence: u64, shade: u8, published_at: Instant) -> Arc<RdpFram
             y: 0,
             width: 128,
             height: 96,
-            pixels,
+            pixels: pixels.into(),
         })],
         remote_windows: vec![],
         acknowledgement: None,

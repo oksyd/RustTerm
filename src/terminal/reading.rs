@@ -8,19 +8,25 @@ use alacritty_terminal::{
     term::cell::{Cell, Flags, LineLength},
 };
 use regex::{Regex, RegexBuilder};
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::ops::Range;
+use std::sync::{Arc, OnceLock};
 
 #[cfg(test)]
-thread_local! { static MARK_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static MARK_CANDIDATES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROW_REINDEXES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INDEXED_MATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static STAMPED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 pub const MAX_SEARCH_RESULTS: usize = 10_000;
 pub const MAX_QUERY_BYTES: usize = 4096;
 const MAX_MATCHER_BYTES: usize = 1024 * 1024;
-const MAX_LOGICAL_BYTES: usize = 64 * 1024;
+const SEARCH_CHUNK_BYTES: usize = 64 * 1024;
 // Independent caps cover result payloads, scan metadata and the UTF-8 byte map.
-// Including geometric allocation growth and a temporary row, these stay below
-// a conservative 32 MiB search working-set allowance per terminal.
+// Including geometric allocation growth, these stay below a conservative
+// 32 MiB search working-set allowance per terminal.
 const MAX_SEARCH_ROWS: usize = 65_536;
 const MAX_RESULT_BYTES: usize = 2 * 1024 * 1024;
 type SearchKey = (u64, usize, u64, usize);
@@ -132,6 +138,8 @@ impl Positions {
         self.entries.contains_key(id)
     }
     fn insert(&mut self, id: u64, index: usize) {
+        #[cfg(test)]
+        ROW_REINDEXES.update(|n| n + 1);
         self.entries.insert(id, self.origin.wrapping_add(index));
     }
     fn remove(&mut self, id: &u64) {
@@ -142,10 +150,17 @@ impl Positions {
 #[derive(Default)]
 pub(super) struct Tracker {
     ids: HashMap<usize, u64>,
-    order: std::collections::VecDeque<usize>,
+    order: VecDeque<usize>,
     history: usize,
     pub positions: Positions,
 }
+
+struct RowChanges {
+    removed: Vec<usize>,
+    retained_history: Range<usize>,
+    unchanged_positions: usize,
+}
+
 impl Tracker {
     pub fn retire(&mut self, address: usize) {
         if let Some(id) = self.ids.remove(&address) {
@@ -160,7 +175,7 @@ impl Tracker {
         rows: usize,
         mut address: impl FnMut(usize) -> usize,
         next_id: &mut u64,
-    ) -> Vec<usize> {
+    ) -> RowChanges {
         let first = address(0);
         let dropped = self.ids.get(&first).and_then(|id| self.positions.get(id));
         let mut removed = Vec::new();
@@ -176,19 +191,29 @@ impl Tracker {
         } else {
             0
         };
+        let dropped = dropped.unwrap_or(0);
+        // In-place edits preserve the live row identities, but only history
+        // is immutable for search. A retired row can reuse its old address.
+        let mut unchanged = stable;
+        if self.ids.len() == self.order.len() {
+            let shared = self.order.len().min(history + rows);
+            while unchanged < shared && self.order[unchanged] == address(unchanged) {
+                unchanged += 1;
+            }
+        }
         let previous: HashMap<_, _> = self
             .order
-            .drain(stable..)
+            .drain(unchanged..)
             .enumerate()
             .map(|(index, old)| {
                 let id = self.ids.remove(&old);
                 if let Some(id) = id {
                     self.positions.remove(&id);
                 }
-                (old, (id, stable + index + dropped.unwrap_or(0)))
+                (old, (id, unchanged + index + dropped))
             })
             .collect();
-        for index in stable..history + rows {
+        for index in unchanged..history + rows {
             let current = if index == 0 { first } else { address(index) };
             let id = previous
                 .get(&current)
@@ -206,7 +231,11 @@ impl Tracker {
         removed.retain(|address| !self.ids.contains_key(address));
         self.history = history;
         self.shrink_excess();
-        removed
+        RowChanges {
+            removed,
+            retained_history: dropped..dropped + stable,
+            unchanged_positions: if dropped == 0 { unchanged } else { 0 },
+        }
     }
     pub fn reset(&mut self, addresses: impl Iterator<Item = usize>, next_id: &mut u64) {
         *self = Self::default();
@@ -240,6 +269,135 @@ impl Tracker {
 #[cfg(test)]
 mod tracker_tests {
     use super::*;
+
+    #[test]
+    fn plain_history_search_uses_columns_directly_even_on_hits() {
+        let mut terminal = Terminal::new(100, 5, 100);
+        terminal.feed(&b"plain text\r\nanother line\r\n".repeat(40));
+        terminal.start_search("text".into(), true);
+        assert_eq!(terminal.search_step(100).matches, 40);
+        let state = terminal.search.as_ref().unwrap();
+        assert!(
+            state
+                .results
+                .iter()
+                .all(|hit| hit.start_column == 6 && hit.end_column == 9)
+        );
+        assert_eq!(
+            state.map.capacity(),
+            0,
+            "plain lines do not need a byte map"
+        );
+    }
+
+    #[test]
+    fn unchanged_selected_word_preserves_highlights_without_reading_its_text_again() {
+        let mut terminal = Terminal::new(20, 3, 10);
+        terminal.feed(b"word word\r\nother");
+        terminal.begin_selection(1, 0, SelectionKind::Word);
+        let first = terminal.snapshot();
+        assert!(first.lines[0].cells[5].selection_match);
+        STAMPED_ROWS.set(0);
+        let again = terminal.snapshot();
+        assert!(Arc::ptr_eq(&first.lines[0].cells, &again.lines[0].cells));
+        assert!(again.lines[0].cells[5].selection_match);
+        assert_eq!(STAMPED_ROWS.get(), 0);
+        terminal.set_selection_highlight(false);
+        assert!(!terminal.snapshot().lines[0].cells[5].selection_match);
+    }
+
+    #[test]
+    fn dragging_both_ways_restamps_only_the_changed_edges() {
+        for (start, end, next) in [(0, 61, 62), (62, 1, 0)] {
+            let mut terminal = Terminal::new(16, 64, 100);
+            terminal.feed(&b"abcdef\r\n".repeat(63));
+            terminal.begin_selection(1, start, SelectionKind::Character);
+            terminal.update_selection(4, end);
+            for row in [next, end] {
+                STAMPED_ROWS.set(0);
+                terminal.update_selection(4, row);
+                let visits = STAMPED_ROWS.get();
+                let text = terminal.selected_text().unwrap();
+                assert_eq!(text.lines().count(), usize::from(start.abs_diff(row)) + 1);
+                if start < row {
+                    assert!(text.starts_with("bcdef\n") && text.ends_with("\nabcde"));
+                } else {
+                    assert!(text.starts_with("ef\n") && text.ends_with("\nab"));
+                }
+                assert!(visits <= 4, "drag stamped {visits} rows");
+            }
+            terminal.feed(b"\x1b[32;1HX");
+            assert!(terminal.snapshot().selection_invalidated);
+            assert!(terminal.selected_text().is_none());
+        }
+    }
+
+    #[test]
+    fn output_reuses_search_ticks_until_their_rows_move_even_between_search_steps() {
+        let mut terminal = Terminal::new(16, 3, 4);
+        terminal.feed(b"hit\r\n1\r\nhit\r\n3\r\n4\r\n5");
+        let query = terminal.start_search("hit".into(), true);
+        assert_eq!(terminal.search_step(30).matches, 2);
+        let initial = terminal.snapshot().search_markers.rows;
+        for output in [b"\r42%".as_slice(), b"\r\n6"] {
+            terminal.feed(output);
+            let ticks = terminal.snapshot().search_markers.rows;
+            assert!(Arc::ptr_eq(&ticks, &initial));
+        }
+        terminal.feed(b"\r\n7");
+        let moved = terminal.snapshot().search_markers.rows;
+        assert_eq!(
+            moved.as_ref(),
+            &[SearchMarker {
+                row: 1,
+                line_id: initial[1].line_id
+            }]
+        );
+        assert_eq!(initial[1].row, 2);
+        assert!(!terminal.select_search_marker(query, initial[0].line_id));
+        assert!(terminal.select_search_marker(query, moved[0].line_id));
+        assert_eq!(terminal.snapshot().search_markers.current, Some(1));
+    }
+
+    #[test]
+    fn sequential_search_slices_index_each_hit_once_and_keep_published_markers() {
+        let mut terminal = Terminal::new(16, 3, 300);
+        terminal.feed(&b"hit hit\r\n".repeat(200));
+        terminal.start_search("hit".into(), true);
+        INDEXED_MATCHES.set(0);
+        assert_eq!(terminal.search_step(1).matches, 2);
+        let first = terminal.snapshot().search_markers;
+        while !terminal.search_step(1).complete {}
+        assert_eq!(first.rows.len(), 1);
+        let snapshot = terminal.snapshot();
+        assert_eq!(snapshot.search_markers.rows.len(), 200);
+        assert_eq!(snapshot.search_markers.rows[199].row, 199);
+        assert_eq!(terminal.search_results().len(), 400);
+        assert_eq!(INDEXED_MATCHES.get(), 400);
+    }
+
+    #[test]
+    fn in_place_echo_keeps_row_positions_without_reindexing() {
+        let mut terminal = Terminal::new(20, 100, 100);
+        terminal.feed(b"header\x1b[100;1Hprogress");
+        let before = terminal.snapshot();
+        ROW_REINDEXES.set(0);
+        terminal.feed(b"\r42%");
+        let after = terminal.snapshot();
+        assert_eq!(after.lines[99].cells[2].text, "%");
+        assert!(
+            before
+                .lines
+                .iter()
+                .zip(&after.lines)
+                .all(|(a, b)| a.id == b.id)
+        );
+        assert_eq!(ROW_REINDEXES.get(), 0);
+        terminal.feed(b"\r\nnext");
+        let scrolled = terminal.snapshot();
+        assert_eq!(scrolled.lines[98].id, after.lines[99].id);
+        assert_ne!(scrolled.lines[99].id, after.lines[99].id);
+    }
 
     #[test]
     fn ordinary_output_updates_only_the_changed_tail_of_history() {
@@ -277,9 +435,30 @@ mod tracker_tests {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct SelectionAnchor {
-    pub stamps: Vec<RowStamp>,
+    pub stamps: VecDeque<RowStamp>,
     pub start: (u64, usize),
     pub end: (u64, usize),
+}
+
+impl SelectionAnchor {
+    // Both ends can change their column bounds or soft-wrap checks. Only
+    // rows strictly inside both ranges are guaranteed to use the same stamp.
+    fn retain_interior(
+        mut self,
+        positions: &Positions,
+        first: usize,
+        last: usize,
+    ) -> Option<(VecDeque<RowStamp>, Range<usize>)> {
+        let old = positions.get(&self.start.0)?;
+        let start = old.max(first) + 1;
+        let end = (old + self.stamps.len() - 1).min(last);
+        if start >= end {
+            return None;
+        }
+        self.stamps.truncate(end - old);
+        self.stamps.drain(..start - old);
+        Some((self.stamps, start..end))
+    }
 }
 
 pub(super) enum SelectionOrigin {
@@ -358,15 +537,23 @@ enum ResultCoverage {
 pub(super) struct SearchState {
     pub status: SearchStatus,
     pub results: Vec<SearchMatch>,
-    by_row: HashMap<u64, std::ops::Range<usize>>,
-    marker_rows: Arc<[SearchMarker]>,
+    by_row: HashMap<u64, Range<usize>>,
+    marker_rows: Vec<SearchMarker>,
+    published_markers: OnceLock<Arc<[SearchMarker]>>,
     pub watermark: Vec<u64>,
     pub cursor: usize,
     pub pending: String,
-    pub map: Vec<(u64, usize, usize)>,
+    // Row slot and inclusive columns, only for nontrivial byte-to-cell mappings.
+    map: Vec<(usize, usize, usize)>,
     pub pending_rows: Vec<RowStamp>,
     pub matcher: Option<Regex>,
     pub scanned: HashMap<u64, u64>,
+    // History present at the start of the pass and still immutable. Rows
+    // scrolled off the live screen since then may have changed before scrolling.
+    stable_history: usize,
+    // Prefix with the same row IDs at the same indices since validation.
+    // In-place edits invalidate matches but leave scrollbar positions intact.
+    unchanged_positions: usize,
     pub dirty: bool,
     validated_content_version: Option<u64>,
     result_keys: HashSet<SearchKey>,
@@ -376,7 +563,7 @@ pub(super) struct SearchState {
     pending_navigation: SearchSteps,
 }
 impl SearchState {
-    pub fn new(id: u64, mut query: String, case_sensitive: bool, rows: Vec<u64>) -> Self {
+    fn new(id: u64, mut query: String, case_sensitive: bool, scope: SearchScope) -> Self {
         let oversized = query.len() > MAX_QUERY_BYTES;
         if oversized {
             let mut end = MAX_QUERY_BYTES;
@@ -401,55 +588,99 @@ impl SearchState {
             })
             .flatten();
         let truncated = oversized || (searchable && matcher.is_none());
-        let row_limit_reached = rows.len() > MAX_SEARCH_ROWS;
-        let mut state = Self {
+        Self {
             status: SearchStatus {
                 query_id: id,
                 query,
                 case_sensitive,
-                total_rows: rows.len(),
+                scope,
+                complete: matcher.is_none(),
                 truncated,
                 ..Default::default()
             },
             results: Vec::new(),
             by_row: HashMap::new(),
-            marker_rows: Arc::default(),
-            watermark: rows,
+            marker_rows: Vec::new(),
+            published_markers: OnceLock::new(),
+            watermark: Vec::new(),
             cursor: 0,
             pending: String::new(),
             map: Vec::new(),
             pending_rows: Vec::new(),
             matcher,
             scanned: HashMap::new(),
+            stable_history: 0,
+            unchanged_positions: usize::MAX,
             dirty: false,
             validated_content_version: None,
             result_keys: HashSet::new(),
             result_bytes: 0,
-            row_limit_reached,
+            row_limit_reached: false,
             coverage: ResultCoverage::Prefix,
             pending_navigation: SearchSteps::default(),
-        };
-        state.watermark.truncate(MAX_SEARCH_ROWS);
-        state.status.total_rows = state.watermark.len();
-        if state.matcher.is_none() {
-            state.status.complete = true;
-            state.watermark.clear();
         }
-        state
     }
-    fn index_results(&mut self, positions: &Positions) {
-        self.by_row.clear();
-        for (index, item) in self.results.iter().enumerate() {
+    fn reconcile_rows(&mut self, changes: &RowChanges) {
+        let retained = &changes.retained_history;
+        self.stable_history = self
+            .stable_history
+            .min(retained.end)
+            .saturating_sub(retained.start);
+        self.unchanged_positions = self.unchanged_positions.min(changes.unchanged_positions);
+        if self
+            .marker_rows
+            .last()
+            .is_some_and(|m| m.row >= changes.unchanged_positions)
+        {
+            self.published_markers.take();
+        }
+    }
+
+    fn markers(&self, positions: &Positions) -> Arc<[SearchMarker]> {
+        self.published_markers
+            .get_or_init(|| {
+                let split = self
+                    .marker_rows
+                    .partition_point(|m| m.row < self.unchanged_positions);
+                if split == self.marker_rows.len() {
+                    return self.marker_rows.as_slice().into();
+                }
+                // A paint can precede the next search step, especially for capped
+                // searches. Resolve each affected line once, regardless of hit count.
+                let mut rows = Vec::with_capacity(self.marker_rows.len());
+                rows.extend_from_slice(&self.marker_rows[..split]);
+                rows.extend(self.marker_rows[split..].iter().filter_map(|m| {
+                    let row = positions.get(&m.line_id)?;
+                    Some(SearchMarker { row, ..*m })
+                }));
+                rows[split..].sort_unstable_by_key(|m| m.row);
+                rows.into()
+            })
+            .clone()
+    }
+
+    fn index_results(&mut self, positions: &Positions, start: usize) {
+        if start == 0 {
+            self.by_row.clear();
+            self.marker_rows.clear();
+        }
+        self.published_markers.take();
+        for (index, item) in self.results.iter().enumerate().skip(start) {
+            #[cfg(test)]
+            INDEXED_MATCHES.update(|n| n + 1);
             for stamp in &item.rows {
                 self.by_row.entry(stamp.id).or_insert(index..index).end = index + 1;
             }
         }
-        self.marker_rows = self.result_rows(positions);
+        Self::append_markers(&mut self.marker_rows, &self.results[start..], positions);
     }
 
-    fn result_rows(&self, positions: &Positions) -> Arc<[SearchMarker]> {
-        let mut rows = Vec::new();
-        for item in &self.results {
+    fn append_markers(
+        rows: &mut Vec<SearchMarker>,
+        matches: &[SearchMatch],
+        positions: &Positions,
+    ) {
+        for item in matches {
             let line_id = item.rows[0].id;
             if let Some(row) = positions.get(&line_id) {
                 let marker = SearchMarker { row, line_id };
@@ -458,36 +689,43 @@ impl SearchState {
                 }
             }
         }
-        rows.into()
     }
 
-    fn finish_logical_line(&mut self) {
+    // Only the new suffix and its boundary need checking for an ordered scan.
+    // Reflow, overlapping matches or edits above the tail require a full merge.
+    fn can_append(&self, retained: usize, positions: &Positions) -> bool {
+        self.results[retained.saturating_sub(1)..]
+            .windows(2)
+            .all(|pair| {
+                let (_, _, last, end) = pair[0].key();
+                let (first, start, _, _) = pair[1].key();
+                (positions.get(&last), end) < (positions.get(&first), start)
+            })
+    }
+
+    fn collect_matches(&mut self) -> usize {
+        let mut consumed = 0;
         if !self.pending.is_empty()
             && let Some(matcher) = &self.matcher
         {
-            let rows: HashMap<_, _> = self
-                .pending_rows
-                .iter()
-                .enumerate()
-                .map(|(i, row)| (row.id, i))
-                .collect();
             for found in matcher.find_iter(&self.pending) {
-                let Some(&(start_id, start_column, _)) = self.map.get(found.start()) else {
-                    continue;
+                consumed = found.end();
+                let (first, start_column, last, end_column) = if self.map.is_empty() {
+                    (0, found.start(), 0, found.end() - 1)
+                } else {
+                    let (first, start, _) = self.map[found.start()];
+                    let (last, _, end) = self.map[found.end() - 1];
+                    (first, start, last, end)
                 };
-                let Some(&(end_id, _, end_column)) = self.map.get(found.end() - 1) else {
-                    continue;
-                };
-                let key = (start_id, start_column, end_id, end_column);
+                let key = (
+                    self.pending_rows[first].id,
+                    start_column,
+                    self.pending_rows[last].id,
+                    end_column,
+                );
                 if self.result_keys.contains(&key) {
                     continue;
                 }
-                let Some(&first) = rows.get(&start_id) else {
-                    continue;
-                };
-                let Some(&last) = rows.get(&end_id) else {
-                    continue;
-                };
                 let charge = std::mem::size_of::<SearchMatch>()
                     + (last - first + 1) * std::mem::size_of::<RowStamp>()
                     + 64;
@@ -508,6 +746,35 @@ impl SearchState {
                 self.results.push(candidate);
             }
         }
+        consumed
+    }
+
+    fn continue_logical_line(&mut self) {
+        let consumed = self.collect_matches();
+        // Literal matching with Unicode simple folding consumes one scalar per
+        // query scalar. Keep at most N-1 unmatched scalars across the boundary.
+        let overlap = self.status.query.chars().count().saturating_sub(1);
+        let split = self
+            .pending
+            .char_indices()
+            .rev()
+            .nth(overlap)
+            .map_or(0, |(offset, ch)| offset + ch.len_utf8())
+            .max(consumed);
+        self.pending.drain(..split);
+        self.map.drain(..split);
+        let rows = self
+            .map
+            .first()
+            .map_or(self.pending_rows.len() - 1, |pos| pos.0);
+        self.pending_rows.drain(..rows);
+        for (slot, _, _) in &mut self.map {
+            *slot -= rows;
+        }
+    }
+
+    fn finish_logical_line(&mut self) {
+        self.collect_matches();
         self.pending.clear();
         self.map.clear();
         self.pending_rows.clear();
@@ -664,13 +931,14 @@ impl Terminal {
         }
     }
     pub(super) fn reconcile_rows(&mut self) {
+        self.blocks.invalidate_layout();
         let grid = self.term.grid();
         let tracker = if self.is_alternate() {
             &mut self.alt_tracker
         } else {
             &mut self.main_tracker
         };
-        let removed = tracker.sync(
+        let changes = tracker.sync(
             grid.history_size(),
             grid.screen_lines(),
             |index| {
@@ -679,13 +947,17 @@ impl Terminal {
             &mut self.next_row_id,
         );
         if !self.is_alternate() {
-            for address in removed {
+            if let Some(search) = &mut self.search {
+                search.reconcile_rows(&changes);
+            }
+            for address in changes.removed {
                 self.line_times.retire(address);
             }
         }
     }
 
     pub(super) fn reset_rows(&mut self) {
+        self.blocks.invalidate_layout();
         let alternate = self.is_alternate();
         let grid = self.term.grid();
         let addresses = (grid.topmost_line().0..=grid.bottommost_line().0)
@@ -713,6 +985,8 @@ impl Terminal {
         if line < self.term.grid().topmost_line() || line > self.term.grid().bottommost_line() {
             return None;
         }
+        #[cfg(test)]
+        STAMPED_ROWS.update(|n| n + 1);
         // A content fingerprint is always checked at use time, never merely a global version.
         let mut hash = 0xcbf29ce484222325u64;
         for col in start_column..=end_column {
@@ -784,9 +1058,17 @@ impl Terminal {
         &self,
         selection: &Selection,
     ) -> Option<SelectionAnchor> {
+        self.drag_anchor(selection, None)
+    }
+
+    fn drag_anchor(
+        &self,
+        selection: &Selection,
+        previous: Option<SelectionAnchor>,
+    ) -> Option<SelectionAnchor> {
         let (start, end) = self.selection_range(selection)?;
         let (start, end) = self.clip_selection(start, end)?;
-        self.anchor_between(start, end)
+        self.build_anchor(start, end, previous)
     }
 
     fn selection_range(&self, selection: &Selection) -> Option<(Point, Point)> {
@@ -797,29 +1079,53 @@ impl Terminal {
     }
 
     fn anchor_between(&self, start: Point, end: Point) -> Option<SelectionAnchor> {
+        self.build_anchor(start, end, None)
+    }
+
+    fn build_anchor(
+        &self,
+        start: Point,
+        end: Point,
+        previous: Option<SelectionAnchor>,
+    ) -> Option<SelectionAnchor> {
         let history = self.term.grid().history_size() as i32;
         let first = (start.line.0 + history) as usize;
         let last = (end.line.0 + history) as usize;
-        let stamps: Option<Vec<_>> = (first..=last)
-            .map(|i| {
-                self.range_stamp(
-                    i,
-                    if i == first { start.column.0 } else { 0 },
-                    if i == last {
-                        end.column.0
-                    } else {
-                        self.size.columns as usize - 1
-                    },
-                    i < last,
-                )
-            })
-            .collect();
-        let stamps = stamps?;
+        let (mut stamps, kept) = previous
+            .and_then(|a| a.retain_interior(&self.tracker().positions, first, last))
+            .unwrap_or_else(|| (VecDeque::with_capacity(last - first + 1), first..first));
+        let stamp = |i| {
+            self.range_stamp(
+                i,
+                if i == first { start.column.0 } else { 0 },
+                if i == last {
+                    end.column.0
+                } else {
+                    self.size.columns as usize - 1
+                },
+                i < last,
+            )
+        };
+        for i in (first..kept.start).rev() {
+            stamps.push_front(stamp(i)?);
+        }
+        for i in kept.end..=last {
+            stamps.push_back(stamp(i)?);
+        }
         Some(SelectionAnchor {
-            start: (stamps.first()?.id, start.column.0),
-            end: (stamps.last()?.id, end.column.0),
+            start: (stamps.front()?.id, start.column.0),
+            end: (stamps.back()?.id, end.column.0),
             stamps,
         })
+    }
+
+    fn update_drag_range(&mut self, selection: Selection) {
+        // Output and resize already validate or replace the active range.
+        // A pointer move changes the endpoints without mutating the grid.
+        let previous = self.selection_anchor.take();
+        self.selection_anchor = self.drag_anchor(&selection, previous);
+        self.term.selection = Some(selection);
+        self.version = self.version.wrapping_add(1);
     }
     pub fn begin_selection(&mut self, column: u16, row: u16, kind: SelectionKind) {
         let point = self.viewport_point(column, row);
@@ -925,12 +1231,6 @@ impl Terminal {
             Some(SelectionOrigin::Range { start, .. }) => (*start, Side::Left),
             None => return false,
         };
-        // A pending press can be extended too; an existing range must still
-        // refer to the same content before its fixed endpoint is reused.
-        if self.selection_anchor.is_some() && !self.selection_valid(0) {
-            self.clear_selection();
-            return true;
-        }
         let Some(point) = self.point_for(pressed.0, pressed.1) else {
             return false;
         };
@@ -982,10 +1282,10 @@ impl Terminal {
             }) => (anchor, pressed, *side, true),
             _ => return false,
         };
-        let Some(origin) = self.point_for(pressed.0, pressed.1).filter(|_| {
-            self.anchor_valid(anchor, 0)
-                && (self.selection_anchor.is_none() || self.selection_valid(0))
-        }) else {
+        let Some(origin) = self
+            .point_for(pressed.0, pressed.1)
+            .filter(|_| self.anchor_valid(anchor, 0))
+        else {
             self.clear_selection();
             return true;
         };
@@ -1000,10 +1300,8 @@ impl Terminal {
         if !precise {
             selection.include_all();
         }
-        self.selection_anchor = self.content_selection_anchor(&selection);
         self.selection_kind = Some(SelectionKind::Character);
-        self.term.selection = Some(selection);
-        self.version = self.version.wrapping_add(1);
+        self.update_drag_range(selection);
         true
     }
     /// Select the retained buffer without materializing its text on the input path.
@@ -1041,10 +1339,7 @@ impl Terminal {
         if self.update_character_selection(point, Side::Right) {
             return;
         }
-        if !self.selection_valid(0) {
-            let invalidated = self.selection_invalidated || self.selection_anchor.is_some();
-            self.clear_selection();
-            self.selection_invalidated = invalidated;
+        if self.selection_anchor.is_none() {
             return;
         }
         if let Some(mut selection) = self.term.selection.take() {
@@ -1082,9 +1377,7 @@ impl Terminal {
                 selection.update(point, Side::Right);
                 selection.include_all();
             }
-            self.selection_anchor = self.content_selection_anchor(&selection);
-            self.term.selection = Some(selection);
-            self.version = self.version.wrapping_add(1);
+            self.update_drag_range(selection);
         }
     }
     pub(super) fn selection_valid(&self, unchanged_prefix: usize) -> bool {
@@ -1205,7 +1498,7 @@ impl Terminal {
         }
         Some(text)
     }
-    pub(super) fn row_text(&self, line: Line, columns: std::ops::Range<usize>) -> String {
+    pub(super) fn row_text(&self, line: Line, columns: Range<usize>) -> String {
         let mut text = String::new();
         for col in columns {
             append_visible_cell(&mut text, &self.term.grid()[Point::new(line, Column(col))]);
@@ -1230,17 +1523,39 @@ impl Terminal {
         self.start_scoped_search(query, case_sensitive, SearchScope::Session)
     }
 
-    fn search_rows(&self, scope: SearchScope) -> Option<Vec<u64>> {
-        let range = match scope {
-            SearchScope::Session => 0..self.term.grid().total_lines(),
-            SearchScope::Command(id) => self.command_block_range(id)?,
-        };
-        Some(
-            range
-                .filter_map(|i| self.main_tracker.id_at(i))
-                .take(MAX_SEARCH_ROWS + 1)
-                .collect(),
-        )
+    fn search_range(&self, scope: SearchScope) -> Option<Range<usize>> {
+        match scope {
+            SearchScope::Session => Some(0..self.term.grid().total_lines()),
+            SearchScope::Command(id) => self.command_block_range(id),
+        }
+    }
+
+    fn begin_search_pass(&self, state: &mut SearchState, range: &Range<usize>) {
+        let end = range.end.min(range.start + MAX_SEARCH_ROWS);
+        // Start at a logical line boundary so matches can straddle the live
+        // screen. An already archived command needs no additional scan.
+        let mut first = state.stable_history.clamp(range.start, end);
+        while first > range.start && first < end && self.row_wrapped(first - 1) {
+            first -= 1;
+        }
+        state.stable_history = self.term.grid().history_size().min(end);
+        state.scanned.retain(|id, _| {
+            self.main_tracker
+                .positions
+                .get(id)
+                .is_some_and(|i| i >= state.stable_history && i < end)
+        });
+        // Preserve a fixed list of row identities across budgeted slices.
+        state.watermark.clear();
+        state
+            .watermark
+            .extend((first..end).filter_map(|i| self.main_tracker.id_at(i)));
+        state.cursor = 0;
+        state.dirty = false;
+        state.row_limit_reached = end < range.end;
+        state.status.complete = state.watermark.is_empty();
+        state.status.scanned_rows = first - range.start;
+        state.status.total_rows = state.status.scanned_rows + state.watermark.len();
     }
 
     pub fn start_scoped_search(
@@ -1250,19 +1565,14 @@ impl Terminal {
         scope: SearchScope,
     ) -> u64 {
         self.next_query_id = self.next_query_id.wrapping_add(1);
-        let rows = if self.is_alternate()
-            || query.is_empty()
-            || query.len() > MAX_QUERY_BYTES
-            || query.contains(['\n', '\r'])
-        {
-            Vec::new()
+        let mut state = SearchState::new(self.next_query_id, query, case_sensitive, scope);
+        if let Some(range) = self.search_range(scope) {
+            if !self.is_alternate() && state.matcher.is_some() {
+                self.begin_search_pass(&mut state, &range);
+            }
         } else {
-            self.search_rows(scope).unwrap_or_default()
-        };
-        let mut state = SearchState::new(self.next_query_id, query, case_sensitive, rows);
-        state.status.scope = scope;
-        state.status.scope_unavailable =
-            matches!(scope, SearchScope::Command(id) if self.command_block_range(id).is_none());
+            state.status.scope_unavailable = true;
+        }
         self.search = Some(state);
         self.version = self.version.wrapping_add(1);
         self.next_query_id
@@ -1365,14 +1675,14 @@ impl Terminal {
                 query_id: state.status.query_id,
                 start_column: anchor.start.1,
                 end_column: anchor.end.1,
-                rows: anchor.stamps,
+                rows: anchor.stamps.into(),
             };
             state.result_bytes = item.charge();
             state.result_keys.insert(item.key());
             state.results.push(item);
             // This restored hit can be anywhere ahead of the scan cursor.
             state.coverage = ResultCoverage::Restoring;
-            state.index_results(&self.main_tracker.positions);
+            state.index_results(&self.main_tracker.positions, 0);
             state.status.matches = 1;
             state.status.current = Some(0);
             state.status.current_unavailable = false;
@@ -1381,11 +1691,13 @@ impl Terminal {
             }
         }
     }
-    fn retain_valid_results(&self, state: &mut SearchState, start: usize) {
-        let scope = match state.status.scope {
-            SearchScope::Session => 0..self.term.grid().total_lines(),
-            SearchScope::Command(id) => self.command_block_range(id).unwrap_or(0..0),
-        };
+    fn retain_valid_results(
+        &self,
+        state: &mut SearchState,
+        scope: &Range<usize>,
+        start: usize,
+        stable_history: usize,
+    ) {
         let mut stamps = HashMap::new();
         let removed = state.results.extract_if(start.., |item| {
             let mut previous = None;
@@ -1397,6 +1709,9 @@ impl Terminal {
                     return false;
                 }
                 previous = Some(index);
+                if index < stable_history {
+                    return true;
+                }
                 let current = stamps
                     .entry((
                         stamp.id,
@@ -1422,16 +1737,34 @@ impl Terminal {
             // fingerprint must not suppress rediscovery of the removed match.
             for stamp in item.rows {
                 state.scanned.remove(&stamp.id);
+                if let Some(index) = self.main_tracker.positions.get(&stamp.id) {
+                    state.stable_history = state.stable_history.min(index);
+                }
             }
         }
     }
-    fn refresh_search_results(&self, state: &mut SearchState) -> bool {
+    fn refresh_search_results(&self, state: &mut SearchState, scope: &Range<usize>) -> bool {
         if state.validated_content_version == Some(self.content_version) {
             return false;
         }
-        self.retain_valid_results(state, 0);
+        let previous = state.results.len();
+        let positions = &self.main_tracker.positions;
+        let unchanged = std::mem::replace(&mut state.unchanged_positions, usize::MAX);
+        let stable = unchanged.min(state.stable_history);
+        let start = if state.status.scope == SearchScope::Session && stable > 0 {
+            state.results.partition_point(|item| {
+                item.rows
+                    .last()
+                    .and_then(|stamp| positions.get(&stamp.id))
+                    .is_some_and(|row| row < stable)
+            })
+        } else {
+            0
+        };
+        self.retain_valid_results(state, scope, start, state.stable_history);
         state.validated_content_version = Some(self.content_version);
-        true
+        state.results.len() != previous
+            || state.marker_rows.last().is_some_and(|m| m.row >= unchanged)
     }
     /// Advances at most `max_rows` physical rows; cancellation is replacing the query ID.
     /// Call from the session actor between I/O batches, never while painting.
@@ -1458,45 +1791,31 @@ impl Terminal {
         let Some(mut state) = self.search.take() else {
             return self.search_status();
         };
-        if matches!(state.status.scope, SearchScope::Command(id) if self.command_block_range(id).is_none())
-        {
+        let Some(scope) = self.search_range(state.status.scope) else {
             let mut expired = SearchState::new(
                 state.status.query_id,
                 state.status.query,
                 state.status.case_sensitive,
-                Vec::new(),
+                state.status.scope,
             );
-            expired.status.scope = state.status.scope;
             expired.status.scope_unavailable = true;
             expired.status.complete = true;
             self.search = Some(expired);
             return self.search_status();
-        }
+        };
         let current = state
             .status
             .current
             .and_then(|i| state.results.get(i))
             .map(SearchMatch::key);
-        let content_changed = self.refresh_search_results(&mut state);
+        let content_changed = self.refresh_search_results(&mut state, &scope);
         let retained_count = state.results.len();
         if state.status.complete
             && state.dirty
             && state.matcher.is_some()
             && !state.status.truncated
         {
-            // Refresh a fixed waterline in bounded slices. Unchanged hard rows are
-            // fingerprint-checked without rebuilding text; appends never restart a pass.
-            state.watermark = self.search_rows(state.status.scope).unwrap_or_default();
-            state.row_limit_reached = state.watermark.len() > MAX_SEARCH_ROWS;
-            state.watermark.truncate(MAX_SEARCH_ROWS);
-            state
-                .scanned
-                .retain(|id, _| self.main_tracker.positions.contains_key(id));
-            state.cursor = 0;
-            state.status.complete = state.watermark.is_empty();
-            state.dirty = false;
-            state.status.total_rows = state.watermark.len();
-            state.status.scanned_rows = 0;
+            self.begin_search_pass(&mut state, &scope);
         }
         if !state.status.complete && !state.status.truncated {
             let end = (state.cursor + max_rows.clamp(1, 256)).min(state.watermark.len());
@@ -1533,23 +1852,18 @@ impl Terminal {
                 {
                     state.finish_logical_line();
                 }
-                let (text, map) = self.row_search_text(index);
-                if state.pending.len() + text.len() > MAX_LOGICAL_BYTES {
-                    state.pending.clear();
-                    state.map.clear();
-                    state.pending_rows.clear();
-                    state.status.truncated = true;
-                    break;
+                self.append_search_row(index, stamp, &mut state);
+                if index >= state.stable_history {
+                    state.scanned.insert(id, stamp.fingerprint);
                 }
-                state.pending.push_str(&text);
-                state.map.extend(map);
-                state.pending_rows.push(stamp);
-                state.scanned.insert(id, stamp.fingerprint);
                 if !self.row_wrapped(index) {
                     state.finish_logical_line();
                 }
+                if state.status.truncated {
+                    break;
+                }
             }
-            state.status.scanned_rows = state.cursor;
+            state.status.scanned_rows += state.cursor - begin;
             if state.cursor >= state.watermark.len() {
                 state.finish_logical_line();
                 state.status.complete = true;
@@ -1558,7 +1872,7 @@ impl Terminal {
         }
         // A logical line can span slices and include rows changed between them.
         // Validate just the new matches; existing matches share the content revision.
-        self.retain_valid_results(&mut state, retained_count);
+        self.retain_valid_results(&mut state, &scope, retained_count, 0);
         for item in &mut state.results[retained_count..] {
             let last = item.rows.len() - 1;
             for (offset, stamp) in item.rows.iter_mut().enumerate() {
@@ -1580,8 +1894,11 @@ impl Terminal {
                 }
             }
         }
-        if content_changed || state.results.len() > retained_count {
-            self.order_results(&mut state, current);
+        let positions = &self.main_tracker.positions;
+        if content_changed || !state.can_append(retained_count, positions) {
+            self.order_results(&mut state, current, retained_count);
+        } else if state.results.len() > retained_count {
+            state.index_results(positions, retained_count);
         }
         state.status.matches = state.results.len();
         if state.status.truncated {
@@ -1605,21 +1922,36 @@ impl Terminal {
             .flags
             .contains(Flags::WRAPLINE)
     }
-    fn row_search_text(&self, index: usize) -> (String, Vec<(u64, usize, usize)>) {
-        let id = self.main_tracker.id_at(index).unwrap_or_default();
+    fn append_search_row(&self, index: usize, stamp: RowStamp, state: &mut SearchState) {
+        const MAX_CELL_BYTES: usize = 4 * (1 + super::MAX_COMBINING);
         let line = Line(index as i32 - self.term.grid().history_size() as i32);
         let columns = self.content_columns(line);
-        let mut text = String::with_capacity(columns);
-        let mut map = Vec::with_capacity(columns);
+        let mut direct = state.pending_rows.is_empty()
+            && !self.row_wraps(line)
+            && columns + MAX_CELL_BYTES <= SEARCH_CHUNK_BYTES;
+        state.pending_rows.push(stamp);
         for col in 0..columns {
+            if state.pending.len() + MAX_CELL_BYTES > SEARCH_CHUNK_BYTES {
+                state.continue_logical_line();
+            }
             let cell = &self.term.grid()[Point::new(line, Column(col))];
-            append_visible_cell(&mut text, cell);
+            append_visible_cell(&mut state.pending, cell);
             let end = (col + usize::from(cell.flags.contains(Flags::WIDE_CHAR)))
                 .min(self.size.columns as usize - 1);
-            // Every UTF-8 byte, including combining marks, belongs to this cell.
-            map.resize(text.len(), (id, col, end));
+            // In a single unwrapped row bytes are columns until the first
+            // wide, skipped or multibyte cell. Backfill that prefix only then.
+            if direct {
+                if state.pending.len() == col + 1 && end == col {
+                    continue;
+                }
+                state.map.extend((0..col).map(|i| (0, i, i)));
+                direct = false;
+            }
+            state.map.resize(
+                state.pending.len(),
+                (state.pending_rows.len() - 1, col, end),
+            );
         }
-        (text, map)
     }
     fn navigation_state(&mut self) -> Option<SearchState> {
         if self.is_alternate() {
@@ -1631,8 +1963,9 @@ impl Terminal {
             .current
             .and_then(|i| state.results.get(i))
             .map(SearchMatch::key);
-        if self.refresh_search_results(&mut state) {
-            self.order_results(&mut state, current);
+        let scope = self.search_range(state.status.scope).unwrap_or_default();
+        if self.refresh_search_results(&mut state, &scope) {
+            self.order_results(&mut state, current, 0);
         }
         state.status.matches = state.results.len();
         Some(state)
@@ -1714,10 +2047,7 @@ impl Terminal {
         Some(boundary)
     }
 
-    pub(super) fn viewport_matches(
-        &self,
-        viewport: &super::folding::Viewport,
-    ) -> std::ops::Range<usize> {
+    pub(super) fn viewport_matches(&self, viewport: &super::folding::Viewport) -> Range<usize> {
         let Some(state) = self.search.as_ref().filter(|_| !self.is_alternate()) else {
             return 0..0;
         };
@@ -1761,7 +2091,12 @@ impl Terminal {
         true
     }
 
-    fn order_results(&self, state: &mut SearchState, current: Option<SearchKey>) {
+    fn order_results(
+        &self,
+        state: &mut SearchState,
+        current: Option<SearchKey>,
+        retained_count: usize,
+    ) {
         // Appending/replacing text can discover an earlier match after later ones.
         // Navigation follows buffer order and retains its selected match identity.
         state.results.sort_unstable_by_key(|item| {
@@ -1771,7 +2106,23 @@ impl Terminal {
                 item.end_column,
             )
         });
-        state.index_results(&self.main_tracker.positions);
+        if retained_count > 0 && state.results.len() > retained_count {
+            // An earlier match can mask a still-valid one after an edit.
+            // Keep the same non-overlapping results as a fresh literal scan.
+            let positions = &self.main_tracker.positions;
+            let mut previous_end = None;
+            state.results.retain(|item| {
+                let (start, first, end, last) = item.key();
+                if previous_end.is_some_and(|point| (positions.get(&start), first) <= point) {
+                    state.result_keys.remove(&item.key());
+                    state.result_bytes -= item.charge();
+                    return false;
+                }
+                previous_end = Some((positions.get(&end), last));
+                true
+            });
+        }
+        state.index_results(&self.main_tracker.positions, 0);
         state.status.current =
             current.and_then(|key| state.results.iter().position(|m| m.key() == key));
         state.status.current_unavailable |= current.is_some() && state.status.current.is_none();
@@ -1783,12 +2134,7 @@ impl Terminal {
             return SearchMarkers::default();
         };
         let positions = &self.main_tracker.positions;
-        let rows = if state.validated_content_version == Some(self.content_version) {
-            state.marker_rows.clone()
-        } else {
-            // Output can evict or move rows before the next search slice runs.
-            state.result_rows(positions)
-        };
+        let rows = state.markers(positions);
         let current = state
             .status
             .current
@@ -1800,7 +2146,7 @@ impl Terminal {
     pub(super) fn search_visible_marks(
         &self,
         viewport: &super::folding::Viewport,
-    ) -> Option<Vec<Option<SearchHighlight>>> {
+    ) -> Option<Vec<Vec<Option<SearchHighlight>>>> {
         if self.is_alternate() {
             return None;
         }
@@ -1825,7 +2171,7 @@ impl Terminal {
         if ranges.is_empty() {
             return None;
         }
-        let mut marks = vec![None; columns * viewport.lines.len()];
+        let mut marks = vec![Vec::new(); viewport.lines.len()];
         ranges.sort_unstable_by_key(|range| range.start);
         let mut end = 0;
         let candidates = ranges.into_iter().flat_map(|range| {
@@ -1884,15 +2230,14 @@ impl Terminal {
                 } else {
                     self.size.columns as usize - 1
                 };
-                let row_start = row * columns;
+                let row_marks = &mut marks[row];
+                row_marks.resize(columns, None);
                 let highlight = if state.status.current == Some(match_index) {
                     SearchHighlight::Current
                 } else {
                     SearchHighlight::Match
                 };
-                for mark in &mut marks[row_start + start..=row_start + end] {
-                    *mark = Some(highlight);
-                }
+                row_marks[start..=end].fill(Some(highlight));
             }
         }
         Some(marks)

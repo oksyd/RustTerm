@@ -6,6 +6,10 @@ use std::{
 use rustrdp::graphics::Damage;
 use tokio::time::Instant;
 
+mod pixels;
+use pixels::Regions;
+pub use pixels::{TileBase, TilePixels};
+
 use super::{RDP_TILE_SIZE, RdpError, RdpFrame, RdpTile, Result};
 
 #[cfg(test)]
@@ -130,6 +134,18 @@ pub(super) struct CompletedFrame {
 enum CopyExtent {
     Region,
     Tile,
+    Pending(Regions),
+}
+
+fn enclosing(left: Damage, right: Damage) -> Damage {
+    let x = left.x.min(right.x);
+    let y = left.y.min(right.y);
+    Damage {
+        x,
+        y,
+        width: (left.x + left.width).max(right.x + right.width) - x,
+        height: (left.y + left.height).max(right.y + right.height) - y,
+    }
 }
 
 #[derive(Default)]
@@ -323,9 +339,9 @@ impl FrameSnapshot {
                         y,
                         width: RDP_TILE_SIZE.min(width - x),
                         height: RDP_TILE_SIZE.min(height - y),
-                        pixels: Vec::new(),
+                        pixels: TilePixels::default(),
                     };
-                    tile.pixels = tile.read_pixels(width, pixels);
+                    tile.pixels = tile.read_pixels(width, pixels).into();
                     self.tiles.push(Arc::new(tile));
                 }
             }
@@ -375,6 +391,19 @@ impl FrameSnapshot {
                     if matches!(copied, Some(CopyExtent::Tile)) {
                         continue;
                     }
+                    if let Some(CopyExtent::Pending(area)) = copied {
+                        let tile = &self.tiles[index];
+                        if let Some(clip) = tile.intersection(region)
+                            && let Some(change) = tile.changed_region(width, pixels, clip)
+                        {
+                            area.add(change);
+                            if area.as_slice() == [tile.bounds()] {
+                                self.tiles[index].replace_pixels(width, pixels, *area);
+                                *copied = Some(CopyExtent::Tile);
+                            }
+                        }
+                        continue;
+                    }
                     // The first changed region checks the whole tile for a return
                     // to its published pixels. Later regions only need a patch.
                     let displayed = published.as_ref().filter(|_| copied.is_none());
@@ -390,11 +419,37 @@ impl FrameSnapshot {
                 }
             }
         }
+        // Shared tiles are immutable. Capture each affected tile once, even
+        // when the frame carried many adjacent rectangles.
+        for (tile, extent) in self.tiles.iter_mut().zip(&self.copied) {
+            if let Some(CopyExtent::Pending(area)) = *extent {
+                tile.replace_pixels(width, pixels, area);
+            }
+        }
         Ok(updated)
     }
 }
 
 impl RdpTile {
+    fn replace_pixels(self: &mut Arc<Self>, width: u16, pixels: &[u8], change: Regions) {
+        let data = self
+            .pixels
+            .updated(self.bounds(), change, width, pixels)
+            .unwrap_or_else(|| self.read_pixels(width, pixels).into());
+        *self = Arc::new(Self {
+            pixels: data,
+            ..**self
+        });
+    }
+
+    fn changed_region(&self, width: u16, pixels: &[u8], clip: Damage) -> Option<Damage> {
+        let changed = self.first_changed_row(width, pixels, clip)?;
+        Some(Damage {
+            height: clip.height - (changed.y - clip.y),
+            ..changed
+        })
+    }
+
     fn capture_change(
         self: &mut Arc<Self>,
         width: u16,
@@ -403,35 +458,29 @@ impl RdpTile {
         published: Option<&Arc<Self>>,
     ) -> Option<CopyExtent> {
         let clip = self.intersection(region)?;
-        let changed_row = self.first_changed_row(width, pixels, clip)?;
+        let change = self.changed_region(width, pixels, clip)?;
         // Several completed frames can share one local publication interval. If
         // they restore a tile, retain its displayed texture and pixel buffer.
         if let Some(published) = published
             && !Arc::ptr_eq(self, published)
             // This row differs from the working snapshot. Check it first so a
             // new local change can rule out restoring the tile without scanning it.
-            && published.first_changed_row(width, pixels, changed_row).is_none()
+            && published.first_changed_row(width, pixels, Damage { height: 1, ..change }).is_none()
             && published.first_changed_row(width, pixels, self.bounds()).is_none()
         {
             *self = Arc::clone(published);
-        } else if let Some(tile) = Arc::get_mut(self) {
-            // The comparison already verified every row above the first difference.
-            tile.write_region(
-                width,
-                pixels,
-                Damage {
-                    height: clip.height - (changed_row.y - clip.y),
-                    ..changed_row
-                },
-            );
-            if clip != tile.bounds() {
-                return Some(CopyExtent::Region);
-            }
         } else {
-            *self = Arc::new(Self {
-                pixels: self.read_pixels(width, pixels),
-                ..**self
-            });
+            let bounds = self.bounds();
+            if let Some(target) = Arc::get_mut(self).and_then(|tile| tile.pixels.writable()) {
+                Self::write_region(target, bounds, width, pixels, change);
+                if clip != bounds {
+                    return Some(CopyExtent::Region);
+                }
+            } else if change != bounds {
+                return Some(CopyExtent::Pending(Regions::new(change)));
+            } else {
+                self.replace_pixels(width, pixels, Regions::new(change));
+            }
         }
         Some(CopyExtent::Tile)
     }
@@ -466,18 +515,11 @@ impl RdpTile {
         pixels: &[u8],
         region: Damage,
     ) -> Option<Damage> {
-        let local = Damage {
-            x: region.x - self.x,
-            y: region.y - self.y,
-            ..region
-        };
+        let stride = usize::from(self.width) * 4;
+        let start = usize::from(region.y - self.y) * stride + usize::from(region.x - self.x) * 4;
         region_rows(pixels, desktop_width, region)
-            .zip(region_rows(&self.pixels, self.width, local))
-            .position(|(source, previous)| {
-                #[cfg(test)]
-                COMPARED_BYTES.set(COMPARED_BYTES.get() + source.len());
-                source != previous
-            })
+            .enumerate()
+            .position(|(i, source)| !self.pixels.matches_row(start + i * stride, source))
             .map(|row| Damage {
                 y: region.y + row as u16,
                 height: 1,
@@ -495,10 +537,17 @@ impl RdpTile {
         copied
     }
 
-    fn write_region(&mut self, desktop_width: u16, pixels: &[u8], region: Damage) {
-        let stride = usize::from(self.width) * 4;
-        let start = usize::from(region.y - self.y) * stride + usize::from(region.x - self.x) * 4;
-        let dest = self.pixels[start..].chunks_mut(stride);
+    fn write_region(
+        target: &mut [u8],
+        bounds: Damage,
+        desktop_width: u16,
+        pixels: &[u8],
+        region: Damage,
+    ) {
+        let stride = usize::from(bounds.width) * 4;
+        let start =
+            usize::from(region.y - bounds.y) * stride + usize::from(region.x - bounds.x) * 4;
+        let dest = target[start..].chunks_mut(stride);
         for (source, target) in region_rows(pixels, desktop_width, region).zip(dest) {
             target[..source.len()].copy_from_slice(source);
             #[cfg(test)]
@@ -764,13 +813,320 @@ mod tests {
         );
         let stride = usize::from(width) * 4;
         assert_eq!(
-            first.pixels,
+            first.pixels[..],
             [&pixels[..stride - 4], &pixels[stride..stride * 2 - 4]].concat()
         );
         assert_eq!(
-            edge.pixels,
+            edge.pixels[..],
             [&pixels[stride - 4..stride], &pixels[stride * 2 - 4..]].concat()
         );
+    }
+
+    #[test]
+    fn shared_tile_combines_adjacent_updates_before_copying() {
+        let side = RDP_TILE_SIZE;
+        let mut snapshot = FrameSnapshot::default();
+        let stride = usize::from(side) * 4;
+        let mut pixels = vec![0; stride * usize::from(side)];
+        snapshot.update(side, side, &pixels, &[]).unwrap();
+        let first = snapshot.frame(None);
+        let mut damage = Vec::new();
+        for x in 10..30u16 {
+            pixels[stride + usize::from(x) * 4] = x as u8;
+            damage.push(Damage {
+                x,
+                y: 1,
+                width: 1,
+                height: 1,
+            });
+        }
+        COPIED_BYTES.set(0);
+        snapshot.update(side, side, &pixels, &damage).unwrap();
+        assert_eq!(COPIED_BYTES.get(), 20 * 4);
+        let next = &snapshot.tiles[0].pixels;
+        assert_eq!(&*next.row(stride..2 * stride), &pixels[stride..2 * stride]);
+        assert!(next.matches_row(stride, &pixels[stride..2 * stride]));
+        assert_ne!(*next, first.tiles[0].pixels);
+        assert!(next.packed().is_none());
+        assert_eq!(first.tiles[0].pixels[stride + 40], 0);
+    }
+
+    #[test]
+    fn neighboring_strokes_leave_room_for_distant_updates_in_a_shared_tile() {
+        let side = RDP_TILE_SIZE;
+        let mut pixels = vec![0; usize::from(side).pow(2) * 4];
+        let mut snapshot = FrameSnapshot::default();
+        snapshot.update(side, side, &pixels, &[]).unwrap();
+        let original = snapshot.frame(None);
+        let stroke = Damage {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 20,
+        };
+        let distant = Damage {
+            x: side - 2,
+            y: side - 20,
+            ..stroke
+        };
+        let strokes = [0, 3, 6, 9].map(|x| Damage { x, ..stroke });
+        let draw = |pixels: &mut [u8], rect: Damage| {
+            for y in rect.y..rect.y + rect.height {
+                let start = (usize::from(y) * usize::from(side) + usize::from(rect.x)) * 4;
+                pixels[start..start + 8].fill(42);
+            }
+        };
+        for rect in strokes {
+            draw(&mut pixels, rect);
+        }
+        snapshot.update(side, side, &pixels, &strokes).unwrap();
+        let before = snapshot.frame(None);
+        let base = original.tiles[0].pixels.texture_base();
+        let near = Damage {
+            width: 11,
+            ..stroke
+        };
+        draw(&mut pixels, distant);
+        COPIED_BYTES.set(0);
+        snapshot.update(side, side, &pixels, &[distant]).unwrap();
+        let current = &snapshot.tiles[0];
+        assert_eq!(COPIED_BYTES.get(), (11 + 2) * 20 * 4);
+        assert_eq!(
+            base.comparison_areas(&before.tiles[0]).collect::<Vec<_>>(),
+            [near]
+        );
+        assert_eq!(
+            base.comparison_areas(current).collect::<Vec<_>>(),
+            [near, distant]
+        );
+        assert_eq!(current.pixels[..], pixels);
+        assert_eq!(before.tiles[0].pixels.last(), Some(&0));
+    }
+
+    #[test]
+    fn clipped_rows_stream_across_patch_edges_without_intermediate_copies() {
+        let width = 32;
+        let stride = usize::from(width) * 4;
+        let mut source = [1, 2, 3, 255].repeat(32 * 16);
+        let mut snapshot = FrameSnapshot::default();
+        snapshot.update(width, 16, &source, &[]).unwrap();
+        let original = snapshot.frame(None);
+        let patch = Damage {
+            x: 10,
+            y: 5,
+            width: 2,
+            height: 4,
+        };
+        for y in 5..9 {
+            source[y * stride + 40..y * stride + 48].fill(99);
+        }
+        snapshot.update(width, 16, &source, &[patch]).unwrap();
+        let tile = &snapshot.tiles[0].pixels;
+        COPIED_BYTES.set(0);
+        let mut actual = Vec::with_capacity(stride);
+        for y in 0..16 {
+            for columns in [0..32, 0..10, 0..11, 10..12, 11..20, 12..32] {
+                let row = y * stride;
+                let span = row + columns.start * 4..row + columns.end * 4;
+                actual.clear();
+                tile.for_each_row_part(span.clone(), |part| actual.extend_from_slice(part));
+                assert_eq!(actual, &source[span]);
+            }
+        }
+        assert_eq!(COPIED_BYTES.get(), 0);
+        assert!(tile.packed().is_none());
+        assert_eq!(original.tiles[0].pixels[5 * stride + 40], 1);
+    }
+
+    #[test]
+    fn skipped_tiles_compare_only_overlaid_pixels_even_when_the_base_is_restored() {
+        let side = 64;
+        let pixels = vec![0; usize::from(side).pow(2) * 4];
+        let mut snapshot = FrameSnapshot::default();
+        snapshot.update(side, side, &pixels, &[]).unwrap();
+        let tile = &snapshot.tiles[0];
+        let overlay = |x, width, data: &[u8]| {
+            let rect = Damage {
+                x,
+                y: 55,
+                width,
+                height: 2,
+            };
+            tile.pixels
+                .updated(tile.bounds(), Regions::new(rect), side, data)
+                .unwrap()
+        };
+        let restored = overlay(1, 2, &pixels);
+        COMPARED_BYTES.set(0);
+        assert_eq!(tile.pixels, restored);
+        assert_eq!(COMPARED_BYTES.get(), 2 * 2 * 4);
+
+        let mut data = pixels.clone();
+        data[(55 * usize::from(side) + 1) * 4] = 42;
+        let small = overlay(1, 2, &data);
+        let large = overlay(0, 4, &data);
+        COMPARED_BYTES.set(0);
+        assert_eq!(small, large);
+        assert_eq!(COMPARED_BYTES.get(), 4 * 2 * 4);
+        data[(56 * usize::from(side) + 3) * 4] = 87;
+        assert_ne!(overlay(0, 4, &data), small);
+        let other_side = overlay(60, 2, &pixels);
+        assert_ne!(other_side, small);
+        assert_ne!(small, other_side);
+        assert!(
+            [restored, small, large, other_side]
+                .iter()
+                .all(|p| p.packed().is_none())
+        );
+    }
+
+    #[test]
+    fn distant_edits_in_one_shared_tile_stay_sparse_across_skipped_frames() {
+        let side = RDP_TILE_SIZE;
+        let stride = usize::from(side) * 4;
+        let mut pixels = vec![0; stride * usize::from(side)];
+        let mut snapshot = FrameSnapshot::default();
+        snapshot.update(side, side, &pixels, &[]).unwrap();
+        let first = snapshot.frame(None);
+        let a = Damage {
+            x: 0,
+            y: 0,
+            width: 2,
+            height: 20,
+        };
+        let b = Damage {
+            x: side - 2,
+            y: side - 20,
+            ..a
+        };
+        for row in 0..20 {
+            pixels[row * stride..row * stride + 8].fill(3);
+            let offset = (usize::from(b.y) + row + 1) * stride;
+            pixels[offset - 8..offset].fill(5);
+        }
+        COPIED_BYTES.set(0);
+        snapshot.update(side, side, &pixels, &[b, a]).unwrap();
+        assert_eq!(COPIED_BYTES.get(), 2 * 2 * 20 * 4);
+        let skipped = snapshot.frame(None);
+        let base = first.tiles[0].pixels.texture_base();
+        assert_eq!(
+            base.comparison_areas(&skipped.tiles[0]).collect::<Vec<_>>(),
+            [a, b]
+        );
+        let intermediate = pixels.clone();
+        pixels[stride - 8..stride].fill(7);
+        COPIED_BYTES.set(0);
+        snapshot
+            .update(
+                side,
+                side,
+                &pixels,
+                &[Damage {
+                    x: b.x,
+                    height: 1,
+                    ..a
+                }],
+            )
+            .unwrap();
+        assert_eq!(COPIED_BYTES.get(), 2 * 2 * 20 * 4 + 8);
+        let current = &snapshot.tiles[0].pixels;
+        let mut joined = Vec::new();
+        current.for_each_row_part(4..stride - 4, |bytes| joined.extend_from_slice(bytes));
+        assert_eq!(joined, pixels[4..stride - 4]);
+        assert!(current.matches_row(0, &pixels[..stride]));
+        assert_eq!(current.row(0..stride), &pixels[..stride]);
+        assert!(current.packed().is_none());
+        assert_eq!(current[..], pixels);
+        assert_eq!(skipped.tiles[0].pixels[..], intermediate);
+        assert!(first.tiles[0].pixels.iter().all(|&byte| byte == 0));
+    }
+
+    #[test]
+    fn repeated_disjoint_edits_never_chain_or_lose_earlier_changes() {
+        let side = 128u16;
+        let stride = usize::from(side) * 4;
+        let mut pixels = vec![0; stride * usize::from(side)];
+        let mut snapshot = FrameSnapshot::default();
+        snapshot.update(side, side, &pixels, &[]).unwrap();
+        let first = snapshot.frame(None);
+        let base = first.tiles[0].pixels.texture_base();
+        for i in 0..12u16 {
+            let x = i * 11;
+            let y = (i % 3) * 59;
+            let offset = usize::from(y) * stride + usize::from(x) * 4;
+            pixels[offset] = i as u8 + 1;
+            let previous = snapshot.frame(None);
+            let area = Damage {
+                x,
+                y,
+                width: 1,
+                height: 1,
+            };
+            snapshot.update(side, side, &pixels, &[area]).unwrap();
+            let next = &snapshot.tiles[0];
+            assert!(base.comparison_areas(next).count() <= 4);
+            assert_eq!(previous.tiles[0].pixels[offset], 0);
+            assert_eq!(next.pixels[..], pixels);
+        }
+    }
+
+    #[test]
+    fn shared_tile_copies_only_the_changed_caret_and_survives_skipped_frames() {
+        let side = RDP_TILE_SIZE;
+        let mut pixels = vec![0; usize::from(side).pow(2) * 4];
+        let mut snapshot = FrameSnapshot::default();
+        snapshot.update(side, side, &pixels, &[]).unwrap();
+        let first = snapshot.frame(None);
+        let base = first.tiles[0].pixels.texture_base();
+        let caret = Damage {
+            x: 17,
+            y: 55,
+            width: 2,
+            height: 20,
+        };
+        for row in 55..75 {
+            let start = (row * usize::from(side) + 17) * 4;
+            pixels[start..start + 8].fill(33);
+        }
+        COPIED_BYTES.set(0);
+        snapshot.update(side, side, &pixels, &[caret]).unwrap();
+        let copied = COPIED_BYTES.get();
+        let skipped = snapshot.frame(None);
+        assert_eq!(base.comparison_area(&skipped.tiles[0]), Some(caret));
+        let with_caret = skipped.tiles[0].pixels.texture_base();
+        assert_eq!(with_caret.comparison_area(&first.tiles[0]), Some(caret));
+        let intermediate = pixels.clone();
+        pixels[0] = 25;
+        snapshot
+            .update(
+                side,
+                side,
+                &pixels,
+                &[Damage {
+                    x: 0,
+                    y: 0,
+                    width: 1,
+                    height: 1,
+                }],
+            )
+            .unwrap();
+        let current = &snapshot.tiles[0];
+        let combined = Damage {
+            x: 0,
+            y: 0,
+            width: 19,
+            height: 75,
+        };
+        assert_eq!(base.comparison_area(current), Some(combined));
+        assert_eq!(with_caret.comparison_area(current), Some(combined));
+        assert_eq!(
+            TileBase::default().comparison_area(current),
+            Some(current.bounds())
+        );
+        assert_eq!(current.pixels[..], pixels);
+        assert_eq!(skipped.tiles[0].pixels[..], intermediate);
+        assert!(first.tiles[0].pixels.iter().all(|&byte| byte == 0));
+        assert_eq!(copied, 2 * 20 * 4);
     }
 
     #[test]
@@ -800,7 +1156,7 @@ mod tests {
         assert!(snapshot.update(width, 3, &pixels, &[first, last]).unwrap());
         let latest = snapshot.frame(None);
         assert!(Arc::ptr_eq(&displayed.tiles[0], &latest.tiles[0]));
-        assert_eq!(&displayed.tiles[1].pixels, &[0; 36]);
+        assert_eq!(&displayed.tiles[1].pixels[..], &[0; 36]);
         assert_eq!(latest.tiles[1].pixels[0], 70);
         assert_eq!(latest.tiles[1].pixels[32], 90);
         assert_eq!(COPIED_BYTES.get(), 8);
@@ -876,7 +1232,7 @@ mod tests {
         pixels[last] = 99;
         COPIED_BYTES.set(0);
         assert!(snapshot.update(side, side, &pixels, &[tile]).unwrap());
-        assert_eq!(snapshot.tiles[0].pixels, pixels);
+        assert_eq!(snapshot.tiles[0].pixels[..], pixels);
         assert_eq!(displayed.tiles[0].pixels[0], 0);
         assert_eq!(displayed.tiles[0].pixels[last], 0);
         assert_eq!(COPIED_BYTES.get(), usize::from(side) * 4);
@@ -904,7 +1260,7 @@ mod tests {
                 .update(side, side, &pixels, &[corner, other])
                 .unwrap()
         );
-        assert_eq!(snapshot.tiles[0].pixels, pixels);
+        assert_eq!(snapshot.tiles[0].pixels[..], pixels);
         assert_eq!(COPIED_BYTES.get(), 2 * 3 * 4 + 4);
     }
 
@@ -1112,7 +1468,7 @@ mod tests {
         assert_eq!(snapshot.tiles.len(), 1);
         assert_eq!((snapshot.tiles[0].width, snapshot.tiles[0].height), (1, 2));
         assert!(!Arc::ptr_eq(&old, &snapshot.tiles[0]));
-        assert_eq!(snapshot.tiles[0].pixels, [2; 8]);
+        assert_eq!(snapshot.tiles[0].pixels[..], [2; 8]);
     }
 
     #[test]
@@ -1149,8 +1505,8 @@ mod tests {
         for (before, after) in initial.iter().zip(&snapshot.tiles).take(3) {
             assert!(Arc::ptr_eq(before, after));
         }
-        assert_eq!(snapshot.tiles[3].pixels, [1, 2, 3, 255]);
-        assert_eq!(initial[3].pixels, [0; 4]);
+        assert_eq!(snapshot.tiles[3].pixels[..], [1, 2, 3, 255]);
+        assert_eq!(initial[3].pixels[..], [0; 4]);
     }
 
     #[test]
@@ -1172,6 +1528,6 @@ mod tests {
             )
             .unwrap();
         assert!(!Arc::ptr_eq(&old, &snapshot.tiles[0]));
-        assert_eq!(snapshot.tiles[0].pixels, [0; 8]);
+        assert_eq!(snapshot.tiles[0].pixels[..], [0; 8]);
     }
 }

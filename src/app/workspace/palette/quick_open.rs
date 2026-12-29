@@ -1,4 +1,4 @@
-use super::super::connection_labels::{ConnectionRank, describe_profile, matches_connection};
+use super::super::connection_labels::{ConnectionRank, SavedLabels, matches_connection};
 use super::super::targets::saved_target_changed;
 use super::*;
 use crate::app::route_labels::{DestinationRank, RouteLabels};
@@ -8,6 +8,11 @@ use std::collections::{HashMap, HashSet};
 
 type Groups = HashMap<Uuid, (usize, String)>;
 type ListOrder = HashMap<Uuid, (usize, usize)>;
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PROFILES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 // Compare the requested destination before preferring an already open session.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -64,26 +69,92 @@ impl QuickOpenResults {
     pub(super) fn items(
         &mut self,
         config: &AppConfig,
+        labels: &mut SavedLabels,
         recent: &[Uuid],
         query: &str,
         scope: PaletteScope,
         excluded: HashSet<Uuid>,
     ) -> Rc<[Item]> {
-        if let Some(previous) = &self.cached
+        let previous = self
+            .cached
+            .as_ref()
+            .filter(|p| p.scope == scope && p.excluded == excluded);
+        if let Some(previous) = previous
             && previous.query == query
-            && previous.scope == scope
-            && previous.excluded == excluded
         {
             return Rc::clone(&previous.items);
         }
-        let items = Rc::from(ranked_connections(
-            config,
-            recent,
-            query,
-            scope,
-            self.groups(config),
-            &excluded,
-        ));
+        // Only a single plain term is monotone. Login, compact paths, URIs and
+        // one-letter terms in a multi-word query can all introduce new matches.
+        let narrower = previous.filter(|p| {
+            !p.query.is_empty()
+                && query.starts_with(&p.query)
+                && !query.contains(['@', '/', '\\'])
+                && !query.contains(char::is_whitespace)
+        });
+        let groups = self.groups(config);
+        let routes = RouteLabels::new(config);
+        let initial = scope == PaletteScope::Connections && query.is_empty();
+        let recent: HashMap<_, _> =
+            if initial && config.settings.quick_open_order == QuickOpenOrder::RecentlyUsed {
+                recent
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, id)| (id, i))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+        let mut matches = Vec::new();
+        let mut visit = |index: usize| {
+            #[cfg(test)]
+            PROFILES_VISITED.update(|n| n + 1);
+            let profile = &config.profiles[index];
+            if excluded.contains(&profile.id)
+                || matches!(scope, PaletteScope::TunnelUsers(tunnel) if profile.connection.ssh_profile() != Some(tunnel))
+            {
+                return;
+            }
+            let group = profile.group.and_then(|id| groups.get(&id));
+            let path = group.map(|(_, path)| path.as_str());
+            let label = labels.get(profile, path, &routes);
+            if label.matches(profile, query) {
+                let rank = (
+                    ConnectionRank::profile(profile, query).with_group(path, query),
+                    recent.get(&profile.id).copied().unwrap_or(usize::MAX),
+                    if initial {
+                        group.map_or(0, |(order, _)| *order)
+                    } else {
+                        0
+                    },
+                    index,
+                );
+                matches.push((rank, profile.id, label.name.clone(), label.detail.clone()));
+            }
+        };
+        if let Some(previous) = narrower {
+            for item in previous.items.iter() {
+                if let Action::Connect { index, .. } | Action::EditRoute { index, .. } = item.action
+                {
+                    visit(index);
+                }
+            }
+        } else {
+            (0..config.profiles.len()).for_each(visit);
+        }
+        matches.sort_unstable_by_key(|(rank, ..)| *rank);
+        let items: Rc<[Item]> = matches
+            .into_iter()
+            .map(|((_, _, _, index), id, label, detail)| Item {
+                label,
+                detail,
+                action: match scope {
+                    PaletteScope::TunnelUsers(tunnel) => Action::EditRoute { index, id, tunnel },
+                    _ => Action::Connect { index, id },
+                },
+            })
+            .collect();
         self.cached = Some(SavedMatches {
             query: query.to_owned(),
             scope,
@@ -105,89 +176,18 @@ pub(super) fn connection_items(
     query: &str,
     scope: PaletteScope,
 ) -> Vec<Item> {
-    ranked_connections(
-        config,
-        recent,
-        &connection_query(query),
-        scope,
-        &group_paths(config),
-        &HashSet::new(),
-    )
+    QuickOpenResults::default()
+        .items(
+            config,
+            &mut SavedLabels::default(),
+            recent,
+            &connection_query(query),
+            scope,
+            HashSet::new(),
+        )
+        .to_vec()
 }
 
-fn ranked_connections(
-    config: &AppConfig,
-    recent: &[Uuid],
-    query: &str,
-    scope: PaletteScope,
-    groups: &Groups,
-    excluded: &HashSet<Uuid>,
-) -> Vec<Item> {
-    let initial_list = scope == PaletteScope::Connections && query.is_empty();
-    let recent: HashMap<_, _> =
-        if initial_list && config.settings.quick_open_order == QuickOpenOrder::RecentlyUsed {
-            recent
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(index, id)| (id, index))
-                .collect()
-        } else {
-            HashMap::new()
-        };
-    let mut matches = Vec::new();
-    let routes = RouteLabels::new(config);
-    for (index, profile) in config.profiles.iter().enumerate() {
-        if excluded.contains(&profile.id)
-            || matches!(scope, PaletteScope::TunnelUsers(tunnel) if profile.connection.ssh_profile() != Some(tunnel))
-        {
-            continue;
-        }
-        let mut detail = describe_profile(profile, &routes);
-        let group = profile.group.and_then(|id| groups.get(&id));
-        if let Some((_, path)) = group {
-            detail.push_str(" · ");
-            detail.push_str(path);
-        }
-        if !matches_connection(query, profile, &profile.name, &detail) {
-            continue;
-        }
-        matches.push((
-            (
-                ConnectionRank::profile(profile, query)
-                    .with_group(group.map(|(_, path)| path.as_str()), query),
-                recent.get(&profile.id).copied().unwrap_or(usize::MAX),
-                if initial_list {
-                    group.map_or(0, |(index, _)| *index)
-                } else {
-                    0
-                },
-            ),
-            index,
-            profile,
-            detail,
-        ));
-    }
-    matches.sort_by_key(|(rank, ..)| *rank);
-    matches
-        .into_iter()
-        .map(|(_, index, profile, detail)| Item {
-            label: profile.name.clone().into(),
-            detail: detail.into(),
-            action: match scope {
-                PaletteScope::TunnelUsers(tunnel) => Action::EditRoute {
-                    index,
-                    id: profile.id,
-                    tunnel,
-                },
-                _ => Action::Connect {
-                    index,
-                    id: profile.id,
-                },
-            },
-        })
-        .collect()
-}
 impl Workspace {
     // A second window can edit a destination between a key press and a redraw.
     // Keep harmless renames and moves selected, but never open a different host.
@@ -387,6 +387,7 @@ impl Workspace {
             .quick_open
             .items(
                 &self.config,
+                self.library_cache.labels.get_mut(),
                 self.local.recent.ids(),
                 query,
                 scope,

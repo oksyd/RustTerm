@@ -171,24 +171,26 @@ fn unquoted_path(token: &str) -> &str {
 }
 
 fn path_at(text: &str, hit: usize) -> Option<&str> {
-    let mut start = None;
+    let mut start = 0;
     let mut quote = None;
     for (index, ch) in text.char_indices() {
-        if start.is_none() {
-            if ch.is_whitespace() {
+        if quote.is_none() {
+            // A log field or option can introduce a path. Once inside the
+            // path, quotes and '=' are literal filename characters.
+            let starts_value = match ch {
+                '\'' | '"' => index == start || text[..index].ends_with(['=', ':', '{', '[', ',']),
+                '=' => text[index + 1..].starts_with('/'),
+                _ => false,
+            };
+            if starts_value && !text[start..index].contains('/') {
+                quote = (ch != '=').then_some(ch);
+                start = index + 1;
                 continue;
             }
-            if matches!(ch, '\'' | '"') {
-                quote = Some(ch);
-                start = Some(index + 1);
-                continue;
-            }
-            start = Some(index);
         }
         if quote == Some(ch) || (quote.is_none() && ch.is_whitespace()) {
-            let begin = start.take()?;
-            if begin <= hit && hit < index {
-                let token = &text[begin..index];
+            if (start..index).contains(&hit) {
+                let token = &text[start..index];
                 return Some(if quote.is_some() {
                     token
                 } else {
@@ -196,9 +198,9 @@ fn path_at(text: &str, hit: usize) -> Option<&str> {
                 });
             }
             quote = None;
+            start = index + ch.len_utf8();
         }
     }
-    let start = start?;
     (quote.is_none() && start <= hit && hit < text.len()).then(|| unquoted_path(&text[start..]))
 }
 
@@ -276,6 +278,36 @@ mod tests {
                     assert_eq!(
                         snapshot.link_at(column, row),
                         inside.then(|| TerminalLink::Url(url.into())),
+                        "row {row}, column {column}, highlighting {enabled}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn structured_paths_target_only_the_value_in_logs_and_commands() {
+        let mut terminal = Terminal::new(96, 8, 20);
+        let cases = [
+            (r#"{"file":""#, "/srv/app logs/current.log", r#"","id":1}"#),
+            ("--config=", "/etc/my-app/config.yaml", " --debug"),
+            ("LOG_PATH='", "/srv/app logs/worker:2", "'"),
+            ("", "/srv/files/name=/part.txt", ""),
+            ("", "/srv/files/name='draft'.txt", ""),
+        ];
+        for (prefix, path, suffix) in cases {
+            terminal.feed(format!("{prefix}{path}{suffix}\r\n").as_bytes());
+        }
+        for enabled in [true, false] {
+            terminal.set_highlight(enabled);
+            let snapshot = terminal.snapshot();
+            for (row, (prefix, path, suffix)) in cases.into_iter().enumerate() {
+                let span = prefix.len()..prefix.len() + path.len();
+                for column in 0..span.end + suffix.len() {
+                    assert_eq!(
+                        snapshot.link_at(column, row),
+                        span.contains(&column)
+                            .then(|| TerminalLink::RemotePath(path.into())),
                         "row {row}, column {column}, highlighting {enabled}"
                     );
                 }

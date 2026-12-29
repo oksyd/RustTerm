@@ -1,6 +1,65 @@
 use super::*;
 
 #[gpui::test]
+fn navigating_long_text_visits_only_the_visible_lines(app: &mut gpui::TestAppContext) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_terminal_paste(cx);
+        field.set_multiline_height(130., cx);
+        field.set_value("示例 e\u{301}\n".repeat(1024), cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.simulate_keystrokes("ctrl-home ctrl-end left shift-left");
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some("e\u{301}"));
+        let tail = field.layout.last().unwrap();
+        assert_eq!(tail.row, 1024);
+        assert_eq!(tail.range, field.value().len()..field.value().len());
+        assert_eq!(field.layout_rows_visited, field.layout.len());
+    });
+}
+
+#[gpui::test]
+fn multiline_layout_tracks_composition_cancellation_undo_and_redo(app: &mut gpui::TestAppContext) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_terminal_paste(cx);
+        field.set_value("中\r\n\r\n🙂\n", cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    let lines = |cx: &mut gpui::VisualTestContext| {
+        cx.run_until_parked();
+        input.read_with(cx, |field, _| {
+            field
+                .layout
+                .iter()
+                .map(|line| field.content[line.range.clone()].to_owned())
+                .collect::<Vec<_>>()
+        })
+    };
+    let original = ["中", "", "🙂", ""];
+    assert_eq!(lines(cx), original);
+    cx.simulate_keystrokes("ctrl-a");
+    input.update_in(cx, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+    });
+    assert_eq!(lines(cx), ["ni"]);
+    input.update_in(cx, |field, window, cx| field.unmark_text(window, cx));
+    assert_eq!(lines(cx), original);
+    cx.simulate_input("你");
+    assert_eq!(lines(cx), ["你"]);
+    cx.simulate_keystrokes("ctrl-z");
+    assert_eq!(lines(cx), original);
+    cx.simulate_keystrokes("ctrl-y");
+    assert_eq!(lines(cx), ["你"]);
+}
+
+#[gpui::test]
 fn resizing_an_editor_keeps_a_visible_caret_without_interrupting_reading(
     app: &mut gpui::TestAppContext,
 ) {
@@ -46,9 +105,14 @@ fn sql_suggestions<'a>(
 ) -> (gpui::Entity<TextInput>, &'a mut gpui::VisualTestContext) {
     let (input, cx) = app.add_window_view(|window, cx| {
         let mut field = TextInput::new("", false, cx);
-        field.set_sql_dialect(rustterm::config::SqlEngine::Postgres, cx);
+        field.set_sql_editor(
+            SqlCompletions::new(
+                rustterm::config::SqlEngine::Postgres,
+                (0..30).map(|i| format!("customer_{i:02}")).collect(),
+            ),
+            cx,
+        );
         field.set_multiline_height(height, cx);
-        field.set_sql_completions((0..30).map(|i| format!("customer_{i:02}")).collect(), cx);
         field.set_value(text, cx);
         window.activate_window();
         field.focus_handle().focus(window, cx);
@@ -298,6 +362,33 @@ fn copying_a_selection_across_a_short_line_preserves_the_caret_column(
         cx.simulate_keystrokes("shift-down");
         input.read_with(cx, |field, _| {
             assert_eq!(field.selected_text(), Some("\nx\n1234"), "{copy}")
+        });
+    }
+}
+
+#[gpui::test]
+fn multiline_selection_reaches_the_document_edges_from_the_first_and_last_lines(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut input = TextInput::new("", false, cx);
+        input.set_terminal_paste(cx);
+        input.set_multiline_height(158., cx);
+        input.set_value("前缀\n中间\n末尾", cx);
+        window.activate_window();
+        input.focus_handle().focus(window, cx);
+        input
+    });
+    cx.run_until_parked();
+    for (keys, selection) in [
+        ("ctrl-home right shift-up", "前"),
+        ("ctrl-end left shift-down", "尾"),
+        ("ctrl-home right down shift-pageup", "前缀\n中"),
+        ("ctrl-end left up shift-pagedown", "间\n末尾"),
+    ] {
+        cx.simulate_keystrokes(keys);
+        input.read_with(cx, |field, _| {
+            assert_eq!(field.selected_text(), Some(selection), "{keys}")
         });
     }
 }

@@ -17,9 +17,9 @@ use std::collections::{BTreeMap, HashMap};
 pub(super) struct TableWorkspace {
     pub info: TableInfo,
     pub schema: Option<TableSchema>,
-    pub page: Option<TablePage>,
+    page: Option<Arc<LoadedPage>>,
     pub request: PageRequest,
-    changes: BTreeMap<usize, PendingRow>,
+    changes: Arc<BTreeMap<usize, PendingRow>>,
     submission_uncertain: bool,
     previous_connection: bool,
     pub section: TableAction,
@@ -34,6 +34,13 @@ pub(super) struct TableWorkspace {
     review: bool,
     preview: Vec<String>,
     _subscription: Subscription,
+}
+
+/// Immutable, typed values for SQL guards and undo. The grid owns the display strings.
+struct LoadedPage {
+    originals: Vec<Vec<CellValue>>,
+    offset: u64,
+    has_next: bool,
 }
 
 #[derive(Clone)]
@@ -79,6 +86,18 @@ impl GridSnapshot {
 }
 
 impl TableWorkspace {
+    fn install_page(&mut self, page: TablePage, elapsed: std::time::Duration) -> QueryOutput {
+        self.page = Some(Arc::new(LoadedPage {
+            originals: page.originals,
+            offset: page.offset,
+            has_next: page.has_next,
+        }));
+        QueryOutput {
+            results: vec![page.result],
+            elapsed,
+        }
+    }
+
     fn current_value(&self, row: usize, column: usize) -> Option<&CellValue> {
         let original = self.page.as_ref().and_then(|page| page.originals.get(row));
         changes::current_value(self.changes.get(&row), original.map(Vec::as_slice), column)
@@ -147,7 +166,7 @@ impl TableWorkspace {
             schema: None,
             page: None,
             request: PageRequest::default(),
-            changes: BTreeMap::new(),
+            changes: Arc::default(),
             submission_uncertain: false,
             previous_connection: false,
             section: TableAction::Data,
@@ -186,7 +205,7 @@ impl DatabaseView {
             table.previous_connection = false;
         }
         table.invalidate();
-        table.schema = None;
+        let had_schema = table.schema.take().is_some();
         table.request.filter = None;
         table.request.order = None;
         table.request.offset = 0;
@@ -194,6 +213,9 @@ impl DatabaseView {
         table.filter_input.update(cx, |input, cx| input.clear(cx));
         let section = table.section;
         let request = table.request.clone();
+        if had_schema {
+            self.update_completions(cx);
+        }
         if section == TableAction::Data {
             self.load_table_page(request, cx);
         } else {
@@ -275,7 +297,7 @@ impl DatabaseView {
             let id = self.next_document_id;
             self.next_document_id += 1;
             let title = info.name.clone();
-            let mut document = Document::new(id, title, self.engine(), cx);
+            let mut document = Document::new(id, title, &self.completions, cx);
             document.editor_open = false;
             document
                 .row_limit
@@ -447,20 +469,18 @@ impl DatabaseView {
                 if let Some(index) = this.document_index(id) {
                     match result {
                         Ok((schema, page, request, elapsed)) => {
-                            let output = QueryOutput {
-                                results: vec![page.result.clone()],
-                                elapsed,
-                            };
                             let document = &mut this.documents[index];
                             let table = document.table.as_mut().unwrap();
-                            table.schema = Some(schema);
-                            table.page = Some(page);
+                            let loaded_schema = table.schema.replace(schema).is_none();
+                            let output = table.install_page(page, elapsed);
                             table.request = request;
                             table.edit = None;
                             table.edit_subscription = None;
                             table.review = false;
                             document.install_output(output, cx);
-                            this.update_completions(cx);
+                            if loaded_schema {
+                                this.update_completions(cx);
+                            }
                         }
                         Err(error) => {
                             this.documents[index].error = Some(Message::from_error(error))

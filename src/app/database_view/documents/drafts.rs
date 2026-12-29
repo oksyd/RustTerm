@@ -98,6 +98,8 @@ impl DocumentDraft {
             result_index: self.result_index,
             result_revision: self.result_revision + 1,
             visible_rows: self.visible_rows,
+            row_hint: 0,
+            applied_filter: None,
             sort: self.sort,
             selected_cell: self.selected_cell,
             column_widths: self.column_widths,

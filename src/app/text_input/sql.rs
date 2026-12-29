@@ -1,59 +1,195 @@
 use super::{InputEvent, TextInput};
 use crate::app::ui;
 use gpui::{
-    AnyElement, Context, IntoElement, ScrollStrategy, TextRun, UniformListScrollHandle, div,
-    prelude::*, px, rgb, uniform_list,
+    AnyElement, Context, IntoElement, ScrollStrategy, SharedString, TextRun,
+    UniformListScrollHandle, div, prelude::*, px, rgb, uniform_list,
 };
 use rustterm::{
     config::SqlEngine,
-    database::sql::{KEYWORDS, Kind, Token, lex},
+    database::sql::{KEYWORDS, Kind, Token, lex, tokens_from},
 };
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 const COMPLETION_ROWS: usize = 6;
+const COMPLETION_LIMIT: usize = 200;
 const ROW_HEIGHT: f32 = 24.;
 
 pub(super) struct Completion {
     pub range: Range<usize>,
-    pub items: Vec<(String, String)>,
+    pub items: Vec<(SharedString, SharedString)>,
     pub selected: usize,
     scroll: UniformListScrollHandle,
 }
 
+struct Identifier {
+    label: SharedString,
+    part: SharedString,
+    label_key: String,
+    part_key: String,
+}
+
+impl Identifier {
+    fn new(label: String, engine: SqlEngine) -> Self {
+        // A dot can be part of a quoted name, not a schema separator.
+        let part = tokens_from(&label, engine, 0)
+            .filter(|token| matches!(token.kind, Kind::Identifier | Kind::Keyword))
+            .last()
+            .map_or(0..label.len(), |token| token.range);
+        let label: SharedString = label.into();
+        let part = if part.len() == label.len() {
+            label.clone()
+        } else {
+            label[part].to_owned().into()
+        };
+        Self {
+            label_key: label.to_lowercase(),
+            part_key: part.trim_matches(['"', '`', '[', ']']).to_lowercase(),
+            label,
+            part,
+        }
+    }
+}
+
+/// One immutable set of database objects shared by the view's SQL editors.
+#[derive(Clone)]
+pub(in crate::app) struct SqlCompletions {
+    pub(super) engine: SqlEngine,
+    identifiers: Rc<[Identifier]>,
+}
+
+impl SqlCompletions {
+    pub(in crate::app) fn new(engine: SqlEngine, mut names: Vec<String>) -> Self {
+        names.sort_unstable();
+        names.dedup();
+        Self {
+            engine,
+            identifiers: names
+                .into_iter()
+                .map(|name| Identifier::new(name, engine))
+                .collect(),
+        }
+    }
+
+    fn matching(&self, prefix: &str, qualified: bool) -> Vec<(SharedString, SharedString)> {
+        let identifiers = self
+            .identifiers
+            .iter()
+            .filter(|id| {
+                id.part_key.starts_with(prefix) || !qualified && id.label_key.starts_with(prefix)
+            })
+            .map(|id| {
+                let insertion = if qualified { &id.part } else { &id.label };
+                (id.label.clone(), insertion.clone())
+            });
+        let keywords = KEYWORDS
+            .iter()
+            .copied()
+            .filter(|word| {
+                !qualified
+                    && word
+                        .get(..prefix.len())
+                        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+            })
+            .map(|word| (word.into(), word.into()));
+        identifiers.chain(keywords).take(COMPLETION_LIMIT).collect()
+    }
+}
+
 pub(super) struct Editor {
-    pub engine: SqlEngine,
+    pub catalog: SqlCompletions,
     pub tokens: Vec<Token>,
     pub completion: Option<Completion>,
-    identifiers: Vec<String>,
+}
+
+// Called after the input has validated and committed one UTF-8 replacement.
+// The range refers to the previous query, the tokens have not moved yet.
+fn lex_edit(
+    tokens: &[Token],
+    text: &str,
+    engine: SqlEngine,
+    old_len: usize,
+    replaced: Range<usize>,
+) -> (Range<usize>, Vec<Token>) {
+    // The preceding two tokens can become MySQL's "-- " or a "$tag$" opener.
+    // A token spanning the edit restarts at its own opening delimiter.
+    let first = tokens
+        .partition_point(|t| t.range.end <= replaced.start)
+        .saturating_sub(2);
+    let start = tokens.get(first).map_or(0, |t| t.range.start);
+    let new_end = text.len() - (old_len - replaced.end);
+    // At a shared token boundary the only look-behind is PostgreSQL E'...'.
+    // Include two unchanged characters so its interpretation is stable.
+    let stable = text[new_end..]
+        .char_indices()
+        .nth(2)
+        .map_or(text.len(), |(i, _)| new_end + i);
+    let mut tail = tokens.partition_point(|t| t.range.start < replaced.end);
+    let mut changed = Vec::new();
+    for token in tokens_from(text, engine, start) {
+        let end = token.range.end;
+        changed.push(token);
+        if end < stable {
+            continue;
+        }
+        let old_end = old_len - (text.len() - end);
+        while tokens.get(tail).is_some_and(|t| t.range.start < old_end) {
+            tail += 1;
+        }
+        if tokens.get(tail).is_some_and(|t| t.range.start == old_end) {
+            break;
+        }
+    }
+    (first..tail, changed)
 }
 
 impl Editor {
-    pub fn new(engine: SqlEngine, text: &str) -> Self {
+    pub fn new(catalog: SqlCompletions, text: &str) -> Self {
         Self {
-            engine,
-            tokens: lex(text, engine),
+            tokens: lex(text, catalog.engine),
             completion: None,
-            identifiers: Vec::new(),
+            catalog,
         }
     }
 
     pub fn refresh(&mut self, text: &str) {
-        self.tokens = lex(text, self.engine);
+        self.tokens = lex(text, self.catalog.engine);
         self.completion = None;
     }
 
-    pub fn set_identifiers(&mut self, mut names: Vec<String>) {
-        names.sort_unstable();
-        names.dedup();
-        self.identifiers = names;
-        self.completion = None;
+    pub fn edit(&mut self, text: &str, range: Range<usize>, cursor: Option<usize>) {
+        let old_len = self.tokens.last().map_or(0, |last| last.range.end);
+        let (range, changed) = lex_edit(&self.tokens, text, self.catalog.engine, old_len, range);
+        if text.len() != old_len {
+            for token in &mut self.tokens[range.end..] {
+                token.range.start = text.len() - (old_len - token.range.start);
+                token.range.end = text.len() - (old_len - token.range.end);
+            }
+        }
+        self.tokens.splice(range, changed);
+        if self.completion.take().is_some()
+            && let Some(cursor) = cursor
+        {
+            self.complete(text, cursor);
+        }
+    }
+
+    fn tokens_for_line(&self, line: &Range<usize>) -> &[Token] {
+        // A block comment or literal can begin above the viewport.
+        let first = self
+            .tokens
+            .partition_point(|token| token.range.end <= line.start);
+        let rest = &self.tokens[first..];
+        &rest[..rest.partition_point(|token| token.range.start < line.end)]
     }
 
     pub fn complete(&mut self, text: &str, cursor: usize) {
+        let index = self
+            .tokens
+            .partition_point(|token| token.range.end < cursor);
         let token = self
             .tokens
-            .iter()
-            .find(|token| token.range.start < cursor && cursor <= token.range.end);
+            .get(index)
+            .filter(|token| token.range.start < cursor);
         if token.is_some_and(|token| matches!(token.kind, Kind::String | Kind::Comment)) {
             self.completion = None;
             return;
@@ -65,37 +201,7 @@ impl Editor {
             .trim_start_matches(['"', '`', '['])
             .to_lowercase();
         let qualified = text[..range.start].ends_with('.');
-        let mut items = Vec::new();
-        for name in &self.identifiers {
-            let name_tokens = lex(name, self.engine);
-            let part = name_tokens
-                .iter()
-                .rev()
-                .find(|token| matches!(token.kind, Kind::Identifier | Kind::Keyword))
-                .map_or(name.as_str(), |token| &name[token.range.clone()]);
-            let candidate = part.trim_matches(['"', '`', '[', ']']).to_lowercase();
-            if candidate.starts_with(&prefix)
-                || (!qualified && name.to_lowercase().starts_with(&prefix))
-            {
-                items.push((
-                    name.clone(),
-                    if qualified {
-                        part.to_owned()
-                    } else {
-                        name.clone()
-                    },
-                ));
-            }
-        }
-        if !qualified {
-            items.extend(
-                KEYWORDS
-                    .iter()
-                    .filter(|keyword| keyword.to_lowercase().starts_with(&prefix))
-                    .map(|keyword| ((*keyword).to_owned(), (*keyword).to_owned())),
-            );
-        }
-        items.truncate(200);
+        let items = self.catalog.matching(&prefix, qualified);
         self.completion = (!items.is_empty()).then_some(Completion {
             range,
             items,
@@ -190,25 +296,23 @@ impl TextInput {
             return vec![base.clone()];
         }
         editor
-            .tokens
+            .tokens_for_line(&range)
             .iter()
-            .filter_map(|token| {
+            .map(|token| {
                 let start = token.range.start.max(range.start);
                 let end = token.range.end.min(range.end);
-                (start < end).then(|| {
-                    let mut run = base.clone();
-                    run.len = end - start;
-                    run.color = rgb(match token.kind {
-                        Kind::Keyword => ui::colors().accent,
-                        Kind::String => ui::colors().success,
-                        Kind::Number => ui::colors().brand,
-                        Kind::Comment => ui::colors().faint,
-                        Kind::Operator => ui::colors().muted,
-                        _ => ui::colors().text,
-                    })
-                    .into();
-                    run
+                let mut run = base.clone();
+                run.len = end - start;
+                run.color = rgb(match token.kind {
+                    Kind::Keyword => ui::colors().accent,
+                    Kind::String => ui::colors().success,
+                    Kind::Number => ui::colors().brand,
+                    Kind::Comment => ui::colors().faint,
+                    Kind::Operator => ui::colors().muted,
+                    _ => ui::colors().text,
                 })
+                .into();
+                run
             })
             .collect()
     }
@@ -308,10 +412,120 @@ impl TextInput {
 mod tests {
     use super::*;
 
+    fn postgres(text: &str, names: Vec<String>) -> Editor {
+        Editor::new(SqlCompletions::new(SqlEngine::Postgres, names), text)
+    }
+
+    #[test]
+    fn editing_one_word_resumes_at_the_unchanged_suffix() {
+        let side = "SELECT 1;\n".repeat(80);
+        let mut text = format!("{side}SELECT 名 FROM t;\n{side}");
+        let mut editor = postgres(&text, vec![]);
+        let old_len = text.len();
+        let start = text.find('名').unwrap();
+        let replaced = start..start + '名'.len_utf8();
+        text.replace_range(replaced.clone(), "用户");
+        let (range, changed) = lex_edit(
+            &editor.tokens,
+            &text,
+            SqlEngine::Postgres,
+            old_len,
+            replaced.clone(),
+        );
+        assert!(
+            range.len() < 10 && changed.len() < 10,
+            "replaced {} tokens with {}",
+            range.len(),
+            changed.len()
+        );
+        editor.edit(&text, replaced, None);
+        assert_eq!(editor.tokens, lex(&text, SqlEngine::Postgres));
+    }
+
+    #[test]
+    fn incremental_lexing_matches_whole_queries_at_dialect_boundaries() {
+        for (engine, original) in [
+            (
+                SqlEngine::Postgres,
+                "1E'中\\'文' $tag$x$tag$ /* a /* b */ c */\nSELECT 1;",
+            ),
+            (
+                SqlEngine::Mysql,
+                "--x 'a\\'b' -- x\n# comment\nSELECT `ab``c`",
+            ),
+            (
+                SqlEngine::ClickHouse,
+                "#! test\n#x //x\n$$x$$ /*x*/ SELECT 3;",
+            ),
+            (
+                SqlEngine::Sqlite,
+                "SELECT [a.b], \"词\" FROM t\nWHERE s='it''s';",
+            ),
+        ] {
+            let catalog = SqlCompletions::new(engine, vec![]);
+            for (start, ch) in original.char_indices().chain([(original.len(), '\0')]) {
+                let end = (start + ch.len_utf8()).min(original.len());
+                for range in [start..start, start..end] {
+                    for insert in ["", " ", "'", "$", "*/", "-", "E", "\n语"] {
+                        let mut text = original.to_owned();
+                        text.replace_range(range.clone(), insert);
+                        let mut editor = Editor::new(catalog.clone(), original);
+                        editor.edit(&text, range.clone(), None);
+                        assert_eq!(
+                            editor.tokens,
+                            lex(&text, engine),
+                            "{engine:?} {range:?} {text:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn broad_completion_limits_storage_to_the_sorted_unique_results() {
+        let names = (0..600)
+            .rev()
+            .flat_map(|i| {
+                [
+                    format!(r#"sales."Order{i:03}""#),
+                    format!(r#"sales."Order{i:03}""#),
+                ]
+            })
+            .collect();
+        let mut editor = postgres("SELECT * FROM or", names);
+        editor.complete("SELECT * FROM or", 16);
+        let items = &editor.completion.as_ref().unwrap().items;
+        assert_eq!(items.len(), 200);
+        assert_eq!(items[0].0, r#"sales."Order000""#);
+        assert_eq!(items[199].1, r#"sales."Order199""#);
+        assert!(
+            items.capacity() <= 2 * items.len(),
+            "retained capacity {}",
+            items.capacity()
+        );
+    }
+
+    #[test]
+    fn sql_paints_only_tokens_intersecting_the_visible_line() {
+        let prefix = "SELECT 1;\n".repeat(100);
+        let suffix = "/* start\n部分 */ 'end\nof string'\nSELECT 2;";
+        let text = format!("{prefix}{suffix}");
+        let editor = postgres(&text, vec![]);
+        let start = prefix.len() + "/* start\n".len();
+        let tokens = editor.tokens_for_line(&(start..start + "部分 */ 'end".len()));
+        assert_eq!(tokens.len(), 3);
+        assert_eq!(tokens[0].kind, Kind::Comment);
+        assert_eq!(tokens[1].kind, Kind::Plain);
+        assert_eq!(tokens[2].kind, Kind::String);
+    }
+
     #[test]
     fn completion_avoids_literals_and_supports_qualified_names() {
-        let mut editor = Editor::new(SqlEngine::Postgres, "SELECT u.na");
-        editor.set_identifiers(vec!["\"name\"".into(), "public.users".into()]);
+        let mut editor = postgres(
+            "SELECT u.na",
+            vec!["\"name\"".into(), "public.users".into()],
+        );
         editor.complete("SELECT u.na", 11);
         let completion = editor.completion.as_ref().unwrap();
         assert_eq!(completion.range, 9..11);
@@ -323,8 +537,7 @@ mod tests {
 
     #[test]
     fn qualified_completion_preserves_dots_inside_quoted_identifiers() {
-        let mut editor = Editor::new(SqlEngine::Postgres, "SELECT t.od");
-        editor.set_identifiers(vec!["\"odd.name\"".into()]);
+        let mut editor = postgres("SELECT t.od", vec!["\"odd.name\"".into()]);
         editor.complete("SELECT t.od", 11);
         assert_eq!(
             editor.completion.as_ref().unwrap().items[0].1,

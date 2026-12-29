@@ -75,8 +75,10 @@ pub(super) fn ssh_login(config: &SshConfig) -> String {
     format!("{}@{}", config.username, host(&config.host, config.port))
 }
 
+const SSH_DEFAULT_PORT: &str = ":22";
+
 pub(super) fn ssh_target(login: &str) -> &str {
-    login.strip_suffix(":22").unwrap_or(login)
+    login.strip_suffix(SSH_DEFAULT_PORT).unwrap_or(login)
 }
 
 /// Free text ignores case. A pasted SSH destination identifies a specific account.
@@ -97,10 +99,20 @@ fn normalized_ssh_login(login: &str) -> String {
     }
 }
 
-/// A copied SSH address omits port 22. It must not select the same login on port 2222.
 pub(super) fn matches_ssh_target(login: &str, authority: &str) -> bool {
-    let login = normalized_ssh_login(login);
-    login == authority || ssh_target(&login) == authority
+    matches_authority(&normalized_ssh_login(login), authority, SSH_DEFAULT_PORT)
+}
+
+/// A host-only URI finds all accounts at that endpoint. An omitted port means
+/// the protocol default, never any port on the same host.
+pub(super) fn matches_authority(login: &str, authority: &str, default_port: &str) -> bool {
+    let authority = authority.strip_suffix('/').unwrap_or(authority);
+    let target = if authority.contains('@') {
+        login
+    } else {
+        login.rsplit_once('@').map_or(login, |(_, address)| address)
+    };
+    target == authority || target.strip_suffix(default_port) == Some(authority)
 }
 
 pub(super) fn redis_uri(config: &RedisConfig) -> String {

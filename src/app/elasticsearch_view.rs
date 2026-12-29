@@ -549,7 +549,7 @@ impl ElasticsearchView {
             client
                 .request(request)
                 .await
-                .and_then(PreparedResponse::new)
+                .and_then(|response| PreparedResponse::new(response, target))
         });
         self.task = Some(cx.spawn(async move |this, cx| {
             let result = task.await;

@@ -86,6 +86,59 @@ impl CommandNames {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static PASTE_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn saved_items(
+    commands: &[QuickCommand],
+    query: &str,
+    paste_run: Option<Uuid>,
+) -> impl Iterator<Item = Item> {
+    let names = CommandNames::new(commands);
+    let detail = tr(i18n_key::WORKSPACE_SAVED_COMMAND);
+    let mut matches = Vec::new();
+    for command in commands {
+        let name = names.label(command);
+        let paste = paste_run.and_then(|run| {
+            let label = rustterm::trf!(i18n_key::WORKSPACE_PASTE_SAVED_COMMAND_NAME, name = name);
+            matches_label(&label, detail, query).then_some((run, label))
+        });
+        let edit = rustterm::trf!(i18n_key::WORKSPACE_EDIT_SAVED_COMMAND_NAME, name = name);
+        let edit = matches_label(&edit, "", query).then_some(edit);
+        if paste.is_some() || edit.is_some() {
+            let rank = ConnectionRank::name(command.name.trim(), query);
+            matches.push((rank, command, paste, edit));
+        }
+    }
+    if !query.is_empty() {
+        matches.sort_by_key(|(rank, ..)| *rank);
+    }
+    matches
+        .into_iter()
+        .flat_map(move |(_, command, paste, edit)| {
+            let paste = paste.map(|(run, label)| {
+                #[cfg(test)]
+                PASTE_SNAPSHOTS.update(|n| n + 1);
+                Item {
+                    label: label.into(),
+                    detail: detail.into(),
+                    action: Action::PasteSaved {
+                        run,
+                        command: command.clone(),
+                    },
+                }
+            });
+            let edit = edit.map(|label| Item {
+                label: label.into(),
+                detail: SharedString::default(),
+                action: Action::Edit(command.id),
+            });
+            paste.into_iter().chain(edit)
+        })
+}
+
 impl Palette {
     pub(in crate::app::workspace) fn has_command_edits(&self, cx: &App) -> bool {
         self.editing.as_ref().is_some_and(|draft| {

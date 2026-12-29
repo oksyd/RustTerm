@@ -1418,6 +1418,60 @@ fn search_keeps_results_while_output_continues_and_rejects_stale_matches() {
 }
 
 #[test]
+fn search_refresh_only_needs_the_live_tail_after_history_is_searched() {
+    let mut terminal = Terminal::new(20, 4, 512);
+    terminal.feed(b"needle\r\n");
+    terminal.feed(&b"other\r\n".repeat(480));
+    terminal.start_search("needle".into(), true);
+    assert_eq!(finish_search(&mut terminal).matches, 1);
+
+    // A former screen row may be edited and scroll into history before the
+    // actor gets to refresh the search. Both writes must be discovered.
+    terminal.feed(b"\x1b[Hneedle\x1b[4;1H");
+    terminal.feed(b"\r\nneedle");
+    let status = terminal.search_step(5);
+    assert!(status.complete, "a short append re-scanned stable history");
+    assert_eq!(status.matches, 3);
+    assert_eq!(status.scanned_rows, status.total_rows);
+
+    terminal.feed(b"\rxxxxxx");
+    let status = terminal.search_step(4);
+    assert!(status.complete);
+    assert_eq!(status.matches, 2);
+}
+
+#[test]
+fn search_refresh_follows_a_wrapped_match_across_the_history_boundary() {
+    let mut terminal = Terminal::new(6, 2, 512);
+    terminal.feed(&b"---\r\n".repeat(300));
+    terminal.feed(b"123neeabc\r\nnext");
+    terminal.start_search("needle".into(), true);
+    assert_eq!(finish_search(&mut terminal).matches, 0);
+    terminal.feed(b"\x1b[Hdle");
+    let status = terminal.search_step(3);
+    assert_eq!(status.matches, 1);
+    assert!(status.complete);
+    terminal.feed(b"\x1b[Habc");
+    assert_eq!(finish_search(&mut terminal).matches, 0);
+}
+
+#[test]
+fn search_refresh_replaces_a_match_shadowed_by_an_earlier_overwrite() {
+    let mut terminal = Terminal::new(8, 3, 32);
+    terminal.feed(b"baa");
+    terminal.start_search("aa".into(), true);
+    assert_eq!(finish_search(&mut terminal).matches, 1);
+    assert!(terminal.search_next(false));
+    assert_eq!(terminal.search_results()[0].start_column, 1);
+
+    terminal.feed(b"\ra");
+    let status = finish_search(&mut terminal);
+    assert_eq!(status.matches, 1);
+    assert_eq!(status.current, None);
+    assert_eq!(terminal.search_results()[0].start_column, 0);
+}
+
+#[test]
 fn incremental_search_replaces_results_and_preserves_buffer_order() {
     let mut terminal = Terminal::new(8, 4, 10);
     terminal.feed(b"needle\r\nneedle\r\nneedle\r\nother");
@@ -1550,6 +1604,41 @@ fn search_keeps_regex_metacharacters_literal_in_both_case_modes() {
         }
         terminal.start_search(".*".into(), case_sensitive);
         assert_eq!(finish_search(&mut terminal).matches, 0);
+    }
+}
+
+#[test]
+fn search_finds_matches_across_long_wrapped_output_and_the_prompts_after_it() {
+    let mut terminal = Terminal::new(128, 4, 800);
+    let boundary = 64 * 1024;
+    let mut line = String::from("hit");
+    line.push_str(&"x".repeat(boundary - line.len() - 2));
+    line.push_str("hit more hit\r\n$ hit");
+    terminal.feed(line.as_bytes());
+    terminal.start_search("hit".into(), true);
+    let status = finish_search(&mut terminal);
+    assert_eq!(status.matches, 4);
+    assert!(!status.truncated);
+    assert!(terminal.search_next(true));
+    assert_eq!(terminal.search_status().current, Some(3));
+    assert!(terminal.search_next(false));
+    assert_eq!(terminal.search_status().current, Some(0));
+    terminal.feed(b"\r\nnew hit");
+    assert_eq!(finish_search(&mut terminal).matches, 5);
+}
+
+#[test]
+fn search_keeps_non_overlapping_unicode_matches_across_long_lines() {
+    let mut terminal = Terminal::new(128, 4, 800);
+    let prefix = "x".repeat(65_000);
+    let value = "K".repeat(13 * 42);
+    terminal.feed(format!("{prefix}{value}").as_bytes());
+    terminal.start_search("k".repeat(13), false);
+    assert_eq!(finish_search(&mut terminal).matches, 42);
+    for (i, hit) in terminal.search_results().iter().enumerate() {
+        let column = (prefix.len() + 13 * i) % 128;
+        assert_eq!(hit.start_column, column);
+        assert_eq!(hit.end_column, (column + 12) % 128);
     }
 }
 
@@ -2376,6 +2465,27 @@ fn snapshots_share_unchanged_rows_without_reusing_changed_selection_or_text() {
 }
 
 #[test]
+fn utf8_logs_batch_text_without_skipping_a_wide_character_or_a_split_cluster() {
+    let mut term = Terminal::new(200, 3, 0);
+    let payload = "中".repeat(100);
+    term.feed(payload.as_bytes());
+    let observations = term.line_times.observations;
+    let second = "文\u{301}\x1b[31m警告\x1b[0m";
+    term.feed(&second.as_bytes()[..2]);
+    term.feed(&second.as_bytes()[2..]);
+    let snapshot = term.snapshot();
+    assert!(snapshot.lines[0].wrapped);
+    assert_eq!(snapshot.lines[0].cells[198].text, "中");
+    assert_eq!(snapshot.lines[1].cells[0].text, "文\u{301}");
+    assert_eq!(snapshot.lines[1].cells[4].text, "告");
+    assert_ne!(
+        snapshot.lines[1].cells[2].foreground,
+        snapshot.lines[1].cells[0].foreground
+    );
+    assert!(observations <= 3, "{observations} per-byte observations");
+}
+
+#[test]
 fn plain_output_batches_metadata_without_changing_terminal_semantics() {
     let mut t = Terminal::new(80, 4, 20);
     t.feed(b"ordinary text with numbers 12345 and punctuation ()[] followed by more text");
@@ -2383,6 +2493,8 @@ fn plain_output_batches_metadata_without_changing_terminal_semantics() {
     let examples: &[&[u8]] = &[
         b"long ascii line that wraps across many rows\r\nnext\ttext\x1b[2D!!\x1b[31mred\x1b[0m",
         "中文😀e\u{301} ASCII\r\nmore words\x1b[2;3Hoverwrite".as_bytes(),
+        "一二三四五A六七\u{301}八九\x1b[31m十\x1b[0m１２３".as_bytes(),
+        "aΔ🌳文\x1b[3b\x1b]0;中\x07\r\n中\u{200d}文\x1b[?7l文字很长不换行".as_bytes(),
         b"\x1b(0lqqqk\x1b(Bnormal\x1b[4hinsert text\x1b[4l\x1b[?7lno wrapping text",
         b"\x1b]133;A\x07$ \x1b]133;B\x07echo text\r\n\x1b]133;C\x07output\r\n\x1b]133;D;0\x07",
         b"\x1b]8;;https://example.invalid\x07label\x1b]8;;\x07\x1bPignored\x1b\\text\x1b[?1049halt\x1b[?1049lmain",

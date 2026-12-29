@@ -218,10 +218,13 @@ fn palette_insert_waits_for_release_and_returns_typing_to_the_terminal(
             window,
             cx,
         );
-        ws.config.quick_commands = vec![QuickCommand {
-            name: "lookup-example".into(),
-            ..saved()
-        }];
+        ws.config.quick_commands = vec![
+            saved(),
+            QuickCommand {
+                name: "lookup-example".into(),
+                ..saved()
+            },
+        ];
     });
     cx.run_until_parked();
     owner.update_in(cx, |ws, window, cx| {
@@ -232,10 +235,16 @@ fn palette_insert_waits_for_release_and_returns_typing_to_the_terminal(
     cx.simulate_input("lookup-example");
     cx.run_until_parked();
     owner.update_in(cx, |ws, window, cx| {
+        commands::PASTE_SNAPSHOTS.set(0);
         assert!(matches!(
             ws.palette_items(window, cx)[0].action,
             Action::PasteSaved { .. }
         ));
+        assert_eq!(
+            commands::PASTE_SNAPSHOTS.get(),
+            1,
+            "only copy the matching command"
+        );
     });
     let enter = gpui::Keystroke::parse("enter").unwrap();
     let release = |cx: &mut gpui::VisualTestContext| {

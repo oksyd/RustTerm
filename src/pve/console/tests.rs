@@ -74,7 +74,7 @@ async fn exercise_rfb_peer() {
         .unwrap();
     loop {
         frames.changed().await.unwrap();
-        if matches!(&*frames.borrow_and_update(),Display::Frame(f) if f.bgra==[1,2,3,255,4,5,6,255])
+        if matches!(&*frames.borrow_and_update(),Display::Frame(f) if f.tiles[0].bgra.as_slice()==[1,2,3,255,4,5,6,255])
         {
             break;
         }
@@ -177,12 +177,13 @@ async fn exercise_real_display() {
         frames.changed().await.unwrap();
         // Actual SeaBIOS text pixels prove authentication AND ZRLE display.
         if let Display::Frame(frame) = &*frames.borrow_and_update()
-            && frame
-                .bgra
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|p| p[..3] != [0, 0, 0])
+            && frame.tiles.iter().any(|tile| {
+                tile.bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|p| p[..3] != [0, 0, 0])
+            })
         {
             break;
         }

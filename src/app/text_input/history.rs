@@ -30,26 +30,29 @@ pub(super) struct History {
 }
 
 impl History {
-    pub fn record(&mut self, before: Snapshot, edit: Edit, cursor: usize, now: Instant) {
-        let continuous = matches!(edit, Edit::Typing | Edit::Backspace | Edit::Delete);
-        let grouped = self.recent.is_some_and(|(kind, end, time)| {
+    pub fn continues(&self, edit: Edit, selection: std::ops::Range<usize>, now: Instant) -> bool {
+        self.recent.is_some_and(|(kind, end, time)| {
             kind == edit
-                && before.anchor == before.cursor
-                && before.cursor == end
+                && selection.is_empty()
+                && selection.start == end
                 && now.saturating_duration_since(time) < Duration::from_millis(750)
-        });
+        })
+    }
+
+    pub fn record(&mut self, before: Option<Snapshot>, edit: Edit, cursor: usize, now: Instant) {
+        let continuous = matches!(edit, Edit::Typing | Edit::Backspace | Edit::Delete);
         self.recent = continuous.then_some((edit, cursor, now));
-        if grouped {
+        let Some(before) = before else {
             return;
-        }
+        };
 
         self.steps.truncate(self.position);
         self.steps.push_back(before);
         // Reserve space for the live value, which may move here on undo.
-        let mut bytes: usize = self.steps.iter().map(|s| s.text.len()).sum();
+        let mut bytes: usize = self.steps.iter().map(|s| s.text.capacity()).sum();
         while self.steps.len() > 100 || bytes > 1024 * 1024 - super::MAX_INPUT_BYTES {
             if let Some(removed) = self.steps.pop_front() {
-                bytes -= removed.text.len();
+                bytes -= removed.text.capacity();
             }
         }
         self.position = self.steps.len();
@@ -91,6 +94,7 @@ impl TextInput {
         std::mem::swap(&mut self.content, &mut saved.text);
         std::mem::swap(&mut self.anchor, &mut saved.anchor);
         std::mem::swap(&mut self.cursor, &mut saved.cursor);
+        self.index_lines();
         self.reveal_cursor = true;
         self.validation_error = None;
         if let Some(editor) = &mut self.sql {

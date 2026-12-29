@@ -335,6 +335,41 @@ impl Connection {
         Ok(())
     }
 
+    pub async fn read_page(
+        &mut self,
+        commands: [Vec<Vec<u8>>; 3],
+    ) -> Result<Option<(i64, Value, Value)>> {
+        // ASKING applies to a single command. Keep cluster reads on the
+        // redirect-aware path, including a slot move between two commands.
+        if self.config.topology == RedisTopology::Cluster {
+            let [ttl, length, data] = commands;
+            let Value::Int(ttl) = self.query(ttl).await? else {
+                return Err(RedisError::Protocol);
+            };
+            if ttl == -2 {
+                return Ok(None);
+            }
+            return Ok(Some((
+                ttl,
+                self.query(length).await?,
+                self.query(data).await?,
+            )));
+        }
+        let node = self
+            .nodes
+            .get_mut(&self.primary)
+            .ok_or(RedisError::Disconnected)?;
+        let [ttl, length, data] = node.read_page(commands).await?;
+        let checked = |value: Value| value.extract_error().map_err(|e| transport::classify(&e));
+        let Value::Int(ttl) = checked(ttl)? else {
+            return Err(RedisError::Protocol);
+        };
+        if ttl == -2 {
+            return Ok(None);
+        }
+        Ok(Some((ttl, checked(length)?, checked(data)?)))
+    }
+
     pub async fn query(&mut self, args: Vec<Vec<u8>>) -> Result<Value> {
         let slot = if self.config.topology == RedisTopology::Cluster {
             command_key(&args).map(hash_slot)

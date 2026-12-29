@@ -1,4 +1,4 @@
-use super::FrameLayout;
+use super::{Damage, FrameLayout};
 use libloading::os::windows::Library;
 use rustrdp::{Avc420Output, Limits};
 use std::{ffi::c_void, mem::ManuallyDrop, ptr};
@@ -94,7 +94,7 @@ pub(super) struct Decoder {
     limits: Limits,
     layout: Option<FrameLayout>,
     pts: i64,
-    chroma: Vec<u8>,
+    staging: Vec<u8>,
 }
 
 impl Decoder {
@@ -142,7 +142,7 @@ impl Decoder {
                 limits,
                 layout: None,
                 pts: 0,
-                chroma: Vec::new(),
+                staging: Vec::new(),
             };
             decoder.select_nv12()?;
             decoder
@@ -179,6 +179,7 @@ impl Decoder {
         api: &Platform,
         bytes: &[u8],
         pixels: &mut Vec<u8>,
+        regions: Option<&[Damage]>,
     ) -> Result<Avc420Output> {
         unsafe {
             let len = u32::try_from(bytes.len()).map_err(|_| E_FAIL)?;
@@ -219,8 +220,7 @@ impl Decoder {
                         if picture.GetSampleTime()? != self.pts {
                             return Err(E_FAIL.into());
                         }
-                        let (width, height) = self.readback(&picture, pixels)?;
-                        return Ok(Avc420Output::Picture(width, height));
+                        return self.readback(&picture, pixels, regions);
                     }
                 }
             }
@@ -243,22 +243,65 @@ impl Decoder {
         Ok(layout)
     }
 
-    fn readback(&mut self, sample: &IMFSample, pixels: &mut Vec<u8>) -> Result<(u16, u16)> {
+    fn readback(
+        &mut self,
+        sample: &IMFSample,
+        pixels: &mut Vec<u8>,
+        regions: Option<&[Damage]>,
+    ) -> Result<Avc420Output> {
         unsafe {
             let buffer = sample.GetBufferByIndex(0)?;
-            // Accept only GPU-backed output. IMF2DBuffer copies a tightly packed
-            // NV12 image without exposing alignment/pitch of the decoder texture.
+            // Keep DXGI access and the lifetime of its mapping on the MTA.
             let _: IMFDXGIBuffer = buffer.cast()?;
             let image: IMF2DBuffer = buffer.cast()?;
             let layout = self.current_layout()?;
             if image.GetContiguousLength()? as usize != layout.bytes() {
                 return Err(E_FAIL.into());
             }
-            pixels.resize(layout.bytes(), 0);
-            image.ContiguousCopyTo(pixels)?;
-            layout.planar(pixels, &mut self.chroma);
-            Ok(layout.visible())
+            if let Ok(image) = image.cast::<IMF2DBuffer2>()
+                && let Some(picture) = read_mapped(&image, layout, pixels, regions)?
+            {
+                return Ok(picture);
+            }
+            // Older drivers can expose only IMF2DBuffer or hidden plane padding.
+            self.staging.resize(layout.bytes(), 0);
+            image.ContiguousCopyTo(&mut self.staging)?;
+            layout
+                .planar(|span| &self.staging[span], regions, pixels)
+                .ok_or_else(|| E_FAIL.into())
         }
+    }
+}
+
+fn read_mapped(
+    image: &IMF2DBuffer2,
+    layout: FrameLayout,
+    pixels: &mut Vec<u8>,
+    regions: Option<&[Damage]>,
+) -> Result<Option<Avc420Output>> {
+    let (mut row, mut base) = (ptr::null_mut(), ptr::null_mut());
+    let (mut pitch, mut bytes) = (0, 0);
+    unsafe {
+        if image
+            .Lock2DSize(
+                MF2DBuffer_LockFlags_Read,
+                &mut row,
+                &mut pitch,
+                &mut base,
+                &mut bytes,
+            )
+            .is_err()
+        {
+            return Ok(None);
+        }
+        // NV12 has the same pitch for Y and UV. Validate the complete mapping
+        // before borrowing individual rows, never the uninitialized padding.
+        let result = layout
+            .with_pitch(pitch, bytes)
+            .filter(|_| row == base)
+            .and_then(|mapped| mapped.read_mapping(row, bytes as usize, regions, pixels));
+        image.Unlock2D()?;
+        Ok(result)
     }
 }
 

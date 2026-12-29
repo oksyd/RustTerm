@@ -126,7 +126,7 @@ pub(crate) fn highlighted_ranges(
     }))
 }
 
-fn folded(text: &str) -> String {
+pub(crate) fn folded(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 

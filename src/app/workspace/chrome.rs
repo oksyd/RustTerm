@@ -697,9 +697,7 @@ impl Workspace {
                     details.lines.push(path.clone());
                 }
             }
-            if self.pane_profiles.previous_target(pane)
-                || (groups.is_some() && !matches!(profile.connection, Connection::Local(_)))
-            {
+            if self.pane_profiles.previous_target(pane) || groups.is_some() {
                 details
                     .lines
                     .push(self.session_description(pane, profile, routes));

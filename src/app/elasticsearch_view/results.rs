@@ -36,6 +36,7 @@ pub(super) struct Results {
     last_body: String,
     page: Page,
     list_scroll: UniformListScrollHandle,
+    open_document: Option<Task<()>>,
 }
 
 impl Results {
@@ -81,7 +82,8 @@ impl Results {
 
     pub fn show_response(&mut self, query: Option<Query>, response: PreparedResponse) {
         let panel = if let Some(query) = query {
-            self.page = if response.hits.is_some() && !response.has_aggregations {
+            self.open_document = None;
+            self.page = if response.content.view().is_none() {
                 Page::Documents
             } else {
                 Page::Json
@@ -117,6 +119,15 @@ impl Results {
         }
     }
 
+    fn content_mut(&mut self, target: Target, page: Page) -> Option<&mut Content> {
+        let response = self.panel_mut(target).response.as_mut()?;
+        match page {
+            Page::Documents => None,
+            Page::Json => Some(&mut response.content),
+            Page::Document(index) => Some(&mut response.hits.as_mut()?.get_mut(index)?.content),
+        }
+    }
+
     fn out_of_date(&self, draft: &str) -> bool {
         self.active().stale || (self.target == Target::Search && self.last_body != draft)
     }
@@ -128,22 +139,14 @@ impl JsonView for ElasticsearchView {
     }
 
     fn preview_document(&self) -> Option<&Document> {
-        Some(&self.results.document()?.view)
+        self.results.document()?.view()
     }
 
     fn preview_document_mut(&mut self) -> Option<&mut Document> {
         let page = self.results.page();
-        let response = self
-            .results
-            .panel_mut(self.results.target)
-            .response
-            .as_mut()?;
-        match page {
-            Page::Documents => None,
-            Page::Json => Some(&mut response.content.view),
-            Page::Document(index) => {
-                Some(&mut response.hits.as_mut()?.get_mut(index)?.content.view)
-            }
+        match self.results.content_mut(self.results.target, page)? {
+            Content::Ready { view, .. } => Some(view),
+            Content::Unopened(_) => None,
         }
     }
 
@@ -160,8 +163,10 @@ impl ElasticsearchView {
     }
 
     fn copy_content(&self, content: &Content, cx: &mut Context<Self>) {
-        if self.can_copy_json() {
-            crate::app::clipboard::write(cx, ClipboardItem::new_string(content.json.clone()));
+        if self.can_copy_json()
+            && let Some(json) = content.json()
+        {
+            crate::app::clipboard::write(cx, ClipboardItem::new_string(json.to_owned()));
         }
     }
 
@@ -171,6 +176,31 @@ impl ElasticsearchView {
             || self.results.page == page
         {
             return;
+        }
+        self.results.open_document = None;
+        if let Some(Content::Unopened(source)) = self.results.content_mut(Target::Search, page) {
+            let source = source.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { source.index() });
+            self.results.open_document = Some(cx.spawn(async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |this, cx| {
+                    this.results.open_document = None;
+                    let Some(content) = this.results.content_mut(Target::Search, page) else {
+                        return;
+                    };
+                    match result {
+                        Ok(indexed) => *content = indexed,
+                        Err(error) => {
+                            this.results.page = Page::Documents;
+                            this.results
+                                .set_error(Target::Search, Some(Message::from_error(error)));
+                        }
+                    }
+                    cx.notify();
+                });
+            }));
         }
         self.results.page = page;
         self.results.search.scroll = UniformListScrollHandle::default();
@@ -204,6 +234,11 @@ impl ElasticsearchView {
             .child(self.result_toolbar(response, cx))
             .child(if page == Page::Documents {
                 self.document_list(response, cx)
+            } else if self.results.target == Target::Search && self.results.open_document.is_some()
+            {
+                ui::empty_state(Icon::Search, tr(msg::ES_LOADING))
+                    .flex_1()
+                    .into_any_element()
             } else {
                 self.string_preview(cx).into_any_element()
             })
@@ -273,6 +308,9 @@ impl ElasticsearchView {
                 bar.child(self.json_fold_button(cx))
             });
         if matches!(page, Page::Document(_)) {
+            if self.results.open_document.is_some() {
+                return toolbar;
+            }
             toolbar.child(
                 ui::icon_button("es-copy-document", Icon::Copy, msg::ES_COPY_DOCUMENT)
                     .debug_selector(|| "es-copy-document".into())

@@ -27,6 +27,7 @@ mod files;
 #[path = "unsupported/files.rs"]
 mod files;
 mod frames;
+pub use frames::{TileBase, TilePixels};
 #[cfg(feature = "rdp-enterprise")]
 mod gateway;
 mod handoff;
@@ -437,7 +438,7 @@ pub struct RdpTile {
     pub y: u16,
     pub width: u16,
     pub height: u16,
-    pub pixels: Vec<u8>,
+    pub pixels: TilePixels,
 }
 
 /// Aggregated transport and CPU timings. Counts include only the given interval;

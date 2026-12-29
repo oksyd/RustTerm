@@ -1,17 +1,18 @@
 mod input;
+mod textures;
+use textures::Textures;
 
-use super::{interaction::WindowState, pane::PaneEvent, rdp_view::retire_images, ui};
+use super::{interaction::WindowState, pane::PaneEvent, ui};
 use gpui::{
     App, Bounds, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, KeyUpEvent,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    RenderImage, ScrollEvent, Subscription, Task, Window, canvas, div, point, prelude::*, px, rgb,
-    size,
+    ScrollEvent, Subscription, Task, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use rustterm::{
     i18n::tr,
     pve::{
         PveClient, Vm,
-        console::{Console, Display, Frame, Input},
+        console::{Console, Display, Input},
     },
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -27,7 +28,7 @@ pub struct PveConsoleView {
     focus: FocusHandle,
     visible: bool,
     locked: bool,
-    image: Option<Arc<RenderImage>>,
+    textures: Textures,
     pending_image: bool,
     area: Option<Bounds<Pixels>>,
     keys: BTreeMap<String, u32>,
@@ -98,7 +99,7 @@ impl PveConsoleView {
             focus,
             locked,
             visible: true,
-            image: None,
+            textures: Textures::default(),
             pending_image: true,
             area: None,
             keys: BTreeMap::new(),
@@ -127,14 +128,14 @@ impl PveConsoleView {
             }),
             cx.on_release_in(window, |this: &mut Self, window, _| {
                 this.session.close();
-                retire_images(window, this.image.take().into_iter().collect());
+                this.textures.clear(window);
             }),
         ];
     }
 
     pub(in crate::app) fn leave_window(&mut self, window: &mut Window) {
         self.release();
-        retire_images(window, self.image.take().into_iter().collect());
+        self.textures.clear(window);
         self.pending_image = true;
         self.area = None;
     }
@@ -334,14 +335,6 @@ impl PveConsoleView {
             }
         }
     }
-    fn load_image(frame: &Frame) -> Option<Arc<RenderImage>> {
-        let buffer = image::RgbaImage::from_raw(
-            frame.width.into(),
-            frame.height.into(),
-            frame.bgra.clone(),
-        )?;
-        Some(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
-    }
 }
 
 impl Render for PveConsoleView {
@@ -417,11 +410,10 @@ impl Render for PveConsoleView {
             );
         root = root.child(bar);
         if self.pending_image {
-            retire_images(window, self.image.take().into_iter().collect());
-            self.image = match &self.display {
-                Display::Frame(frame) => Self::load_image(frame),
-                _ => None,
-            };
+            match &self.display {
+                Display::Frame(frame) => self.textures.update(&frame.tiles, window),
+                _ => self.textures.clear(window),
+            }
             self.pending_image = false;
         }
         let Display::Frame(frame) = &self.display else {
@@ -440,7 +432,6 @@ impl Render for PveConsoleView {
             );
         };
         let desktop = (frame.width, frame.height);
-        let image = self.image.clone();
         let entity = cx.entity();
         let mut viewport = div()
             .id("pve-console-screen")
@@ -516,11 +507,10 @@ impl Render for PveConsoleView {
                         );
                         let area =
                             Bounds::new(bounds.origin + point(px(x), px(y)), size(px(w), px(h)));
-                        entity.update(cx, |this, _| this.area = Some(area));
-                        if let Some(image) = image {
-                            let _ =
-                                window.paint_image(area, area, Default::default(), image, 0, false);
-                        }
+                        entity.update(cx, |this, _| {
+                            this.area = Some(area);
+                            this.textures.paint(area, desktop, window);
+                        });
                     },
                 )
                 .size_full(),

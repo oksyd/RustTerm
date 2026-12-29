@@ -844,6 +844,23 @@ mod tests {
     }
 
     #[test]
+    fn height_changes_keep_the_retained_duplicate_and_retire_discarded_timestamps() {
+        let mut term = Terminal::new(8, 5, 10);
+        term.feed_at(b"same\r\n", LineTimestamp::at(1));
+        term.feed_at(b"\r\n", LineTimestamp::at(2));
+        term.feed_at(b"same\x1b[H", LineTimestamp::at(3));
+        LOGICAL_SCANS.set(0);
+        term.resize(8, 2);
+        term.resize(8, 6);
+        assert_eq!(
+            used_times(&term),
+            [LineTimestamp::at(1), LineTimestamp::at(2)]
+        );
+        assert_eq!(term.snapshot().lines[2].number, None);
+        assert_eq!(LOGICAL_SCANS.get(), 0);
+    }
+
+    #[test]
     fn new_ssh_banner_times_survive_fullscreen_and_windowed_resize_cycles() {
         let mut term = Terminal::new(80, 24, 100);
         term.feed_at(b"Welcome to the server\r\n\r\n", LineTimestamp::at(1));
@@ -851,8 +868,11 @@ mod tests {
         term.feed_at(b"user@server:~$ ", LineTimestamp::at(3));
         let expected = retained(&term);
         for (columns, rows) in [(80, 50), (160, 50), (80, 24), (50, 15), (160, 60), (80, 24)] {
+            let reflow = columns != term.size.columns;
+            LOGICAL_SCANS.set(0);
             term.resize(columns, rows);
             assert_eq!(retained(&term), expected, "size={columns}x{rows}");
+            assert_eq!(LOGICAL_SCANS.get(), if reflow { 2 } else { 0 });
             let snapshot = term.snapshot();
             for (row, line) in snapshot.lines.iter().enumerate() {
                 if row < 5 {

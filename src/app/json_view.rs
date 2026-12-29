@@ -103,6 +103,20 @@ struct Line {
     branch: Option<Branch>,
 }
 
+const MAX_ROW_BYTES: usize = 4096;
+
+// Split only at UTF-8 boundaries. The row budget must match the displayed
+// chunks even for documents whose line index has not been built yet.
+fn row_chunks(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
+    let mut next = Some(0);
+    std::iter::from_fn(move || {
+        let start = next?;
+        let end = text.floor_char_boundary(start + MAX_ROW_BYTES);
+        next = (end < text.len()).then_some(end);
+        Some(start..end)
+    })
+}
+
 impl Line {
     fn new(text: &str) -> Self {
         let member = text.trim_start();
@@ -124,17 +138,14 @@ impl Line {
     fn push_wrapped(self, lines: &mut Vec<Self>, limit: usize) -> Option<()> {
         // Limit text shaping per row. Token spans and structural delimiters belong
         // to logical lines, even when a chunk ends with a brace inside a string.
-        const MAX_ROW: usize = 4096;
-        if self.text.len() <= MAX_ROW {
+        if self.text.len() <= MAX_ROW_BYTES {
             lines.push(self);
             return Some(());
         }
-        let mut start = 0;
-        while start < self.text.len() {
+        for Range { start, end } in row_chunks(&self.text) {
             if lines.len() >= limit {
                 return None;
             }
-            let end = self.text.floor_char_boundary(start + MAX_ROW);
             let offset = |pos: usize| pos.clamp(start, end) - start;
             let text = &self.text[start..end];
             lines.push(Self {
@@ -146,7 +157,6 @@ impl Line {
                 width: line_width(text),
                 branch: None,
             });
-            start = end;
         }
         Some(())
     }
@@ -209,6 +219,10 @@ pub(super) struct Document {
 }
 
 impl Document {
+    pub(super) fn fits(formatted: &str, limit: usize) -> bool {
+        formatted.lines().flat_map(row_chunks).nth(limit).is_none()
+    }
+
     pub(super) fn for_value(text: &str) -> Option<Self> {
         if text.len() > 64 * 1024 {
             return None;
@@ -629,6 +643,8 @@ mod tests {
         );
         let doc = Document::new(&text, 100).unwrap();
         assert!(doc.lines.len() > 4);
+        assert!(Document::fits(&text, doc.lines.len()));
+        assert!(!Document::fits(&text, doc.lines.len() - 1));
         assert!(doc.lines.iter().all(|line| line.text.len() <= 4096));
         assert!(doc.lines[0].branch.is_some());
         assert!(doc.lines[1..].iter().all(|line| line.branch.is_none()));

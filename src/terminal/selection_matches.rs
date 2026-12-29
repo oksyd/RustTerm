@@ -6,21 +6,26 @@ use alacritty_terminal::{
     index::{Column, Line, Point},
     term::cell::{Cell, Flags},
 };
-use std::{collections::VecDeque, sync::Arc};
+use std::collections::VecDeque;
 
 const MAX_QUERY_CELLS: usize = 256;
 const MAX_QUERY_BYTES: usize = 1024;
 
-#[derive(Default)]
+#[cfg(test)]
+thread_local! {
+    static MATCH_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) struct MatchCache {
-    version: Option<u64>,
-    marks: Option<Arc<[bool]>>,
+    anchor: super::reading::SelectionAnchor,
+    kind: Option<SelectionKind>,
+    word_delimiters: Option<String>,
 }
 
 // Keep combining characters attached to their base cell: selecting `e` must
 // not match half of an `é`, and wide glyphs must mark both display columns.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Glyph<'a> {
+pub(super) struct Glyph<'a> {
     base: char,
     combining: &'a [char],
 }
@@ -53,38 +58,50 @@ impl Terminal {
             return;
         }
         self.selection_highlight_enabled = enabled;
-        *self
-            .selection_match_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = MatchCache::default();
         self.version = self.version.wrapping_add(1);
     }
 
-    pub(super) fn selection_visible_marks(
-        &self,
-        viewport: &super::folding::Viewport,
-    ) -> Option<Arc<[bool]>> {
-        if !self.selection_highlight_enabled {
-            return None;
+    pub(super) fn selection_matches<'a>(
+        &'a self,
+        cache: &mut Option<MatchCache>,
+        needs_marks: bool,
+    ) -> (Option<Vec<Glyph<'a>>>, bool) {
+        let Some(anchor) = &self.selection_anchor else {
+            return (None, cache.take().is_none());
+        };
+        let delimiters = (self.selection_kind == Some(SelectionKind::Word))
+            .then(|| self.term.semantic_escape_chars());
+        // Feed and resize validate the selection stamps. If the exact same
+        // selection still decorates every row, no glyph buffer is needed.
+        let unchanged = self.selection_highlight_enabled
+            && cache.as_ref().is_some_and(|key| {
+                key.kind == self.selection_kind
+                    && key.anchor == *anchor
+                    && key.word_delimiters.as_deref() == delimiters
+            });
+        if unchanged && !needs_marks {
+            return (None, true);
         }
-        let mut cache = self
-            .selection_match_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if cache.version != Some(self.version) {
-            cache.marks = self
-                .selection_query()
-                .map(|query| self.match_visible(&query, viewport).into());
-            cache.version = Some(self.version);
+        let Some(query) = self.selection_query() else {
+            return (None, cache.take().is_none());
+        };
+        if !unchanged {
+            *cache = Some(MatchCache {
+                kind: self.selection_kind,
+                anchor: anchor.clone(),
+                word_delimiters: delimiters.map(str::to_owned),
+            });
         }
-        cache.marks.clone()
+        (Some(query), unchanged)
     }
 
     fn selection_query(&self) -> Option<Vec<Glyph<'_>>> {
-        if matches!(
-            self.selection_kind,
-            Some(SelectionKind::Line | SelectionKind::CommandBlock { .. })
-        ) {
+        if !self.selection_highlight_enabled
+            || matches!(
+                self.selection_kind,
+                Some(SelectionKind::Line | SelectionKind::CommandBlock { .. })
+            )
+        {
             return None;
         }
         let (first, last) = self.selection_points()?;
@@ -134,17 +151,14 @@ impl Terminal {
         Some(query)
     }
 
-    fn match_visible(&self, query: &[Glyph<'_>], viewport: &super::folding::Viewport) -> Vec<bool> {
-        let mut marks = vec![false; viewport.lines.len() * usize::from(self.size.columns)];
-        for (row, lines) in viewport.runs() {
-            let run = self.match_run(query, lines);
-            let start = row * usize::from(self.size.columns);
-            marks[start..start + run.len()].copy_from_slice(&run);
-        }
-        marks
-    }
-
-    fn match_run(&self, query: &[Glyph<'_>], lines: std::ops::Range<i32>) -> Vec<bool> {
+    pub(super) fn match_run(
+        &self,
+        query: &[Glyph<'_>],
+        lines: std::ops::Range<i32>,
+        output: &mut Vec<bool>,
+    ) {
+        #[cfg(test)]
+        MATCH_ROWS.update(|n| n + lines.len());
         let columns = i32::from(self.size.columns);
         let grid = self.term.grid();
         let view_start = lines.start * columns;
@@ -152,9 +166,20 @@ impl Terminal {
         // Include enough context for a match crossing either viewport edge,
         // even when each selected glyph occupies two columns.
         let context = (query.len() * 2 + 2) as i32;
-        let start = (view_start - context).max(grid.topmost_line().0 * columns);
-        let end = (view_end + context).min((grid.bottommost_line().0 + 1) * columns);
-        let mut marks = vec![false; (view_end - view_start) as usize];
+        let start =
+            if Line(lines.start) > grid.topmost_line() && self.row_wraps(Line(lines.start - 1)) {
+                (view_start - context).max(grid.topmost_line().0 * columns)
+            } else {
+                view_start
+            };
+        let end = if self.row_wraps(Line(lines.end - 1)) {
+            (view_end + context).min((grid.bottommost_line().0 + 1) * columns)
+        } else {
+            view_end
+        };
+        let offset = output.len();
+        output.resize(offset + (view_end - view_start) as usize, false);
+        let marks = &mut output[offset..];
         let mut marked_until = view_start;
         let mut recent = VecDeque::with_capacity(query.len());
         // Linear-time literal matching, including overlapping occurrences.
@@ -225,7 +250,6 @@ impl Terminal {
             }
             matched = prefix[matched - 1];
         }
-        marks
     }
 
     fn word_boundaries(&self, first: Point, last: Point, query: &[Glyph<'_>]) -> bool {

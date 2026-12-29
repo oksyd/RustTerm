@@ -504,8 +504,13 @@ impl DatabaseView {
             .as_ref()
             .map_or(&[][..], |page| page.originals.as_slice());
         let display = value.as_ref().and_then(|value| schema.display_cell(value));
-        if let Err(error) = changes::stage_value(&mut table.changes, originals, row, column, value)
-        {
+        if let Err(error) = changes::stage_value(
+            Arc::make_mut(&mut table.changes),
+            originals,
+            row,
+            column,
+            value,
+        ) {
             document.error = Some(Message::from_error(error));
             edit.input
                 .update(cx, |input, cx| input.set_invalid(true, cx));
@@ -546,9 +551,7 @@ impl DatabaseView {
         let result = &mut Arc::make_mut(output).results[0];
         let row = result.rows.len();
         result.rows.push(vec![None; schema.columns.len()]);
-        table
-            .changes
-            .insert(row, PendingRow::Insert { values: Vec::new() });
+        Arc::make_mut(&mut table.changes).insert(row, PendingRow::Insert { values: Vec::new() });
         document.visible_rows.push(row);
         document.selected_cell = Some((row, column));
         document.result_scroll.scroll_to_item(
@@ -589,7 +592,7 @@ impl DatabaseView {
             cx.notify();
             return;
         }
-        match changes::toggle_delete(&mut table.changes, originals, row) {
+        match changes::toggle_delete(Arc::make_mut(&mut table.changes), originals, row) {
             Ok(changes::DeleteEffect::RemoveInserted) => {
                 if let Some(output) = &mut document.output {
                     Arc::make_mut(output).results[0].rows.remove(row);
@@ -602,11 +605,19 @@ impl DatabaseView {
                     (&mut document.output, &table.page, &table.schema)
                 {
                     let display = &mut Arc::make_mut(output).results[0].rows[row];
-                    display.clone_from(&page.result.rows[row]);
-                    if let Some(PendingRow::Update { values, .. }) = table.changes.get(&row) {
-                        for (column, value) in values {
-                            display[*column] = schema.display_cell(value);
+                    match table.changes.get(&row) {
+                        Some(PendingRow::Update { values, .. }) => {
+                            for (column, value) in values {
+                                display[*column] = schema.display_cell(value);
+                            }
                         }
+                        Some(PendingRow::Delete { suspended, .. }) => {
+                            for (column, _) in suspended {
+                                display[*column] =
+                                    schema.display_cell(&page.originals[row][*column]);
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -628,25 +639,27 @@ impl DatabaseView {
         let Some(table) = &mut document.table else {
             return;
         };
-        table.changes.clear();
+        if let (Some(page), Some(schema), Some(output)) =
+            (&table.page, &table.schema, &mut document.output)
+        {
+            let rows = &mut Arc::make_mut(output).results[0].rows;
+            rows.truncate(page.originals.len());
+            for (&row, change) in table.changes.iter() {
+                if let PendingRow::Update { values, .. } = change {
+                    for (column, _) in values {
+                        rows[row][*column] = schema.display_cell(&page.originals[row][*column]);
+                    }
+                }
+            }
+        }
+        table.changes = Arc::default();
         table.edit = None;
         table.edit_subscription = None;
         table.review = false;
         table.preview.clear();
-        if let Some(page) = &table.page {
-            let result = page.result.clone();
-            let elapsed = document
-                .output
-                .as_ref()
-                .map_or(std::time::Duration::ZERO, |output| output.elapsed);
-            document.install_output(
-                QueryOutput {
-                    results: vec![result],
-                    elapsed,
-                },
-                cx,
-            );
-        }
+        document.result_revision += 1;
+        document.error = None;
+        document.filter_rows(cx);
         cx.notify();
     }
 
@@ -732,14 +745,13 @@ impl DatabaseView {
                         table.submission_uncertain = false;
                         // Submission and refresh are separate outcomes. A failed refresh must never
                         // leave already-applied writes queued for resubmission.
-                        table.changes.clear();
+                        table.changes = Arc::default();
                         table.review = false;
                         table.preview.clear();
                         match refreshed {
                             Ok(page) => {
-                                let results = vec![page.result.clone()];
-                                table.page = Some(page);
-                                document.install_output(QueryOutput { results, elapsed }, cx);
+                                let output = table.install_page(page, elapsed);
+                                document.install_output(output, cx);
                             }
                             Err(_) => {
                                 table.page = None;

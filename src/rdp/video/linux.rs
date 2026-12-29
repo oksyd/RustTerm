@@ -1,7 +1,7 @@
 //! Optional GStreamer 1.x VA-API and NVDEC. One live pipeline per surface.
 //! Only the Annex B entropy decoder changes. rustrdp owns reference recovery,
 //! AVC444 reconstruction, colour conversion and the software fallback.
-use super::FrameLayout;
+use super::{Damage, FrameLayout};
 use libloading::Library;
 use rustrdp::{Avc420Decoder, Avc420Output, Limits};
 use std::{
@@ -11,6 +11,19 @@ use std::{
 };
 
 type Handle = *mut c_void;
+
+// GstMapInfo, including the ABI-reserved fields in gstmemory.h.
+#[repr(C)]
+#[derive(Default)]
+struct MapInfo {
+    memory: Handle,
+    flags: u32,
+    data: *mut u8,
+    size: usize,
+    max_size: usize,
+    user_data: [Handle; 4],
+    reserved: [Handle; 4],
+}
 
 // Public prefix of GstBuffer through GST_BUFFER_PTS from gstbuffer.h.
 // GStreamer exposes timestamps only through C macros. We never dereference
@@ -58,7 +71,8 @@ bindings! {
     gst_buffer_new_allocate: unsafe extern "C" fn(Handle, usize, Handle) -> *mut Buffer,
     gst_buffer_fill: unsafe extern "C" fn(*mut Buffer, usize, *const u8, usize) -> usize,
     gst_buffer_get_size: unsafe extern "C" fn(*mut Buffer) -> usize,
-    gst_buffer_extract: unsafe extern "C" fn(*mut Buffer, usize, *mut u8, usize) -> usize,
+    gst_buffer_map: unsafe extern "C" fn(*mut Buffer, *mut MapInfo, u32) -> i32,
+    gst_buffer_unmap: unsafe extern "C" fn(*mut Buffer, *mut MapInfo),
     gst_buffer_unref: unsafe extern "C" fn(*mut Buffer),
     gst_app_src_push_buffer: unsafe extern "C" fn(Handle, *mut Buffer) -> i32,
     gst_app_sink_try_pull_sample: unsafe extern "C" fn(Handle, u64) -> Handle,
@@ -78,7 +92,6 @@ struct Decoder {
     sink: Handle,
     limits: Limits,
     pts: u64,
-    chroma: Vec<u8>,
 }
 
 // GStreamer objects are thread-safe and independently refcounted. Rust only
@@ -144,7 +157,6 @@ impl Decoder {
                 source: (api.gst_bin_get_by_name)(pipeline, c"source".as_ptr()),
                 sink: (api.gst_bin_get_by_name)(pipeline, c"sink".as_ptr()),
                 pts: 0,
-                chroma: Vec::new(),
             };
             if decoder.source.is_null()
                 || decoder.sink.is_null()
@@ -183,7 +195,12 @@ impl Decoder {
         }
     }
 
-    fn readback(&mut self, sample: Handle, pixels: &mut Vec<u8>) -> Option<Avc420Output> {
+    fn readback(
+        &self,
+        sample: Handle,
+        pixels: &mut Vec<u8>,
+        regions: Option<&[Damage]>,
+    ) -> Option<Avc420Output> {
         let api = self.api;
         // The sample owns these borrowed pointers until gst_sample_unref.
         // A delayed picture cannot be paired with a different RDP region list.
@@ -211,15 +228,41 @@ impl Decoder {
                 (api.gst_buffer_get_size)(buffer),
                 self.limits,
             )?;
-            pixels.resize(layout.bytes(), 0);
-            if (api.gst_buffer_extract)(buffer, 0, pixels.as_mut_ptr(), pixels.len())
-                != pixels.len()
-            {
+            const GST_MAP_READ: u32 = 1;
+            let mut map = MapInfo::default();
+            if (api.gst_buffer_map)(buffer, &mut map, GST_MAP_READ) == 0 {
                 return None;
             }
-            layout.planar(pixels, &mut self.chroma);
-            let (w, h) = layout.visible();
-            Some(Avc420Output::Picture(w, h))
+            // The sample owns this read-only mapping through conversion.
+            let result = layout.read_mapping(map.data, map.size, regions, pixels);
+            (api.gst_buffer_unmap)(buffer, &mut map);
+            result
+        }
+    }
+
+    fn decode_sample(
+        &mut self,
+        sample: &[u8],
+        pixels: &mut Vec<u8>,
+        regions: Option<&[Damage]>,
+    ) -> Avc420Output {
+        // A timeout triggers rustrdp's reference-chain replay through OpenH264.
+        let timeout_ns = if self.pts == 0 {
+            250_000_000
+        } else {
+            50_000_000
+        };
+        if !self.submit(sample) {
+            return Avc420Output::Unavailable;
+        }
+        unsafe {
+            let output = (self.api.gst_app_sink_try_pull_sample)(self.sink, timeout_ns);
+            if output.is_null() {
+                return Avc420Output::NoPicture;
+            }
+            let result = self.readback(output, pixels, regions);
+            (self.api.gst_sample_unref)(output);
+            result.unwrap_or(Avc420Output::Unavailable)
         }
     }
 }
@@ -240,26 +283,16 @@ fn nv12_layout(width: u16, height: u16, bytes: usize, limits: Limits) -> Option<
 
 impl Avc420Decoder for Decoder {
     fn decode(&mut self, sample: Arc<[u8]>, pixels: &mut Vec<u8>) -> Avc420Output {
-        // Bound the wait for device setup and every subsequent frame. On a
-        // timeout rustrdp replays its reference chain through OpenH264.
-        let timeout_ns = if self.pts == 0 {
-            250_000_000
-        } else {
-            50_000_000
-        };
-        if !self.submit(&sample) {
-            return Avc420Output::Unavailable;
-        }
-        // Pull returns one owned sample. Release it on all readback outcomes.
-        unsafe {
-            let output = (self.api.gst_app_sink_try_pull_sample)(self.sink, timeout_ns);
-            if output.is_null() {
-                return Avc420Output::NoPicture;
-            }
-            let result = self.readback(output, pixels);
-            (self.api.gst_sample_unref)(output);
-            result.unwrap_or(Avc420Output::Unavailable)
-        }
+        self.decode_sample(&sample, pixels, None)
+    }
+
+    fn decode_regions(
+        &mut self,
+        sample: Arc<[u8]>,
+        pixels: &mut Vec<u8>,
+        regions: Vec<Damage>,
+    ) -> Avc420Output {
+        self.decode_sample(&sample, pixels, Some(&regions))
     }
 }
 
@@ -314,6 +347,29 @@ mod tests {
             decoder.decode(sample.as_slice().into(), &mut Vec::new()),
             Avc420Output::Unavailable
         ));
+    }
+
+    #[test]
+    #[ignore = "requires GStreamer 1.x and the app plugin"]
+    fn gstreamer_reads_only_masked_samples_including_shared_chroma() {
+        let mut decoder = Decoder::open(GST.as_ref().unwrap(), Limits::default(), RAW).unwrap();
+        let mut pixels = vec![99; 18];
+        let regions = vec![rustrdp::graphics::Damage {
+            x: 1,
+            y: 1,
+            width: 2,
+            height: 1,
+        }];
+        assert!(matches!(
+            decoder.decode_regions((0..24).collect::<Vec<u8>>().into(), &mut pixels, regions),
+            Avc420Output::Picture(6, 2)
+        ));
+        assert_eq!(
+            pixels,
+            [
+                99, 99, 99, 99, 99, 99, 99, 9, 10, 99, 99, 99, 16, 18, 99, 17, 19, 99
+            ]
+        );
     }
 
     #[test]

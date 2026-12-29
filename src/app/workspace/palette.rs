@@ -105,6 +105,10 @@ struct Displayed {
     row_height: gpui::Pixels,
 }
 
+fn matches_label(label: &str, detail: &str, query: &str) -> bool {
+    query.is_empty() || matches_terms(&format!("{label} {detail}").to_lowercase(), query)
+}
+
 #[derive(Clone)]
 struct Item {
     label: SharedString,
@@ -851,69 +855,43 @@ impl Workspace {
                 },
             });
         }
-        let terminal_run = match self.panes.get(&self.window_focus(window)) {
-            Some(Pane::Terminal(terminal)) => terminal.read(cx).history_run(),
-            _ => None,
-        };
-        let names = commands::CommandNames::new(&self.config.quick_commands);
-        let mut saved = self.config.quick_commands.iter().collect::<Vec<_>>();
-        if !query.is_empty() {
-            saved.sort_by_cached_key(|command| ConnectionRank::name(command.name.trim(), &query));
-        }
-        for command in saved {
-            let name = names.label(command);
-            if let Some(run) = terminal_run {
-                items.push(Item {
-                    label: rustterm::trf!(
-                        i18n_key::WORKSPACE_PASTE_SAVED_COMMAND_NAME,
-                        name = name
-                    )
-                    .into(),
-                    detail: tr(i18n_key::WORKSPACE_SAVED_COMMAND).into(),
-                    action: Action::PasteSaved {
-                        run,
-                        command: command.clone(),
-                    },
-                });
-            }
-            items.push(Item {
-                label: rustterm::trf!(i18n_key::WORKSPACE_EDIT_SAVED_COMMAND_NAME, name = name)
-                    .into(),
-                detail: SharedString::default(),
-                action: Action::Edit(command.id),
-            });
-        }
-        let matching_items = items.into_iter().filter(|item| {
-            query.is_empty()
-                || matches_terms(
-                    &format!("{} {}", item.label, item.detail).to_lowercase(),
-                    &query,
-                )
-        });
         let actions = commands
-            .chain(matching_items)
+            .chain(
+                items
+                    .into_iter()
+                    .filter(|item| matches_label(&item.label, &item.detail, &query)),
+            )
             .filter(|item| self.palette_action_available(&item.action, window, cx));
-        let history = match self.panes.get(&self.window_focus(window)) {
-            Some(Pane::Terminal(view))
-                if !query.is_empty()
-                    && let Some(run) = terminal_run =>
-            {
-                let terminal = view.read(cx);
-                if terminal.history_actions_allowed(cx) {
-                    history_items(
-                        run,
-                        &terminal.command_records(),
-                        &query,
-                        !self.window_dock(window).overlay
-                            && terminal.can_insert_history_command(run),
-                    )
-                } else {
-                    Vec::new()
-                }
-            }
-            _ => Vec::new(),
+        let paste_run = self.saved_command_run(window, cx);
+        let saved = commands::saved_items(&self.config.quick_commands, &query, paste_run);
+        let history = if !query.is_empty()
+            && let Some(Pane::Terminal(view)) = self.panes.get(&focused)
+            && let terminal = view.read(cx)
+            && let Some(run) = terminal.history_run()
+            && terminal.history_actions_allowed(cx)
+        {
+            history_items(
+                run,
+                &terminal.command_records(),
+                &query,
+                paste_run == Some(run),
+            )
+        } else {
+            Vec::new()
         };
-        Results::plain(actions.chain(history).collect(), connections)
+        Results::plain(actions.chain(saved).chain(history).collect(), connections)
+    }
+
+    fn saved_command_run(&self, window: &Window, cx: &App) -> Option<Uuid> {
+        let Pane::Terminal(view) = self.panes.get(&self.window_focus(window))? else {
+            return None;
+        };
+        let terminal = view.read(cx);
+        let run = terminal.history_run()?;
+        (!self.window_dock(window).overlay
+            && terminal.history_actions_allowed(cx)
+            && terminal.can_insert_history_command(run))
+        .then_some(run)
     }
 
     fn palette_action_available(&self, action: &Action, window: &Window, cx: &App) -> bool {
@@ -922,7 +900,8 @@ impl Workspace {
                 target.is_none_or(|pane| pane == self.window_focus(window))
                     && self.action_enabled(*action, window, cx)
             }
-            Action::SyncFiles(_) | Action::PasteSaved { .. } | Action::OpenHistory(_) => {
+            Action::PasteSaved { run, .. } => self.saved_command_run(window, cx) == Some(*run),
+            Action::SyncFiles(_) | Action::OpenHistory(_) => {
                 let Some(Pane::Terminal(terminal)) = self.panes.get(&self.window_focus(window))
                 else {
                     return false;
@@ -932,11 +911,6 @@ impl Workspace {
                     Action::SyncFiles(pane) => {
                         *pane == self.window_focus(window)
                             && terminal.sftp_follow().next_choice().is_ok()
-                    }
-                    Action::PasteSaved { run, .. } => {
-                        !self.window_dock(window).overlay
-                            && terminal.history_actions_allowed(cx)
-                            && terminal.can_insert_history_command(*run)
                     }
                     Action::OpenHistory(pane) => {
                         *pane == self.window_focus(window) && terminal.history_actions_allowed(cx)
@@ -2956,7 +2930,7 @@ mod shortcut_tests {
                 "cluster-299"
             );
             ws.config.profiles.swap(150, 299);
-            ws.primary.ui.palette.quick_open.invalidate();
+            ws.invalidate_connection_results();
             cx.notify();
         });
         cx.run_until_parked();
@@ -2996,6 +2970,7 @@ mod shortcut_tests {
         let lookup = |results: &mut QuickOpenResults, config: &AppConfig, query: &str| {
             results.items(
                 config,
+                &mut Default::default(),
                 &[],
                 query,
                 PaletteScope::Connections,
@@ -3011,6 +2986,10 @@ mod shortcut_tests {
         assert!(
             matches!(filtered[0].action, Action::Connect { index: 1, id } if id == config.profiles[1].id)
         );
+        quick_open::PROFILES_VISITED.set(0);
+        assert!(lookup(&mut results, &config, "betax").is_empty());
+        assert_eq!(quick_open::PROFILES_VISITED.get(), 1);
+        assert_eq!(lookup(&mut results, &config, "a").len(), 2);
         assert!(lookup(&mut results, &config, "missing").is_empty());
 
         config.profiles[0].name = "missing".into();
@@ -3018,6 +2997,87 @@ mod shortcut_tests {
         let updated = lookup(&mut results, &config, "missing");
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].label, "missing");
+    }
+
+    #[test]
+    fn quick_open_prefix_refinement_matches_a_fresh_search_and_preserves_config_order() {
+        use rustterm::config::{LocalConfig, Profile, SshConfig};
+        let config = AppConfig {
+            profiles: vec![
+                Profile::local(
+                    "worker",
+                    LocalConfig {
+                        shell: "beta".into(),
+                        ..Default::default()
+                    },
+                ),
+                Profile::ssh(
+                    "be",
+                    SshConfig {
+                        username: "operator".into(),
+                        host: "beta.test".into(),
+                        ..Default::default()
+                    },
+                ),
+                Profile::local(
+                    "team / build",
+                    LocalConfig {
+                        shell: "sh".into(),
+                        ..Default::default()
+                    },
+                ),
+            ],
+            ..Default::default()
+        };
+        let mut labels = Default::default();
+        let mut picker = QuickOpenResults::default();
+        let scope = PaletteScope::Connections;
+        let excluded = config.profiles[0].id;
+        let mut check = |query: &str, scope, skip: Option<Uuid>| {
+            let names =
+                |results: &mut QuickOpenResults,
+                 labels: &mut super::super::connection_labels::SavedLabels| {
+                    results
+                        .items(
+                            &config,
+                            labels,
+                            &[],
+                            query,
+                            scope,
+                            skip.into_iter().collect(),
+                        )
+                        .iter()
+                        .map(|item| item.label.to_string())
+                        .collect::<Vec<_>>()
+                };
+            let found = names(&mut picker, &mut labels);
+            assert_eq!(
+                found,
+                names(&mut QuickOpenResults::default(), &mut Default::default()),
+                "{query}"
+            );
+            found
+        };
+        assert_eq!(check("be", scope, None), ["be", "worker"]);
+        assert_eq!(check("bet", scope, None), ["worker", "be"]);
+        assert_eq!(check("bet", scope, Some(excluded)), ["be"]);
+        assert_eq!(check("beta", scope, None), ["worker", "be"]);
+        for query in [
+            "team/",
+            "team/b",
+            "team/bu",
+            "operator@",
+            "operator@beta.test",
+            "ssh://beta",
+            "ssh://beta.test",
+            "ssh b",
+            "ssh be",
+            "ssh bet",
+        ] {
+            check(query, scope, None);
+        }
+        check("be", PaletteScope::Commands, Some(excluded));
+        check("bet", scope, None);
     }
 
     #[test]

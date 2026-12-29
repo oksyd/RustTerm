@@ -98,7 +98,7 @@ impl Surface {
                         y,
                         width,
                         height,
-                        pixels: vec![0; usize::from(width) * usize::from(height) * 4],
+                        pixels: vec![0; usize::from(width) * usize::from(height) * 4].into(),
                     }));
                 }
             }
@@ -166,7 +166,7 @@ impl Surface {
                             * 4;
                         let dst = (y - bounds.top) as usize * stride
                             + (copy.left - bounds.left) as usize * 4;
-                        update = update.copy_row(dst, &source.pixels[src..src + bytes]);
+                        update = update.copy_row(dst, &source.pixels.row(src..src + bytes));
                     }
                 }
             }
@@ -244,7 +244,7 @@ mod tests {
                 y: 0,
                 width: 4,
                 height: 4,
-                pixels: vec![pixel; 64],
+                pixels: vec![pixel; 64].into(),
             })],
             hide_local_pointer: false,
             remote_windows: vec![],
@@ -262,12 +262,12 @@ mod tests {
             Some(rustrdp::remote_app::WindowImage::new(2, 2, (0..16).collect()).unwrap());
         let mut surface = Surface::default();
         assert!(surface.update(&remote, &frame(1, 88)));
-        assert_eq!(surface.tiles[0].pixels, [4, 5, 6, 7, 12, 13, 14, 15]);
+        assert_eq!(surface.tiles[0].pixels[..], [4, 5, 6, 7, 12, 13, 14, 15]);
         assert!(!surface.update(&remote, &frame(2, 99)));
         remote.image = None;
         remote.visibility = window().visibility;
         assert!(surface.update(&remote, &frame(3, 66)));
-        assert_eq!(surface.tiles[0].pixels, [66; 8]);
+        assert_eq!(surface.tiles[0].pixels[..], [66; 8]);
     }
 
     #[test]
@@ -313,13 +313,13 @@ mod tests {
         assert!(gpu_source.upgrade().is_none());
         let mut expected = [7; 16];
         expected[0] = 9;
-        assert_eq!(surface.tiles[0].pixels, expected);
+        assert_eq!(surface.tiles[0].pixels[..], expected);
         assert_eq!(surface.tiles[0].pixels.as_ptr(), allocation);
 
         let retained = surface.tiles[0].clone();
         assert!(surface.update(&remote, &frame(4, 8)));
         assert_eq!(retained.pixels[0], 9);
-        assert_eq!(surface.tiles[0].pixels, [8; 16]);
+        assert_eq!(surface.tiles[0].pixels[..], [8; 16]);
     }
 
     #[test]
@@ -327,7 +327,7 @@ mod tests {
         let mut surface = Surface::default();
         let mut remote = window();
         surface.update(&remote, &frame(1, 7));
-        assert_eq!(surface.tiles[0].pixels, vec![7; 16]);
+        assert_eq!(surface.tiles[0].pixels[..], vec![7; 16]);
         remote.visibility = Some(vec![Rect {
             left: 0,
             top: 0,
@@ -336,7 +336,7 @@ mod tests {
         }]);
         surface.update(&remote, &frame(2, 9));
         assert_eq!(
-            surface.tiles[0].pixels,
+            surface.tiles[0].pixels[..],
             vec![9, 9, 9, 9, 7, 7, 7, 7, 9, 9, 9, 9, 7, 7, 7, 7]
         );
         remote.visibility = Some(vec![]);
@@ -385,7 +385,7 @@ mod tests {
         }]);
         surface.update(&remote, &frame(2, 9));
         assert_eq!(
-            surface.tiles[0].pixels,
+            surface.tiles[0].pixels[..],
             vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 9, 9, 9, 9]
         );
     }

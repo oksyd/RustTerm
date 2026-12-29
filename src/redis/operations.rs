@@ -30,83 +30,54 @@ pub(super) async fn perform(
 
 async fn inspect(connection: &mut Connection, key: &[u8], page: PageRequest) -> Result<KeyInfo> {
     let kind = KeyType::from_type_reply(&bytes(connection.query(command("TYPE", key)).await?)?);
-    let ttl_ms = if kind == KeyType::Missing {
-        -2
-    } else {
-        integer(connection.query(command("PTTL", key)).await?)?
-    };
-    if ttl_ms == -2 {
-        return Ok(KeyInfo {
-            kind: KeyType::Missing,
-            ttl_ms: -2,
-            length: 0,
-            data: KeyData::Missing,
-            next: None,
-        });
-    }
-    let length_command = match kind {
-        KeyType::String => "STRLEN",
-        KeyType::Hash => "HLEN",
-        KeyType::List => "LLEN",
-        KeyType::Set => "SCARD",
-        KeyType::ZSet => "ZCARD",
-        KeyType::Stream => "XLEN",
-        _ => "",
-    };
-    let length = if length_command.is_empty() {
-        0
-    } else {
-        u64::try_from(integer(
-            connection.query(command(length_command, key)).await?,
-        )?)
-        .map_err(|_| RedisError::Protocol)?
+    let missing = KeyInfo {
+        kind: KeyType::Missing,
+        ttl_ms: -2,
+        length: 0,
+        data: KeyData::Missing,
+        next: None,
     };
     let mut next = None;
-    let data = match kind {
-        KeyType::String | KeyType::List => {
-            let count = if kind == KeyType::String {
-                STRING_PAGE_BYTES
+    let (length_command, data_command) = match kind {
+        KeyType::Missing => return Ok(missing),
+        KeyType::Unsupported => {
+            let ttl_ms = integer(connection.query(command("PTTL", key)).await?)?;
+            return Ok(if ttl_ms == -2 {
+                missing
             } else {
-                PAGE_SIZE
-            } as u64;
+                KeyInfo {
+                    kind,
+                    ttl_ms,
+                    length: 0,
+                    data: KeyData::Unsupported,
+                    next: None,
+                }
+            });
+        }
+        KeyType::String | KeyType::List => {
+            let (count, length, name) = if kind == KeyType::String {
+                (STRING_PAGE_BYTES, "STRLEN", "GETRANGE")
+            } else {
+                (PAGE_SIZE, "LLEN", "LRANGE")
+            };
             let end = page
                 .offset
-                .checked_add(count - 1)
+                .checked_add(count as u64 - 1)
                 .filter(|n| *n <= i64::MAX as u64)
                 .ok_or(RedisError::InvalidCommand)?;
-            let mut args = command(
-                if kind == KeyType::String {
-                    "GETRANGE"
-                } else {
-                    "LRANGE"
-                },
-                key,
-            );
+            let mut args = command(name, key);
             args.extend([decimal(page.offset), decimal(end)]);
-            let response = connection.query(args).await?;
-            let data = if kind == KeyType::String {
-                KeyData::String(bytes(response)?)
-            } else {
-                KeyData::List(
-                    array(response)?
-                        .into_iter()
-                        .map(bytes)
-                        .collect::<Result<_>>()?,
-                )
-            };
-            if end + 1 < length {
-                next = Some(PageRequest {
-                    offset: end + 1,
-                    ..Default::default()
-                });
-            }
-            data
+            next = Some(PageRequest {
+                offset: end + 1,
+                ..Default::default()
+            });
+            (length, args)
         }
         KeyType::Hash | KeyType::Set | KeyType::ZSet => {
-            let name = match kind {
-                KeyType::Hash => "HSCAN",
-                KeyType::Set => "SSCAN",
-                _ => "ZSCAN",
+            let (length, name) = match kind {
+                KeyType::Hash => ("HLEN", "HSCAN"),
+                KeyType::Set => ("SCARD", "SSCAN"),
+                _ => ("ZCARD", "ZSCAN"),
             };
             let mut args = command(name, key);
             args.extend([
@@ -114,26 +85,7 @@ async fn inspect(connection: &mut Connection, key: &[u8], page: PageRequest) -> 
                 b"COUNT".to_vec(),
                 decimal(PAGE_SIZE as u64),
             ]);
-            let (cursor, entries) = scan_result(connection.query(args).await?)?;
-            if cursor != 0 {
-                next = Some(PageRequest {
-                    cursor,
-                    ..Default::default()
-                });
-            }
-            if kind == KeyType::Set {
-                if entries.len() > MAX_PAGE_ITEMS {
-                    return Err(RedisError::Limit);
-                }
-                KeyData::Set(entries.into_iter().map(bytes).collect::<Result<_>>()?)
-            } else {
-                let pairs = pairs(entries)?;
-                if kind == KeyType::Hash {
-                    KeyData::Hash(pairs)
-                } else {
-                    KeyData::ZSet(pairs)
-                }
-            }
+            (length, args)
         }
         KeyType::Stream => {
             let start = if let Some(after) = &page.after {
@@ -158,7 +110,53 @@ async fn inspect(connection: &mut Connection, key: &[u8], page: PageRequest) -> 
                 b"COUNT".to_vec(),
                 decimal(PAGE_SIZE as u64),
             ]);
-            let entries = array(connection.query(args).await?)?;
+            ("XLEN", args)
+        }
+    };
+    let Some((ttl_ms, length, response)) = connection
+        .read_page([
+            command("PTTL", key),
+            command(length_command, key),
+            data_command,
+        ])
+        .await?
+    else {
+        return Ok(missing);
+    };
+    let length = u64::try_from(integer(length)?).map_err(|_| RedisError::Protocol)?;
+    next = next.filter(|page| page.offset < length);
+    let data = match kind {
+        KeyType::String => KeyData::String(bytes(response)?),
+        KeyType::List => KeyData::List(
+            array(response)?
+                .into_iter()
+                .map(bytes)
+                .collect::<Result<_>>()?,
+        ),
+        KeyType::Hash | KeyType::Set | KeyType::ZSet => {
+            let (cursor, entries) = scan_result(response)?;
+            if cursor != 0 {
+                next = Some(PageRequest {
+                    cursor,
+                    ..Default::default()
+                });
+            }
+            if kind == KeyType::Set {
+                if entries.len() > MAX_PAGE_ITEMS {
+                    return Err(RedisError::Limit);
+                }
+                KeyData::Set(entries.into_iter().map(bytes).collect::<Result<_>>()?)
+            } else {
+                let pairs = pairs(entries)?;
+                if kind == KeyType::Hash {
+                    KeyData::Hash(pairs)
+                } else {
+                    KeyData::ZSet(pairs)
+                }
+            }
+        }
+        KeyType::Stream => {
+            let entries = array(response)?;
             if entries.len() > MAX_PAGE_ITEMS {
                 return Err(RedisError::Limit);
             }
@@ -182,8 +180,7 @@ async fn inspect(connection: &mut Connection, key: &[u8], page: PageRequest) -> 
             }
             KeyData::Stream(entries)
         }
-        KeyType::Missing => KeyData::Missing,
-        KeyType::Unsupported => KeyData::Unsupported,
+        KeyType::Missing | KeyType::Unsupported => return Err(RedisError::Protocol),
     };
     Ok(KeyInfo {
         kind,
@@ -271,6 +268,62 @@ mod tests {
     use crate::config::RedisConfig;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn inspection_reads_metadata_and_data_in_one_batch_after_type() {
+        let key = b"k\0\xff".as_slice();
+        let (client, mut server) = tokio::io::duplex(256);
+        let mut connection = Connection::over_stream(RedisConfig::default(), None, client)
+            .await
+            .unwrap();
+        let peer = async {
+            let request = redis::cmd("TYPE").arg(key).get_packed_command();
+            let batch = [
+                redis::cmd("PTTL").arg(key).get_packed_command(),
+                redis::cmd("STRLEN").arg(key).get_packed_command(),
+                redis::cmd("GETRANGE")
+                    .arg(key)
+                    .arg(0)
+                    .arg(STRING_PAGE_BYTES - 1)
+                    .get_packed_command(),
+            ]
+            .concat();
+            for reply in [
+                b":123\r\n:3\r\n$3\r\nfoo\r\n".as_slice(),
+                b":-2\r\n:0\r\n$0\r\n\r\n",
+                b":-1\r\n-NOPERM denied\r\n$0\r\n\r\n",
+                b":-1\r\n:0\r\n-WRONGTYPE changed\r\n",
+            ] {
+                for (expected, response) in [(&request, b"+string\r\n".as_slice()), (&batch, reply)]
+                {
+                    let mut bytes = vec![0; expected.len()];
+                    server.read_exact(&mut bytes).await.unwrap();
+                    assert_eq!(&bytes, expected);
+                    server.write_all(response).await.unwrap();
+                }
+            }
+        };
+        let reader = async {
+            let first = inspect(&mut connection, key, PageRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(first.data, KeyData::String(b"foo".to_vec()));
+            assert_eq!((first.length, first.ttl_ms), (3, 123));
+            let expired = inspect(&mut connection, key, PageRequest::default())
+                .await
+                .unwrap();
+            assert_eq!(expired.data, KeyData::Missing);
+            for error in [RedisError::Permission, RedisError::WrongType] {
+                assert_eq!(
+                    inspect(&mut connection, key, PageRequest::default()).await,
+                    Err(error)
+                );
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(peer, reader) })
+            .await
+            .expect("all three commands must arrive before the server replies");
+    }
 
     #[tokio::test]
     async fn missing_key_inspection_does_not_query_ttl() {

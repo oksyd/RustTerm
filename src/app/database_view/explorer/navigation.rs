@@ -3,12 +3,14 @@ use super::*;
 pub(in crate::app::database_view) struct Navigation {
     pub(super) focus: FocusHandle,
     pub(super) group: Option<GroupKey>,
-    pub(super) visible: Vec<usize>,
+    ordered: Vec<ObjectRef>,
     qualified: Vec<String>,
     search: Option<Search>,
 }
 
 struct Search {
+    query: String,
+    matches: Vec<ObjectRef>,
     collapsed: BTreeSet<GroupKey>,
     offset: Point<Pixels>,
 }
@@ -18,10 +20,16 @@ impl Navigation {
         Self {
             focus,
             group: None,
-            visible: Vec::new(),
+            ordered: Vec::new(),
             qualified: Vec::new(),
             search: None,
         }
+    }
+
+    pub(super) fn visible(&self) -> &[ObjectRef] {
+        self.search
+            .as_ref()
+            .map_or(&self.ordered, |search| &search.matches)
     }
 }
 
@@ -39,6 +47,7 @@ impl DatabaseView {
     }
 
     pub(in crate::app::database_view) fn filter_tables(&mut self, cx: &mut Context<Self>) {
+        self.navigation.ordered = ObjectRef::ordered(&self.tables, self.group_schemas());
         self.navigation.qualified = self
             .tables
             .iter()
@@ -60,9 +69,21 @@ impl DatabaseView {
             }
         } else {
             let search = self.navigation.search.get_or_insert_with(|| Search {
+                query: String::new(),
+                matches: Vec::new(),
                 collapsed: BTreeSet::new(),
                 offset: scroll.offset(),
             });
+            // A metadata reload can reuse an index for a different table.
+            if !typed || search.query.is_empty() || !filter.contains(&search.query) {
+                search.matches.clone_from(&self.navigation.ordered);
+            }
+            search.matches.retain(|item| {
+                #[cfg(test)]
+                OBJECT_FILTER_VISITS.update(|count| count + 1);
+                self.navigation.qualified[item.index].contains(&filter)
+            });
+            search.query = filter;
             if typed {
                 search.collapsed.clear();
                 scroll.set_offset(Default::default());
@@ -72,13 +93,6 @@ impl DatabaseView {
             self.navigation.group = None;
             self.selected_table = None;
         }
-        self.navigation.visible = self
-            .navigation
-            .qualified
-            .iter()
-            .enumerate()
-            .filter_map(|(i, label)| label.contains(&filter).then_some(i))
-            .collect();
         self.rebuild_object_tree();
         cx.notify();
     }
@@ -98,7 +112,7 @@ impl DatabaseView {
             .map_or(&self.collapsed_objects, |s| &s.collapsed);
         self.object_rows = object_rows(
             &self.tables,
-            &self.navigation.visible,
+            self.navigation.visible(),
             self.group_schemas(),
             collapsed,
         );
@@ -127,9 +141,9 @@ impl DatabaseView {
         };
         if !self
             .navigation
-            .visible
+            .visible()
             .iter()
-            .any(|&i| &self.tables[i] == table)
+            .any(|item| &self.tables[item.index] == table)
         {
             return;
         }

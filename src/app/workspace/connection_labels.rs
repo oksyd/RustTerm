@@ -1,12 +1,15 @@
 use crate::app::connection_kind::ConnectionKind;
 pub(super) use crate::app::route_labels::{ConnectionRank, host};
 use crate::app::route_labels::{
-    RouteLabels, matches_ssh_target, matches_terms, redis_uri, ssh_login, without_port,
+    RouteLabels, matches_authority, matches_ssh_target, matches_terms, redis_uri, ssh_login,
+    without_port,
 };
-use gpui::{Div, TextOverflow, div, prelude::*};
-use rustterm::config::{Connection, Profile, RedisTopology};
+use gpui::{Div, SharedString, TextOverflow, div, prelude::*};
+use rustterm::config::{Connection, Profile, RedisTopology, Uuid};
 use rustterm::i18n::{messages as key, tr};
 use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::collections::HashMap;
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Reserve the port and let the text layout preserve both ends of a long host.
@@ -105,6 +108,60 @@ pub(super) fn describe_profile(profile: &Profile, routes: &RouteLabels<'_>) -> S
     detail
 }
 
+/// Shared by the sidebar and all pickers. The workspace discards these
+/// display labels with the saved configuration, independently of any query.
+#[derive(Default)]
+pub(super) struct SavedLabels(HashMap<Uuid, SavedLabel>);
+
+impl SavedLabels {
+    pub(super) fn get(
+        &mut self,
+        profile: &Profile,
+        group: Option<&str>,
+        routes: &RouteLabels<'_>,
+    ) -> &SavedLabel {
+        self.0
+            .entry(profile.id)
+            .or_insert_with(|| SavedLabel::new(profile, group, routes))
+    }
+}
+
+pub(super) struct SavedLabel {
+    pub name: SharedString,
+    pub detail: SharedString,
+    text: OnceCell<String>,
+}
+
+impl SavedLabel {
+    pub(super) fn new(profile: &Profile, group: Option<&str>, routes: &RouteLabels<'_>) -> Self {
+        let mut detail = describe_profile(profile, routes);
+        if let Some(path) = group {
+            detail.push_str(" · ");
+            detail.push_str(path);
+        }
+        Self {
+            name: profile.name.clone().into(),
+            detail: detail.into(),
+            text: OnceCell::new(),
+        }
+    }
+
+    pub(super) fn matches(&self, profile: &Profile, query: &str) -> bool {
+        if query.is_empty() {
+            return true;
+        }
+        // A URI matches a specific destination. Web accounts are searchable
+        // as user@host only when the query explicitly asks for a login.
+        if query.contains("://") || query.contains('@') {
+            return matches_connection(query, profile, &self.name, &self.detail);
+        }
+        let text = self
+            .text
+            .get_or_init(|| connection_text(profile, &self.name, &self.detail, false));
+        matches_terms(text, query)
+    }
+}
+
 fn database_username(connection: &Connection) -> &str {
     match connection {
         Connection::Mysql(c) | Connection::Postgres(c) | Connection::ClickHouse(c) => &c.username,
@@ -171,8 +228,12 @@ pub(super) fn matches_connection(query: &str, profile: &Profile, name: &str, det
         let connection = &profile.connection;
         match (scheme, connection) {
             ("ssh", Connection::Ssh(ssh)) => return matches_ssh_target(&ssh_login(ssh), authority),
-            ("rdp", Connection::Rdp(_)) | ("telnet", Connection::Telnet(_)) => {
-                return login_address(connection, true).to_lowercase() == authority;
+            ("rdp", Connection::Rdp(_)) => {
+                let login = login_address(connection, true).to_lowercase();
+                return matches_authority(&login, authority, ":3389");
+            }
+            ("telnet", Connection::Telnet(_)) => {
+                return matches_authority(&target(connection).to_lowercase(), authority, ":23");
             }
             ("redis" | "rediss", Connection::Redis(redis)) => {
                 return redis_uri(redis).to_lowercase() == query;
@@ -181,11 +242,18 @@ pub(super) fn matches_connection(query: &str, profile: &Profile, name: &str, det
             _ => {}
         }
     }
+    matches_terms(
+        &connection_text(profile, name, detail, query.contains('@')),
+        query,
+    )
+}
+
+fn connection_text(profile: &Profile, name: &str, detail: &str, include_login: bool) -> String {
     // Some account names are searchable but omitted from the compact description.
     let account = match &profile.connection {
         Connection::Rdp(c) => Cow::Borrowed(c.domain.as_deref().unwrap_or_default()),
         // URL-based profiles show the account and URL separately.
-        Connection::Elasticsearch(_) | Connection::Pve(_) if query.contains('@') => {
+        Connection::Elasticsearch(_) | Connection::Pve(_) if include_login => {
             Cow::Owned(login_address(&profile.connection, true))
         }
         other => Cow::Borrowed(database_username(other)),
@@ -200,6 +268,5 @@ pub(super) fn matches_connection(query: &str, profile: &Profile, name: &str, det
         Connection::Elasticsearch(_) => "es",
         _ => "",
     };
-    let text = format!("{name}\n{detail}\n{account}\n{ungrouped}\n{abbreviation}").to_lowercase();
-    matches_terms(&text, query)
+    format!("{name}\n{detail}\n{account}\n{ungrouped}\n{abbreviation}").to_lowercase()
 }

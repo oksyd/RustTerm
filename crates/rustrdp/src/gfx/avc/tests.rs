@@ -1090,6 +1090,67 @@ fn auxiliary_canvas_width_is_independent_of_surface_reference_stride() {
 }
 
 #[test]
+fn platform_reads_only_avc420_masks_and_decodes_whole_avc444_views() {
+    struct MaskDecoder;
+    impl Avc420Decoder for MaskDecoder {
+        fn decode(&mut self, _: std::sync::Arc<[u8]>, picture: &mut Vec<u8>) -> Avc420Output {
+            picture.resize(32 * 32 * 3 / 2, 128);
+            picture[..32 * 32].fill(55);
+            Avc420Output::Picture(32, 32)
+        }
+        fn decode_regions(
+            &mut self,
+            sample: std::sync::Arc<[u8]>,
+            picture: &mut Vec<u8>,
+            regions: Vec<crate::graphics::Damage>,
+        ) -> Avc420Output {
+            assert_eq!(
+                regions,
+                [crate::graphics::Damage {
+                    x: 1,
+                    y: 3,
+                    width: 1,
+                    height: 1
+                }]
+            );
+            let status = self.decode(sample, picture);
+            picture[3 * 32 + 1] = 177;
+            status
+        }
+    }
+    let mut decoder = Avc::with_platform(
+        32,
+        32,
+        Limits::default(),
+        Some(|_| Some(Box::new(MaskDecoder))),
+    )
+    .unwrap();
+    let mut encoder = Encoder::new().unwrap();
+    let encoded = encoder
+        .encode(&YUVBuffer::from_vec(vec![128; 32 * 32 * 3 / 2], 32, 32))
+        .unwrap()
+        .to_vec();
+    let packet = stream(
+        &encoded,
+        Rect {
+            left: 1,
+            top: 3,
+            right: 2,
+            bottom: 4,
+        },
+    );
+    let mut pixels = vec![9; 32 * 32 * 4];
+    let offset = (3 * 32 + 1) * 4;
+    decoder.decode(11, &packet, &mut pixels, 32, 32).unwrap();
+    assert_eq!(&pixels[offset..offset + 4], &[177, 177, 177, 9]);
+    let mut main = (1u32 << 30).to_le_bytes().to_vec();
+    main.extend(packet);
+    decoder.decode(14, &main, &mut pixels, 32, 32).unwrap();
+    assert_eq!(&pixels[offset..offset + 4], &[55, 55, 55, 9]);
+    assert_eq!(pixels[offset - 4], 9);
+}
+
+#[test]
 fn losing_a_platform_decoder_replays_reference_pictures_before_painting_the_next_damage() {
     struct LosesDevice(bool);
     impl crate::Avc420Decoder for LosesDevice {

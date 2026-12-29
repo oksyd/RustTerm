@@ -244,6 +244,49 @@ mod tests {
     }
 
     #[gpui::test]
+    fn overflow_search_distinguishes_same_name_local_shells(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(440.)));
+        let [target, origin] = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ["project-bash", "project-fish"].map(|shell| {
+                let profile = Profile::local(
+                    "Project",
+                    rustterm::config::LocalConfig {
+                        shell: shell.into(),
+                        args: vec!["private-argument".into()],
+                        ..Default::default()
+                    },
+                );
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                slot.id
+            })
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            let menu = ws.primary.ui.menu.open.unwrap();
+            let entries = ws.menu_items(menu, cx);
+            let item = entries.iter().find(|item| {
+                matches!(item.action, MenuAction::ActivateTab { pane, .. } if pane == target)
+            }).unwrap();
+            assert_eq!(item.label, "Project");
+            assert!(item.search_label().contains("project-bash"));
+            assert!(!item.search_label().contains("private-argument"));
+        });
+        cx.simulate_input("project-bash");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), origin);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), target);
+    }
+
+    #[gpui::test]
     fn overflow_search_finds_a_compact_group_path_and_prefers_the_complete_tab_name(
         app: &mut gpui::TestAppContext,
     ) {

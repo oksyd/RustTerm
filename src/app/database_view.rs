@@ -20,7 +20,7 @@ mod values;
 use super::{
     interaction::WindowState,
     pane::PaneEvent,
-    text_input::{InputEvent, TextInput},
+    text_input::{InputEvent, SqlCompletions, TextInput},
     ui,
 };
 use documents::Document;
@@ -111,6 +111,7 @@ pub struct DatabaseView {
     database_open: bool,
     database_picker: explorer::DatabasePicker,
     tables: Vec<TableInfo>,
+    completions: SqlCompletions,
     navigation: explorer::Navigation,
     selected_table: Option<TableInfo>,
     documents: Vec<Document>,
@@ -210,10 +211,11 @@ impl DatabaseView {
         let table_filter = make(i18n_key::DATABASE_FILTER_TABLES_OR_SCHEMAS, "", cx);
         let focus = cx.focus_handle();
         let ssh_route = ssh.as_ref().map(|ssh| format!("{}:{}", ssh.host, ssh.port));
+        let completions = SqlCompletions::new(config.engine(), vec![]);
         let document = Document::new(
             1,
             rustterm::msg!(i18n_key::DATABASE_QUERY_NUMBER, number = 1),
-            config.engine(),
+            &completions,
             cx,
         );
         let monitor =
@@ -251,6 +253,7 @@ impl DatabaseView {
             database_open: false,
             database_picker: explorer::DatabasePicker::default(),
             tables: Vec::new(),
+            completions,
             navigation: explorer::Navigation::new(cx.focus_handle()),
             selected_table: None,
             documents: vec![document],

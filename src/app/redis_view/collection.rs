@@ -773,7 +773,16 @@ mod tests {
         cx.run_until_parked();
         let search = cx.debug_bounds("redis-filter-page").expect("page search");
         cx.simulate_click(search.center(), Default::default());
-        cx.simulate_input("job");
+        cx.simulate_input("jo");
+        filter::FILTER_VISITS.set(0);
+        cx.simulate_input("B");
+        assert_eq!(filter::FILTER_VISITS.get(), 2);
+        cx.simulate_input("!");
+        filter::FILTER_VISITS.set(0);
+        cx.simulate_input("!");
+        assert_eq!(filter::FILTER_VISITS.get(), 0);
+        cx.simulate_keystrokes("backspace backspace");
+        view.read_with(cx, |view, _| assert_eq!(view.entry_navigation().0, 2));
         cx.run_until_parked();
         let first = cx
             .debug_bounds("redis-item-1")
@@ -856,6 +865,15 @@ mod tests {
         cx.simulate_keystrokes("down");
         view.read_with(cx, |view, _| assert_eq!(view.doc.selected_row, Some(2)));
         view.update_in(cx, |view, _, cx| {
+            // A reload can shrink this page and move the only match.
+            view.update_detail(
+                b"events".to_vec(),
+                page(&["QUEUED"]),
+                view.doc.detail_page.clone(),
+                vec![PageRequest::default()],
+            );
+            assert_eq!(view.entry_navigation(), (1, None));
+            assert_eq!(view.source_row(0), Some(0));
             view.update_detail(
                 b"other".to_vec(),
                 page(&["ready", "idle"]),

@@ -30,6 +30,19 @@ fn visible_cell(snapshot: &Snapshot, offset: usize) -> &Cell {
 }
 
 #[test]
+fn highlight_row_lookups_are_independent_of_terminal_width() {
+    for width in [120, 240] {
+        let mut terminal = Terminal::new(width, 3, 8);
+        terminal.feed(b"ERROR failed\r\nWARN");
+        super::ROW_LOOKUPS.set(0);
+        let snapshot = terminal.snapshot();
+        assert_token(&snapshot, 0, "ERROR", terminal.theme.error);
+        assert_token(&snapshot, 1, "WARN", terminal.theme.warn);
+        assert_eq!(super::ROW_LOOKUPS.get(), 2);
+    }
+}
+
+#[test]
 fn ordinary_values_and_negated_prose_do_not_claim_failure_or_warning() {
     let theme = Theme::default();
     let (_, snapshot) = screen(

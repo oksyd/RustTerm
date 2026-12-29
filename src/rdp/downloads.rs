@@ -1,4 +1,4 @@
-//! Sequential, bounded staging of remote clipboard files away from the protocol loop.
+//! Bounded range requests with a single ordered writer outside the protocol loop.
 
 use super::{RdpError, Result};
 use rustrdp::{ClipboardFile, ClipboardFileRequest, MAX_CLIPBOARD_FILES};
@@ -20,15 +20,19 @@ mod platform;
 #[path = "downloads/windows.rs"]
 mod platform;
 
-const CHUNK_BYTES: u32 = 256 * 1024;
+pub(super) const CHUNK_BYTES: u32 = 256 * 1024;
+const WINDOW: usize = 4;
 const WRITE_BYTES: usize = 64 * 1024;
 
+type Range = (u32, u64, u32);
+
+struct PendingRange {
+    range: Range,
+    response: Option<(ClipboardFileRequest, Vec<u8>)>,
+}
+
 pub(super) enum Next {
-    Request {
-        index: u32,
-        offset: u64,
-        length: u32,
-    },
+    Requests(Vec<Range>),
     Ready {
         directory: Arc<TempDir>,
         paths: Vec<PathBuf>,
@@ -48,8 +52,45 @@ struct Active {
     cancel: CancellationToken,
     pending: Option<Vec<ClipboardFile>>,
     staging: Option<Staging>,
+    ranges: BTreeMap<u64, PendingRange>,
     received: u64,
     total: u64,
+}
+
+impl Active {
+    fn stage(&mut self, staging: Staging) -> Next {
+        self.received = staging.received;
+        let Some(first) = staging.request() else {
+            return Next::Ready {
+                paths: staging.paths,
+                directory: Arc::new(staging.directory),
+            };
+        };
+        // Only the current file can have outstanding reads. A short first
+        // range leaves the following requests and their responses intact.
+        let mut requests = Vec::new();
+        let ranges = std::iter::successors(Some(first), |&(_, offset, length)| {
+            staging.request_at(offset + u64::from(length))
+        });
+        for range in ranges.take(WINDOW) {
+            self.ranges.entry(range.1).or_insert_with(|| {
+                requests.push(range);
+                PendingRange {
+                    range,
+                    response: None,
+                }
+            });
+        }
+        self.staging = Some(staging);
+        Next::Requests(requests)
+    }
+
+    fn take_write(&mut self) -> Option<(Staging, ClipboardFileRequest, Vec<u8>)> {
+        let offset = self.staging.as_ref()?.offset;
+        let (request, data) = self.ranges.get_mut(&offset)?.response.take()?;
+        self.ranges.remove(&offset);
+        Some((self.staging.take()?, request, data))
+    }
 }
 
 pub(super) struct Downloads {
@@ -93,6 +134,7 @@ impl Downloads {
             cancel: CancellationToken::new(),
             pending: Some(files),
             staging: None,
+            ranges: BTreeMap::new(),
             received: 0,
             total,
         });
@@ -105,13 +147,32 @@ impl Downloads {
         if active.offer_id != request.offer_id || active.cancel.is_cancelled() {
             return Err(RdpError::FileCancelled);
         }
-        let staging = active.staging.as_ref().ok_or(RdpError::FileDownload)?;
-        staging.validate_response(&request, data.len())?;
-        let staging = active.staging.take().ok_or(RdpError::FileDownload)?;
+        let slot = active
+            .ranges
+            .get_mut(&request.offset)
+            .ok_or(RdpError::FileDownload)?;
+        if slot.response.is_some()
+            || slot.range != (request.index, request.offset, request.length)
+            || data.is_empty()
+            || data.len() > request.length as usize
+        {
+            return Err(RdpError::FileDownload);
+        }
+        slot.response = Some((request, data));
+        self.start_write();
+        Ok(())
+    }
+
+    fn start_write(&mut self) {
+        let Some(active) = &mut self.active else {
+            return;
+        };
+        let Some((staging, request, data)) = active.take_write() else {
+            return;
+        };
         self.running = Some(active.generation);
         self.jobs
             .spawn_blocking(move || staging.write(request, data).map(Some));
-        Ok(())
     }
 
     pub fn cancel(&mut self) {
@@ -141,23 +202,7 @@ impl Downloads {
             }
             let active = self.active.as_mut()?;
             let result = match result {
-                Ok(Some(staging)) => {
-                    active.received = staging.received;
-                    match staging.request() {
-                        Some((index, offset, length)) => {
-                            active.staging = Some(staging);
-                            Ok(Next::Request {
-                                index,
-                                offset,
-                                length,
-                            })
-                        }
-                        None => Ok(Next::Ready {
-                            paths: staging.paths,
-                            directory: Arc::new(staging.directory),
-                        }),
-                    }
-                }
+                Ok(Some(staging)) => Ok(active.stage(staging)),
                 Ok(None) => Err(RdpError::FileCancelled),
                 Err(error) => Err(error),
             };
@@ -167,7 +212,9 @@ impl Downloads {
                 total_bytes: active.total,
                 result,
             };
-            if !matches!(&completed.result, Ok(Next::Request { .. })) {
+            if matches!(&completed.result, Ok(Next::Requests(_))) {
+                self.start_write();
+            } else {
                 self.active.take();
             }
             return Some(completed);
@@ -282,12 +329,19 @@ impl Staging {
         check_cancelled(&self.cancel)
     }
 
-    fn request(&self) -> Option<(u32, u64, u32)> {
-        self.files.get(self.index).map(|file| {
+    fn request(&self) -> Option<Range> {
+        self.request_at(self.offset)
+    }
+
+    fn request_at(&self, offset: u64) -> Option<Range> {
+        let size = self.files.get(self.index)?.size;
+        // A short response leaves only the gap before the next in-flight range.
+        let chunk = u64::from(CHUNK_BYTES);
+        (offset < size).then(|| {
             (
                 self.index as u32,
-                self.offset,
-                (file.size - self.offset).min(u64::from(CHUNK_BYTES)) as u32,
+                offset,
+                (size - offset).min(chunk - offset % chunk) as u32,
             )
         })
     }
@@ -444,6 +498,125 @@ mod tests {
         }
     }
 
+    fn ranges(next: Next) -> Vec<(u32, u64, u32)> {
+        let Next::Requests(ranges) = next else {
+            panic!("download was published before all ranges were written")
+        };
+        ranges
+    }
+
+    #[tokio::test]
+    async fn out_of_order_ranges_fill_short_reads_before_publishing() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut downloads = Downloads::new(Some(cache.path().join("cache")));
+        let chunk = u64::from(CHUNK_BYTES);
+        let length = 4 * chunk + 3;
+        downloads
+            .begin(
+                9,
+                vec![description("file", length), description("second", 1)],
+            )
+            .unwrap();
+        let next = downloads.next().await.unwrap();
+        let initial = ranges(next.result.unwrap());
+        assert_eq!(
+            initial,
+            (0..4)
+                .map(|n| (0, n * chunk, CHUNK_BYTES))
+                .collect::<Vec<_>>()
+        );
+        let request = |id, (index, offset, length)| ClipboardFileRequest {
+            id,
+            offer_id: 9,
+            index,
+            offset,
+            length,
+        };
+        let bytes = CHUNK_BYTES as usize;
+        for i in [3, 1] {
+            downloads
+                .accept(request(i as u64, initial[i]), vec![i as u8; bytes])
+                .unwrap();
+        }
+        assert!(downloads.accept(request(1, initial[1]), vec![1]).is_err());
+        assert!(!downloads.is_busy());
+        downloads
+            .accept(request(4, initial[0]), vec![0; bytes - 2])
+            .unwrap();
+        downloads
+            .accept(request(2, initial[2]), vec![2; bytes])
+            .unwrap();
+        let short = downloads.next().await.unwrap();
+        assert_eq!(short.bytes_received, chunk - 2);
+        assert_eq!(ranges(short.result.unwrap()), [(0, chunk - 2, 2)]);
+        downloads
+            .accept(request(5, (0, chunk - 2, 2)), vec![0; 2])
+            .unwrap();
+        let refill = downloads.next().await.unwrap();
+        assert_eq!(ranges(refill.result.unwrap()), [(0, 4 * chunk, 3)]);
+        downloads
+            .accept(request(6, (0, 4 * chunk, 3)), vec![4; 3])
+            .unwrap();
+        for n in 2..=4 {
+            let next = downloads.next().await.unwrap();
+            assert_eq!(next.bytes_received, n * chunk);
+            assert!(ranges(next.result.unwrap()).is_empty());
+        }
+        let second = downloads.next().await.unwrap();
+        assert_eq!(ranges(second.result.unwrap()), [(1, 0, 1)]);
+        downloads.accept(request(7, (1, 0, 1)), vec![5]).unwrap();
+        let done = downloads.next().await.unwrap();
+        assert_eq!(done.bytes_received, length + 1);
+        let Next::Ready {
+            directory: _directory,
+            paths,
+        } = done.result.unwrap()
+        else {
+            panic!("expected completed files")
+        };
+        let data = fs::read(&paths[0]).unwrap();
+        assert_eq!(data.len() as u64, length);
+        for (n, part) in data.chunks(bytes).enumerate() {
+            assert!(part.iter().all(|byte| *byte == n as u8));
+        }
+        assert_eq!(fs::read(&paths[1]).unwrap(), [5]);
+    }
+
+    #[tokio::test]
+    async fn replacing_an_offer_discards_buffered_ranges_and_late_replies() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut downloads = Downloads::new(Some(cache.path().join("cache")));
+        let files = || vec![description("same", u64::from(CHUNK_BYTES) + 1)];
+        downloads.begin(1, files()).unwrap();
+        let initial = ranges(downloads.next().await.unwrap().result.unwrap());
+        let (index, offset, length) = initial[1];
+        let old = ClipboardFileRequest {
+            id: 2,
+            offer_id: 1,
+            index,
+            offset,
+            length,
+        };
+        downloads.accept(old, vec![42]).unwrap();
+        downloads.begin(2, files()).unwrap();
+        let new = downloads.next().await.unwrap();
+        assert_eq!(new.offer_id, 2);
+        assert_eq!(ranges(new.result.unwrap()), initial);
+        assert_eq!(downloads.accept(old, vec![9]), Err(RdpError::FileCancelled));
+        downloads
+            .accept(
+                ClipboardFileRequest {
+                    id: 4,
+                    offer_id: 2,
+                    ..old
+                },
+                vec![24],
+            )
+            .unwrap();
+        downloads.cancel();
+        assert!(downloads.next().await.is_none());
+    }
+
     #[tokio::test]
     async fn remote_file_offer_becomes_pasteable_after_the_last_chunk() {
         let cache = tempfile::tempdir().unwrap();
@@ -463,15 +636,9 @@ mod tests {
             ),
             (9, 0, 4)
         );
-        let Next::Request {
-            index,
-            offset,
-            length,
-        } = pending.result.unwrap()
-        else {
-            panic!("nonempty file must be requested before publication")
-        };
-        assert_eq!((index, offset, length), (0, 0, 4));
+        let first = ranges(pending.result.unwrap());
+        assert_eq!(first, [(0, 0, 4)]);
+        let (index, offset, length) = first[0];
         downloads
             .accept(
                 ClipboardFileRequest {
@@ -486,15 +653,9 @@ mod tests {
             .unwrap();
         let partial = downloads.next().await.unwrap();
         assert_eq!(partial.bytes_received, 2);
-        let Next::Request {
-            index,
-            offset,
-            length,
-        } = partial.result.unwrap()
-        else {
-            panic!("a short range must continue from the first unread byte")
-        };
-        assert_eq!((index, offset, length), (0, 2, 2));
+        let remaining = ranges(partial.result.unwrap());
+        assert_eq!(remaining, [(0, 2, 2)]);
+        let (index, offset, length) = remaining[0];
         downloads
             .accept(
                 ClipboardFileRequest {

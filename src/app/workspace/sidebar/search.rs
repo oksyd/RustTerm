@@ -1,9 +1,12 @@
 use super::super::targets::saved_target_changed;
-use super::{LibraryItem, LibraryPosition, LibraryRow, Workspace, library_sections};
+use super::{
+    LibraryItem, LibraryPosition, LibraryRow, LibrarySection, Workspace, library_sections,
+};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::ui;
 use gpui::{AnyElement, App, Context, Entity, Subscription, Window};
 use rustterm::config::Uuid;
+use std::rc::Rc;
 pub(super) use ui::speed_search::highlighted;
 #[cfg(test)]
 use ui::speed_search::match_ranges;
@@ -45,20 +48,19 @@ impl LibrarySearch {
 impl Workspace {
     pub(super) fn render_library_search(
         &self,
+        selected: Option<usize>,
         window: &Window,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let input = self.library_search.query.read(cx);
         let active = ui::speed_search::active(&self.library_search.query, window, cx);
-        let rows = if active {
-            self.library_rows()
+        let matches = if active {
+            matching_rows(&self.library_rows(), input.value().trim())
         } else {
             Vec::new()
         };
-        let matches = matching_rows(&rows, input.value().trim());
-        let position = matches
-            .iter()
-            .position(|&index| Some(rows[index].item) == self.library_selection)
+        let position = selected
+            .and_then(|index| matches.binary_search(&index).ok())
             .map_or(0, |index| index + 1);
         ui::speed_search::field(
             ui::RenderPolicy::for_window(window, cx),
@@ -70,13 +72,13 @@ impl Workspace {
         )
     }
 
-    pub(super) fn library_rows(&self) -> Vec<LibraryRow> {
-        visible_rows(
-            &self.config,
-            &self.library_folds,
-            &self.connection_query,
-            self.connection_type,
-        )
+    pub(super) fn library_rows(&self) -> Rc<[LibraryRow]> {
+        let tree = self.library_tree();
+        tree.rows
+            .get_or_init(|| {
+                rows_for_sections(&self.config, &tree.sections, &self.connection_query).into()
+            })
+            .clone()
     }
 
     pub(in crate::app::workspace) fn focus_library(&self, window: &mut Window, cx: &mut App) {
@@ -179,21 +181,33 @@ pub(super) fn visible_rows(
     query: &str,
     kind: Option<super::ConnectionKind>,
 ) -> Vec<LibraryRow> {
+    let sections = library_sections(config, collapsed, query, kind);
+    rows_for_sections(config, &sections, query)
+}
+
+fn rows_for_sections(
+    config: &rustterm::config::AppConfig,
+    sections: &[LibrarySection],
+    query: &str,
+) -> Vec<LibraryRow> {
     let mut rows = Vec::new();
-    for section in library_sections(config, collapsed, query, kind) {
+    for section in sections {
         rows.push(LibraryRow {
             item: LibraryItem::Group(section.id),
             parent: section.parent,
             name: if query.is_empty() {
-                section.name
+                section.name.clone()
             } else {
-                section.path
+                section.path.clone()
             },
         });
-        rows.extend(section.profiles.into_iter().map(|(_, profile)| LibraryRow {
-            item: LibraryItem::Profile(profile.id),
-            parent: profile.group,
-            name: profile.name.clone(),
+        rows.extend(section.profiles.iter().map(|&index| {
+            let profile = &config.profiles[index];
+            LibraryRow {
+                item: LibraryItem::Profile(profile.id),
+                parent: profile.group,
+                name: profile.name.clone(),
+            }
         }));
     }
     rows

@@ -11,6 +11,7 @@ use alacritty_terminal::{
     vte::ansi::{Color, NamedColor, Processor, Rgb, Timeout},
 };
 use std::sync::{Arc, Mutex};
+use unicode_width::UnicodeWidthChar;
 mod folding;
 mod links;
 pub use links::TerminalLink;
@@ -94,7 +95,8 @@ pub struct Cell {
     pub selected: bool,
     pub search_highlight: Option<SearchHighlight>,
     pub selection_match: bool,
-    pub text: String,
+    /// Common glyphs fit inline. Long combining sequences share their allocation.
+    pub text: smol_str::SmolStr,
     /// 0 for the continuation of a wide cell, 1 or 2 otherwise.
     pub width: u8,
     pub foreground: u32,
@@ -307,6 +309,37 @@ enum GateAction {
     Cancel,
 }
 
+// Keep the cheap ASCII scan. For UTF-8, stop before a partial character,
+// a control, a combining mark, or a glyph that would trigger line wrapping.
+fn plain_text_len(bytes: &[u8], mut room: usize) -> usize {
+    if bytes.first().is_some_and(u8::is_ascii) {
+        return bytes
+            .iter()
+            .take(room)
+            .take_while(|&&byte| matches!(byte, b' '..=b'~'))
+            .count();
+    }
+    let mut len = 0;
+    while len < bytes.len() && room > 0 {
+        // Bound lookahead to one scalar even for long runs of combining marks.
+        let prefix = &bytes[len..bytes.len().min(len + 4)];
+        let Some(ch) = prefix
+            .utf8_chunks()
+            .next()
+            .and_then(|chunk| chunk.valid().chars().next())
+        else {
+            break;
+        };
+        let Some(width) = ch.width() else { break };
+        if width == 0 || width > room {
+            break;
+        }
+        room -= width;
+        len += ch.len_utf8();
+    }
+    len
+}
+
 // The adapter does not advertise synchronized-update support. Parse immediately;
 // upstream buffering otherwise requires a separate timeout wakeup path.
 #[derive(Default)]
@@ -340,7 +373,6 @@ pub struct Terminal {
     next_query_id: u64,
     highlight_enabled: bool,
     selection_highlight_enabled: bool,
-    selection_match_cache: Mutex<selection_matches::MatchCache>,
     cache_command_output: bool,
     highlight_cache: Mutex<highlight::HighlightCache>,
     snapshot_cache: Mutex<snapshot::Cache>,
@@ -397,7 +429,6 @@ impl Terminal {
             next_query_id: 0,
             highlight_enabled: true,
             selection_highlight_enabled: true,
-            selection_match_cache: Mutex::new(Default::default()),
             cache_command_output: true,
             highlight_cache: Mutex::new(Default::default()),
             snapshot_cache: Mutex::new(Default::default()),
@@ -457,11 +488,7 @@ impl Terminal {
         while let Some((&byte, tail)) = pending.split_first() {
             if plain_ready && !self.term.grid().cursor.input_needs_wrap {
                 let room = self.term.columns() - self.term.grid().cursor.point.column.0;
-                let count = pending
-                    .iter()
-                    .take(room)
-                    .take_while(|&&byte| matches!(byte, b' '..=b'~'))
-                    .count();
+                let count = plain_text_len(pending, room);
                 if count > 0 {
                     let old_point = self.term.grid().cursor.point;
                     if let Some(parser) = self.parser.as_mut() {
@@ -506,11 +533,11 @@ impl Terminal {
             if observation.enter_alternate && !old_alt {
                 self.save_primary();
             }
-            // A literal ASCII print proves all parsers have left their control
-            // sequence/UTF-8 states. Batch only within this row; wrapping and
-            // every non-ASCII/control byte retain the precise observation path.
+            // A print on ASCII or the last UTF-8 continuation byte returns VTE
+            // to ground. A new leading byte may have replaced a broken sequence
+            // while starting another one, so it cannot authorize batching.
             plain_ready = observation.printed
-                && matches!(accepted, b' '..=b'~')
+                && matches!(accepted, b' '..=b'~' | 0x80..=0xbf)
                 && self.gate.string.is_none()
                 && !self.gate.escaped;
             if !old_alt && (observation.printed || observation.linefeed || observation.bulk) {
@@ -609,10 +636,11 @@ impl Terminal {
         self.redraws.retain_screen(self.term.grid());
         self.restore_viewport();
         self.refresh_selection(unchanged_selection_rows);
-        if !bytes.is_empty()
-            && let Some(search) = &mut self.search
-        {
-            search.dirty = true;
+        if !bytes.is_empty() {
+            self.record_snapshot_damage();
+            if let Some(search) = &mut self.search {
+                search.dirty = true;
+            }
         }
         let events = std::mem::take(
             &mut *self
@@ -690,8 +718,12 @@ impl Terminal {
         let logical = if self.is_alternate() {
             self.alternate_resized();
             None
-        } else {
+        } else if width_changed {
             Some(self.line_times.logical_lines(self.term.grid()))
+        } else {
+            // Height changes retain the actual rows. Matching their text can
+            // transfer a discarded duplicate's timestamp onto a surviving row.
+            None
         };
         let (reading, blocks) = if width_changed {
             let map = reflow::LogicalMap::new(logical.as_ref(), self.term.grid().topmost_line());

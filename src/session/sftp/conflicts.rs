@@ -1,5 +1,5 @@
 //! One decision per collision, shared only by transfers submitted together.
-use super::{SftpError, SftpTransferState, TransferState, set_progress};
+use super::{SftpError, SftpTransferState, TransferState};
 use crate::i18n::messages as key;
 use std::{
     collections::HashMap,
@@ -162,14 +162,9 @@ impl ConflictBatch {
             kind,
             reply: Arc::new(Mutex::new(Some(reply))),
         };
-        set_progress(
-            state,
-            None,
-            None,
-            Some(SftpTransferState::Conflict(conflict)),
-        );
+        state.set_status(SftpTransferState::Conflict(conflict));
         let (choice, apply) = answer.await.map_err(|_| SftpError::Cancelled)?;
-        set_progress(state, None, None, Some(SftpTransferState::Running));
+        state.set_status(SftpTransferState::Running);
         if !kind.allows(choice) {
             return Err(SftpError::Cancelled);
         }

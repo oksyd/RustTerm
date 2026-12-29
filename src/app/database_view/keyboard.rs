@@ -1,5 +1,25 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static ROW_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl Document {
+    // A click or a staged edit may have moved the source row since the last key.
+    fn visible_position(&self, row: usize, hint: usize) -> Option<usize> {
+        if self.visible_rows.get(hint) == Some(&row) {
+            return Some(hint);
+        }
+        if self.visible_rows.get(row) == Some(&row) {
+            return Some(row);
+        }
+        #[cfg(test)]
+        ROW_SCANS.update(|n| n + 1);
+        self.visible_rows.iter().position(|index| *index == row)
+    }
+}
+
 impl DatabaseView {
     pub(super) fn capture_edit_key(
         &mut self,
@@ -47,22 +67,28 @@ impl DatabaseView {
         let Some(result) = document.current_result() else {
             return;
         };
-        let next = next_editable_cell(
-            &document.visible_rows,
-            result.columns.len(),
-            current,
-            backwards,
-            |row, column| self.can_edit_inline_cell(row, column),
-        );
+        let next = document
+            .visible_position(current.0, document.row_hint)
+            .and_then(|visible| {
+                let (position, column) = next_editable_cell(
+                    &document.visible_rows,
+                    result.columns.len(),
+                    (visible, current.1),
+                    backwards,
+                    |row, column| self.can_edit_inline_cell(row, column),
+                )?;
+                Some((position, document.visible_rows[position], column))
+            });
         if !self.stage_cell(window, cx) {
             return;
         }
-        if let Some((row, column)) = next
-            && self.documents[self.active_document]
-                .visible_rows
-                .contains(&row)
+        let Some((position, row, column)) = next else {
+            return;
+        };
+        if let Some(visible) = self.documents[self.active_document].visible_position(row, position)
             && self.select_grid_cell(row, column, window, cx)
         {
+            self.documents[self.active_document].row_hint = visible;
             self.reveal_grid_cell(row, column, cx);
             self.edit_cell(window, cx);
         }
@@ -134,9 +160,7 @@ impl DatabaseView {
             .selected_cell
             .unwrap_or((document.visible_rows[0], 0));
         let visible = document
-            .visible_rows
-            .iter()
-            .position(|index| *index == row)
+            .visible_position(row, document.row_hint)
             .unwrap_or(0);
         let last = document.visible_rows.len() - 1;
         let page = || {
@@ -163,6 +187,7 @@ impl DatabaseView {
         };
         let row = document.visible_rows[visible];
         if self.select_grid_cell(row, column, window, cx) {
+            self.documents[self.active_document].row_hint = visible;
             self.reveal_grid_cell(row, column, cx);
         }
         true
@@ -170,7 +195,7 @@ impl DatabaseView {
 
     pub(super) fn reveal_grid_cell(&self, row: usize, column: usize, cx: &mut Context<Self>) {
         let document = &self.documents[self.active_document];
-        let Some(visible) = document.visible_rows.iter().position(|index| *index == row) else {
+        let Some(visible) = document.visible_position(row, document.row_hint) else {
             return;
         };
         document
@@ -204,11 +229,10 @@ fn next_editable_cell(
     backwards: bool,
     editable: impl Fn(usize, usize) -> bool,
 ) -> Option<(usize, usize)> {
-    if columns == 0 || current.1 >= columns {
+    if current.0 >= rows.len() || current.1 >= columns {
         return None;
     }
-    let row = rows.iter().position(|row| *row == current.0)?;
-    let current = row * columns + current.1;
+    let current = current.0 * columns + current.1;
     let end = rows.len() * columns;
     let step = |position: &usize| {
         if backwards {
@@ -218,8 +242,8 @@ fn next_editable_cell(
         }
     };
     std::iter::successors(step(&current), step)
-        .map(|position| (rows[position / columns], position % columns))
-        .find(|&(row, column)| editable(row, column))
+        .map(|position| (position / columns, position % columns))
+        .find(|&(visible, column)| editable(rows[visible], column))
 }
 
 #[cfg(test)]
@@ -231,16 +255,16 @@ mod tests {
         let rows = [8, 3, 6];
         let editable = |row, column| row != 3 && column != 1;
         assert_eq!(
-            next_editable_cell(&rows, 3, (8, 0), false, editable),
-            Some((8, 2))
+            next_editable_cell(&rows, 3, (0, 0), false, editable),
+            Some((0, 2))
         );
         assert_eq!(
-            next_editable_cell(&rows, 3, (8, 2), false, editable),
-            Some((6, 0))
+            next_editable_cell(&rows, 3, (0, 2), false, editable),
+            Some((2, 0))
         );
         assert_eq!(
-            next_editable_cell(&rows, 3, (6, 0), true, editable),
-            Some((8, 2))
+            next_editable_cell(&rows, 3, (2, 0), true, editable),
+            Some((0, 2))
         );
     }
 
@@ -248,7 +272,7 @@ mod tests {
     fn tab_stops_at_page_edges_and_missing_rows() {
         let rows = [4, 1];
         assert_eq!(
-            next_editable_cell(&rows, 2, (4, 0), true, |_, _| true),
+            next_editable_cell(&rows, 2, (0, 0), true, |_, _| true),
             None
         );
         assert_eq!(
@@ -260,7 +284,7 @@ mod tests {
             None
         );
         assert_eq!(
-            next_editable_cell(&rows, 2, (4, 0), false, |_, _| false),
+            next_editable_cell(&rows, 2, (0, 0), false, |_, _| false),
             None
         );
     }

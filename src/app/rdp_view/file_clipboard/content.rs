@@ -1,6 +1,6 @@
-#[cfg(any(not(windows), test))]
-use super::TEXT_MIME_TYPES;
 use super::{MAX_CONTENT_BYTES, ReadError};
+#[cfg(any(not(windows), test))]
+use super::{RTF_MIME_TYPES, TEXT_MIME_TYPES};
 use image::{DynamicImage, ImageDecoder, ImageEncoder, RgbaImage};
 use rustrdp::ClipboardContent;
 use std::io::Cursor;
@@ -45,23 +45,27 @@ fn image_content(image: &RgbaImage, png: Vec<u8>) -> Result<ClipboardContent, Re
 }
 
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn add_text_format(
-    content: &mut ClipboardContent,
-    mime: &str,
-    bytes: Vec<u8>,
-) -> Result<(), ReadError> {
-    match mime {
-        "text/html" => content.html = Some(utf8(bytes)?),
-        "text/rtf" | "application/rtf" if content.rtf.is_none() => content.rtf = Some(bytes),
-        "text/plain;charset=utf-8" | "UTF8_STRING" | "text/plain" if content.text.is_none() => {
-            content.text = Some(utf8(bytes)?);
+pub(super) fn read_text(
+    mut fetch: impl FnMut(&str) -> anyhow::Result<Option<Vec<u8>>>,
+) -> anyhow::Result<ClipboardContent> {
+    let mut first = |aliases: &[&str]| -> anyhow::Result<_> {
+        for mime in aliases {
+            if let Some(bytes) = fetch(mime)? {
+                return Ok(Some(bytes));
+            }
         }
-        _ => {}
-    }
+        Ok(None)
+    };
+    let content = ClipboardContent {
+        text: first(&TEXT_MIME_TYPES)?.map(utf8).transpose()?,
+        html: first(&["text/html"])?.map(utf8).transpose()?,
+        rtf: first(&RTF_MIME_TYPES)?,
+        ..Default::default()
+    };
     if content.len() > MAX_CONTENT_BYTES {
-        return Err(ReadError::TooLarge);
+        return Err(ReadError::TooLarge.into());
     }
-    Ok(())
+    Ok(content)
 }
 
 #[cfg(any(not(windows), test))]
@@ -69,13 +73,6 @@ pub(crate) fn to_mime(content: &ClipboardContent) -> Result<MimeData, ReadError>
     if content.len() > MAX_CONTENT_BYTES {
         return Err(ReadError::TooLarge);
     }
-    let image = if let Some(bytes) = content.png.as_ref() {
-        Some(decode_png(bytes)?)
-    } else if let Some(bytes) = content.dib.as_ref() {
-        Some(decode_dib(bytes)?)
-    } else {
-        None
-    };
     let mut formats = Vec::new();
     if let Some(text) = &content.text {
         let bytes: Arc<[u8]> = text.as_bytes().into();
@@ -88,20 +85,59 @@ pub(crate) fn to_mime(content: &ClipboardContent) -> Result<MimeData, ReadError>
     }
     if let Some(rtf) = &content.rtf {
         let bytes: Arc<[u8]> = rtf.as_slice().into();
-        formats.push(("text/rtf", bytes.clone()));
-        formats.push(("application/rtf", bytes));
-    }
-    if let Some(image) = image {
-        let png = encode_png(&image)?;
-        if png.len() > MAX_CONTENT_BYTES {
-            return Err(ReadError::TooLarge);
+        for mime in RTF_MIME_TYPES {
+            formats.push((mime, bytes.clone()));
         }
-        formats.push(("image/png", png.into()));
+    }
+    if let Some(png) = clipboard_png(content)? {
+        formats.push(("image/png", png));
     }
     if formats.is_empty() {
         return Err(ReadError::Invalid);
     }
     Ok(formats)
+}
+
+#[cfg(any(not(windows), test))]
+fn clipboard_png(content: &ClipboardContent) -> Result<Option<Arc<[u8]>>, ReadError> {
+    let image = if let Some(bytes) = content.png.as_deref() {
+        let image = decode_png(bytes)?;
+        if plain_png(bytes) {
+            return Ok(Some(bytes.into()));
+        }
+        image
+    } else if let Some(bytes) = content.dib.as_deref() {
+        decode_dib(bytes)?
+    } else {
+        return Ok(None);
+    };
+    let png = encode_png(&image)?;
+    if png.len() > MAX_CONTENT_BYTES {
+        return Err(ReadError::TooLarge);
+    }
+    Ok(Some(png.into()))
+}
+
+// Called only after a bounded, successful pixel decode. Keep the original
+// compression only for plain 8-bit RGB(A), without metadata or trailing data.
+#[cfg(any(not(windows), test))]
+fn plain_png(bytes: &[u8]) -> bool {
+    let Some((header, mut chunks)) = bytes.split_at_checked(33) else {
+        return false;
+    };
+    if !matches!(header[24..29], [8, 2 | 6, 0, 0, 0]) {
+        return false;
+    }
+    while let Some((length, data)) = chunks.split_first_chunk::<4>()
+        && data.starts_with(b"IDAT")
+    {
+        let len = u32::from_be_bytes(*length) as usize;
+        let Some(rest) = chunks.get(len.saturating_add(12)..) else {
+            return false;
+        };
+        chunks = rest;
+    }
+    chunks == b"\0\0\0\0IEND\xaeB\x60\x82"
 }
 
 #[cfg(any(target_os = "linux", test))]
@@ -205,6 +241,28 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn copied_browser_image_takes_priority_over_its_source_and_caption() {
+        use super::super::{SelectionData, x11};
+
+        let image = RgbaImage::from_pixel(2, 1, image::Rgba([7, 19, 31, 127]));
+        let Some(SelectionData::Content(content)) = x11::read_selection(true, |mime| {
+            Ok(match mime {
+                "text/uri-list" => Some(b"https://example.org/photo".to_vec()),
+                "image/png" => Some(encode_png(&image)?),
+                "text/plain" => Some(b"caption".to_vec()),
+                _ => None,
+            })
+        })
+        .unwrap() else {
+            panic!("lost the browser image")
+        };
+        assert_eq!(content.text, None);
+        assert_eq!(decode_png(content.png.as_deref().unwrap()).unwrap(), image);
+        assert_eq!(decode_dib(content.dib.as_deref().unwrap()).unwrap(), image);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     #[ignore = "writes the clipboard of a private X11 display"]
     fn image_with_source_uri_reaches_the_x11_clipboard_reader() {
         use super::super::{
@@ -249,6 +307,31 @@ mod tests {
             assert_eq!(content.png.as_deref(), Some(png.as_slice()));
             assert_eq!(decode_dib(content.dib.as_deref().unwrap()).unwrap(), image);
         }
+    }
+
+    #[test]
+    fn plain_png_keeps_original_compression_but_does_not_forward_trailing_bytes() {
+        use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+        let image = RgbaImage::from_pixel(16, 16, image::Rgba([10, 20, 30, 128]));
+        let mut png = Vec::new();
+        PngEncoder::new_with_quality(&mut png, CompressionType::Best, FilterType::NoFilter)
+            .write_image(image.as_raw(), 16, 16, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let export = |bytes| {
+            to_mime(&ClipboardContent {
+                png: Some(bytes),
+                ..Default::default()
+            })
+            .map(|mut formats| formats.pop().unwrap().1)
+        };
+        assert_eq!(export(png.clone()).unwrap().as_ref(), png);
+        let mut broken = png.clone();
+        broken[41] ^= 1;
+        assert!(matches!(export(broken), Err(ReadError::Invalid)));
+        png.extend_from_slice(b"trailing bytes");
+        let normalized = export(png).unwrap();
+        assert!(!normalized.ends_with(b"trailing bytes"));
+        assert_eq!(decode_png(&normalized).unwrap(), image);
     }
 
     #[test]
@@ -316,14 +399,16 @@ mod tests {
 
     #[test]
     fn rich_text_keeps_all_representations_and_rejects_invalid_utf8() {
-        let mut content = ClipboardContent::default();
-        for (mime, bytes) in [
-            ("text/plain", b"hello".to_vec()),
-            ("text/html", b"<b>hello</b>".to_vec()),
-            ("text/rtf", br"{\rtf1 hello}".to_vec()),
-        ] {
-            add_text_format(&mut content, mime, bytes).unwrap();
-        }
+        let content = read_text(|mime| {
+            Ok(match mime {
+                "text/plain" => Some(b"hello".to_vec()),
+                "text/html" => Some(b"<b>hello</b>".to_vec()),
+                "application/rtf" => Some(br"{\rtf1 hello}".to_vec()),
+                _ => None,
+            })
+        })
+        .unwrap();
+        assert_eq!(content.text.as_deref(), Some("hello"));
         let mime = to_mime(&content).unwrap();
         assert!(
             mime.iter()
@@ -331,8 +416,10 @@ mod tests {
         );
         assert!(mime.iter().any(|(mime, _)| *mime == "application/rtf"));
         assert_eq!(
-            add_text_format(&mut content, "text/html", vec![0xff]),
-            Err(ReadError::Invalid)
+            read_text(|mime| Ok((mime == "text/html").then(|| vec![0xff])))
+                .unwrap_err()
+                .downcast_ref::<ReadError>(),
+            Some(&ReadError::Invalid)
         );
     }
 }

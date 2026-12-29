@@ -383,6 +383,13 @@ async fn exercise_large_file_offer(copy_all: bool) {
     }) if at == offset)
     );
     assert!(worker.session.is_active());
+    worker.clipboard_packet(2, 4, &formats).await;
+    worker.clipboard_packet(5, 1, &descriptors).await;
+    let reader = next_file_offer(&mut received, size);
+    worker.verify_mixed_read_sizes().await;
+    worker.verify_sequential_reads(size).await;
+    worker.verify_staged_ranges().await;
+    assert_eq!(reader.read(0, 0, 1).await, Err(RdpError::FileCancelled));
     worker.input_worker.finish(&mut commands).await.unwrap();
 }
 
@@ -396,6 +403,130 @@ fn next_file_offer(events: &mut mpsc::Receiver<RdpEvent>, size: u64) -> RdpRemot
 }
 
 impl Worker<'_, tokio::io::ReadHalf<tokio::io::DuplexStream>> {
+    async fn verify_mixed_read_sizes(&mut self) {
+        // A bulk read, a smaller probe, then a seek back to the header.
+        // None should inherit a prefetch window from the previous operation.
+        let bulk = rustrdp::MAX_CLIPBOARD_FILE_CHUNK;
+        for (offset, length) in [(0, bulk), (4096, 1), (0, 1)] {
+            let (reply, received) = tokio::sync::oneshot::channel();
+            let Step::Outputs(outputs) = self.read_remote_file(RemoteFileRead {
+                index: 0,
+                offset,
+                length,
+                reply,
+            }) else {
+                panic!("expected explicit read")
+            };
+            let [Event::Send(packet)] = outputs.as_slice() else {
+                panic!("expected one range")
+            };
+            let body = &packet[packet.len() - 24..];
+            assert_eq!(body[12..20], offset.to_le_bytes());
+            assert_eq!(body[20..], length.to_le_bytes());
+            let mut response = body[..4].to_vec();
+            let count = length.min(4096) as usize;
+            response.resize(4 + count, 7);
+            self.clipboard_packet(9, 1, &response).await;
+            assert_eq!(received.await.unwrap().unwrap(), vec![7; count]);
+        }
+    }
+
+    async fn verify_sequential_reads(&mut self, size: u64) {
+        // Small sequential IStream reads near EOF, starting above 4 GiB.
+        let start = size - 256 * 4096;
+        let mut fetched = 0;
+        let mut requests = 0;
+        for n in 0..256 {
+            let (reply, received) = tokio::sync::oneshot::channel();
+            let step = self.read_remote_file(RemoteFileRead {
+                index: 0,
+                offset: start + n * 4096,
+                length: 4096,
+                reply,
+            });
+            if let Step::Outputs(outputs) = step {
+                let [Event::Send(packet)] = outputs.as_slice() else {
+                    panic!("expected one request")
+                };
+                let body = &packet[packet.len() - 24..];
+                assert_eq!(body[12..20], (start + n * 4096).to_le_bytes());
+                let length = u32::from_le_bytes(body[20..].try_into().unwrap());
+                requests += 1;
+                fetched += u64::from(length);
+                assert!(
+                    fetched <= 2 * (n + 1) * 4096,
+                    "read {} bytes for {} small reads",
+                    fetched,
+                    n + 1
+                );
+                assert!(length <= 256 * 1024);
+                assert_eq!(length % 4096, 0);
+                let mut response = body[..4].to_vec();
+                for block in n..n + u64::from(length) / 4096 {
+                    response.extend(std::iter::repeat_n(block as u8, 4096));
+                }
+                self.clipboard_packet(9, 1, &response).await;
+            } else {
+                assert!(matches!(step, Step::Skip));
+            }
+            assert_eq!(received.await.unwrap().unwrap(), vec![n as u8; 4096]);
+            assert!(self.clipboard.download_deadline.is_none());
+        }
+        assert_eq!(fetched, size - start);
+        assert!(requests < 16, "sequential reads should still be batched");
+    }
+
+    async fn verify_staged_ranges(&mut self) {
+        let root = tempfile::tempdir().unwrap();
+        self.clipboard.downloads = Downloads::new(Some(root.path().join("cache")));
+        let offer = self.clipboard.remote_files.as_ref().unwrap();
+        let id = offer.id;
+        self.clipboard
+            .downloads
+            .begin(id, offer.files.to_vec())
+            .unwrap();
+        let prepared = self.clipboard.downloads.next().await;
+        let Step::Outputs(ranges) = self.download_completed(prepared).await.unwrap() else {
+            panic!("expected range requests")
+        };
+        assert_eq!(ranges.len(), 4);
+        // Reply to the last request first. Each response contains the stream
+        // ID only, so the worker has to recover the correct absolute offset.
+        let mut responses = Vec::new();
+        for (n, packet) in ranges.into_iter().enumerate() {
+            let Event::Send(packet) = packet else {
+                panic!("expected file range")
+            };
+            let body = &packet[packet.len() - 24..];
+            assert_eq!(body[12..20], ((n as u64) << 18).to_le_bytes());
+            let mut response = body[..4].to_vec();
+            response.push(n as u8);
+            responses.push(response);
+        }
+        for response in responses.iter().rev() {
+            self.clipboard_packet(9, 1, response).await;
+        }
+        let first = self.clipboard.downloads.next().await.unwrap();
+        assert_eq!(first.bytes_received, 1);
+        let Step::Outputs(missing) = self.download_completed(Some(first)).await.unwrap() else {
+            panic!("expected the short range to resume")
+        };
+        let [Event::Send(packet)] = missing.as_slice() else {
+            panic!("expected one range")
+        };
+        assert_eq!(
+            packet[packet.len() - 12..packet.len() - 4],
+            1u64.to_le_bytes()
+        );
+        self.media.locked.store(true, Ordering::Release);
+        let mut response = packet[packet.len() - 24..packet.len() - 20].to_vec();
+        response.push(1);
+        self.clipboard_packet(9, 1, &response).await;
+        assert!(self.clipboard.remote_files.is_none());
+        assert!(self.clipboard.downloads.next().await.is_none());
+        assert!(self.session.is_active());
+    }
+
     async fn verify_complete_copy(&mut self, reader: RdpRemoteFileReader, size: u64) {
         use sha2::{Digest, Sha256};
 

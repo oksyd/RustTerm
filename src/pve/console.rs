@@ -3,7 +3,7 @@ mod frame;
 mod websocket;
 
 use super::{PveClient, Vm};
-pub use frame::Frame;
+pub use frame::{Frame, Tile};
 use std::{sync::Arc, time::Duration};
 use tokio::{
     io::DuplexStream,

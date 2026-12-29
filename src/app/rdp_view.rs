@@ -60,9 +60,8 @@ fn sharing_text(status: rustrdp::multiparty::Status) -> &'static str {
 }
 mod remote_files;
 mod render;
-pub(super) mod staging;
-pub(super) use render::retire_images;
 mod shortcuts;
+pub(super) mod staging;
 pub(super) use shortcuts::DESKTOP_SHORTCUTS;
 #[cfg(any(windows, target_os = "linux", test))]
 mod digitizer;

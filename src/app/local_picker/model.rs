@@ -1,4 +1,7 @@
-use crate::app::ui::file_sort::{FileKey, FileSort};
+use crate::app::ui::{
+    self,
+    file_sort::{FileKey, FileSort},
+};
 use rustterm::session::FileNameKey;
 use std::{
     collections::{BTreeSet, HashSet},
@@ -12,6 +15,11 @@ use std::{
 mod locations;
 pub(super) use locations::{Place, PlaceKind, places};
 pub(super) use rustterm::session::local_transfer_path as save_target;
+
+#[cfg(test)]
+thread_local! {
+    static SIZE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PickerMode {
@@ -65,14 +73,35 @@ enum UnlistedTarget {
     NewFile(PathBuf),
 }
 
+#[derive(Clone, Debug, Default)]
+struct SelectionSize {
+    bytes: u128,
+    unknown: usize,
+}
+
+impl SelectionSize {
+    fn change(&mut self, entry: &Entry, added: bool) {
+        #[cfg(test)]
+        SIZE_READS.set(SIZE_READS.get() + 1);
+        match (entry.size, added) {
+            (Some(size), true) => self.bytes += u128::from(size),
+            (Some(size), false) => self.bytes -= u128::from(size),
+            (None, true) => self.unknown += 1,
+            (None, false) => self.unknown -= 1,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Directory {
     pub path: PathBuf,
     entries: Vec<Entry>,
-    // Only the display order changes. Selection and the Shift anchor use stable entry indices.
+    // Cursor, checks and anchor use display rows. Sorting remaps all three
+    // through stable entry indices, so extending a range never scans the list.
     order: Vec<usize>,
     mode: PickerMode,
     selected: BTreeSet<usize>,
+    total: SelectionSize,
     anchor: Option<usize>,
     // A new filename or the current folder can be chosen without checking a row.
     // No checked row and no such target means the user must choose again.
@@ -163,6 +192,7 @@ impl Directory {
             entries,
             mode,
             selected: BTreeSet::new(),
+            total: SelectionSize::default(),
             anchor: None,
         })
     }
@@ -202,7 +232,7 @@ impl Directory {
     /// file explicitly entered in the address bar starts out checked.
     pub(super) fn initial_cursor(&self, previous: Option<&Self>) -> Option<usize> {
         if self.has_file_input() {
-            return (0..self.len()).find(|&row| self.is_selected(row));
+            return self.selected.first().copied();
         }
         let child = previous?
             .path
@@ -228,7 +258,7 @@ impl Directory {
             // Losing a checked child must never expand a share to its parent.
             self.unlisted_target.clone_from(&previous.unlisted_target);
         }
-        let identity = |i: usize| previous.entries.get(i).map(Entry::identity);
+        let identity = |row| previous.row(row).map(Entry::identity);
         let selected: HashSet<_> = previous
             .selected
             .iter()
@@ -236,29 +266,32 @@ impl Directory {
             .filter_map(identity)
             .collect();
         let anchor = previous.anchor.and_then(identity);
-        for &index in &self.order {
-            let key = self.entries[index].identity();
-            if selected.contains(&key) {
-                self.selected.insert(index);
+        for (row, &index) in self.order.iter().enumerate() {
+            let entry = &self.entries[index];
+            if selected.contains(&entry.identity()) && self.selected.insert(row) {
+                self.total.change(entry, true);
             }
-            if Some(key) == anchor {
-                self.anchor = Some(index);
+            if Some(entry.identity()) == anchor {
+                self.anchor = Some(row);
             }
         }
         if let Some(old) = previous.anchor
             && self.anchor.is_none()
         {
-            self.anchor = crate::app::ui::restore_selection_anchor(
+            self.anchor = ui::restore_selection_anchor(
                 old,
-                previous.selected_in_order(),
-                cursor.map(|row| self.order[row]),
-                self.selected_in_order(),
+                previous.selected.iter().copied(),
+                cursor,
+                self.selected.iter().copied(),
             );
         }
     }
 
     pub(super) fn sort(&mut self, sort: FileSort, cursor: Option<usize>) -> Option<usize> {
-        let current = cursor.and_then(|row| self.order.get(row).copied());
+        let entry_id = |row| self.order.get(row).copied();
+        let current = cursor.and_then(entry_id);
+        let anchor = self.anchor.and_then(entry_id);
+        let selected: HashSet<_> = self.selected_in_order().collect();
         let key = |index: usize| {
             let entry = &self.entries[index];
             FileKey {
@@ -270,16 +303,24 @@ impl Directory {
         };
         self.order
             .sort_unstable_by(|&a, &b| sort.compare(key(a), key(b)));
-        current.and_then(|index| self.order.iter().position(|&i| i == index))
+        let row_of = |index| self.order.iter().position(|&i| i == index);
+        self.anchor = anchor.and_then(row_of);
+        if !selected.is_empty() {
+            self.selected = self
+                .order
+                .iter()
+                .enumerate()
+                .filter_map(|(row, id)| selected.contains(id).then_some(row))
+                .collect();
+        }
+        current.and_then(row_of)
     }
 
     pub(super) fn is_selected(&self, row: usize) -> bool {
-        self.order
-            .get(row)
-            .is_some_and(|i| self.selected.contains(i))
+        self.selected.contains(&row)
     }
 
-    // Entries stay in directory-first order even when the visible rows are sorted.
+    // Every sort keeps directories before files, so eligible rows form one range.
     pub(super) fn source_indices(&self) -> std::ops::Range<usize> {
         if !self.mode.selects_sources() {
             return 0..0;
@@ -298,9 +339,10 @@ impl Directory {
             return;
         }
         self.anchor = None;
-        self.selected.clear();
         if checked {
-            self.selected.extend(sources);
+            self.check_range(sources, false);
+        } else {
+            self.clear_checks();
         }
     }
 
@@ -318,30 +360,39 @@ impl Directory {
             return;
         }
         self.unlisted_target = None;
-        self.anchor = Some(index);
-        if !self.selected.remove(&index) {
-            if !self.mode.selects_sources() {
-                self.selected.clear();
-            }
-            self.selected.insert(index);
-        } else if self.mode == PickerMode::Directory {
-            self.unlisted_target = Some(UnlistedTarget::CurrentFolder);
+        self.anchor = Some(row);
+        if !self.mode.selects_sources() && !self.selected.contains(&row) {
+            self.clear_checks();
         }
+        let added = self.selected.insert(row);
+        if !added {
+            self.selected.remove(&row);
+            if self.mode == PickerMode::Directory {
+                self.unlisted_target = Some(UnlistedTarget::CurrentFolder);
+            }
+        }
+        self.total.change(&self.entries[index], added);
     }
 
-    fn selected_in_order(&self) -> impl DoubleEndedIterator<Item = usize> + '_ {
-        self.order
-            .iter()
-            .copied()
-            .filter(|i| self.selected.contains(i))
+    fn clear_checks(&mut self) {
+        self.selected.clear();
+        self.total = SelectionSize::default();
+    }
+
+    fn selected_in_order(&self) -> impl Iterator<Item = usize> + '_ {
+        self.selected.iter().map(|&row| self.order[row])
     }
 
     // Only navigation may resume a missing cursor. Enter must never
     // confirm another file after the focused file disappears.
     pub(super) fn navigation_cursor(&self) -> Option<usize> {
-        let index =
-            crate::app::ui::opposite_selection_edge(self.anchor?, self.selected_in_order())?;
-        self.order.iter().position(|&i| i == index)
+        ui::opposite_selection_edge(self.anchor?, self.selected.iter().copied())
+    }
+
+    fn check_range(&mut self, range: std::ops::Range<usize>, additive: bool) {
+        ui::file_selection::select_range(&mut self.selected, range, additive, |row, added| {
+            self.total.change(&self.entries[self.order[row]], added);
+        });
     }
 
     pub(super) fn select_range(&mut self, origin: usize, index: usize, additive: bool) {
@@ -352,20 +403,9 @@ impl Directory {
         if index >= self.len() {
             return;
         }
-        let anchor = self
-            .anchor
-            .and_then(|id| self.order.iter().position(|&i| i == id))
-            .unwrap_or(origin);
-        self.anchor = Some(self.order[anchor]);
-        if !additive {
-            self.selected.clear();
-        }
-        self.selected.extend(
-            self.order[anchor.min(index)..=anchor.max(index)]
-                .iter()
-                .copied()
-                .filter(|&i| self.mode.accepts(self.entries[i].is_dir)),
-        );
+        let anchor = *self.anchor.get_or_insert(origin);
+        let first = anchor.min(index).max(self.source_indices().start);
+        self.check_range(first..anchor.max(index) + 1, additive);
     }
 
     pub(super) fn has_file_input(&self) -> bool {
@@ -386,7 +426,7 @@ impl Directory {
     fn single_target(&self) -> Option<&Path> {
         match self.unlisted_selection() {
             Some(path) => Some(path),
-            None => Some(&self.entries.get(*self.selected.first()?)?.path),
+            None => Some(&self.row(*self.selected.first()?)?.path),
         }
     }
 
@@ -402,7 +442,7 @@ impl Directory {
 
     pub(super) fn clear_destination(&mut self) {
         self.unlisted_target = None;
-        self.selected.clear();
+        self.clear_checks();
         self.anchor = None;
     }
 
@@ -447,9 +487,10 @@ impl Directory {
         if self.mode == PickerMode::Directory || self.unlisted_selection().is_some() {
             return None;
         }
-        self.selected.iter().try_fold(0u64, |total, &i| {
-            total.checked_add(self.entries.get(i)?.size?)
-        })
+        if self.total.unknown != 0 {
+            return None;
+        }
+        self.total.bytes.try_into().ok()
     }
 }
 

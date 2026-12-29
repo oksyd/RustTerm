@@ -211,7 +211,11 @@ impl RedisView {
             }
             return;
         }
-        if let Some(movement) = self.scan.tree.movement(key, self.focused_key_row()) {
+        if let Some(movement) =
+            self.scan
+                .tree
+                .movement(self.scan.keys(), key, self.focused_key_row())
+        {
             self.scan
                 .scroll
                 .scroll_to_item(movement.index(), ScrollStrategy::Center);

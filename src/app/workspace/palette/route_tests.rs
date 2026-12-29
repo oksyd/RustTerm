@@ -1,6 +1,34 @@
 use super::super::test_support::{routed_desktops, workspace};
 use super::*;
 
+#[test]
+fn refining_a_command_or_tunnel_search_visits_only_the_matching_connections() {
+    let config = routed_desktops();
+    for (scope, expected) in [
+        (PaletteScope::Commands, vec![1, 3]),
+        (PaletteScope::TunnelUsers(config.profiles[2].id), vec![3]),
+    ] {
+        let mut picker = QuickOpenResults::default();
+        let mut labels = Default::default();
+        let mut lookup =
+            |query: &str| picker.items(&config, &mut labels, &[], query, scope, Default::default());
+        assert_eq!(lookup("desk").len(), expected.len());
+        quick_open::PROFILES_VISITED.set(0);
+        let matches = lookup("desktop");
+        let indices: Vec<_> = matches
+            .iter()
+            .map(|item| match item.action {
+                Action::Connect { index, .. } | Action::EditRoute { index, .. } => index,
+                _ => panic!("expected a saved connection"),
+            })
+            .collect();
+        assert_eq!(indices, expected);
+        assert_eq!(quick_open::PROFILES_VISITED.get(), expected.len());
+        assert!(lookup("desktop-x").is_empty());
+        assert_eq!(lookup("desk").len(), expected.len());
+    }
+}
+
 fn servers(hosts: [&str; 2]) -> AppConfig {
     use rustterm::config::{Profile, SshConfig};
     let mut config = AppConfig::default();
@@ -476,16 +504,41 @@ fn copied_session_addresses_find_only_the_same_protocol_login_and_port() {
             ..Default::default()
         },
     ));
+    config.profiles.push(Profile::telnet(
+        "Console 2",
+        TelnetConfig {
+            host: "desktop.test".into(),
+            ..Default::default()
+        },
+    ));
     for (query, expected) in [
         ("ssh://deploy@[2001:db8::1]", "api"),
         ("ssh://deploy@[2001:db8::1]:22", "api"),
         ("ssh://deploy@[2001:db8::1]:2222", "api-backup"),
+        ("ssh://[2001:db8::1]", "api"),
+        ("ssh://[2001:db8::1]:2222/", "api-backup"),
         ("telnet://[2001:db8::1]:2222", "Console"),
+        ("telnet://desktop.test", "Console 2"),
         (r"rdp://Office\Ops Admin@desktop.test:3389", "Desktop"),
+        ("rdp://desktop.test", "Desktop"),
+        ("rdp://desktop.test:3389/", "Desktop"),
     ] {
         let rows = connection_items(&config, &[], query, PaletteScope::Connections);
         assert_eq!(rows.len(), 1, "{query}");
         assert_eq!(rows[0].label, expected);
+    }
+    for query in [
+        "ssh://unknown@[2001:db8::1]",
+        "ssh://[2001:db8::1]:222",
+        "telnet://[2001:db8::1]",
+        "rdp://desktop.test:3390",
+        "rdp://other@desktop.test",
+        "rdp://desktop.test/folder",
+    ] {
+        assert!(
+            connection_items(&config, &[], query, PaletteScope::Connections).is_empty(),
+            "{query}"
+        );
     }
 }
 
@@ -529,6 +582,7 @@ fn copied_ssh_address_preserves_the_login_across_saved_and_open_sessions(
     });
     for (query, count) in [
         ("ops", 3),
+        ("ssh://db.example/", 3),
         ("SSH://Ops@DB.EXAMPLE", 2),
         ("ssh://OPS@db.example", 0),
         ("ssh://ops@db.example:22", 1),

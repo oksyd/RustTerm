@@ -427,7 +427,10 @@ fn visible_background(region: Bounds<i32>, frame: &RdpFrame) -> Bounds<i32> {
     ))
 }
 
-fn background_rows(frame: &RdpFrame, region: Bounds<i32>) -> Option<impl Iterator<Item = &[u8]>> {
+fn background_rows(
+    frame: &RdpFrame,
+    region: Bounds<i32>,
+) -> Option<impl Iterator<Item = std::borrow::Cow<'_, [u8]>>> {
     let x = u16::try_from(region.left()).ok()?;
     let y = u16::try_from(region.top()).ok()?;
     if x >= frame.width || y >= frame.height {
@@ -442,12 +445,10 @@ fn background_rows(frame: &RdpFrame, region: Bounds<i32>) -> Option<impl Iterato
     let left = usize::from(x - tile.x) * 4;
     let right = left + region.size.width as usize * 4;
     let top = usize::from(y - tile.y);
+    let stride = usize::from(tile.width) * 4;
     Some(
-        tile.pixels
-            .chunks_exact(usize::from(tile.width) * 4)
-            .skip(top)
-            .take(region.size.height as usize)
-            .map(move |row| &row[left..right]),
+        (top..top + region.size.height as usize)
+            .map(move |row| tile.pixels.row(row * stride + left..row * stride + right)),
     )
 }
 
@@ -482,7 +483,7 @@ fn background_changed(region: Bounds<i32>, previous: &RdpFrame, next: &RdpFrame)
             let bottom = (region.bottom() - y).min(i32::from(new.height)) as usize;
             (top..bottom).any(|row| {
                 let span = row * stride + left..row * stride + right;
-                old.pixels[span.clone()] != new.pixels[span]
+                !old.pixels.matches_row(span.start, &new.pixels.row(span))
             })
         })
     })
@@ -536,7 +537,10 @@ fn background(frame: &RdpFrame, x: i32, y: i32) -> [u8; 4] {
         return [0, 0, 0, 255];
     };
     let offset = usize::from(y - tile.y) * usize::from(tile.width) + usize::from(x - tile.x);
-    tile.pixels.as_chunks::<4>().0[offset]
+    tile.pixels
+        .row(offset * 4..offset * 4 + 4)
+        .as_chunks::<4>()
+        .0[0]
 }
 
 fn background_tile(frame: &RdpFrame, col: u16, row: u16) -> Option<&Arc<RdpTile>> {
@@ -678,7 +682,7 @@ mod tests {
                 y: 0,
                 width,
                 height: 1,
-                pixels: vec![color; usize::from(width) * 4],
+                pixels: vec![color; usize::from(width) * 4].into(),
             })
         };
         let mut tiles = vec![tile(0, side, 1), tile(side, side, 2), tile(2 * side, 1, 3)];
@@ -775,7 +779,9 @@ mod tests {
                 y,
                 width,
                 height,
-                pixels: [19, 33, 47, 255].repeat(usize::from(width) * usize::from(height)),
+                pixels: [19, 33, 47, 255]
+                    .repeat(usize::from(width) * usize::from(height))
+                    .into(),
             })
         };
         let mut frame = RdpFrame {
@@ -853,7 +859,7 @@ mod tests {
                 y: 0,
                 width,
                 height,
-                pixels: vec![37; bytes],
+                pixels: vec![37; bytes].into(),
             })],
             remote_windows: Vec::new(),
             sequence: 0,
@@ -1044,7 +1050,7 @@ mod tests {
                     y,
                     width: w,
                     height: h,
-                    pixels,
+                    pixels: pixels.into(),
                 }));
             }
         }

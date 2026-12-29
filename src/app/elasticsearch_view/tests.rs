@@ -33,11 +33,14 @@ fn pane(app: &mut TestAppContext) -> (Entity<ElasticsearchView>, &mut VisualTest
 }
 
 fn response(json: Value) -> PreparedResponse {
-    PreparedResponse::new(Response {
-        status: 200,
-        elapsed: Duration::from_millis(14),
-        json,
-    })
+    PreparedResponse::new(
+        Response {
+            status: 200,
+            elapsed: Duration::from_millis(14),
+            json,
+        },
+        Target::Search,
+    )
     .unwrap()
 }
 
@@ -247,6 +250,19 @@ fn expanding_a_hit_copies_that_document_without_replacing_the_full_response(
         view.copy_json(cx);
         assert_eq!(clipboard(cx), payload);
     });
+    click(cx, "json-fold-1");
+    assert!(cx.debug_bounds("preview-line-2").is_none());
+    click(cx, "es-back-to-documents");
+    click(cx, "es-json");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("preview-line-2").is_some());
+    click(cx, "es-documents");
+    click(cx, "es-document-0");
+    assert!(cx.debug_bounds("json-fold-all").is_some());
+    assert!(
+        cx.debug_bounds("preview-line-2").is_none(),
+        "reopening a hit lost its fold"
+    );
 }
 
 #[gpui::test]

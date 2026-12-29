@@ -339,7 +339,7 @@ impl DatabaseView {
         };
         let unavailable = self.table_reload_blocker(table);
         let offset = table.page.as_ref().map_or(0, |page| page.offset);
-        let count = table.page.as_ref().map_or(0, |page| page.result.rows.len());
+        let count = table.page.as_ref().map_or(0, |page| page.originals.len());
         div()
             .debug_selector(|| "table-pagination".into())
             .px_2()
@@ -626,7 +626,7 @@ impl DatabaseView {
             return div().into_any_element();
         };
         let mut rows = Vec::new();
-        for (row, change) in &table.changes {
+        for (row, change) in table.changes.iter() {
             let label = match change {
                 PendingRow::Insert { .. } => i18n_key::DATABASE_INSERT_ROW,
                 PendingRow::Update { .. } => i18n_key::DATABASE_UPDATE_ROW,

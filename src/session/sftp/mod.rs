@@ -4,9 +4,11 @@
 //! runs on the session runtime. No password or private key is retained here.
 
 use crate::i18n::messages as i18n_key;
+use futures_util::{StreamExt, stream::FuturesOrdered};
 
 mod conflicts;
 mod local_path;
+mod pipeline;
 mod workflows;
 pub use conflicts::{SftpConflict, SftpConflictKind, SftpConflictPolicy, SftpDecision};
 pub use local_path::local_transfer_path;
@@ -27,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf},
     sync::{Semaphore, mpsc, oneshot},
 };
 use tokio_util::sync::CancellationToken;
@@ -36,6 +38,7 @@ const CHUNK: usize = 32 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const OPERATION_TIMEOUT: Duration = Duration::from_secs(45);
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(3);
+const DIRECTORY_WINDOW: usize = 8;
 const MAX_ENTRIES: usize = 10_000;
 const MAX_LIST_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PATH_BYTES: usize = 16 * 1024;
@@ -482,7 +485,7 @@ impl SftpClient {
             .map_err(|e| SftpError::Remote(e.to_string()))?
             .spawn(async move {
                 let (_permit, _operation) = (permit, operation);
-                set_progress(&state, None, None, Some(SftpTransferState::Running));
+                state.set_status(SftpTransferState::Running);
                 let result = async {
                     let mut connection = Connection::open(&inner, &state.cancel).await?;
                     let result = if let Some(plan) = &plan {
@@ -519,30 +522,47 @@ impl SftpClient {
                     Err(SftpError::Cancelled) => SftpTransferState::Cancelled,
                     Err(error) => SftpTransferState::Failed(error.to_string()),
                 };
-                set_progress(&state, None, None, Some(outcome));
+                state.set_status(outcome);
             });
         Ok(transfer)
     }
 }
 
-fn set_progress(
-    state: &TransferState,
-    bytes: Option<u64>,
-    total: Option<u64>,
-    status: Option<SftpTransferState>,
-) {
-    let mut progress = state.progress.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(bytes) = bytes {
-        progress.bytes_done = bytes;
-        if progress.total_bytes.is_some_and(|total| bytes > total) {
+impl TransferState {
+    fn set_status(&self, status: SftpTransferState) {
+        self.progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .state = status;
+    }
+
+    fn begin(&self, total: Option<u64>) {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.bytes_done = 0;
+        progress.total_bytes = total;
+    }
+
+    // Each file credits its resumed prefix once and then only newly confirmed bytes.
+    fn advance(&self, bytes: u64) -> Result<(), SftpError> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.bytes_done = progress.bytes_done.checked_add(bytes).ok_or_else(|| {
+            SftpError::Remote(crate::i18n::tr(i18n_key::CONNECTIONS_THE_FILE_IS_TOO_LARGE).into())
+        })?;
+        if progress
+            .total_bytes
+            .is_some_and(|total| progress.bytes_done > total)
+        {
             progress.total_bytes = None;
         }
+        Ok(())
     }
-    if let Some(total) = total {
-        progress.total_bytes = Some(total);
-    }
-    if let Some(status) = status {
-        progress.state = status;
+
+    fn finish_bytes(&self) {
+        let mut progress = self.progress.lock().unwrap_or_else(|e| e.into_inner());
+        progress.total_bytes = Some(progress.bytes_done);
     }
 }
 
@@ -613,10 +633,9 @@ impl Connection {
             stream,
             Config {
                 max_packet_len: 256 * 1024,
-                max_concurrent_reads: 1,
-                max_concurrent_writes: 1,
                 max_write_packet_len: CHUNK as u32,
                 request_timeout_secs: REQUEST_TIMEOUT.as_secs(),
+                ..Config::default()
             },
         );
         let mut connection = Self {
@@ -654,45 +673,7 @@ impl Drop for Connection {
 
 async fn list_directory(raw: &RawSftpSession, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
     let handle = raw.opendir(path).await.map_err(lookup_error)?.handle;
-    let result = async {
-        let mut entries = Vec::new();
-        let mut bytes = 0usize;
-        loop {
-            match raw.readdir(handle.clone()).await {
-                Ok(page) => {
-                    if page.files.is_empty() {
-                        return Err(SftpError::Remote(crate::i18n::tr(i18n_key::CONNECTIONS_THE_SERVER_RETURNED_AN_EMPTY_DIRECTORY_PAGE_WITHOUT_ENDING_THE).into()));
-                    }
-                    for entry in page.files {
-                        if entry.filename == "." || entry.filename == ".." {
-                            continue;
-                        }
-                        let entry_path = join_remote(path, &entry.filename)?;
-                        bytes = bytes.saturating_add(entry.filename.len() + entry_path.len());
-                        if entries.len() == MAX_ENTRIES || bytes > MAX_LIST_BYTES {
-                            return Err(SftpError::Remote(
-                                crate::i18n::tr(i18n_key::CONNECTIONS_THE_DIRECTORY_EXCEEDS_10_000_ENTRIES_OR_4_MIB_OF).into(),
-                            ));
-                        }
-                        entries.push(SftpEntry {
-                            name: entry.filename,
-                            path: entry_path,
-                            is_dir: entry.attrs.is_dir(),
-                            is_symlink: entry.attrs.is_symlink(),
-                            size: entry.attrs.size.unwrap_or(0),
-                            modified: entry.attrs.mtime.map(u64::from),
-                        });
-                    }
-                }
-                Err(ProtocolError::Status(status)) if status.status_code == StatusCode::Eof => {
-                    break;
-                }
-                Err(error) => return Err(error.into()),
-            }
-        }
-        Ok(entries)
-    }
-    .await;
+    let result = read_directory(raw, &handle, path).await;
     // Release the handle on validation and READDIR errors too. A failed CLOSE
     // must not hide the original reason that the listing could not be read.
     let closed = raw.close(handle).await;
@@ -702,6 +683,61 @@ async fn list_directory(raw: &RawSftpSession, path: &str) -> Result<Vec<SftpEntr
         (!a.is_dir, FileNameKey(&a.name)).cmp(&(!b.is_dir, FileNameKey(&b.name)))
     });
     Ok(entries)
+}
+
+async fn read_directory(
+    raw: &RawSftpSession,
+    handle: &SftpHandle,
+    path: &str,
+) -> Result<Vec<SftpEntry>, SftpError> {
+    let mut entries = Vec::new();
+    let mut bytes = 0usize;
+    // One NAME and EOF fit in the first round trip. Don't speculate beyond
+    // that pair until the directory has proved large enough.
+    let mut pages = 0usize;
+    loop {
+        let window = pages.clamp(2, DIRECTORY_WINDOW);
+        let mut reads: FuturesOrdered<_> =
+            (0..window).map(|_| raw.readdir(handle.clone())).collect();
+        // Consume in request order. Returning at EOF or an error drops later
+        // reads before CLOSE. russh-sftp discards their replies by request ID.
+        while let Some(reply) = reads.next().await {
+            let page = match reply {
+                Ok(page) => page,
+                Err(ProtocolError::Status(status)) if status.status_code == StatusCode::Eof => {
+                    return Ok(entries);
+                }
+                Err(error) => return Err(error.into()),
+            };
+            if page.files.is_empty() {
+                return Err(SftpError::Remote(crate::i18n::tr(i18n_key::CONNECTIONS_THE_SERVER_RETURNED_AN_EMPTY_DIRECTORY_PAGE_WITHOUT_ENDING_THE).into()));
+            }
+            for entry in page.files {
+                if entry.filename == "." || entry.filename == ".." {
+                    continue;
+                }
+                let entry_path = join_remote(path, &entry.filename)?;
+                bytes = bytes.saturating_add(entry.filename.len() + entry_path.len());
+                if entries.len() == MAX_ENTRIES || bytes > MAX_LIST_BYTES {
+                    return Err(SftpError::Remote(
+                        crate::i18n::tr(
+                            i18n_key::CONNECTIONS_THE_DIRECTORY_EXCEEDS_10_000_ENTRIES_OR_4_MIB_OF,
+                        )
+                        .into(),
+                    ));
+                }
+                entries.push(SftpEntry {
+                    name: entry.filename,
+                    path: entry_path,
+                    is_dir: entry.attrs.is_dir(),
+                    is_symlink: entry.attrs.is_symlink(),
+                    size: entry.attrs.size.unwrap_or(0),
+                    modified: entry.attrs.mtime.map(u64::from),
+                });
+            }
+        }
+        pages += window;
+    }
 }
 
 async fn execute_request(raw: &RawSftpSession, request: Request) -> Result<Response, SftpError> {
@@ -780,7 +816,7 @@ async fn upload_file(
     })
     .await?;
     let mut local = tokio::fs::File::from_std(file);
-    set_progress(state, None, Some(total), None);
+    state.begin(Some(total));
     bounded(&state.cancel, REQUEST_TIMEOUT, ensure_absent(raw, remote)).await?;
     let temporary = remote_temporary(remote)?;
     let mut created = false;
@@ -807,28 +843,16 @@ async fn upload_file(
         created = true;
         handle = Some(opened.handle.clone());
         let mut offset = 0u64;
-        let mut buffer = vec![0; CHUNK];
-        // Metadata size is a progress hint. Virtual files may report zero and
-        // ordinary sources may change; only the reader's EOF ends the copy.
-        loop {
-            let count = bounded(&state.cancel, REQUEST_TIMEOUT, local.read(&mut buffer)).await?;
-            if count == 0 {
-                break;
-            }
-            bounded(
-                &state.cancel,
-                REQUEST_TIMEOUT,
-                raw.write(opened.handle.clone(), offset, buffer[..count].to_vec()),
-            )
-            .await?;
-            offset = offset.checked_add(count as u64).ok_or_else(|| {
-                SftpError::Remote(
-                    crate::i18n::tr(i18n_key::CONNECTIONS_THE_FILE_IS_TOO_LARGE).into(),
-                )
-            })?;
-            set_progress(state, Some(offset), None, None);
-        }
-        set_progress(state, Some(offset), Some(offset), None);
+        pipeline::upload(
+            raw,
+            &opened.handle,
+            &mut local,
+            state,
+            pipeline::WINDOW,
+            &mut offset,
+        )
+        .await?;
+        state.finish_bytes();
         bounded(stop, REQUEST_TIMEOUT, raw.close(opened.handle)).await?;
         handle = None;
         bounded(&state.cancel, REQUEST_TIMEOUT, ensure_absent(raw, remote)).await?;
@@ -897,7 +921,7 @@ async fn download_file(
             crate::i18n::tr(i18n_key::SFTP_ONLY_REGULAR_FILES_CAN_BE_DOWNLOADED).into(),
         ));
     }
-    set_progress(state, None, attrs.size, None);
+    state.begin(attrs.size);
     let target = local.clone();
     let temporary = bounded(&state.cancel, REQUEST_TIMEOUT, async {
         tokio::task::spawn_blocking(move || create_download_temp(&target))
@@ -907,7 +931,7 @@ async fn download_file(
     })
     .await?;
     let mut output = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
-    let result = receive_file(raw, state, &opened, &mut output).await;
+    let result = receive_file(raw, state, &opened, &mut output, attrs.size).await;
     if let Err(error) = result {
         // A cancelled tokio file write can still be finishing in its blocking
         // worker. Drain it before removing the temporary file, including Windows.
@@ -965,40 +989,21 @@ async fn receive_file(
     state: &TransferState,
     opened: &SftpHandle,
     output: &mut tokio::fs::File,
+    size: Option<u64>,
 ) -> Result<(), SftpError> {
     let mut offset = 0u64;
-    loop {
-        let requested = CHUNK as u32;
-        let read = bounded(&state.cancel, REQUEST_TIMEOUT, async {
-            match raw.read(opened, offset, requested).await {
-                Ok(data) => Ok(Some(data.data)),
-                Err(ProtocolError::Status(status)) if status.status_code == StatusCode::Eof => {
-                    Ok(None)
-                }
-                Err(error) => Err(SftpError::from(error)),
-            }
-        })
-        .await?;
-        let Some(bytes) = read else {
-            break;
-        };
-        if bytes.is_empty() || bytes.len() > requested as usize {
-            return Err(SftpError::Remote(
-                crate::i18n::tr(
-                    i18n_key::CONNECTIONS_THE_SERVER_RETURNED_AN_INVALID_FILE_DATA_LENGTH,
-                )
-                .into(),
-            ));
-        }
-        bounded(&state.cancel, REQUEST_TIMEOUT, output.write_all(&bytes)).await?;
-        offset = offset.checked_add(bytes.len() as u64).ok_or_else(|| {
-            SftpError::Remote(crate::i18n::tr(i18n_key::CONNECTIONS_THE_FILE_IS_TOO_LARGE).into())
-        })?;
-        set_progress(state, Some(offset), None, None);
-    }
-    set_progress(state, Some(offset), Some(offset), None);
+    pipeline::download(
+        raw,
+        opened,
+        output,
+        state,
+        pipeline::WINDOW,
+        &mut offset,
+        size,
+    )
+    .await?;
+    state.finish_bytes();
     bounded(&state.cancel, REQUEST_TIMEOUT, raw.close(opened)).await?;
-    bounded(&state.cancel, REQUEST_TIMEOUT, output.flush()).await?;
     bounded(&state.cancel, REQUEST_TIMEOUT, output.sync_all()).await?;
     Ok(())
 }
@@ -1084,14 +1089,16 @@ fn join_remote(directory: &str, name: &str) -> Result<String, SftpError> {
     validate_path(&joined)?;
     Ok(joined)
 }
-fn remote_temporary(target: &str) -> Result<String, SftpError> {
-    validate_target(target)?;
-    let directory = target
+fn remote_parent(target: &str) -> &str {
+    target
         .rsplit_once('/')
         .map(|(directory, _)| directory)
-        .unwrap_or(".");
+        .unwrap_or(".")
+}
+fn remote_temporary(target: &str) -> Result<String, SftpError> {
+    validate_target(target)?;
     join_remote(
-        directory,
+        remote_parent(target),
         &format!(".rustterm-upload-{}.part", uuid::Uuid::new_v4()),
     )
 }
@@ -1150,6 +1157,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TrackedStream<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn numbered_names_keep_distinct_spellings_and_compare_long_runs_without_overflow() {
@@ -1191,6 +1199,148 @@ mod tests {
         }
         assert_eq!(join_remote("/", "文件.txt").unwrap(), "/文件.txt");
         assert_eq!(join_remote("relative", "file").unwrap(), "relative/file");
+    }
+
+    async fn listing_with_replies(
+        mut respond: impl FnMut(russh_sftp::protocol::Packet) -> Vec<russh_sftp::protocol::Packet>,
+    ) -> Result<Vec<SftpEntry>, SftpError> {
+        use russh_sftp::protocol::{File, Handle, Name, Packet, Version};
+        use tokio_util::bytes::Bytes;
+
+        let (stream, mut peer) = tokio::io::duplex(4096);
+        let raw = RawSftpSession::new(stream);
+        let client = async {
+            raw.init().await.unwrap();
+            let result = list_directory(&raw, "/dir").await;
+            // Late READDIR replies must not affect the next operation.
+            assert_eq!(
+                raw.realpath(".").await.unwrap().files[0]
+                    .filename
+                    .as_bytes(),
+                b"/dir"
+            );
+            raw.close_session().unwrap();
+            result
+        };
+        let server = async {
+            let mut closed = false;
+            while let Ok(length) = peer.read_u32().await {
+                let mut packet = vec![0; length as usize];
+                peer.read_exact(&mut packet).await.unwrap();
+                let responses = match Packet::try_from(&mut Bytes::from(packet)).unwrap() {
+                    Packet::Init(_) => vec![Packet::Version(Version::new())],
+                    Packet::OpenDir(p) => vec![Packet::Handle(Handle {
+                        id: p.id,
+                        handle: test_handle("dir"),
+                    })],
+                    Packet::RealPath(p) if closed => vec![Packet::Name(Name {
+                        id: p.id,
+                        files: vec![File::dummy("/dir")],
+                    })],
+                    request => {
+                        closed = matches!(request, Packet::Close(_));
+                        respond(request)
+                    }
+                };
+                for response in responses {
+                    peer.write_all(&Bytes::try_from(response).unwrap())
+                        .await
+                        .unwrap();
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(server, client).1
+        })
+        .await
+        .expect("directory listing blocked on a speculative READDIR")
+    }
+
+    #[tokio::test]
+    async fn directory_read_ahead_preserves_pages_and_errors_before_an_early_eof_reply() {
+        use russh_sftp::protocol::{File, Name, Packet};
+        for fail in [false, true] {
+            let mut first = None;
+            let mut sent_eof = false;
+            let result = listing_with_replies(|request| match request {
+                Packet::ReadDir(p) if first.is_none() && !sent_eof => {
+                    first = Some(p.id);
+                    vec![]
+                }
+                Packet::ReadDir(p) if !sent_eof => {
+                    sent_eof = true;
+                    let id = first.take().unwrap();
+                    let page = if fail {
+                        Packet::error(id, StatusCode::PermissionDenied)
+                    } else {
+                        Packet::Name(Name {
+                            id,
+                            files: vec![File::dummy("report")],
+                        })
+                    };
+                    vec![Packet::error(p.id, StatusCode::Eof), page]
+                }
+                Packet::Close(p) if sent_eof => vec![Packet::Status(ok_status(p.id))],
+                other => panic!("unexpected request {other:?}"),
+            })
+            .await;
+            if fail {
+                assert!(
+                    matches!(result, Err(SftpError::Remote(message)) if message.starts_with(&StatusCode::PermissionDenied.to_string()))
+                );
+            } else {
+                assert_eq!(result.unwrap()[0].path, "/dir/report");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn directory_close_does_not_wait_for_reads_past_eof_or_failure() {
+        use russh_sftp::protocol::{File, Name, Packet};
+        for (pages, status) in [
+            (0, StatusCode::Eof),
+            (0, StatusCode::PermissionDenied),
+            (2, StatusCode::Eof),
+        ] {
+            let mut reads = 0;
+            let mut late = None;
+            let result = listing_with_replies(|request| match request {
+                Packet::ReadDir(p) => {
+                    reads += 1;
+                    if reads <= pages {
+                        vec![Packet::Name(Name {
+                            id: p.id,
+                            files: vec![File::dummy(format!("entry{reads}"))],
+                        })]
+                    } else if reads == pages + 1 {
+                        vec![Packet::error(p.id, status)]
+                    } else {
+                        assert!(
+                            late.replace(p.id).is_none(),
+                            "small listing issued redundant reads"
+                        );
+                        vec![]
+                    }
+                }
+                Packet::Close(p) => {
+                    let mut replies = Vec::new();
+                    if let Some(id) = late {
+                        replies.push(Packet::error(id, StatusCode::Eof));
+                    }
+                    replies.push(Packet::Status(ok_status(p.id)));
+                    replies
+                }
+                other => panic!("unexpected request {other:?}"),
+            })
+            .await;
+            if status == StatusCode::Eof {
+                assert_eq!(result.unwrap().len(), pages);
+            } else {
+                assert!(
+                    matches!(result, Err(SftpError::Remote(message)) if message.starts_with(&status.to_string()))
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -1551,6 +1701,239 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn directory_transfer_inspects_and_writes_siblings_before_the_first_reply() {
+        use russh_sftp::protocol::{Handle, Packet, Version};
+        use tokio_util::bytes::Bytes;
+
+        let (stream, mut peer) = tokio::io::duplex(8192);
+        let raw = RawSftpSession::new(stream);
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["one", "two"] {
+            std::fs::write(dir.path().join(name), b"sample").unwrap();
+        }
+        let plan = workflows::TransferPlan::new(
+            dir.path().to_owned(),
+            "/docs".into(),
+            true,
+            SftpConflictPolicy::ask(),
+        );
+        let transfer = async {
+            let (client, _requests) = SftpClient::new(CancellationToken::new());
+            let state = running_transfer();
+            raw.init().await.unwrap();
+            let done = plan.run(&raw, &client.0, &state).await.unwrap();
+            assert_eq!(done.counts(), (2, 0));
+            assert_eq!(state.progress.lock().unwrap().bytes_done, 12);
+            raw.close_session().unwrap();
+        };
+        let server = async {
+            let mut held = None;
+            let mut children = Vec::new();
+            let mut writes = Vec::new();
+            let mut published = Vec::new();
+            while let Ok(size) = peer.read_u32().await {
+                let mut message = vec![0; size as usize];
+                peer.read_exact(&mut message).await.unwrap();
+                let reply = match Packet::try_from(&mut Bytes::from(message)).unwrap() {
+                    Packet::Init(_) => Packet::Version(Version::new()),
+                    Packet::Lstat(p) => {
+                        if p.path.as_bytes() != b"/docs" && children.len() < 2 {
+                            children.push(p.path.as_bytes().to_vec());
+                            if children.len() == 1 {
+                                held = Some(Packet::error(p.id, StatusCode::NoSuchFile));
+                                continue;
+                            }
+                        }
+                        Packet::error(p.id, StatusCode::NoSuchFile)
+                    }
+                    Packet::MkDir(p) => Packet::Status(ok_status(p.id)),
+                    Packet::Open(p) => Packet::Handle(Handle {
+                        id: p.id,
+                        handle: test_handle(std::str::from_utf8(p.filename.as_bytes()).unwrap()),
+                    }),
+                    Packet::Write(p) => {
+                        assert_eq!(p.data, b"sample");
+                        writes.push(handle_path(p.handle));
+                        if writes.len() == 1 {
+                            held = Some(Packet::Status(ok_status(p.id)));
+                            continue;
+                        }
+                        Packet::Status(ok_status(p.id))
+                    }
+                    Packet::Close(p) => Packet::Status(ok_status(p.id)),
+                    Packet::Rename(p) => {
+                        published.push(p.newpath.as_bytes().to_vec());
+                        Packet::Status(ok_status(p.id))
+                    }
+                    other => panic!("unexpected request {other:?}"),
+                };
+                peer.write_all(&Bytes::try_from(reply).unwrap())
+                    .await
+                    .unwrap();
+                if (children.len() == 2 && writes.is_empty() || writes.len() == 2)
+                    && let Some(first) = held.take()
+                {
+                    peer.write_all(&Bytes::try_from(first).unwrap())
+                        .await
+                        .unwrap();
+                }
+            }
+            children.sort();
+            published.sort();
+            assert_eq!(children, [b"/docs/one".to_vec(), b"/docs/two".to_vec()]);
+            assert_eq!(published, children);
+            assert_eq!(writes.len(), 2);
+            assert_ne!(writes[0], writes[1]);
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(transfer, server)
+        })
+        .await
+        .expect("expected sibling requests while the first reply was withheld");
+    }
+
+    #[tokio::test]
+    async fn small_sibling_failures_preserve_completed_files_for_retry() {
+        for upload in [false, true] {
+            let remote = Arc::new(MemoryRemote::default());
+            let (raw, server) = transfer_session(remote.clone()).await;
+            let (client, _requests) = SftpClient::new(CancellationToken::new());
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("docs");
+            if upload {
+                std::fs::create_dir(&local).unwrap();
+                *remote.fail_write_offset.lock().unwrap() = Some(0);
+            } else {
+                remote.directories.lock().unwrap().insert("/docs".into());
+                *remote.fail_read_offset.lock().unwrap() = Some(0);
+            }
+            for i in 0..5 {
+                if upload {
+                    std::fs::write(local.join(i.to_string()), [i; 6]).unwrap();
+                } else {
+                    remote
+                        .files
+                        .lock()
+                        .unwrap()
+                        .insert(format!("/docs/{i}"), vec![i; 6]);
+                }
+            }
+            let plan = workflows::TransferPlan::new(
+                local.clone(),
+                "/docs".into(),
+                upload,
+                SftpConflictPolicy::Rename,
+            );
+            let interrupted = running_transfer();
+            assert!(plan.run(&raw, &client.0, &interrupted).await.is_err());
+            // Drain the four active siblings, but never start a new batch on error.
+            assert_eq!(interrupted.progress.lock().unwrap().bytes_done, 18);
+            let retry = running_transfer();
+            assert_eq!(
+                plan.run(&raw, &client.0, &retry).await.unwrap().counts(),
+                (5, 0)
+            );
+            let progress = retry.progress.into_inner().unwrap();
+            assert_eq!((progress.bytes_done, progress.total_bytes), (30, Some(30)));
+            for i in 0..5 {
+                assert_eq!(std::fs::read(local.join(i.to_string())).unwrap(), [i; 6]);
+                assert_eq!(remote.files.lock().unwrap()[&format!("/docs/{i}")], [i; 6]);
+            }
+            assert_eq!(std::fs::read_dir(&local).unwrap().count(), 5);
+            assert_eq!(remote.files.lock().unwrap().len(), 5);
+            raw.close_session().unwrap();
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_sibling_writes_keep_only_resumable_temporaries() {
+        let remote = Arc::new(MemoryRemote::default());
+        let (raw, server) = transfer_session(remote.clone()).await;
+        let (client, _requests) = SftpClient::new(CancellationToken::new());
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "b", "c"] {
+            std::fs::write(dir.path().join(name), name).unwrap();
+        }
+        let plan = workflows::TransferPlan::new(
+            dir.path().to_owned(),
+            "/docs".into(),
+            true,
+            SftpConflictPolicy::Rename,
+        );
+        remote
+            .pause_write
+            .store(true, std::sync::atomic::Ordering::Release);
+        let state = running_transfer();
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(plan.run(&raw, &client.0, &state), async {
+                remote.write_started.notified().await;
+                state.cancel.cancel();
+                remote.resume_write.notify_one();
+            })
+        })
+        .await
+        .unwrap();
+        assert!(matches!(result, Err(SftpError::Cancelled)));
+        let paths = plan.cleanup_paths();
+        assert!(!paths.is_empty());
+        {
+            let files = remote.files.lock().unwrap();
+            assert_eq!(files.len(), paths.len());
+            assert!(paths.iter().all(|path| files.contains_key(path)));
+        }
+        let retry = running_transfer();
+        plan.run(&raw, &client.0, &retry).await.unwrap();
+        assert_eq!(retry.progress.lock().unwrap().bytes_done, 3);
+        {
+            let files = remote.files.lock().unwrap();
+            assert_eq!(files.len(), 3);
+            for name in ["a", "b", "c"] {
+                assert_eq!(files[&format!("/docs/{name}")], name.as_bytes());
+            }
+        }
+        raw.close_session().unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn directory_manifest_rechecks_sibling_directories_after_conflict_prompts() {
+        let remote = Arc::new(MemoryRemote::default());
+        remote.directories.lock().unwrap().extend([
+            "/docs".into(),
+            "/docs/a".into(),
+            "/docs/b".into(),
+        ]);
+        let (raw, server) = transfer_session(remote.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("a")).unwrap();
+        let plan = workflows::TransferPlan::new(
+            dir.path().to_owned(),
+            "/docs".into(),
+            false,
+            SftpConflictPolicy::ask(),
+        );
+        let state = running_transfer();
+        let (result, ()) =
+            tokio::join!(plan.prepare(&raw, &state, Duration::from_secs(5)), async {
+                let root = next_collision(&state).await;
+                assert!(root.answer(SftpDecision::Merge, false));
+                let first = next_collision(&state).await;
+                assert_eq!(first.incoming.path.as_ref(), "/docs/a");
+                remote.directories.lock().unwrap().remove("/docs/b");
+                remote
+                    .links
+                    .lock()
+                    .unwrap()
+                    .insert("/docs/b".into(), "/other".into());
+                assert!(first.answer(SftpDecision::Merge, false));
+            });
+        assert!(matches!(result, Err(SftpError::Remote(_))));
+        raw.close_session().unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn waiting_for_a_collision_decision_does_not_consume_the_scan_timeout() {
         let remote = Arc::new(MemoryRemote::default());
         remote
@@ -1706,6 +2089,149 @@ mod tests {
             std::fs::read(dir.path().join("b (1).txt")).unwrap(),
             b"new b"
         );
+        raw.close_session().unwrap();
+        server.await.unwrap();
+    }
+
+    // Withhold the first reply until the next request arrives. A stop-and-wait
+    // client cannot finish. A client consuming replies out of order corrupts data.
+    async fn reordered_transfer(upload: bool) {
+        use russh_sftp::protocol::{Attrs, Data, Handle, Packet, Version};
+        use tokio_util::bytes::Bytes;
+
+        let (stream, mut peer) = tokio::io::duplex(8192);
+        let raw = RawSftpSession::new(stream);
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("sample");
+        let bytes: Vec<_> = (0..CHUNK * 20 + 17).map(|i| (i % 251) as u8).collect();
+        let state = running_transfer();
+        let transfer = async {
+            raw.init().await.unwrap();
+            if upload {
+                std::fs::write(&local, &bytes).unwrap();
+                upload_file(
+                    &raw,
+                    &CancellationToken::new(),
+                    &state,
+                    local.clone(),
+                    "/sample",
+                )
+                .await
+                .unwrap();
+            } else {
+                download_file(&raw, &state, "/sample", local.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(std::fs::read(&local).unwrap(), bytes);
+            }
+            assert_eq!(
+                state.progress.lock().unwrap().bytes_done,
+                bytes.len() as u64
+            );
+            raw.close_session().unwrap();
+        };
+        let server = async {
+            let mut held = None;
+            let mut swapped = false;
+            let mut written = Vec::new();
+            while let Ok(length) = peer.read_u32().await {
+                let mut packet = vec![0; length as usize];
+                peer.read_exact(&mut packet).await.unwrap();
+                let request = Packet::try_from(&mut Bytes::from(packet)).unwrap();
+                let chunk = matches!(request, Packet::Read(_) | Packet::Write(_));
+                let reply = match request {
+                    Packet::Init(_) => Packet::Version(Version::new()),
+                    Packet::Lstat(p) => Packet::error(p.id, StatusCode::NoSuchFile),
+                    Packet::Open(p) => Packet::Handle(Handle {
+                        id: p.id,
+                        handle: test_handle("sample"),
+                    }),
+                    Packet::Fstat(p) => Packet::Attrs(Attrs {
+                        id: p.id,
+                        attrs: FileAttributes {
+                            size: Some(bytes.len() as u64),
+                            ..FileAttributes::empty()
+                        },
+                    }),
+                    Packet::Write(p) => {
+                        assert_eq!(p.offset as usize, written.len());
+                        written.extend(p.data);
+                        Packet::Status(ok_status(p.id))
+                    }
+                    Packet::Read(p) if p.offset < bytes.len() as u64 => {
+                        // Force the client to repair a gap before consuming the next block.
+                        let start = p.offset as usize;
+                        let max = if start == 0 { 11 } else { p.len as usize };
+                        Packet::Data(Data {
+                            id: p.id,
+                            data: bytes[start..bytes.len().min(start + max)].to_vec(),
+                        })
+                    }
+                    Packet::Read(p) => Packet::error(p.id, StatusCode::Eof),
+                    Packet::Close(p) => Packet::Status(ok_status(p.id)),
+                    Packet::Rename(p) => Packet::Status(ok_status(p.id)),
+                    other => panic!("unexpected request {other:?}"),
+                };
+                let encoded = Bytes::try_from(reply).unwrap();
+                if chunk && !swapped && held.is_none() {
+                    held = Some(encoded);
+                    continue;
+                }
+                peer.write_all(&encoded).await.unwrap();
+                if let Some(first) = held.take() {
+                    assert_eq!(state.progress.lock().unwrap().bytes_done, 0);
+                    peer.write_all(&first).await.unwrap();
+                    swapped = true;
+                }
+            }
+            assert!(swapped);
+            if upload {
+                assert_eq!(written, bytes);
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(server, transfer)
+        })
+        .await
+        .expect("expected a second chunk before the first reply");
+    }
+
+    #[tokio::test]
+    async fn pipelined_download_repairs_short_reads_and_orders_data() {
+        reordered_transfer(false).await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_upload_waits_for_contiguous_acknowledgements() {
+        reordered_transfer(true).await;
+    }
+
+    #[tokio::test]
+    async fn pipelined_download_never_checkpoints_a_failed_local_write() {
+        let remote = Arc::new(MemoryRemote::default());
+        remote
+            .files
+            .lock()
+            .unwrap()
+            .insert("/sample".into(), vec![1; CHUNK * 2]);
+        let (raw, server) = transfer_session(remote).await;
+        let local = tempfile::NamedTempFile::new().unwrap();
+        let mut output = tokio::fs::File::open(local.path()).await.unwrap();
+        let state = running_transfer();
+        let mut confirmed = 0;
+        let result = pipeline::download(
+            &raw,
+            &test_handle("/sample"),
+            &mut output,
+            &state,
+            pipeline::WINDOW,
+            &mut confirmed,
+            Some(CHUNK as u64 * 2),
+        )
+        .await;
+        assert!(matches!(result, Err(SftpError::Local(_))));
+        assert_eq!(confirmed, 0);
+        assert_eq!(state.progress.lock().unwrap().bytes_done, 0);
         raw.close_session().unwrap();
         server.await.unwrap();
     }
@@ -2348,12 +2874,22 @@ mod tests {
                 SftpConflictPolicy::Rename,
             );
             assert!(!plan.has_resume_data());
-            assert!(
-                plan.run(&raw, &client.0, &running_transfer())
-                    .await
-                    .is_err()
-            );
+            let interrupted = running_transfer();
+            assert!(plan.run(&raw, &client.0, &interrupted).await.is_err());
             assert!(plan.has_resume_data());
+            assert_eq!(
+                interrupted.progress.lock().unwrap().bytes_done,
+                CHUNK as u64
+            );
+            {
+                // A later WRITE landed beyond the failed range. A retry
+                // must not treat the remote file length as a checkpoint.
+                let path = plan.cleanup_paths().pop().unwrap();
+                let mut files = remote.files.lock().unwrap();
+                let partial = files.get_mut(&path).unwrap();
+                assert_eq!(partial.len(), contents.len());
+                partial[CHUNK..2 * CHUNK].fill(0);
+            }
             assert!(
                 !remote
                     .files

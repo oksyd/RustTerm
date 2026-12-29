@@ -8,6 +8,11 @@ use std::{
 
 const COPY_BYTES: usize = 8 * 1024 * 1024;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FILTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl DatabaseView {
     pub(super) fn current_result(&self) -> Option<&ResultSet> {
         if self.page != WorkspacePage::Document {
@@ -208,7 +213,7 @@ impl DatabaseView {
                         .parent()
                         .ok_or_else(|| io::Error::other("missing export directory"))?;
                     let mut file = tempfile::NamedTempFile::new_in(parent)?;
-                    write_delimited(file.as_file_mut(), &output.results[index], &rows, b',')?;
+                    write_csv(file.as_file_mut(), &output.results[index], &rows)?;
                     file.as_file_mut().sync_all()?;
                     file.persist_noclobber(path).map_err(|error| error.error)?;
                     Ok::<_, io::Error>(())
@@ -243,21 +248,10 @@ pub(super) fn visible_rows(
     needle: &str,
     sort: Option<(usize, bool)>,
 ) -> Vec<usize> {
-    let mut indices: Vec<_> = result
-        .rows
-        .iter()
-        .enumerate()
-        .filter(|(_, row)| {
-            needle.is_empty()
-                || row.iter().any(|cell| {
-                    cell.as_deref()
-                        .unwrap_or("NULL")
-                        .to_lowercase()
-                        .contains(needle)
-                })
-        })
-        .map(|(index, _)| index)
-        .collect();
+    let mut indices: Vec<_> = (0..result.rows.len()).collect();
+    if !needle.is_empty() {
+        retain_matching_rows(result, needle, &mut indices);
+    }
     if let Some((column, descending)) = sort {
         indices.sort_by(|left, right| {
             let order = compare_cells(
@@ -270,9 +264,37 @@ pub(super) fn visible_rows(
     indices
 }
 
+pub(super) fn retain_matching_rows(result: &ResultSet, needle: &str, rows: &mut Vec<usize>) {
+    let mut scratch = String::new();
+    rows.retain(|&index| {
+        #[cfg(test)]
+        FILTER_VISITS.update(|n| n + 1);
+        result.rows[index].iter().any(|cell| {
+            let value = cell.as_deref().unwrap_or("null");
+            if value.contains(needle) {
+                return true;
+            }
+            if !value.is_ascii() {
+                // Keep contextual mappings such as Greek final sigma.
+                return value.to_lowercase().contains(needle);
+            }
+            scratch.clear();
+            scratch.push_str(value);
+            scratch.make_ascii_lowercase();
+            scratch.contains(needle)
+        })
+    });
+}
+
 // Sort text exactly as returned by the server; do not round large integers or decimals to f64.
 fn compare_cells(left: Option<&str>, right: Option<&str>) -> Ordering {
     left.cmp(&right)
+}
+
+fn write_csv(writer: &mut impl Write, result: &ResultSet, rows: &[usize]) -> io::Result<()> {
+    let mut buffered = io::BufWriter::with_capacity(64 * 1024, writer);
+    write_delimited(&mut buffered, result, rows, b',')?;
+    buffered.flush()
 }
 
 fn write_delimited(
@@ -314,19 +336,17 @@ fn write_field(writer: &mut impl Write, value: Option<&str>, separator: u8) -> i
         || value
             .bytes()
             .any(|byte| matches!(byte, b'"' | b'\r' | b'\n') || byte == separator);
-    if quote {
-        writer.write_all(b"\"")?;
+    if !quote {
+        return writer.write_all(value.as_bytes());
     }
+    writer.write_all(b"\"")?;
     for chunk in value.split_inclusive('"') {
         writer.write_all(chunk.as_bytes())?;
         if chunk.ends_with('"') {
             writer.write_all(b"\"")?;
         }
     }
-    if quote {
-        writer.write_all(b"\"")?;
-    }
-    Ok(())
+    writer.write_all(b"\"")
 }
 
 struct LimitedWriter<'a> {
@@ -349,6 +369,35 @@ impl Write for LimitedWriter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csv_batches_small_fields_and_propagates_the_final_flush_error() {
+        #[derive(Default)]
+        struct Destination {
+            data: Vec<u8>,
+            writes: usize,
+        }
+        impl Write for Destination {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                self.data.write(bytes)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::ErrorKind::WriteZero.into())
+            }
+        }
+        let result = ResultSet {
+            columns: vec!["a".into(), "b".into()],
+            rows: vec![vec![None, Some("x,y".into())], vec![Some("z".into()), None]],
+            ..Default::default()
+        };
+        let mut file = Destination::default();
+        let saved = write_csv(&mut file, &result, &[1, 0]);
+        assert_eq!(file.data, b"a,b\r\nz,\\N\r\n\\N,\"x,y\"\r\n");
+        assert_eq!(file.writes, 1);
+        assert_eq!(saved.unwrap_err().kind(), io::ErrorKind::WriteZero);
+    }
+
     #[test]
     fn delimited_export_preserves_null_empty_quotes_and_newlines() {
         let result = ResultSet {
@@ -374,6 +423,24 @@ mod tests {
             "\"a,b\",empty,null,literal\r\n\"x\"\"y\nz\",\"\",\\N,\"\\N\"\r\n"
         );
     }
+    #[test]
+    fn loaded_row_filter_preserves_unicode_lowercase_context() {
+        let result = ResultSet {
+            columns: vec!["title".into()],
+            rows: ["ΟΔΟΣ", "ΟΔΟΣΑ", "İSTANBUL", "中文"]
+                .map(|text| vec![Some(text.to_owned())])
+                .into(),
+            ..Default::default()
+        };
+        assert_eq!(visible_rows(&result, "οδος", None), [0]);
+        assert_eq!(visible_rows(&result, "οδοσ", None), [1]);
+        assert_eq!(
+            visible_rows(&result, "İS".to_lowercase().as_str(), None),
+            [2]
+        );
+        assert_eq!(visible_rows(&result, "中文", None), [3]);
+    }
+
     #[test]
     fn loaded_row_filter_and_sort_keep_server_values_exact() {
         let result = ResultSet {

@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn shift_movement_updates_only_the_changed_rows_and_their_sizes() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir(temp.path().join("folder")).unwrap();
+    for i in 1..=12 {
+        fs::write(temp.path().join(i.to_string()), vec![0; i]).unwrap();
+    }
+    let mut dir = Directory::open(temp.path(), PickerMode::Files).unwrap();
+    dir.select_range(3, 11, false);
+    assert_eq!(dir.selected_size(), Some(63));
+    SIZE_READS.set(0);
+    dir.select_range(11, 12, false);
+    assert_eq!(dir.selected_size(), Some(75));
+    dir.select_range(12, 11, false);
+    assert_eq!(dir.selected_size(), Some(63));
+    assert_eq!(SIZE_READS.get(), 2);
+    dir.select_range(11, 0, false);
+    assert_eq!(dir.selected_count(), 3);
+    assert_eq!(dir.selected_size(), Some(6));
+    dir.select_range(0, 4, true);
+    assert_eq!(dir.selected_size(), Some(10));
+    dir.toggle(2);
+    dir.select_range(4, 3, false);
+    assert_eq!(dir.selected_size(), Some(5));
+    let mut sort = FileSort::default();
+    sort.select(crate::app::ui::file_sort::Column::Size);
+    assert_eq!(dir.sort(sort, Some(3)), Some(10));
+    dir.select_range(10, 12, false);
+    assert_eq!(dir.selected_size(), Some(3));
+    assert_eq!(
+        dir.selection(),
+        [temp.path().join("2"), temp.path().join("1")]
+    );
+}
+
+#[test]
 fn local_picker_orders_numbered_files_by_value_and_keeps_the_selected_path() {
     let temp = tempfile::tempdir().unwrap();
     for name in ["log-10.txt", "Log-2.txt", "log-1.txt"] {

@@ -25,6 +25,18 @@ pub trait Avc420Decoder: Send + Sync {
     /// Y, then U, then V in native decoded dimensions. Never return an older
     /// picture for a different sample. An unavailable backend is discarded.
     fn decode(&mut self, sample: Arc<[u8]>, picture: &mut Vec<u8>) -> Avc420Output;
+
+    /// Decode the entire access unit, but only the samples covered by these
+    /// surface-relative AVC420 masks (including shared chroma) will be read.
+    /// Keep the full I420 layout. AVC444 views always use `decode`.
+    fn decode_regions(
+        &mut self,
+        sample: Arc<[u8]>,
+        picture: &mut Vec<u8>,
+        _regions: Vec<crate::graphics::Damage>,
+    ) -> Avc420Output {
+        self.decode(sample, picture)
+    }
 }
 
 pub(super) enum Picture<'a> {
@@ -139,7 +151,12 @@ impl DecoderPair {
         })
     }
 
-    pub(super) fn decode(&mut self, bytes: &[u8], info: Sample) -> Result<Option<Picture<'_>>> {
+    pub(super) fn decode(
+        &mut self,
+        bytes: &[u8],
+        info: Sample,
+        masks: Option<&[super::Rect]>,
+    ) -> Result<Option<Picture<'_>>> {
         if let Some(make) = self.factory {
             if info.idr {
                 self.history.restore(&mut self.software, true)?;
@@ -153,7 +170,15 @@ impl DecoderPair {
             if let Some(decoder) = self.platform.as_mut() {
                 if self.history.has_room(bytes.len()) {
                     let sample: Arc<[u8]> = bytes.into();
-                    match decoder.decode(sample.clone(), &mut self.pixels) {
+                    let output = match masks {
+                        Some(rects) => decoder.decode_regions(
+                            sample.clone(),
+                            &mut self.pixels,
+                            rects.iter().copied().map(Into::into).collect(),
+                        ),
+                        None => decoder.decode(sample.clone(), &mut self.pixels),
+                    };
+                    match output {
                         Avc420Output::Picture(w, h) if info.picture => {
                             if let Some(frame) = planar(&self.pixels, w, h, self.limits) {
                                 self.history.push(sample, info.sps || info.pps);

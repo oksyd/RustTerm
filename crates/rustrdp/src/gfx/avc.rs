@@ -125,7 +125,7 @@ impl Avc {
         height: u16,
     ) -> Result<Option<Vec<u8>>> {
         let info = validate_parameter_sets(bytes, self.limits)?;
-        let Some(picture) = self.decoder.decode(bytes, info)? else {
+        let Some(picture) = self.decoder.decode(bytes, info, None)? else {
             return Ok(None);
         };
         let frame = picture.as_yuv();
@@ -253,7 +253,10 @@ impl Avc {
     ) -> Result<Vec<Rect>> {
         let info = validate_parameter_sets(stream.bytes, self.limits)?;
         self.audit.0 = self.audit.0.saturating_add(1);
-        let Some(picture) = self.decoder.decode(stream.bytes, info)? else {
+        // AVC444 combines samples outside the pixel masks, including auxiliary
+        // macroblocks. Only standalone AVC420 can restrict decoded readback.
+        let masks = (operation == 0).then_some(stream.regions.as_slice());
+        let Some(picture) = self.decoder.decode(stream.bytes, info, masks)? else {
             self.audit.1 = self.audit.1.saturating_add(1);
             return Ok(Vec::new());
         };

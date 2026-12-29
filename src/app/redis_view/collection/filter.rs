@@ -1,5 +1,10 @@
 use super::*;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static FILTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Only the virtual list uses visible positions. Selection and every write keep
 /// using the original row on the Redis page.
 pub(in super::super) struct EntryFilter {
@@ -30,8 +35,13 @@ impl RedisView {
                 && let Some(filter) = &mut this.doc.entry_filter
                 && filter.input == input
             {
-                filter.query = input.read(cx).value().to_lowercase();
-                this.refresh_entry_filter(true);
+                let query = input.read(cx).value().to_lowercase();
+                if query == filter.query {
+                    return;
+                }
+                let refine = query.contains(&filter.query);
+                filter.query = query;
+                this.filter_entry_rows(refine);
                 this.reveal_filtered_selection();
                 cx.notify();
             }
@@ -43,7 +53,7 @@ impl RedisView {
             rows: Vec::new(),
             _changes: changes,
         });
-        self.refresh_entry_filter(true);
+        self.filter_entry_rows(false);
         cx.notify();
     }
 
@@ -72,14 +82,32 @@ impl RedisView {
     }
 
     pub(in super::super) fn refresh_entry_filter(&mut self, same_key: bool) {
-        let Some(info) = self.doc.info.as_ref().filter(|_| same_key) else {
+        if same_key {
+            // Even the same page may have been reloaded with different data.
+            self.filter_entry_rows(false);
+        } else {
+            self.doc.entry_filter = None;
+        }
+    }
+
+    fn filter_entry_rows(&mut self, refine: bool) {
+        let Some(info) = &self.doc.info else {
             self.doc.entry_filter = None;
             return;
         };
         let Some(filter) = &mut self.doc.entry_filter else {
             return;
         };
-        filter.rows = matching_rows(&info.data, self.doc.detail_page.offset, &filter.query);
+        if !refine {
+            filter.rows.clear();
+            filter.rows.extend(0..row_count(&info.data));
+        }
+        retain_matching_rows(
+            &info.data,
+            self.doc.detail_page.offset,
+            &filter.query,
+            &mut filter.rows,
+        );
         self.doc.selected_row = self
             .doc
             .selected_row
@@ -207,31 +235,29 @@ impl RedisView {
     }
 }
 
-fn matching_rows(data: &KeyData, offset: u64, query: &str) -> Vec<usize> {
+fn retain_matching_rows(data: &KeyData, offset: u64, query: &str, candidates: &mut Vec<usize>) {
     if query.is_empty() {
-        return (0..row_count(data)).collect();
+        return;
     }
     let contains = |bytes: &[u8]| match std::str::from_utf8(bytes) {
         Ok(text) => text.to_lowercase().contains(query),
         Err(_) => value::label(bytes).contains(query),
     };
     let pair = |(name, value): &(Vec<u8>, Vec<u8>)| contains(name) || contains(value);
-    match data {
-        KeyData::Hash(rows) | KeyData::ZSet(rows) => {
-            (0..rows.len()).filter(|&i| pair(&rows[i])).collect()
-        }
-        KeyData::List(rows) => (0..rows.len())
-            .filter(|&i| {
+    candidates.retain(|&i| {
+        #[cfg(test)]
+        FILTER_VISITS.update(|n| n + 1);
+        match data {
+            KeyData::Hash(rows) | KeyData::ZSet(rows) => pair(&rows[i]),
+            KeyData::List(rows) => {
                 contains(&rows[i])
                     || offset
                         .checked_add(i as u64)
                         .is_some_and(|index| index.to_string().contains(query))
-            })
-            .collect(),
-        KeyData::Set(rows) => (0..rows.len()).filter(|&i| contains(&rows[i])).collect(),
-        KeyData::Stream(rows) => (0..rows.len())
-            .filter(|&i| contains(&rows[i].id) || rows[i].fields.iter().any(pair))
-            .collect(),
-        _ => Vec::new(),
-    }
+            }
+            KeyData::Set(rows) => contains(&rows[i]),
+            KeyData::Stream(rows) => contains(&rows[i].id) || rows[i].fields.iter().any(pair),
+            _ => false,
+        }
+    });
 }

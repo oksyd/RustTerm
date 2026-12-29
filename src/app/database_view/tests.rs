@@ -168,6 +168,73 @@ fn grid_copy_preserves_the_selected_cell_and_leaves_text_input_alone(
 }
 
 #[gpui::test]
+fn grid_navigation_tracks_the_sorted_and_filtered_position_without_rescanning(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = results_pane(app);
+    view.update_in(cx, |view, _, cx| {
+        view.sort_rows(0, cx);
+        view.sort_rows(0, cx);
+        assert_eq!(view.documents[0].visible_rows, [1, 0]);
+    });
+    keyboard::ROW_SCANS.set(0);
+    cx.simulate_keystrokes("down right up left down");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.documents[0].selected_cell, Some((0, 0)))
+    });
+    assert_eq!(keyboard::ROW_SCANS.get(), 0);
+    view.update_in(cx, |view, _, cx| {
+        let doc = &mut view.documents[0];
+        doc.result_filter
+            .update(cx, |input, cx| input.set_value("one", cx));
+        doc.filter_rows(cx);
+        assert_eq!(doc.visible_rows, [0]);
+    });
+    keyboard::ROW_SCANS.set(0);
+    cx.simulate_keystrokes("end up home right");
+    view.read_with(cx, |view, _| {
+        assert_eq!(view.documents[0].selected_cell, Some((0, 1)))
+    });
+    assert_eq!(keyboard::ROW_SCANS.get(), 0);
+}
+
+#[gpui::test]
+fn narrowing_a_loaded_result_only_searches_the_remaining_candidates(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = results_pane(app);
+    view.update_in(cx, |view, _, cx| {
+        let mut filter = |query: &str, expected: &[usize]| {
+            let doc = &mut view.documents[0];
+            doc.result_filter
+                .update(cx, |input, cx| input.set_value(query, cx));
+            results::FILTER_VISITS.set(0);
+            doc.filter_rows(cx);
+            assert_eq!(doc.visible_rows, expected);
+            results::FILTER_VISITS.get()
+        };
+        filter("T", &[1]);
+        assert_eq!(filter("Tw", &[1]), 1);
+        assert_eq!(filter("twice", &[]), 1);
+        assert_eq!(filter("twice!", &[]), 0);
+        filter("O", &[0, 1]);
+        filter("NULL", &[0]);
+        filter("", &[0, 1]);
+        view.sort_rows(0, cx);
+        view.sort_rows(0, cx);
+        let doc = &mut view.documents[0];
+        doc.result_filter
+            .update(cx, |input, cx| input.set_value("o", cx));
+        doc.filter_rows(cx);
+        assert_eq!(doc.visible_rows, [1, 0]);
+        doc.result_filter
+            .update(cx, |input, cx| input.set_value("on", cx));
+        doc.filter_rows(cx);
+        assert_eq!(doc.visible_rows, [0]);
+    });
+}
+
+#[gpui::test]
 fn switching_script_results_keeps_each_filter_selection_and_sort_independent(
     app: &mut gpui::TestAppContext,
 ) {

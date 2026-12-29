@@ -16,13 +16,19 @@ pub(super) struct RowStyle {
 }
 
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
+#[cfg(test)]
+thread_local! { static WEIGHED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 struct Cached<T> {
     row: usize,
     cursor: Range<usize>,
+    charge: usize,
     value: Option<T>,
 }
 
 fn row_weight(cells: &[Cell], cursor: &Range<usize>) -> usize {
+    #[cfg(test)]
+    WEIGHED_CELLS.update(|n| n + cells.len());
     let mut previous: Option<(usize, &Cell)> = None;
     let mut runs = 0;
     let mut bytes = 0;
@@ -102,7 +108,9 @@ impl<T> RowCache<T> {
                     })
                     && entry.cursor == cursor
             });
-            let charge = row_weight(cells, &cursor);
+            let charge = cached
+                .as_ref()
+                .map_or_else(|| row_weight(cells, &cursor), |entry| entry.charge);
             let value = if charge <= remaining {
                 remaining -= charge;
                 Some(
@@ -113,7 +121,12 @@ impl<T> RowCache<T> {
             } else {
                 None
             };
-            self.rows.push(Cached { row, cursor, value });
+            self.rows.push(Cached {
+                row,
+                cursor,
+                charge,
+                value,
+            });
         }
         self.style = Some(style);
         self.previous = Some(snapshot);
@@ -166,6 +179,7 @@ impl PaintedRow {
             }
         }
         column = 0;
+        let mut run_text = String::new();
         while column < cells.len() {
             let cell = &cells[column];
             if cell.width == 0
@@ -177,10 +191,11 @@ impl PaintedRow {
             }
             let start = column;
             let on_cursor = cursor.contains(&start);
-            let mut text = cell.text.clone();
             column += 1;
             let ascii = cell.width == 1 && cell.text.len() == 1 && cell.text.is_ascii();
-            if ascii {
+            let text = if ascii {
+                run_text.clear();
+                run_text.push_str(&cell.text);
                 while column < cells.len() {
                     let next = &cells[column];
                     if next.width != 1
@@ -191,13 +206,17 @@ impl PaintedRow {
                     {
                         break;
                     }
-                    text.push_str(&next.text);
+                    run_text.push_str(&next.text);
                     column += 1;
                 }
-            }
-            if ascii && !cell.underline && !cell.strikeout {
-                text.truncate(text.trim_end_matches(' ').len());
-            }
+                if cell.underline || cell.strikeout {
+                    run_text.as_str()
+                } else {
+                    run_text.trim_end_matches(' ')
+                }
+            } else {
+                cell.text.as_str()
+            };
             let mut font = style.font.clone();
             if cell.bold {
                 font = font.bold();
@@ -303,6 +322,32 @@ mod tests {
             search_highlights: true,
             active: true,
         }
+    }
+
+    #[test]
+    fn cached_rows_only_weigh_changed_text_or_cursor() {
+        let mut terminal = Terminal::new(320, 100, 0);
+        terminal.feed(b"top\x1b[100;1Hbottom");
+        let mut cache = RowCache::default();
+        let mut prepare = |terminal: &Terminal, cursor: Option<(usize, Range<usize>)>| {
+            WEIGHED_CELLS.set(0);
+            let expected = if cursor.is_some() { "B" } else { "b" };
+            cache.prepare(
+                Arc::new(terminal.snapshot()),
+                style(320),
+                100,
+                cursor,
+                |cells, _| cells[0].text.clone(),
+            );
+            let last = cache.rows().last().unwrap().2.unwrap();
+            assert_eq!(last.as_str(), expected);
+            WEIGHED_CELLS.get()
+        };
+        assert_eq!(prepare(&terminal, None), 32_000);
+        terminal.feed(b"\rB");
+        assert_eq!(prepare(&terminal, Some((99, 0..1))), 320);
+        assert_eq!(prepare(&terminal, Some((99, 0..1))), 0);
+        assert_eq!(prepare(&terminal, Some((98, 0..1))), 640);
     }
 
     #[test]

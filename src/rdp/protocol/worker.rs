@@ -118,6 +118,7 @@ struct RemoteOffer {
     files: Arc<[rustrdp::ClipboardFile]>,
     requests: mpsc::Receiver<RemoteFileRead>,
     read: Option<RemoteFileRead>,
+    ahead: Option<clipboard::ReadAhead>,
 }
 pub(super) struct Media {
     capture: Option<audio::Capture>,

@@ -782,10 +782,12 @@ impl FileTransferView {
 
     fn select_range(&mut self, fallback: usize, index: usize, modifiers: gpui::Modifiers) {
         let anchor = *self.anchor.get_or_insert(fallback);
-        if !modifiers.control && !modifiers.platform {
-            self.selected.clear();
-        }
-        self.selected.extend(anchor.min(index)..=anchor.max(index));
+        ui::file_selection::select_range(
+            &mut self.selected,
+            anchor.min(index)..anchor.max(index) + 1,
+            modifiers.control || modifiers.platform,
+            |_, _| {},
+        );
     }
 
     fn select_only(&mut self, index: Option<usize>) {
@@ -1381,8 +1383,8 @@ impl FileTransferView {
                 cx.emit(FileTransferEvent::Hide);
             }
         } else if list_focused && opens_parent_folder(&event.keystroke) {
-            if !event.is_held && !self.loading && !self.mutating {
-                self.navigate(remote_parent(&self.directory), cx);
+            if !event.is_held {
+                self.visit_parent(cx);
             }
         } else if list_focused
             && modifiers == gpui::Modifiers::alt()
@@ -1486,6 +1488,19 @@ impl FileTransferView {
             .or_else(|| self.loading.then_some(i18n_key::COMMON_LOADING_DIRECTORY))
     }
 
+    fn can_visit_parent(&self) -> bool {
+        self.busy_or_unavailable().is_none()
+            && self
+                .last_browsed_directory()
+                .is_some_and(|path| path != "/")
+    }
+
+    fn visit_parent(&mut self, cx: &mut Context<Self>) {
+        if self.can_visit_parent() {
+            self.navigate(remote_parent(&self.directory), cx);
+        }
+    }
+
     fn listing_unavailable(&self) -> Option<&'static str> {
         self.busy_or_unavailable().or_else(|| {
             (!self.directory_ready).then_some(i18n_key::COMMON_OPEN_A_REMOTE_DIRECTORY_FIRST)
@@ -1541,11 +1556,10 @@ impl FileTransferView {
                     "remote-parent",
                     Icon::ChevronUp,
                     navigation_unavailable.unwrap_or(i18n_key::TERMINAL_PARENT_FOLDER),
-                    navigation_unavailable.is_none(),
+                    self.can_visit_parent(),
                 )
-                .on_click(
-                    cx.listener(|this, _, _, cx| this.navigate(remote_parent(&this.directory), cx)),
-                ),
+                .debug_selector(|| "sftp-parent".into())
+                .on_click(cx.listener(|this, _, _, cx| this.visit_parent(cx))),
             )
             .child(
                 div()

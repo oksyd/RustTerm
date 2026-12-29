@@ -38,15 +38,11 @@ fn table_pane<'a>(
         let doc = &mut view.documents[0];
         let mut table = TableWorkspace::new(info, doc.id, cx);
         table.schema = Some(schema);
-        doc.install_output(
-            QueryOutput {
-                results: vec![page.result.clone()],
-                elapsed: Default::default(),
-            },
-            cx,
-        );
-        table.page = Some(page);
+        let rows = page.result.rows.as_ptr();
+        let output = table.install_page(page, Default::default());
         doc.table = Some(table);
+        doc.install_output(output, cx);
+        assert_eq!(doc.current_result().unwrap().rows.as_ptr(), rows);
         assert!(view.select_grid_cell(0, 1, window, cx));
     });
     cx.run_until_parked();
@@ -57,6 +53,81 @@ fn edit_first_title(cx: &mut gpui::VisualTestContext) {
     cx.simulate_keystrokes("f2");
     cx.simulate_input("draft");
     cx.simulate_keystrokes("enter");
+}
+
+#[gpui::test]
+fn discarding_edits_restores_only_changed_cells_and_removes_inserts(
+    app: &mut gpui::TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let (view, cx) = table_pane(app, &directory);
+    let id = view.read_with(cx, |view, _| {
+        view.current_result().unwrap().rows[0][0]
+            .as_ref()
+            .unwrap()
+            .as_ptr()
+    });
+    edit_first_title(cx);
+    view.update_in(cx, |view, window, cx| {
+        view.add_table_row(window, cx);
+        assert_eq!(view.current_result().unwrap().rows.len(), 2);
+        view.discard_table_changes(cx);
+        let result = view.current_result().unwrap();
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0][1].as_deref(), Some("before"));
+        assert_eq!(result.rows[0][0].as_ref().unwrap().as_ptr(), id);
+        assert_eq!(view.documents[0].visible_rows, [0]);
+        assert!(!view.has_unsaved_documents());
+    });
+}
+
+#[gpui::test]
+fn reconnect_keeps_the_original_table_page_behind_the_draft(app: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (view, cx) = table_pane(app, &directory);
+    edit_first_title(cx);
+    view.update_in(cx, |view, _, cx| {
+        let table = view.table_workspace().unwrap();
+        let originals = table.page.clone().unwrap();
+        let edits = table.changes.clone();
+        view.restore_draft(view.draft(cx), cx);
+        let table = view.table_workspace().unwrap();
+        let page = table.page.as_ref().unwrap();
+        assert_eq!(page.originals[0][1], CellValue::Text("before".into()));
+        assert_eq!(
+            view.current_result().unwrap().rows[0][1].as_deref(),
+            Some("draft")
+        );
+        assert!(Arc::ptr_eq(page, &originals));
+        assert!(Arc::ptr_eq(&table.changes, &edits));
+    });
+}
+
+#[gpui::test]
+fn narrowing_a_filter_honors_the_edit_pin_and_new_table_pages(app: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let (view, cx) = table_pane(app, &directory);
+    view.update_in(cx, |view, window, cx| {
+        view.edit_cell(window, cx);
+        let doc = &mut view.documents[0];
+        for query in ["new", "newer"] {
+            doc.result_filter
+                .update(cx, |input, cx| input.set_value(query, cx));
+            doc.filter_rows(cx);
+            assert_eq!(doc.selected_cell, Some((0, 1)));
+            assert_eq!(doc.visible_rows, [0]);
+        }
+        view.cancel_cell_edit(window, cx);
+        let doc = &mut view.documents[0];
+        assert!(doc.visible_rows.is_empty());
+        assert_eq!(doc.selected_cell, None);
+        let mut replacement = doc.output.as_deref().unwrap().clone();
+        replacement.results[0].rows[0][1] = Some("newer title".into());
+        doc.result_filter
+            .update(cx, |input, cx| input.set_value("newer title", cx));
+        doc.install_output(replacement, cx);
+        assert_eq!(doc.visible_rows, [0]);
+    });
 }
 
 #[gpui::test]

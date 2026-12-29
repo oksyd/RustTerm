@@ -1020,6 +1020,19 @@ fn holding_alt_up_visits_only_one_parent_folder(app: &mut gpui::TestAppContext) 
     cx.simulate_keystrokes("alt-up");
     finish_listing(&files, cx);
     files.read_with(cx, |view, _| assert_eq!(view.directory, "/"));
+
+    // At root, the disabled parent button keeps list focus and Alt+Up keeps the query.
+    click(cx, "sftp-parent");
+    cx.simulate_input("data");
+    cx.run_until_parked();
+    files.read_with(cx, |view, cx| {
+        assert_eq!(view.search.query.read(cx).value(), "data")
+    });
+    cx.simulate_keystrokes("alt-up");
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, cx| {
+        assert_eq!(view.search.query.read(cx).value(), "data")
+    });
 }
 
 #[gpui::test]

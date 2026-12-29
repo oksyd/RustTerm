@@ -117,7 +117,7 @@ impl Workspace {
         name: String,
         cx: &Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let scroll = self.sidebar_scroll.clone();
+        let scroll = self.sidebar_scroll.handle.clone();
         let started = cx.listener(|this, preview: &gpui::Entity<LibraryDragPreview>, _, cx| {
             this.library_drag = Some(preview.downgrade());
             cx.notify();

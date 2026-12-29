@@ -3,7 +3,9 @@
 
 use rustterm::i18n::messages as i18n_key;
 mod components;
+pub(super) mod desktop;
 pub(super) mod file_icons;
+pub(super) mod file_selection;
 pub(super) mod file_sort;
 pub mod jetbrains;
 pub mod metrics;

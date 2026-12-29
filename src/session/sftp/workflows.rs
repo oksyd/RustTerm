@@ -5,11 +5,13 @@ use super::{
     CHUNK, CLEANUP_TIMEOUT, ClientInner, Connection, MAX_ENTRIES, MAX_LIST_BYTES, REQUEST_TIMEOUT,
     SftpConflictKind, SftpConflictPolicy, SftpDecision, SftpError, SftpTransferOutcome,
     TransferState, bounded, ensure_absent, join_remote, list_directory, local_transfer_path,
-    open_regular_file, remote_temporary, set_progress, sftp_filename_parts, validate_target,
+    open_regular_file, pipeline, remote_parent, remote_temporary, sftp_filename_parts,
+    validate_target,
 };
+use futures_util::future::join_all;
 use russh_sftp::{
     client::{RawSftpSession, error::Error as ProtocolError},
-    protocol::{FileAttributes, OpenFlags, SftpHandle, StatusCode},
+    protocol::{FileAttributes, OpenFlags, StatusCode},
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::{
@@ -18,8 +20,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::io::AsyncSeekExt;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 const MAX_DEPTH: usize = 64;
@@ -48,6 +49,31 @@ struct Job {
     directory: bool,
     replace: bool,
     size: u64,
+}
+
+// Only independent, single-block files share a window. Directory creation,
+// replacements and larger transfers retain their position in the manifest.
+const SIBLINGS: usize = 4;
+
+fn batch_size(jobs: &[Job]) -> usize {
+    for (count, job) in jobs.iter().take(SIBLINGS).enumerate() {
+        if job.directory
+            || job.replace
+            || job.size > CHUNK as u64
+            || jobs[..count].iter().any(|prior| {
+                prior.local.parent() != job.local.parent()
+                    || remote_parent(&prior.remote) != remote_parent(&job.remote)
+                    || prior.remote.eq_ignore_ascii_case(&job.remote)
+                    || prior
+                        .local
+                        .as_os_str()
+                        .eq_ignore_ascii_case(job.local.as_os_str())
+            })
+        {
+            return count.max(1);
+        }
+    }
+    jobs.len().min(SIBLINGS)
 }
 
 impl Collision {
@@ -100,6 +126,7 @@ impl Collision {
 #[derive(Default)]
 struct TreeScan {
     pending: VecDeque<(PathBuf, String, usize)>,
+    descendants: usize,
     jobs: Vec<Job>,
     skipped: usize,
     needs_names: Vec<(PathBuf, super::SftpEntry)>,
@@ -117,12 +144,11 @@ impl TreeScan {
         Ok(())
     }
 
-    fn check_child(&self, depth: usize) -> Result<(), SftpError> {
-        // The current directory has been taken off the queue but not committed yet.
-        if depth > MAX_DEPTH
-            || self.jobs.len() + 1 + self.pending.len() + self.needs_names.len() + self.skipped
-                >= MAX_ENTRIES
-        {
+    fn check_child(&mut self, depth: usize) -> Result<(), SftpError> {
+        // Count every discovered entry, including skipped and in-flight siblings.
+        // The transfer root occupies the remaining slot.
+        self.descendants += 1;
+        if depth > MAX_DEPTH || self.descendants >= MAX_ENTRIES {
             return Err(failure(
                 i18n_key::SFTP_THE_DIRECTORY_TREE_EXCEEDS_THE_TRANSFER_LIMIT_10_000_ENTRIES,
             ));
@@ -136,7 +162,23 @@ impl TreeScan {
         job: &Job,
         upload: bool,
         depth: usize,
+        after_prompt: bool,
     ) -> Result<(), SftpError> {
+        // A sibling may have been replaced while the user chose a conflict
+        // action. Recheck the source itself before following its path.
+        if after_prompt {
+            let directory = if upload {
+                tokio::fs::symlink_metadata(&job.local).await?.is_dir()
+            } else {
+                let attrs = raw.lstat(job.remote.as_str()).await?.attrs;
+                attrs.is_dir() && !attrs.is_symlink()
+            };
+            if !directory {
+                return Err(failure(
+                    i18n_key::SFTP_A_TRANSFER_SOURCE_CHANGED_TYPE_RESTART_THE_TRANSFER,
+                ));
+            }
+        }
         if upload {
             let mut entries = tokio::fs::read_dir(&job.local).await?;
             while let Some(entry) = entries.next_entry().await? {
@@ -176,6 +218,14 @@ enum Checkpoint {
         identity: RemoteIdentity,
         offset: u64,
     },
+}
+
+impl Checkpoint {
+    fn offset_mut(&mut self) -> &mut u64 {
+        match self {
+            Self::Upload { offset, .. } | Self::Download { offset, .. } => offset,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -305,99 +355,32 @@ impl TransferPlan {
             .iter()
             .try_fold(0u64, |sum, job| sum.checked_add(job.size))
             .ok_or_else(|| failure(i18n_key::CONNECTIONS_THE_FILE_IS_TOO_LARGE))?;
-        set_progress(state, Some(0), Some(total), None);
-        let mut base = 0;
-        for (id, job) in jobs.iter().enumerate() {
+        state.begin(Some(total));
+        let mut remaining = jobs.as_slice();
+        while !remaining.is_empty() {
             if state.cancel.is_cancelled() {
                 return Err(SftpError::Cancelled);
             }
-            if let Some(done) = self
-                .completed
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&id)
-                .copied()
-            {
-                base += done;
-                set_progress(state, Some(base), None, None);
+            let first = jobs.len() - remaining.len();
+            let (batch, next) = remaining.split_at(batch_size(remaining));
+            remaining = next;
+            if let [job] = batch {
+                self.run_job(raw, &client.stop, state, first, job, pipeline::WINDOW)
+                    .await?;
                 continue;
             }
-            if job.directory {
-                if self.upload {
-                    match remote_metadata(raw, &job.remote).await? {
-                        Some(attrs) if attrs.is_dir() && !attrs.is_symlink() => {}
-                        Some(_) => {
-                            return Err(failure(
-                                i18n_key::SFTP_A_TRANSFER_DESTINATION_CHANGED_TYPE_REFRESH_AND_TRY_AGAIN,
-                            ));
-                        }
-                        None => {
-                            bounded(
-                                &state.cancel,
-                                REQUEST_TIMEOUT,
-                                raw.mkdir(
-                                    job.remote.clone(),
-                                    FileAttributes {
-                                        permissions: Some(0o700),
-                                        ..FileAttributes::empty()
-                                    },
-                                ),
-                            )
-                            .await?;
-                        }
-                    }
-                } else {
-                    match tokio::fs::symlink_metadata(&job.local).await {
-                        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
-                        }
-                        Ok(_) => {
-                            return Err(failure(
-                                i18n_key::SFTP_A_TRANSFER_DESTINATION_CHANGED_TYPE_REFRESH_AND_TRY_AGAIN,
-                            ));
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            tokio::fs::create_dir(&job.local).await?;
-                        }
-                        Err(error) => return Err(error.into()),
-                    }
-                }
-                self.completed
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(id, 0);
-                continue;
-            }
-            let checkpoint = self
-                .checkpoints
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&id);
-            let (result, checkpoint) = if self.upload {
-                self.upload_file(raw, &client.stop, state, job, checkpoint, base)
-                    .await
-            } else {
-                self.download_file(raw, state, job, checkpoint, base).await
-            };
-            match result {
-                Ok(done) => {
-                    base += done;
-                    self.completed
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(id, done);
-                }
-                Err(error) => {
-                    if let Some(checkpoint) = checkpoint {
-                        self.checkpoints
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .insert(id, checkpoint);
-                    }
-                    return Err(error);
-                }
+            // Divide the data budget even if a file has grown since inspection.
+            let window = pipeline::WINDOW / batch.len();
+            let transfers = batch.iter().enumerate().map(|(index, job)| {
+                self.run_job(raw, &client.stop, state, first + index, job, window)
+            });
+            // Every started file owns its checkpoint until it settles. A failed
+            // sibling must never drop a pending rename or a successful result.
+            for result in join_all(transfers).await {
+                result?;
             }
         }
-        set_progress(state, Some(base), Some(base), None);
+        state.finish_bytes();
         let Some(root) = jobs.first() else {
             return Ok(SftpTransferOutcome::Skipped);
         };
@@ -429,6 +412,101 @@ impl TransferPlan {
         })
     }
 
+    async fn run_job(
+        &self,
+        raw: &RawSftpSession,
+        stop: &CancellationToken,
+        state: &TransferState,
+        id: usize,
+        job: &Job,
+        window: usize,
+    ) -> Result<(), SftpError> {
+        if let Some(done) = self
+            .completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
+        {
+            return state.advance(done);
+        }
+        let done = if job.directory {
+            self.ensure_directory(raw, state, job).await?;
+            0
+        } else {
+            let checkpoint = self
+                .checkpoints
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&id);
+            let (result, checkpoint) = if self.upload {
+                self.upload_file(raw, stop, state, job, checkpoint, window)
+                    .await
+            } else {
+                self.download_file(raw, state, job, checkpoint, window)
+                    .await
+            };
+            if let Some(checkpoint) = checkpoint {
+                self.checkpoints
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(id, checkpoint);
+            }
+            result?
+        };
+        self.completed
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, done);
+        Ok(())
+    }
+
+    async fn ensure_directory(
+        &self,
+        raw: &RawSftpSession,
+        state: &TransferState,
+        job: &Job,
+    ) -> Result<(), SftpError> {
+        if self.upload {
+            match remote_metadata(raw, &job.remote).await? {
+                Some(attrs) if attrs.is_dir() && !attrs.is_symlink() => {}
+                Some(_) => {
+                    return Err(failure(
+                        i18n_key::SFTP_A_TRANSFER_DESTINATION_CHANGED_TYPE_REFRESH_AND_TRY_AGAIN,
+                    ));
+                }
+                None => {
+                    bounded(
+                        &state.cancel,
+                        REQUEST_TIMEOUT,
+                        raw.mkdir(
+                            job.remote.clone(),
+                            FileAttributes {
+                                permissions: Some(0o700),
+                                ..FileAttributes::empty()
+                            },
+                        ),
+                    )
+                    .await?;
+                }
+            }
+        } else {
+            match tokio::fs::symlink_metadata(&job.local).await {
+                Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(failure(
+                        i18n_key::SFTP_A_TRANSFER_DESTINATION_CHANGED_TYPE_REFRESH_AND_TRY_AGAIN,
+                    ));
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    tokio::fs::create_dir(&job.local).await?;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(())
+    }
+
     pub(super) async fn prepare(
         &self,
         raw: &RawSftpSession,
@@ -439,63 +517,95 @@ impl TransferPlan {
         scan.pending
             .push_back((self.local.clone(), self.remote.clone(), 0));
         let mut deadline = tokio::time::Instant::now() + timeout;
-        while let Some((local, remote, depth)) = scan.pending.pop_front() {
-            let (mut job, collision) = bounded(
+        while let Some((local, _, depth)) = scan.pending.front() {
+            let depth = *depth;
+            let count = scan
+                .pending
+                .iter()
+                .take(pipeline::WINDOW)
+                .take_while(|(path, _, _)| path.parent() == local.parent())
+                .count();
+            // Read sibling metadata concurrently. Drain the batch in listing order
+            // before asking questions so no pending request waits for user input.
+            let checks = join_all(
+                scan.pending
+                    .drain(..count)
+                    .map(|(local, remote, _)| self.inspect(raw, local, remote)),
+            );
+            let results = bounded(
                 &state.cancel,
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
-                self.inspect(raw, local, remote),
+                async { Ok::<_, SftpError>(checks.await) },
             )
             .await?;
-            if let Some(collision) = collision {
-                // The scan has one I/O deadline. Time waiting for this user or
-                // an earlier question in the same batch is not server latency.
-                let waiting = tokio::time::Instant::now();
-                let choice = self.policy.resolve(collision, state).await?;
-                deadline += waiting.elapsed();
-                match choice {
-                    SftpDecision::Skip => {
+            let mut after_prompt = false;
+            for result in results {
+                let (mut job, collision) = result?;
+                if let Some(collision) = collision {
+                    after_prompt |= matches!(self.policy, SftpConflictPolicy::Ask(_));
+                    if !self
+                        .resolve_collision(raw, state, &mut deadline, &mut job, collision)
+                        .await?
+                    {
                         scan.skipped += 1;
                         continue;
                     }
-                    SftpDecision::KeepBoth => {
-                        let remaining =
-                            deadline.saturating_duration_since(tokio::time::Instant::now());
-                        if self.upload {
-                            job.remote = bounded(
-                                &state.cancel,
-                                remaining,
-                                unique_remote(raw, &job.remote, job.directory),
-                            )
-                            .await?;
-                        } else {
-                            job.local = bounded(
-                                &state.cancel,
-                                remaining,
-                                unique_local(&job.local, job.directory),
-                            )
-                            .await?;
-                        }
-                    }
-                    SftpDecision::Replace => job.replace = true,
-                    SftpDecision::Merge => {}
                 }
+                scan.account_names(job.remote.len() + job.local.as_os_str().len())?;
+                if job.directory {
+                    bounded(
+                        &state.cancel,
+                        deadline.saturating_duration_since(tokio::time::Instant::now()),
+                        scan.children(raw, &job, self.upload, depth + 1, after_prompt),
+                    )
+                    .await?;
+                }
+                scan.jobs.push(job);
             }
-            scan.account_names(job.remote.len() + job.local.as_os_str().len())?;
-            if job.directory {
-                bounded(
-                    &state.cancel,
-                    deadline.saturating_duration_since(tokio::time::Instant::now()),
-                    scan.children(raw, &job, self.upload, depth + 1),
-                )
-                .await?;
-            }
-            scan.jobs.push(job);
         }
         Ok(Manifest {
             jobs: scan.jobs,
             skipped: scan.skipped,
             needs_names: scan.needs_names.into(),
         })
+    }
+
+    async fn resolve_collision(
+        &self,
+        raw: &RawSftpSession,
+        state: &TransferState,
+        deadline: &mut tokio::time::Instant,
+        job: &mut Job,
+        collision: Collision,
+    ) -> Result<bool, SftpError> {
+        // Time waiting for this user or an earlier question is not server latency.
+        let waiting = tokio::time::Instant::now();
+        let choice = self.policy.resolve(collision, state).await?;
+        *deadline += waiting.elapsed();
+        match choice {
+            SftpDecision::Skip => return Ok(false),
+            SftpDecision::KeepBoth => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if self.upload {
+                    job.remote = bounded(
+                        &state.cancel,
+                        remaining,
+                        unique_remote(raw, &job.remote, job.directory),
+                    )
+                    .await?;
+                } else {
+                    job.local = bounded(
+                        &state.cancel,
+                        remaining,
+                        unique_local(&job.local, job.directory),
+                    )
+                    .await?;
+                }
+            }
+            SftpDecision::Replace => job.replace = true,
+            SftpDecision::Merge => {}
+        }
+        Ok(true)
     }
 
     async fn inspect(
@@ -548,7 +658,7 @@ impl TransferPlan {
         state: &TransferState,
         job: &Job,
         previous: Option<Checkpoint>,
-        base: u64,
+        window: usize,
     ) -> (Result<u64, SftpError>, Option<Checkpoint>) {
         let mut checkpoint = previous;
         let result = async {
@@ -581,6 +691,9 @@ impl TransferPlan {
                 } else {
                     OpenFlags::empty()
                 };
+            if state.cancel.is_cancelled() {
+                return Err(SftpError::Cancelled);
+            }
             let handle = bounded(
                 stop,
                 REQUEST_TIMEOUT,
@@ -611,38 +724,24 @@ impl TransferPlan {
                 )
                 .await?;
             }
-            checkpoint = Some(Checkpoint::Upload {
-                temporary: temporary.clone(),
-                identity: identity.clone(),
-                offset,
-            });
+            let confirmed = checkpoint
+                .insert(Checkpoint::Upload {
+                    temporary: temporary.clone(),
+                    identity: identity.clone(),
+                    offset,
+                })
+                .offset_mut();
             let mut input = tokio::fs::File::from_std(file);
             input.seek(io::SeekFrom::Start(offset)).await?;
-            let mut offset = offset;
-            let mut buffer = vec![0; CHUNK];
-            loop {
-                let count =
-                    bounded(&state.cancel, REQUEST_TIMEOUT, input.read(&mut buffer)).await?;
-                if count == 0 {
-                    break;
-                }
-                bounded(
-                    &state.cancel,
-                    REQUEST_TIMEOUT,
-                    raw.write(handle.clone(), offset, buffer[..count].to_vec()),
-                )
-                .await?;
-                offset = offset
-                    .checked_add(count as u64)
-                    .ok_or_else(|| failure(i18n_key::CONNECTIONS_THE_FILE_IS_TOO_LARGE))?;
-                if let Some(Checkpoint::Upload {
-                    offset: confirmed, ..
-                }) = &mut checkpoint
-                {
-                    *confirmed = offset;
-                }
-                set_progress(state, Some(base + offset), None, None);
+            if let Err(error) =
+                pipeline::upload(raw, &handle, &mut input, state, window, confirmed).await
+            {
+                // CLOSE follows every queued WRITE on this channel. A retry
+                // truncates the temporary file to the acknowledged prefix.
+                let _ = bounded(stop, CLEANUP_TIMEOUT, raw.close(handle)).await;
+                return Err(error);
             }
+            let offset = *confirmed;
             if LocalIdentity::new(&input.metadata().await?) != identity {
                 return Err(failure(
                     i18n_key::SFTP_THE_SOURCE_CHANGED_WHILE_IT_WAS_BEING_UPLOADED_RESTART_THE,
@@ -677,7 +776,7 @@ impl TransferPlan {
         state: &TransferState,
         job: &Job,
         previous: Option<Checkpoint>,
-        base: u64,
+        window: usize,
     ) -> (Result<u64, SftpError>, Option<Checkpoint>) {
         let mut checkpoint = previous;
         let result = async {
@@ -736,33 +835,21 @@ impl TransferPlan {
                     0
                 }
             };
-            let Some(Checkpoint::Download { temporary, .. }) = &checkpoint else {
+            let Some(Checkpoint::Download {
+                temporary,
+                offset: confirmed,
+                ..
+            }) = &mut checkpoint else {
                 return Err(SftpError::Local(std::io::Error::other("invalid download checkpoint")));
             };
             let mut output = tokio::fs::File::from_std(temporary.as_file().try_clone()?);
             output.set_len(offset).await?;
             output.seek(io::SeekFrom::Start(offset)).await?;
-            let mut offset = offset;
             let copied = async {
-                loop {
-                    let bytes = bounded(
-                        &state.cancel,
-                        REQUEST_TIMEOUT,
-                        read_chunk(raw, &handle, offset, CHUNK as u32),
-                    )
-                    .await?;
-                    let Some(bytes) = bytes else { break };
-                    bounded(&state.cancel, REQUEST_TIMEOUT, output.write_all(&bytes)).await?;
-                    offset += bytes.len() as u64;
-                    if let Some(Checkpoint::Download {
-                        offset: confirmed, ..
-                    }) = &mut checkpoint
-                    {
-                        *confirmed = offset;
-                    }
-                    set_progress(state, Some(base + offset), None, None);
-                }
-                bounded(&state.cancel, REQUEST_TIMEOUT, output.flush()).await?;
+                pipeline::download(
+                    raw, &handle, &mut output, state, window, confirmed, identity.size,
+                )
+                .await?;
                 bounded(&state.cancel, REQUEST_TIMEOUT, output.sync_all()).await?;
                 let after = raw.fstat(handle.clone()).await?.attrs;
                 if RemoteIdentity::from(&after) != identity {
@@ -779,6 +866,7 @@ impl TransferPlan {
             }
             drop(output);
             copied?;
+            let offset = *confirmed;
             if state.cancel.is_cancelled() {
                 return Err(SftpError::Cancelled);
             }
@@ -939,23 +1027,6 @@ async fn unique_local(path: &Path, directory: bool) -> Result<PathBuf, SftpError
     ))
 }
 
-async fn read_chunk(
-    raw: &RawSftpSession,
-    handle: &SftpHandle,
-    offset: u64,
-    length: u32,
-) -> Result<Option<Vec<u8>>, SftpError> {
-    match raw.read(handle, offset, length).await {
-        Ok(data) if !data.data.is_empty() && data.data.len() <= length as usize => {
-            Ok(Some(data.data))
-        }
-        Ok(_) => Err(failure(
-            i18n_key::CONNECTIONS_THE_SERVER_RETURNED_AN_INVALID_FILE_DATA_LENGTH,
-        )),
-        Err(ProtocolError::Status(status)) if status.status_code == StatusCode::Eof => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
 async fn commit_remote(
     raw: &RawSftpSession,
     source: &str,
@@ -1014,6 +1085,27 @@ fn rename_error(error: ProtocolError) -> SftpError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sibling_batches_require_distinct_names_in_the_same_source_and_destination() {
+        let file = |local: &str, remote: &str| Job {
+            local: local.into(),
+            remote: remote.into(),
+            directory: false,
+            replace: false,
+            size: 1,
+        };
+        for (local, remote) in [
+            ("docs/b", "/other/b"),
+            ("other/b", "/docs/b"),
+            ("docs/b", "/docs/a"),
+            ("docs/a", "/docs/b"),
+        ] {
+            let jobs = [file("docs/a", "/docs/a"), file(local, remote)];
+            assert_eq!(batch_size(&jobs), 1, "{local} {remote}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn local_identity_changes_with_source_replacement() {

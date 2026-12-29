@@ -1,5 +1,46 @@
 use super::*;
 use crate::terminal::{SearchHighlight, Snapshot};
+use std::sync::Arc;
+
+#[test]
+fn live_output_rematches_only_the_changed_logical_line() {
+    let mut terminal = Terminal::new(80, 24, 100);
+    terminal.feed(&b"word\r\n".repeat(23));
+    terminal.begin_selection(1, 0, SelectionKind::Word);
+    let before = terminal.snapshot();
+    assert_eq!(marked(&before).len(), 23 * 4);
+    MATCH_ROWS.set(0);
+    terminal.feed(b"word");
+    let after = terminal.snapshot();
+    assert_eq!(marked(&after).len(), 24 * 4);
+    assert_eq!(MATCH_ROWS.get(), 1);
+    MATCH_ROWS.set(0);
+    terminal.scroll_fractional(0.25);
+    assert_eq!(marked(&terminal.snapshot()).len(), 24 * 4);
+    assert_eq!(MATCH_ROWS.get(), 0);
+}
+
+#[test]
+fn rewrites_and_delimiter_changes_refresh_soft_wraps_without_syntax_highlighting() {
+    let mut terminal = Terminal::new(6, 6, 100);
+    terminal.set_highlight(false);
+    terminal.set_word_delimiters("");
+    terminal.feed(b"word\r\n abc word\r\nword-x");
+    terminal.begin_selection(1, 0, SelectionKind::Word);
+    let before = terminal.snapshot();
+    assert_eq!(marked(&before).len(), 8);
+    assert!(before.lines[1].cells[5].selection_match);
+    MATCH_ROWS.set(0);
+    terminal.feed(b"\x1b[3;1HX");
+    let after = terminal.snapshot();
+    assert_eq!(marked(&after).len(), 4);
+    assert!(!after.lines[1].cells[5].selection_match);
+    assert_eq!(MATCH_ROWS.get(), 2);
+    terminal.set_word_delimiters("-");
+    let delimited = terminal.snapshot();
+    assert_eq!(marked(&delimited).len(), 8);
+    assert!(delimited.lines[3].cells[0].selection_match);
+}
 
 fn marked(snapshot: &Snapshot) -> Vec<(usize, usize)> {
     snapshot
@@ -107,11 +148,7 @@ fn single_click_blank_line_selection_and_large_selections_do_not_flash_matches()
     assert!(marked(&terminal.snapshot()).is_empty());
     terminal.select_all();
     assert!(terminal.selection_query().is_none());
-    assert!(
-        terminal
-            .selection_visible_marks(&terminal.viewport())
-            .is_none()
-    );
+    assert!(marked(&terminal.snapshot()).is_empty());
     terminal.begin_selection(0, 0, SelectionKind::Word);
     assert_eq!(marked(&terminal.snapshot()).len(), 6);
 }
@@ -292,23 +329,23 @@ fn unchanged_view_reuses_cache_and_offscreen_selection_only_matches_visible_outp
     terminal.feed(b"word\r\nother\r\nword\r\nother\r\nword");
     terminal.scroll(2);
     terminal.begin_selection(1, 0, SelectionKind::Word);
-    let first = terminal
-        .selection_visible_marks(&terminal.viewport())
-        .unwrap();
-    assert!(Arc::ptr_eq(
-        &first,
-        &terminal
-            .selection_visible_marks(&terminal.viewport())
-            .unwrap()
-    ));
+    let first = terminal.snapshot();
+    MATCH_ROWS.set(0);
+    let second = terminal.snapshot();
+    assert_eq!(MATCH_ROWS.get(), 0);
+    assert!(
+        first
+            .lines
+            .iter()
+            .zip(&second.lines)
+            .all(|(a, b)| Arc::ptr_eq(&a.cells, &b.cells))
+    );
     terminal.scroll(-2);
     assert_eq!(terminal.selected_text().as_deref(), Some("word"));
-    assert_eq!(marked(&terminal.snapshot()).len(), 8);
-    let next = terminal
-        .selection_visible_marks(&terminal.viewport())
-        .unwrap();
-    assert!(!Arc::ptr_eq(&first, &next));
-    assert_eq!(next.len(), 60);
+    let next = terminal.snapshot();
+    assert_eq!(marked(&next).len(), 8);
+    assert_eq!(MATCH_ROWS.get(), 2);
+    assert!(Arc::ptr_eq(&first.lines[2].cells, &next.lines[0].cells));
 }
 
 #[test]
@@ -316,18 +353,12 @@ fn overlong_words_and_combining_sequences_are_bounded_before_matching() {
     let mut terminal = Terminal::new(300, 4, 100);
     terminal.feed("a".repeat(MAX_QUERY_CELLS + 1).as_bytes());
     terminal.begin_selection(0, 0, SelectionKind::Word);
-    assert!(
-        terminal
-            .selection_visible_marks(&terminal.viewport())
-            .is_none()
-    );
+    assert!(terminal.selection_query().is_none());
+    assert!(marked(&terminal.snapshot()).is_empty());
     terminal.clear_selection();
     terminal.feed(b"\r\n");
     terminal.feed(format!("{} ", format!("a{}", "\u{301}".repeat(32)).repeat(20)).as_bytes());
     terminal.begin_selection(0, 1, SelectionKind::Word);
-    assert!(
-        terminal
-            .selection_visible_marks(&terminal.viewport())
-            .is_none()
-    );
+    assert!(terminal.selection_query().is_none());
+    assert!(marked(&terminal.snapshot()).is_empty());
 }

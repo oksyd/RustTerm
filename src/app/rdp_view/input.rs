@@ -1505,11 +1505,14 @@ impl RdpView {
         if !self.config.clipboard || !self.input_enabled() {
             return;
         }
+        // Until the new format list arrives even a late reply belongs to the
+        // previous selection. begin_clipboard consumes the pending copy.
+        let refresh = self.clipboard.awaiting_copy_offer();
         let Some(revision) = self.begin_clipboard(cx) else {
             return;
         };
         let sequence = file_clipboard::sequence();
-        if self.clipboard.remote_content.is_none() && self.clipboard.remote.is_none() {
+        if refresh || (self.clipboard.remote_content.is_none() && self.clipboard.remote.is_none()) {
             let local = self.read_clipboard(cx);
             if self.send(
                 RdpCommand::Clipboard {

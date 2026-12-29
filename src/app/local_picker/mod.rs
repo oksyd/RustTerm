@@ -490,6 +490,7 @@ impl Picker {
                         }
                     }
                     Err(err) => {
+                        this.history.failed(&visit, &err);
                         this.error = Some(err.to_string());
                         if let Visit::Input { refresh, .. } = visit {
                             this.needs_refresh |= refresh;

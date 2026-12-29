@@ -11,6 +11,7 @@ mod selection;
 #[cfg(test)]
 mod selection_tests;
 mod sql;
+pub(super) use sql::SqlCompletions;
 
 use self::history::{Edit, History, Snapshot};
 use crate::app::ui;
@@ -23,7 +24,7 @@ use gpui::{
 };
 use rustterm::i18n::{Message, tr};
 use std::ops::Range;
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use zeroize::Zeroizing;
 
 pub(super) const MAX_INPUT_BYTES: usize = 65_536;
@@ -112,6 +113,7 @@ pub struct TextInput {
     borderless: bool,
     size: InputSize,
     multiline: bool,
+    line_breaks: Vec<usize>,
     multiline_height: f32,
     mode: TextMode,
     reveal_cursor: bool,
@@ -123,6 +125,8 @@ pub struct TextInput {
     menu: Option<Box<menu::Menu>>,
     bounds: Option<Bounds<Pixels>>,
     layout: Vec<InputLine>,
+    #[cfg(test)]
+    layout_rows_visited: usize,
     scroll_x: Pixels,
     scroll_y: Pixels,
     interaction: selection::Interaction,
@@ -158,6 +162,7 @@ impl TextInput {
             borderless: false,
             size: InputSize::Normal,
             multiline: false,
+            line_breaks: Vec::new(),
             multiline_height: 180.,
             mode: TextMode::Plain,
             reveal_cursor: true,
@@ -169,6 +174,8 @@ impl TextInput {
             menu: None,
             bounds: None,
             layout: Vec::new(),
+            #[cfg(test)]
+            layout_rows_visited: 0,
             scroll_x: px(0.),
             scroll_y: px(0.),
             interaction: selection::Interaction::Idle,
@@ -239,25 +246,27 @@ impl TextInput {
         }
     }
 
-    pub fn set_sql_dialect(&mut self, engine: rustterm::config::SqlEngine, cx: &mut Context<Self>) {
+    pub(super) fn set_sql_editor(&mut self, catalog: SqlCompletions, cx: &mut Context<Self>) {
         if self.password {
+            return;
+        }
+        if let Some(editor) = &mut self.sql
+            && editor.catalog.engine == catalog.engine
+        {
+            editor.catalog = catalog;
+            editor.completion = None;
+            cx.notify();
             return;
         }
         self.mode = TextMode::Literal;
         self.multiline = true;
+        self.index_lines();
         if self.size == InputSize::Inline {
             self.size = InputSize::Normal;
         }
-        self.sql = Some(sql::Editor::new(engine, &self.content));
+        self.sql = Some(sql::Editor::new(catalog, &self.content));
         self.reveal_cursor = true;
         cx.notify();
-    }
-
-    pub fn set_sql_completions(&mut self, identifiers: Vec<String>, cx: &mut Context<Self>) {
-        if let Some(editor) = &mut self.sql {
-            editor.set_identifiers(identifiers);
-            cx.notify();
-        }
     }
 
     pub fn execution_sql(&self) -> Result<&str, &'static str> {
@@ -271,7 +280,7 @@ impl TextInput {
             let range = rustterm::database::sql::statement_range(
                 &self.content,
                 self.cursor,
-                editor.engine,
+                editor.catalog.engine,
             )?;
             Ok(&self.content[range])
         } else {
@@ -358,6 +367,7 @@ impl TextInput {
         self.menu = None;
         self.interaction = selection::Interaction::Idle;
         self.content = text;
+        self.index_lines();
         self.hide_password();
         self.validation_error = None;
         self.invalid = false;
@@ -549,6 +559,7 @@ impl TextInput {
         }
         self.mode = TextMode::Literal;
         self.multiline = multiline && !self.password;
+        self.index_lines();
         if self.size == InputSize::Inline {
             self.size = InputSize::Normal;
         }
@@ -633,14 +644,17 @@ impl TextInput {
     fn cancel_composition(&mut self) {
         if let Some(original) = self.original.take() {
             self.content = original.text;
+            self.index_lines();
             self.anchor = original.anchor;
             self.cursor = original.cursor;
+            if let Some(editor) = &mut self.sql {
+                editor.refresh(&self.content);
+            }
+        } else if let Some(editor) = &mut self.sql {
+            editor.completion = None;
         }
         self.marked = None;
         self.reveal_edit_cursor();
-        if let Some(editor) = &mut self.sql {
-            editor.refresh(&self.content);
-        }
     }
 
     fn accepts_text(&self, window: &Window) -> bool {
@@ -702,39 +716,77 @@ impl TextInput {
             self.reject_edit(i18n_key::REDIS_TEXT_IS_LIMITED_TO_64_KIB, cx);
             return false;
         }
-        let mut next = String::with_capacity(self.content.len() - range.len() + text.len());
-        next.push_str(&self.content[..range.start]);
-        next.push_str(&text);
-        next.push_str(&self.content[range.end..]);
-        self.commit_text(next, range.start + text.len(), edit, cx);
+        self.commit_text(range.clone(), &text, edit, cx);
+        if self.multiline {
+            self.update_lines(&range, &text);
+        }
         self.reveal_cursor = true;
         if let Some(editor) = &mut self.sql {
-            let completing = editor.completion.is_some() && self.original.is_none();
-            editor.refresh(&self.content);
-            if completing {
-                editor.complete(&self.content, self.cursor);
-            }
+            editor.edit(
+                &self.content,
+                range,
+                self.original.is_none().then_some(self.cursor),
+            );
         }
         true
     }
 
-    fn commit_text(&mut self, next: String, cursor: usize, edit: Edit, cx: &Context<Self>) {
-        self.menu = None;
-        let previous = Snapshot {
-            text: std::mem::replace(&mut self.content, Zeroizing::new(next)),
+    fn edit_buffer(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        edit: Edit,
+        reuse: bool,
+    ) -> Option<Snapshot> {
+        let len = self.content.len() - range.len() + text.len();
+        if reuse && len <= self.content.capacity() {
+            self.content.replace_range(range, text);
+            return None;
+        }
+        // Leave space for a typing burst. Allocate a fresh string on growth
+        // so Zeroizing still wipes the previous allocation.
+        let capacity = if !self.password && matches!(edit, Edit::Typing | Edit::Preedit) {
+            (len + 64).min(MAX_INPUT_BYTES)
+        } else {
+            len
+        };
+        let mut next = String::with_capacity(capacity);
+        next.push_str(&self.content[..range.start]);
+        next.push_str(text);
+        next.push_str(&self.content[range.end..]);
+        let old = std::mem::replace(&mut self.content, Zeroizing::new(next));
+        (!reuse).then_some(Snapshot {
+            text: old,
             anchor: self.anchor,
             cursor: self.cursor,
-        };
+        })
+    }
+
+    fn commit_text(&mut self, range: Range<usize>, text: &str, edit: Edit, cx: &Context<Self>) {
+        self.menu = None;
+        let now = cx.background_executor().now();
+        let cursor = range.start + text.len();
+        // The initial composition or undo step already owns the original value.
+        let reuse = !self.password
+            && (self.original.is_some() || self.history.continues(edit, self.selection(), now));
+        let changed = self.content[range.clone()] != *text;
+        let previous = self.edit_buffer(range, text, edit, reuse);
         self.cursor = cursor;
         self.anchor = cursor;
         if edit == Edit::Preedit {
-            self.original.get_or_insert(previous);
+            if self.original.is_none() {
+                self.original = previous;
+            }
             return;
         }
         // A committed composition replaces the original selection in one step.
-        let before = self.original.take().unwrap_or(previous);
+        let changed = self
+            .original
+            .as_ref()
+            .map_or(changed, |original| self.content != original.text);
+        let before = self.original.take().or(previous);
         // A valid replacement confirms the previous value even if it is identical.
-        if self.content == before.text {
+        if !changed {
             if self.edit_rejected() {
                 self.validation_error = None;
             }
@@ -742,8 +794,7 @@ impl TextInput {
         }
         self.validation_error = None;
         if !self.password {
-            self.history
-                .record(before, edit, cursor, cx.background_executor().now());
+            self.history.record(before, edit, cursor, now);
         }
     }
 
@@ -929,6 +980,49 @@ impl TextInput {
             byte
         }
     }
+
+    // Byte offsets refer to the displayed text, including any IME preedit.
+    // The first line and a trailing empty line need no extra sentinel entries.
+    fn index_lines(&mut self) {
+        self.line_breaks.clear();
+        if self.multiline {
+            self.line_breaks
+                .extend(self.content.match_indices('\n').map(|(offset, _)| offset));
+        }
+    }
+
+    fn update_lines(&mut self, range: &Range<usize>, inserted: &str) {
+        let first = self.line_breaks.partition_point(|&i| i < range.start);
+        let tail = self.line_breaks.partition_point(|&i| i < range.end);
+        if range.len() != inserted.len() {
+            for offset in &mut self.line_breaks[tail..] {
+                *offset = *offset - range.len() + inserted.len();
+            }
+        }
+        self.line_breaks.splice(
+            first..tail,
+            inserted.match_indices('\n').map(|(i, _)| range.start + i),
+        );
+    }
+
+    fn row_range(&self, row: usize) -> Range<usize> {
+        let start = if row == 0 {
+            0
+        } else {
+            self.line_breaks[row - 1] + 1
+        };
+        let end = self
+            .line_breaks
+            .get(row)
+            .copied()
+            .unwrap_or(self.content.len());
+        start..end
+    }
+
+    fn line_count(&self) -> usize {
+        self.line_breaks.len() + 1
+    }
+
     fn line_height(&self, bounds: Bounds<Pixels>) -> Pixels {
         if self.multiline {
             px(20.)
@@ -987,19 +1081,10 @@ impl TextInput {
         });
         let empty = self.content.is_empty();
         let height = self.line_height(bounds);
-        let cursor_row = if self.multiline {
-            self.content[..self.cursor]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count()
-        } else {
-            0
-        };
-        let line_count = if self.multiline {
-            self.content.bytes().filter(|byte| *byte == b'\n').count() + 1
-        } else {
-            1
-        };
+        let cursor_row = self
+            .line_breaks
+            .partition_point(|&offset| offset < self.cursor);
+        let line_count = self.line_count();
         let reveal = std::mem::take(&mut self.reveal_cursor);
         let y = height * cursor_row as f32;
         if reveal
@@ -1021,24 +1106,22 @@ impl TextInput {
         let first = (f32::from(self.scroll_y) / f32::from(height)).max(0.) as usize;
         let visible = (f32::from(bounds.size.height) / f32::from(height)).ceil() as usize + 1;
         self.layout.clear();
-        let mut offset = 0;
-        for (row, text) in self.content.split('\n').enumerate() {
-            let range = offset..offset + text.len();
-            offset = range.end + 1;
-            if self.multiline && row < first {
-                continue;
+        #[cfg(test)]
+        {
+            self.layout_rows_visited = 0;
+        }
+        for row in first..(first + visible).min(line_count) {
+            #[cfg(test)]
+            {
+                self.layout_rows_visited += 1;
             }
-            if self.multiline && row >= first + visible {
-                break;
-            }
+            let range = self.row_range(row);
             let text: SharedString = if empty {
                 tr(self.placeholder.as_ref()).to_owned().into()
             } else if self.password_masked() {
                 "•".repeat(self.content.chars().count()).into()
-            } else if self.multiline {
-                text.to_owned().into()
             } else {
-                self.content.to_string().into()
+                self.content[range.clone()].to_owned().into()
             };
             let run = TextRun {
                 len: text.len(),
@@ -1076,18 +1159,7 @@ impl TextInput {
                 &runs,
                 None,
             );
-            self.layout.push(InputLine {
-                range: if self.multiline {
-                    range
-                } else {
-                    0..self.content.len()
-                },
-                row,
-                shaped,
-            });
-            if !self.multiline {
-                break;
-            }
+            self.layout.push(InputLine { range, row, shaped });
         }
         let narrowed = previous.filter(|old| old.size.width > bounds.size.width);
         if (reveal || narrowed.is_some())
@@ -1142,7 +1214,7 @@ impl TextInput {
         let delta = event.delta.pixel_delta(px(20.));
         let x = scrolled_offset(self.scroll_x, delta.x, self.horizontal_scroll_limit(bounds));
         let y = if self.multiline {
-            let lines = self.content.bytes().filter(|byte| *byte == b'\n').count() + 1;
+            let lines = self.line_count();
             let limit = (px(20.) * lines as f32 - bounds.size.height).max(px(0.));
             scrolled_offset(self.scroll_y, delta.y, limit)
         } else {
@@ -1175,7 +1247,7 @@ impl TextInput {
                 offset: f32::from(self.scroll_x),
             },
             ui::ScrollAxis::Vertical => {
-                let lines = self.content.bytes().filter(|byte| *byte == b'\n').count() + 1;
+                let lines = self.line_count();
                 ui::ScrollMetrics {
                     viewport: f32::from(bounds.size.height),
                     content: lines as f32 * f32::from(self.line_height(bounds)),
@@ -1783,9 +1855,12 @@ fn grapheme_boundary(text: &str, byte: usize) -> usize {
     if byte >= text.len() {
         return text.len();
     }
-    text.grapheme_indices(true)
-        .rev()
-        .find_map(|(index, _)| (index <= byte).then_some(index))
+    // Search backwards from the character containing this byte, not from EOF.
+    let after = text.ceil_char_boundary(byte + 1);
+    GraphemeCursor::new(after, text.len(), true)
+        .prev_boundary(text, 0)
+        .ok()
+        .flatten()
         .unwrap_or(0)
 }
 

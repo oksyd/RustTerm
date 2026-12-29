@@ -324,32 +324,45 @@ fn track_bounds(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static SLOT_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn marker_slots(
     rows: &[SearchMarker],
     current: Option<usize>,
     content: f32,
     slots: usize,
 ) -> impl Iterator<Item = (usize, SearchMarker, bool)> {
-    let rows = if slots > 0 && content > 0. { rows } else { &[] };
+    let mut rows = if slots > 0 && content > 0. { rows } else { &[] };
     let slot = move |row: usize| {
+        #[cfg(test)]
+        SLOT_PROBES.update(|n| n + 1);
         (((row as f32 + 0.5) / content * slots as f32) as usize).min(slots.saturating_sub(1))
     };
     let active = current.map(slot);
-    rows.chunk_by(move |a, b| slot(a.row) == slot(b.row))
-        .map(move |group| {
-            let index = slot(group[0].row);
-            let selected = active == Some(index);
-            let marker = if selected {
-                group
-                    .iter()
-                    .find(|m| Some(m.row) == current)
-                    .copied()
-                    .unwrap_or(group[0])
-            } else {
-                group[0]
-            };
-            (index, marker, selected)
-        })
+    std::iter::from_fn(move || {
+        let first = *rows.first()?;
+        let index = slot(first.row);
+        // Bound the search by this group of hits, even when the rest of the
+        // history is long. A single hit or a pair needs no binary search.
+        let mut upper = 1;
+        while rows.get(upper).is_some_and(|m| slot(m.row) == index) {
+            upper *= 2;
+        }
+        let lower = upper / 2 + 1;
+        let count =
+            lower + rows[lower..upper.min(rows.len())].partition_point(|m| slot(m.row) == index);
+        let (group, rest) = rows.split_at(count);
+        rows = rest;
+        let selected = active == Some(index);
+        let marker = current
+            .filter(|_| selected)
+            .and_then(|row| group.binary_search_by_key(&row, |m| m.row).ok())
+            .map_or(first, |i| group[i]);
+        Some((index, marker, selected))
+    })
 }
 
 #[derive(Clone)]
@@ -782,6 +795,31 @@ mod tests {
             row,
             line_id: row as u64,
         }
+    }
+
+    #[test]
+    fn paired_search_hits_keep_the_active_target_with_linear_work() {
+        let rows: Vec<_> = (0..512).map(marker).collect();
+        SLOT_PROBES.set(0);
+        let ticks: Vec<_> = marker_slots(&rows, Some(257), 512., 256).collect();
+        assert_eq!(ticks.len(), 256);
+        assert_eq!(ticks[128], (128, marker(257), true));
+        assert_eq!(ticks[255], (255, marker(510), false));
+        let probes = SLOT_PROBES.get();
+        assert!(probes <= 2 * rows.len(), "examined {probes} positions");
+    }
+
+    #[test]
+    fn dense_search_ticks_skip_hidden_matches_and_keep_the_active_click_target() {
+        let rows: Vec<_> = (0..10_000).map(marker).collect();
+        SLOT_PROBES.set(0);
+        let ticks: Vec<_> = marker_slots(&rows, Some(4999), 10_000., 100).collect();
+        assert_eq!(ticks.len(), 100);
+        assert_eq!(ticks[0], (0, marker(0), false));
+        assert_eq!(ticks[49], (49, marker(4999), true));
+        assert_eq!(ticks[99], (99, marker(9900), false));
+        let probes = SLOT_PROBES.get();
+        assert!(probes < rows.len() / 4, "examined {probes} positions");
     }
 
     #[test]

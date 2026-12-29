@@ -6,8 +6,14 @@ pub(super) use picker::DatabasePicker;
 
 use super::*;
 use gpui::{AnyElement, MouseButton, Pixels, Point, div, prelude::*, px, rgb, uniform_list};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use ui::Icon;
+
+#[cfg(test)]
+thread_local! {
+    static OBJECT_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static OBJECT_FILTER_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum GroupKey {
@@ -34,28 +40,64 @@ pub(super) struct ObjectMenu {
     selected: usize,
 }
 
+#[derive(Clone, Copy)]
+struct ObjectRef {
+    index: usize,
+    view: bool,
+}
+
+impl ObjectRef {
+    fn ordered(tables: &[TableInfo], grouped: bool) -> Vec<Self> {
+        let mut items: Vec<_> = tables
+            .iter()
+            .enumerate()
+            .map(|(index, table)| Self {
+                index,
+                view: dialect::is_view(table),
+            })
+            .collect();
+        let key = |item: &Self| {
+            (
+                item.schema(tables, grouped),
+                item.view,
+                &tables[item.index].name,
+            )
+        };
+        items.sort_by(|a, b| {
+            #[cfg(test)]
+            OBJECT_COMPARISONS.update(|count| count + 1);
+            key(a).cmp(&key(b))
+        });
+        items
+    }
+
+    fn schema(self, tables: &[TableInfo], grouped: bool) -> &str {
+        if grouped {
+            &tables[self.index].schema
+        } else {
+            ""
+        }
+    }
+}
+
+// Filtering preserves catalog order, so each schema and kind occupies a
+// contiguous run. Changing a fold only needs to project the matching rows.
 fn object_rows(
     tables: &[TableInfo],
-    visible: &[usize],
+    visible: &[ObjectRef],
     grouped: bool,
     collapsed: &BTreeSet<GroupKey>,
 ) -> Vec<ObjectRow> {
-    let mut schemas = BTreeMap::<&str, [Vec<usize>; 2]>::new();
-    for &i in visible {
-        schemas
-            .entry(if grouped { &tables[i].schema } else { "" })
-            .or_default()[usize::from(dialect::is_view(&tables[i]))]
-        .push(i);
-    }
-    let mut rows = Vec::new();
-    for (schema, mut kinds) in schemas {
+    let mut rows = Vec::with_capacity(visible.len());
+    for objects in visible.chunk_by(|a, b| a.schema(tables, grouped) == b.schema(tables, grouped)) {
+        let schema = objects[0].schema(tables, grouped);
         if grouped {
             let key = GroupKey::Schema(schema.into());
             let expanded = !collapsed.contains(&key);
             rows.push(ObjectRow::Group {
                 key,
                 label: schema.into(),
-                count: kinds.iter().map(Vec::len).sum(),
+                count: objects.len(),
                 depth: 0,
                 expanded,
             });
@@ -63,16 +105,13 @@ fn object_rows(
                 continue;
             }
         }
-        for (kind, items) in kinds.iter_mut().enumerate() {
-            if items.is_empty() {
-                continue;
-            }
-            items.sort_by(|a, b| tables[*a].name.cmp(&tables[*b].name));
-            let key = GroupKey::Kind(schema.into(), kind == 1);
+        for items in objects.chunk_by(|a, b| a.view == b.view) {
+            let views = items[0].view;
+            let key = GroupKey::Kind(schema.into(), views);
             let expanded = !collapsed.contains(&key);
             rows.push(ObjectRow::Group {
                 key,
-                label: tr(if kind == 1 {
+                label: tr(if views {
                     i18n_key::DATABASE_VIEWS
                 } else {
                     i18n_key::DATABASE_TABLES
@@ -83,8 +122,8 @@ fn object_rows(
                 expanded,
             });
             if expanded {
-                rows.extend(items.iter().map(|&index| ObjectRow::Object {
-                    index,
+                rows.extend(items.iter().map(|item| ObjectRow::Object {
+                    index: item.index,
                     depth: usize::from(grouped) + 1,
                 }));
             }
@@ -279,7 +318,11 @@ impl DatabaseView {
             );
         }
         let count = if filtering {
-            format!("{} / {}", self.navigation.visible.len(), self.tables.len())
+            format!(
+                "{} / {}",
+                self.navigation.visible().len(),
+                self.tables.len()
+            )
         } else {
             self.tables.len().to_string()
         };
@@ -609,6 +652,55 @@ mod tests {
     use super::*;
 
     #[gpui::test]
+    fn incremental_tree_filter_reuses_sorted_candidates_until_metadata_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = database_pane(app);
+        view.update_in(cx, |view, _, cx| {
+            view.tables = ["orders_22", "invoices", "orders_21", "orders_31", "staff"]
+                .into_iter()
+                .map(|name| TableInfo {
+                    schema: "main".into(),
+                    name: name.into(),
+                    kind: "TABLE".into(),
+                })
+                .collect();
+            view.filter_tables(cx);
+            let visible = |view: &DatabaseView| {
+                view.object_rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        ObjectRow::Object { index, .. } => Some(*index),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(visible(view), [1, 2, 0, 3, 4]);
+            view.table_filter
+                .update(cx, |input, cx| input.set_value("Orders", cx));
+            view.filter_objects(true, cx);
+            assert_eq!(visible(view), [2, 0, 3]);
+            OBJECT_FILTER_VISITS.set(0);
+            OBJECT_COMPARISONS.set(0);
+            view.table_filter
+                .update(cx, |input, cx| input.set_value("ORDERS_2", cx));
+            view.filter_objects(true, cx);
+            assert_eq!(visible(view), [2, 0]);
+            assert_eq!(
+                (OBJECT_FILTER_VISITS.get(), OBJECT_COMPARISONS.get()),
+                (3, 0)
+            );
+            view.table_filter
+                .update(cx, |input, cx| input.set_value("order", cx));
+            view.filter_objects(true, cx);
+            assert_eq!(visible(view), [2, 0, 3]);
+            view.tables = vec![view.tables[1].clone(), view.tables[3].clone()];
+            view.filter_tables(cx);
+            assert_eq!(visible(view), [1]);
+        });
+    }
+
+    #[gpui::test]
     fn search_from_sessions_opens_a_visible_object_browser(app: &mut gpui::TestAppContext) {
         let (view, cx) = database_pane(app);
         view.update_in(cx, |view, window, cx| {
@@ -679,6 +771,36 @@ mod tests {
         });
     }
     #[test]
+    fn object_catalog_sorts_by_schema_kind_and_name_without_changing_table_ids() {
+        let tables = [
+            ("reports", "hourly", "MATERIALIZED VIEW"),
+            ("shared", "events", "TABLE"),
+            ("reports", "jobs", "TABLE"),
+            ("reports", "daily", "VIEW"),
+            ("shared", "events", "VIEW"),
+        ]
+        .map(|(schema, name, kind)| TableInfo {
+            schema: schema.into(),
+            name: name.into(),
+            kind: kind.into(),
+        });
+        for (grouped, expected) in [(true, [2, 3, 0, 1, 4]), (false, [1, 2, 3, 4, 0])] {
+            let catalog = ObjectRef::ordered(&tables, grouped);
+            OBJECT_COMPARISONS.set(0);
+            let rows = object_rows(&tables, &catalog, grouped, &BTreeSet::new());
+            let indices: Vec<_> = rows
+                .iter()
+                .filter_map(|row| match row {
+                    ObjectRow::Group { .. } => None,
+                    ObjectRow::Object { index, .. } => Some(*index),
+                })
+                .collect();
+            assert_eq!(indices, expected);
+            assert_eq!(OBJECT_COMPARISONS.get(), 0);
+        }
+    }
+
+    #[test]
     fn filters_reveal_matches_in_collapsed_schema_and_view_groups() {
         let tables = vec![
             TableInfo {
@@ -696,9 +818,10 @@ mod tests {
             GroupKey::Schema("report".into()),
             GroupKey::Kind("app".into(), false),
         ]);
-        let rows = object_rows(&tables, &[0, 1], true, &collapsed);
+        let items = ObjectRef::ordered(&tables, true);
+        let rows = object_rows(&tables, &items, true, &collapsed);
         assert!(!rows.iter().any(|r| matches!(r, ObjectRow::Object { .. })));
-        let rows = object_rows(&tables, &[1], true, &BTreeSet::new());
+        let rows = object_rows(&tables, &items[1..], true, &BTreeSet::new());
         assert!(matches!(
             rows.last(),
             Some(ObjectRow::Object { index: 1, depth: 2 })

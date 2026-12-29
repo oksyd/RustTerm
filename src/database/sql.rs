@@ -133,7 +133,7 @@ pub enum Kind {
     Operator,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub range: Range<usize>,
     pub kind: Kind,
@@ -148,7 +148,18 @@ fn word_continue(ch: char) -> bool {
 }
 
 pub fn lex(text: &str, engine: SqlEngine) -> Vec<Token> {
-    lex_with_rules(text, engine, rules(engine)[0])
+    tokens_from(text, engine, 0).collect()
+}
+
+/// Scan tokens beginning at a known token boundary. Ranges stay relative
+/// to the full query, preserving look-behind such as PostgreSQL escape strings.
+/// An invalid UTF-8 byte offset produces an empty iterator.
+pub fn tokens_from(
+    text: &str,
+    engine: SqlEngine,
+    start: usize,
+) -> impl Iterator<Item = Token> + '_ {
+    scan(text, engine, rules(engine)[0], start)
 }
 
 #[derive(Clone, Copy)]
@@ -198,13 +209,16 @@ fn rules(engine: SqlEngine) -> &'static [QuoteRules] {
     }
 }
 
-fn lex_with_rules(text: &str, engine: SqlEngine, rules: QuoteRules) -> Vec<Token> {
+fn scan(
+    text: &str,
+    engine: SqlEngine,
+    rules: QuoteRules,
+    mut i: usize,
+) -> impl Iterator<Item = Token> + '_ {
     let bytes = text.as_bytes();
-    let mut tokens = Vec::new();
-    let mut i = 0;
-    while i < bytes.len() {
+    std::iter::from_fn(move || {
         let start = i;
-        let ch = text[i..].chars().next().unwrap();
+        let ch = text.get(i..)?.chars().next()?;
         let mut complete = true;
         let kind;
         if ch.is_whitespace() {
@@ -323,13 +337,12 @@ fn lex_with_rules(text: &str, engine: SqlEngine, rules: QuoteRules) -> Vec<Token
             i += ch.len_utf8();
             kind = Kind::Operator;
         }
-        tokens.push(Token {
+        Some(Token {
             range: start..i,
             kind,
             complete,
-        });
-    }
-    tokens
+        })
+    })
 }
 
 fn dollar_tag(text: &str) -> Option<usize> {
@@ -413,7 +426,7 @@ fn statements_with_rules(
     engine: SqlEngine,
     rules: QuoteRules,
 ) -> Result<Vec<Statement>, &'static str> {
-    let tokens = lex_with_rules(text, engine, rules);
+    let tokens: Vec<_> = scan(text, engine, rules, 0).collect();
     let mut statements = Vec::new();
     let mut start = None;
     let mut end = 0;
@@ -532,6 +545,18 @@ mod tests {
 
     fn at(text: &str, needle: &str, engine: SqlEngine) -> String {
         text[statement_range(text, text.find(needle).unwrap(), engine).unwrap()].to_owned()
+    }
+
+    #[test]
+    fn token_iteration_preserves_escaped_strings_and_rejects_invalid_offsets() {
+        let text = "中 E'one\\'two' FROM t";
+        let engine = SqlEngine::Postgres;
+        let start = text.find('\'').unwrap();
+        let token = tokens_from(text, engine, start).next().unwrap();
+        assert_eq!(&text[token.range], "'one\\'two'");
+        for offset in [1, text.len(), usize::MAX] {
+            assert!(tokens_from(text, engine, offset).next().is_none());
+        }
     }
 
     #[test]

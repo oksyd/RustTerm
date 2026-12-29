@@ -51,7 +51,9 @@ impl Interaction {
             } else if !down && next.start > 0 {
                 line_range(text, next.start - 1)
             } else {
-                break;
+                // A partial page or another arrow at the edge reaches the
+                // document boundary. Keep the column for the return trip.
+                return (if down { text.len() } else { 0 }, column);
             };
         }
         let target = text[next.clone()]
@@ -101,14 +103,15 @@ impl TextInput {
 
     pub(super) fn horizontal_offset(&self, forward: bool, by_word: bool) -> usize {
         if !by_word {
-            let mut boundaries = self.content.grapheme_indices(true).map(|(i, _)| i);
+            let mut cursor = GraphemeCursor::new(self.cursor, self.content.len(), true);
             return if forward {
-                boundaries
-                    .find(|&i| i > self.cursor)
-                    .unwrap_or(self.content.len())
+                cursor.next_boundary(&self.content, 0)
             } else {
-                boundaries.rfind(|&i| i < self.cursor).unwrap_or(0)
-            };
+                cursor.prev_boundary(&self.content, 0)
+            }
+            .ok()
+            .flatten()
+            .unwrap_or(self.cursor);
         }
         // Word boundaries must not disclose the structure of a secret.
         if self.password {

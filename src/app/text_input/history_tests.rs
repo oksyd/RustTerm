@@ -352,7 +352,10 @@ fn modified_enter_preserves_single_line_fields_and_sql_shortcuts(app: &mut gpui:
     assert!(matches!(events.try_recv(), Ok(InputEvent::Submit)));
 
     input.update(cx, |field, cx| {
-        field.set_sql_dialect(rustterm::config::SqlEngine::Postgres, cx);
+        field.set_sql_editor(
+            SqlCompletions::new(rustterm::config::SqlEngine::Postgres, vec![]),
+            cx,
+        );
     });
     cx.simulate_keystrokes("ctrl-a alt-enter");
     input.read_with(cx, |field, _| {
@@ -407,6 +410,77 @@ fn edit_insert_shortcuts_share_clipboard_and_history(app: &mut gpui::TestAppCont
             .as_deref(),
         Some("t")
     );
+}
+
+#[gpui::test]
+fn continuous_sql_edits_reuse_the_working_text_and_keep_undo_boundaries(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, ref mut cx) = focused_input(app, "", false);
+    let sql = "SELECT 1234;\n".repeat(512);
+    input.update_in(cx, |field, window, cx| {
+        field.set_sql_editor(
+            SqlCompletions::new(rustterm::config::SqlEngine::Postgres, vec![]),
+            cx,
+        );
+        field.set_value(&sql, cx);
+        field.replace_text_in_range(None, "a", window, cx);
+        let typing = field.content.as_ptr();
+        for ch in ["b", "c", "d"] {
+            field.replace_text_in_range(None, ch, window, cx);
+            assert_eq!(
+                field.content.as_ptr(),
+                typing,
+                "typing rebuilt the document"
+            );
+        }
+        assert_eq!(field.value(), format!("{sql}abcd"));
+        field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        let composing = field.content.as_ptr();
+        field.replace_and_mark_text_in_range(None, "nin", None, window, cx);
+        assert_eq!(
+            field.content.as_ptr(),
+            composing,
+            "preedit rebuilt the document"
+        );
+        field.replace_text_in_range(None, "您", window, cx);
+        assert_eq!(field.value(), format!("{sql}abcd您"));
+        field.restore_edit(false, cx);
+        assert_eq!(field.value(), format!("{sql}abcd"));
+        field.restore_edit(false, cx);
+        assert_eq!(field.value(), sql);
+        field.restore_edit(true, cx);
+        assert_eq!(field.value(), format!("{sql}abcd"));
+    });
+    cx.simulate_keystrokes("backspace");
+    let deleting = input.read_with(cx, |field, _| field.content.as_ptr());
+    cx.simulate_keystrokes("backspace backspace");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), format!("{sql}a"));
+        assert_eq!(
+            field.content.as_ptr(),
+            deleting,
+            "deleting rebuilt the document"
+        );
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), format!("{sql}abcd"))
+    });
+}
+
+#[gpui::test]
+fn a_typing_burst_that_grows_the_buffer_is_one_undo_step(app: &mut gpui::TestAppContext) {
+    let (input, ref mut cx) = focused_input(app, "prefix", false);
+    input.update_in(cx, |field, window, cx| {
+        for _ in 0..32 {
+            field.replace_text_in_range(None, "词", window, cx);
+        }
+        field.restore_edit(false, cx);
+        assert_eq!(field.value(), "prefix");
+        field.restore_edit(true, cx);
+        assert_eq!(field.value(), format!("prefix{}", "词".repeat(32)));
+    });
 }
 
 #[gpui::test]
@@ -533,11 +607,48 @@ fn edit_history_cannot_restore_a_line_break_in_a_single_line_cell(app: &mut gpui
 }
 
 #[gpui::test]
+fn sql_line_and_token_indexes_track_edits_composition_and_undo(app: &mut gpui::TestAppContext) {
+    use rustterm::{config::SqlEngine, database::sql::lex};
+
+    let (input, ref mut cx) = focused_input(app, "", false);
+    let check = |input: &TextInput, expected: &str| {
+        assert_eq!(input.content.as_str(), expected);
+        let offsets: Vec<_> = expected.match_indices('\n').map(|(i, _)| i).collect();
+        assert_eq!(input.line_breaks, offsets);
+        assert_eq!(
+            input.sql.as_ref().unwrap().tokens,
+            lex(expected, SqlEngine::Postgres)
+        );
+    };
+    input.update_in(cx, |input, window, cx| {
+        input.set_sql_editor(SqlCompletions::new(SqlEngine::Postgres, vec![]), cx);
+        input.set_value("SELECT 1;\nSELECT 2;\n", cx);
+        input.replace(7..10, "名;\n\n", cx);
+        check(input, "SELECT 名;\n\nSELECT 2;\n");
+        input.replace_and_mark_text_in_range(Some(7..11), "字", None, window, cx);
+        check(input, "SELECT 字SELECT 2;\n");
+        input.replace_and_mark_text_in_range(None, "字段", None, window, cx);
+        check(input, "SELECT 字段SELECT 2;\n");
+        input.cancel_composition();
+        check(input, "SELECT 名;\n\nSELECT 2;\n");
+        input.restore_edit(false, cx);
+        check(input, "SELECT 1;\nSELECT 2;\n");
+        input.restore_edit(true, cx);
+        check(input, "SELECT 名;\n\nSELECT 2;\n");
+    });
+}
+
+#[gpui::test]
 fn edit_history_treats_sql_completion_as_a_single_edit(app: &mut gpui::TestAppContext) {
     let (input, ref mut cx) = test_window(app, |window, cx| {
         let mut input = TextInput::new("", false, cx);
-        input.set_sql_dialect(rustterm::config::SqlEngine::Postgres, cx);
-        input.set_sql_completions(vec!["customers".into()], cx);
+        input.set_sql_editor(
+            SqlCompletions::new(
+                rustterm::config::SqlEngine::Postgres,
+                vec!["customers".into()],
+            ),
+            cx,
+        );
         input.set_value("SELECT * FROM cu", cx);
         window.activate_window();
         input.focus_handle().focus(window, cx);

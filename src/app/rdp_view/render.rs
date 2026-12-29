@@ -4,9 +4,10 @@ use gpui::{
     MouseButton, MouseDownEvent, MouseMoveEvent, canvas, div, point, px, rgb, size,
 };
 use rustterm::i18n::messages as i18n_key;
-use rustterm::rdp::{RDP_TILE_SIZE, RdpTile};
+use rustterm::rdp::{RDP_TILE_SIZE, RdpTile, TileBase};
 use std::{sync::Weak, time::Instant};
 use ui::Icon;
+pub(super) use ui::desktop::{padded_tile_bounds, retire_images, tile_bounds};
 
 mod band;
 use band::{Difference, RetainedBand};
@@ -20,6 +21,7 @@ pub(super) struct DesktopImages {
 struct TileImage {
     revision: u64,
     source: Weak<RdpTile>,
+    base_pixels: TileBase,
     region: Bounds<u16>,
     sprite: TileSprite,
     uploaded: bool,
@@ -38,6 +40,23 @@ enum TileSprite {
 enum TilePaint {
     Solid(gpui::Rgba),
     Image(Arc<RenderImage>),
+}
+
+impl TilePaint {
+    fn paint(
+        self,
+        core: Bounds<Pixels>,
+        dimensions: gpui::Size<u16>,
+        window: &mut Window,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::Solid(color) => {
+                window.paint_quad(gpui::fill(core, color));
+                Ok(())
+            }
+            Self::Image(image) => ui::desktop::paint_tile(window, core, dimensions, image),
+        }
+    }
 }
 
 const DESKTOP_BACKGROUND: u32 = 0x151619;
@@ -96,6 +115,7 @@ impl TileImage {
         Ok(Self {
             revision,
             source: Arc::downgrade(source),
+            base_pixels: TileBase::default(),
             region: Bounds::new(point(source.x, source.y), size(source.width, source.height)),
             sprite: TileSprite::Pending(source.clone()),
             uploaded: false,
@@ -109,16 +129,18 @@ impl TileImage {
             TileSprite::Ready(TilePaint::Image(image)) => Some(image),
             _ => None,
         };
-        primary.into_iter().chain(self.band.map(|band| band.base))
+        primary
+            .into_iter()
+            .chain(self.band.into_iter().flat_map(RetainedBand::into_images))
     }
 
-    fn uploaded_base(&self) -> Option<&Arc<RenderImage>> {
+    fn retained_base(&self) -> Option<&TilePaint> {
         if let Some(band) = &self.band {
             Some(&band.base)
-        } else if self.uploaded
-            && let TileSprite::Ready(TilePaint::Image(image)) = &self.sprite
+        } else if let TileSprite::Ready(paint) = &self.sprite
+            && (self.uploaded || matches!(paint, TilePaint::Solid(_)))
         {
-            Some(image)
+            Some(paint)
         } else {
             None
         }
@@ -131,50 +153,61 @@ impl TileImage {
         native: bool,
         retired: &mut Vec<Arc<RenderImage>>,
     ) -> Result<(), rustterm::rdp::RdpError> {
-        let previous = std::mem::replace(self, Self::new(source, revision)?);
+        let mut previous = std::mem::replace(self, Self::new(source, revision)?);
         if native
             && source.width > 2
             && source.height > 2
             && self.region == previous.region
-            && let Some(base) = previous.uploaded_base()
+            && let Some(base) = previous.retained_base()
         {
-            match band::difference(source, base) {
-                Difference::Identical => {
-                    self.sprite = TileSprite::Ready(TilePaint::Image(base.clone()));
-                    self.uploaded = true;
-                    if previous.band.is_none() {
-                        self.revision = previous.revision;
-                    }
-                }
-                Difference::Band(change) => {
-                    self.band = Some(RetainedBand {
-                        base: base.clone(),
-                        change,
-                        source: source.clone(),
-                    })
-                }
-                Difference::Full => {}
+            self.retain_changes(source, base, previous.base_pixels.comparison_areas(source));
+            if self.band.is_none() && self.retained_base().is_some() && previous.band.is_none() {
+                self.revision = previous.revision;
             }
         }
-        if self.uploaded_base().is_some() {
-            self.previous_band = previous
-                .band
-                .as_ref()
-                .map(|band| band.change.region(previous.region));
+        if self.retained_base().is_some() {
+            self.base_pixels = std::mem::take(&mut previous.base_pixels);
+            self.previous_band = previous.band.as_ref().map(RetainedBand::bounds);
         }
-        let retained = self.uploaded_base();
-        retired.extend(
-            previous
-                .into_images()
-                .filter(|image| retained.is_none_or(|base| !Arc::ptr_eq(base, image))),
-        );
+        let retained = self.retained_base();
+        retired.extend(previous.into_images().filter(
+            |image| !matches!(retained, Some(TilePaint::Image(base)) if Arc::ptr_eq(base, image)),
+        ));
         Ok(())
+    }
+
+    fn retain_changes(
+        &mut self,
+        source: &Arc<RdpTile>,
+        base: &TilePaint,
+        areas: impl Iterator<Item = rustrdp::graphics::Damage>,
+    ) {
+        let mut overlays = None;
+        for area in areas {
+            match band::difference(source, base, area) {
+                Difference::Full => return,
+                Difference::Identical => {}
+                Difference::Region(next) => match &mut overlays {
+                    None => overlays = Some(RetainedBand::new(base.clone(), source.clone(), next)),
+                    Some(band) => band.add(next),
+                },
+            }
+        }
+        if let Some(band) = overlays {
+            if band.saves_pixels() {
+                self.band = Some(band);
+            }
+        } else {
+            self.sprite = TileSprite::Ready(base.clone());
+            self.uploaded = matches!(base, TilePaint::Image(_));
+        }
     }
 
     fn restore_full_texture(&mut self, retired: &mut Vec<Arc<RenderImage>>) {
         if let Some(band) = self.band.take() {
-            retired.push(band.base);
-            let previous = std::mem::replace(&mut self.sprite, TileSprite::Pending(band.source));
+            let previous =
+                std::mem::replace(&mut self.sprite, TileSprite::Pending(band.source.clone()));
+            retired.extend(band.into_images());
             if let TileSprite::Ready(TilePaint::Image(image)) = previous {
                 retired.push(image);
             }
@@ -190,14 +223,12 @@ impl TileImage {
         dimensions: (u16, u16),
         scale: f32,
     ) -> bool {
-        let band = self
-            .band
-            .as_ref()
-            .map(|band| band.change.region(self.region));
-        (band.is_none() && self.previous_band.is_none())
-            || [band, self.previous_band]
-                .into_iter()
-                .flatten()
+        (self.band.is_none() && self.previous_band.is_none())
+            || self
+                .band
+                .iter()
+                .flat_map(RetainedBand::regions)
+                .chain(self.previous_band)
                 .any(|region| tile_bounds(region, desktop, dimensions, scale).intersects(&visible))
     }
 
@@ -215,11 +246,14 @@ impl TileImage {
             TileSprite::Pending(source) => source,
         };
         let started = Instant::now();
-        let (paint, bytes) = if let Some(color) = opaque_fill(&source.pixels) {
+        if self.band.is_none() {
+            self.base_pixels = source.pixels.texture_base();
+        }
+        let (paint, bytes) = if let Some(color) = source.pixels.packed().and_then(opaque_fill) {
             (TilePaint::Solid(color), 0)
         } else {
             let buffer = if let Some(band) = &self.band {
-                tile_region_buffer(source, band.change.region(self.region))?
+                tile_region_buffer(source, band.region)?
             } else {
                 tile_buffer(source)?
             };
@@ -245,56 +279,33 @@ impl TileImage {
         if bounds.is_empty() || !bounds.intersects(&visible) {
             return Ok(None);
         }
-        let (region, core) = if let Some(band) = &self.band {
-            let region = band.change.region(self.region);
-            let core = tile_bounds(region, desktop, dimensions, scale);
-            let image_bounds = desktop_tile_image_bounds(bounds, self.region.size, scale);
-            for clip in band.change.outside(bounds, core) {
-                let clip = clip.intersect(&visible);
-                if !clip.is_empty() {
+        let mut bytes = 0;
+        let (region, core) = if let Some(band) = &mut self.band {
+            let to_bounds = |region| tile_bounds(region, desktop, dimensions, scale);
+            let core = to_bounds(band.region);
+            for clip in band::outside(bounds, core) {
+                band.for_each_uncovered(clip.intersect(&visible), &to_bounds, &mut |clip| {
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                        window.paint_image(
-                            image_bounds,
-                            image_bounds,
-                            Default::default(),
-                            band.base.clone(),
-                            0,
-                            false,
-                        )
-                    })?;
-                }
+                        band.base.clone().paint(bounds, self.region.size, window)
+                    })
+                })?;
             }
-            (region, core)
+            bytes += band.paint_extra(to_bounds, visible, window, prepared)?;
+            (band.region, core)
         } else {
             (self.region, bounds)
         };
-        match self.prepare_visible(core, visible, prepared)? {
-            Some(TilePaint::Image(image)) => {
-                let image_bounds = desktop_tile_image_bounds(core, region.size, scale);
-                let bytes = if self.uploaded {
-                    0
-                } else {
-                    image.as_bytes(0).map_or(0, <[u8]>::len)
-                };
-                window.with_content_mask(Some(ContentMask { bounds: core }), |window| {
-                    window.paint_image(
-                        image_bounds,
-                        image_bounds,
-                        Default::default(),
-                        image,
-                        0,
-                        false,
-                    )
-                })?;
-                self.uploaded = true;
-                Ok(Some(bytes))
-            }
-            Some(TilePaint::Solid(color)) => {
-                window.paint_quad(gpui::fill(core, color));
-                Ok(Some(0))
-            }
-            None => Ok(Some(0)), // Only the retained portion was visible.
+        let Some(paint) = self.prepare_visible(core, visible, prepared)? else {
+            return Ok(Some(bytes));
+        };
+        if let TilePaint::Image(image) = &paint
+            && !self.uploaded
+        {
+            bytes += image.as_bytes(0).map_or(0, <[u8]>::len);
         }
+        paint.paint(core, region.size, window)?;
+        self.uploaded = true;
+        Ok(Some(bytes))
     }
 }
 
@@ -1174,26 +1185,6 @@ fn frame_needs_redraw(
     metadata_changed || frames.borrow().has_changed()
 }
 
-// An image may have been painted in a synchronous draw that GPUI has not yet
-// submitted. In particular, Blade queues atlas uploads until submission and
-// reuses texture IDs after drop_image. Removing an image immediately can make
-// those queued uploads target a different texture. Keep every retired batch
-// alive through an intervening submission, including consecutive redraws.
-pub(in crate::app) fn retire_images(window: &Window, images: Vec<Arc<RenderImage>>) {
-    if images.is_empty() {
-        return;
-    }
-    window.on_next_frame(move |window, _| {
-        // GPUI presents a pending draw after these callbacks even when the
-        // window is clean. The following callback runs after that submission.
-        window.on_next_frame(move |window, _| {
-            for image in images {
-                let _ = window.drop_image(image);
-            }
-        });
-    });
-}
-
 pub(super) fn desktop_bounds(
     viewport: Bounds<Pixels>,
     desktop: (u16, u16),
@@ -1291,29 +1282,15 @@ fn tile_region_buffer(
 ) -> Result<image::RgbaImage, rustterm::rdp::RdpError> {
     let stride = usize::from(tile.width) * 4;
     let row_len = usize::from(region.size.width) * 4;
-    let mut pixels = Vec::with_capacity((row_len + 8) * (usize::from(region.size.height) + 2));
     let first = region.top() - tile.y;
-    let last = first + region.size.height - 1;
-    // GPUI's atlas uses linear sampling without per-image UV clamping. Repeat
-    // one pixel around the image so magnification cannot sample another tile.
     let x = usize::from(region.left() - tile.x) * 4;
-    for y in std::iter::once(first)
-        .chain(first..=last)
-        .chain(std::iter::once(last))
-    {
-        let offset = usize::from(y) * stride + x;
-        let row = &tile.pixels[offset..offset + row_len];
-        pixels.extend_from_slice(&row[..4]);
-        pixels.extend_from_slice(row);
-        pixels.extend_from_slice(&row[row.len() - 4..]);
-    }
-    // Published tiles contain validated packed BGRA, which GPUI consumes
-    // directly despite image's RgbaImage type name.
-    image::RgbaImage::from_raw(
-        u32::from(region.size.width) + 2,
-        u32::from(region.size.height) + 2,
-        pixels,
-    )
+    ui::desktop::padded_bgra(region.size, |y, pixels| {
+        let offset = usize::from(first + y) * stride + x;
+        tile.pixels
+            .for_each_row_part(offset..offset + row_len, |part| {
+                pixels.extend_from_slice(part)
+            });
+    })
     .ok_or(rustterm::rdp::RdpError::Protocol(
         "desktop tile pixel buffer",
     ))
@@ -1331,36 +1308,6 @@ fn validate_tile(tile: &RdpTile) -> Result<(), rustterm::rdp::RdpError> {
         ));
     }
     Ok(())
-}
-
-pub(super) fn tile_bounds(
-    region: Bounds<u16>,
-    desktop: Bounds<Pixels>,
-    dimensions: (u16, u16),
-    device_scale: f32,
-) -> Bounds<Pixels> {
-    // Transform shared edges from desktop coordinates, rather than accumulating
-    // rounded tile widths: neighboring tiles must meet at fractional fit scales.
-    let map = |point: Point<u16>| {
-        let logical = desktop.origin
-            + gpui::point(
-                desktop.size.width * (f32::from(point.x) / f32::from(dimensions.0)),
-                desktop.size.height * (f32::from(point.y) / f32::from(dimensions.1)),
-            );
-        (logical * device_scale).map(|coordinate| coordinate.round()) / device_scale
-    };
-    Bounds::from_corners(map(region.origin), map(region.bottom_right()))
-}
-
-pub(super) fn padded_tile_bounds(
-    core: Bounds<Pixels>,
-    dimensions: gpui::Size<u16>,
-) -> Bounds<Pixels> {
-    let gutter = point(
-        core.size.width / f32::from(dimensions.width),
-        core.size.height / f32::from(dimensions.height),
-    );
-    Bounds::from_corners(core.origin - gutter, core.bottom_right() + gutter)
 }
 
 pub(super) fn desktop_tile_image_bounds(
@@ -1601,7 +1548,7 @@ mod tests {
                 y: 0,
                 width: 1,
                 height: 1,
-                pixels: vec![sequence, 0, 0, 255],
+                pixels: vec![sequence, 0, 0, 255].into(),
             })],
             remote_windows: vec![],
             acknowledgement: None,
@@ -1622,7 +1569,9 @@ mod tests {
                 y: 0,
                 width: RDP_TILE_SIZE,
                 height: 2,
-                pixels: [shade, 0, 0, 255].repeat(usize::from(RDP_TILE_SIZE) * 2),
+                pixels: [shade, 0, 0, 255]
+                    .repeat(usize::from(RDP_TILE_SIZE) * 2)
+                    .into(),
             })
         };
         let columns = 8;
@@ -1799,7 +1748,7 @@ mod tests {
             y: 0,
             width: 1,
             height: 1,
-            pixels: vec![1, 2, 3, 255],
+            pixels: vec![1, 2, 3, 255].into(),
         });
         let tiles = std::slice::from_ref(&tile);
         let mut images = DesktopImages::default();
@@ -1808,7 +1757,7 @@ mod tests {
         images.update(2, tiles, true, &mut retired).unwrap();
         assert_eq!(images.tiles[0].revision, 1);
         let changed = Arc::new(RdpTile {
-            pixels: vec![3, 2, 1, 255],
+            pixels: vec![3, 2, 1, 255].into(),
             ..(*tile).clone()
         });
         images.update(3, &[changed], true, &mut retired).unwrap();
@@ -1824,6 +1773,7 @@ mod tests {
                 images.tiles.push(TileImage {
                     revision: 1,
                     source: Weak::new(),
+                    base_pixels: TileBase::default(),
                     region: Bounds::new(
                         point(x, y),
                         size(
@@ -1935,13 +1885,13 @@ mod tests {
     }
 
     #[test]
-    fn native_desktop_uploads_only_the_changed_rows_of_a_painted_tile() {
+    fn native_desktop_uploads_only_the_changed_pixel_of_a_painted_tile() {
         let mut source = RdpTile {
             x: 0,
             y: 0,
             width: 510,
             height: 510,
-            pixels: [10, 20, 30, 255].repeat(510 * 510),
+            pixels: [10, 20, 30, 255].repeat(510 * 510).into(),
         };
         source.pixels[0] = 99;
         let mut images = DesktopImages::default();
@@ -1966,7 +1916,7 @@ mod tests {
             .update(2, &[Arc::new(source)], true, &mut retired)
             .unwrap();
         let band = texture(&mut images.tiles[0]);
-        assert_eq!(band.as_bytes(0).unwrap().len(), 512 * 3 * 4);
+        assert_eq!(band.as_bytes(0).unwrap().len(), 3 * 3 * 4);
         assert!(retired.is_empty(), "still drawing the original texture");
         assert_ne!(base.id, band.id);
     }
@@ -1985,7 +1935,7 @@ mod tests {
                     y: 0,
                     width: 2,
                     height: 1,
-                    pixels: vec![0, 0, 0, 255, value, 2, 3, 255],
+                    pixels: vec![0, 0, 0, 255, value, 2, 3, 255].into(),
                 })],
                 remote_windows: Vec::new(),
                 acknowledgement: None,
@@ -2300,7 +2250,7 @@ mod tests {
             y: 0,
             width: 41,
             height: 19,
-            pixels: [17, 53, 149, 255].repeat(41 * 19),
+            pixels: [17, 53, 149, 255].repeat(41 * 19).into(),
         });
         let mut tile = TileImage::new(&source, 1).unwrap();
         let bounds = Bounds::new(point(px(0.), px(0.)), size(px(41.), px(19.)));
@@ -2327,7 +2277,7 @@ mod tests {
                     y: 0,
                     width: 3,
                     height: 2,
-                    pixels,
+                    pixels: pixels.into(),
                 }),
                 1,
             )
@@ -2350,7 +2300,7 @@ mod tests {
                 y: 0,
                 width: 1,
                 height: 1,
-                pixels: pixel.to_vec(),
+                pixels: pixel.to_vec().into(),
             })
         };
         let mut images = DesktopImages::default();
@@ -2444,7 +2394,7 @@ mod tests {
                 y: 0,
                 width,
                 height,
-                pixels,
+                pixels: pixels.into(),
             };
             assert!(tile_buffer(&tile).is_err());
         }
@@ -2457,7 +2407,7 @@ mod tests {
             y: 0,
             width: 2,
             height: 2,
-            pixels: vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255],
+            pixels: vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255].into(),
         };
         let buffer = tile_buffer(&tile).unwrap();
         assert_eq!(buffer.dimensions(), (4, 4));
@@ -2514,7 +2464,7 @@ mod tests {
             y: 0,
             width: 9,
             height: 9,
-            pixels: [0, 0, 0, 255].repeat(81),
+            pixels: [0, 0, 0, 255].repeat(81).into(),
         };
         tile.pixels[(4 * 9 + 4) * 4] = 255;
         let texture = tile_buffer(&tile).unwrap();

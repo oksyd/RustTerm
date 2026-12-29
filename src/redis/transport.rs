@@ -21,6 +21,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Socket for T {}
 
 struct Budget {
     remaining: AtomicUsize,
+    page_metadata: AtomicUsize,
     exceeded: AtomicBool,
     nodes: AtomicUsize,
 }
@@ -28,12 +29,14 @@ impl Budget {
     fn new() -> Self {
         Self {
             remaining: AtomicUsize::new(MAX_RESPONSE_BYTES),
+            page_metadata: AtomicUsize::new(0),
             exceeded: AtomicBool::new(false),
             nodes: AtomicUsize::new(0),
         }
     }
     fn reset(&self) {
         self.remaining.store(MAX_RESPONSE_BYTES, Ordering::Relaxed);
+        self.page_metadata.store(0, Ordering::Relaxed);
         self.nodes.store(0, Ordering::Relaxed);
     }
     fn limit(&self) -> io::Error {
@@ -67,6 +70,19 @@ impl LengthGuard {
             }
             if !self.line.ends_with(b"\r\n") {
                 continue;
+            }
+            // Only the two leading RESP integers (PTTL and length) of a page
+            // are separate replies. Their bytes must not shrink the data cap.
+            let metadata = budget.page_metadata.load(Ordering::Relaxed);
+            if metadata != 0 {
+                if self.line[0] == b':' && self.line.len() <= b":-9223372036854775808\r\n".len() {
+                    budget
+                        .remaining
+                        .fetch_add(self.line.len(), Ordering::Relaxed);
+                    budget.page_metadata.store(metadata - 1, Ordering::Relaxed);
+                } else {
+                    budget.page_metadata.store(0, Ordering::Relaxed);
+                }
             }
             match self.line.first() {
                 Some(b'$' | b'*') => {
@@ -233,26 +249,53 @@ impl Connection {
         }
         Ok(())
     }
-    pub async fn query(&mut self, args: Vec<Vec<u8>>) -> Result<redis::Value> {
+    fn begin_request(&self) -> Result<()> {
         if self.driver.is_finished() {
             return Err(RedisError::Disconnected);
         }
         self.budget.reset();
-        let mut command = redis::Cmd::new();
-        for argument in args {
-            command.arg(argument);
+        Ok(())
+    }
+
+    fn request_error(&self, error: &redis::RedisError) -> RedisError {
+        if self.budget.exceeded.load(Ordering::Relaxed) {
+            RedisError::Limit
+        } else {
+            classify(error)
         }
-        command
+    }
+
+    pub async fn query(&mut self, args: Vec<Vec<u8>>) -> Result<redis::Value> {
+        self.begin_request()?;
+        command(args)
             .query_async(&mut self.connection)
             .await
-            .map_err(|error| {
-                if self.budget.exceeded.load(Ordering::Relaxed) {
-                    RedisError::Limit
-                } else {
-                    classify(&error)
-                }
-            })
+            .map_err(|error| self.request_error(&error))
     }
+
+    pub async fn read_page(&mut self, commands: [Vec<Vec<u8>>; 3]) -> Result<[redis::Value; 3]> {
+        self.begin_request()?;
+        self.budget.page_metadata.store(2, Ordering::Relaxed);
+        let mut pipeline = redis::pipe();
+        for args in commands {
+            pipeline.add_command(command(args));
+        }
+        // Keep individual errors so the caller can handle expiration first.
+        self.connection
+            .send_packed_commands(&pipeline, 0, pipeline.len())
+            .await
+            .map_err(|error| self.request_error(&error))?
+            .try_into()
+            .map_err(|_| RedisError::Protocol)
+    }
+}
+
+fn command(args: Vec<Vec<u8>>) -> redis::Cmd {
+    let mut command = redis::Cmd::new();
+    for argument in args {
+        command.arg(argument);
+    }
+    command
 }
 
 async fn secure_stream(config: &RedisConfig, socket: Box<dyn Socket>) -> Result<Box<dyn Socket>> {
@@ -478,6 +521,50 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn metadata_does_not_change_the_page_response_limit() {
+        for extra in [0, 1] {
+            let (client, mut peer) = tokio::io::duplex(MAX_RESPONSE_BYTES + 128);
+            let mut connection = Connection::over_stream(RedisConfig::default(), None, client)
+                .await
+                .unwrap();
+            let commands = [
+                vec![b"PTTL".to_vec(), b"k".to_vec()],
+                vec![b"LLEN".to_vec(), b"k".to_vec()],
+                vec![
+                    b"LRANGE".to_vec(),
+                    b"k".to_vec(),
+                    b"0".to_vec(),
+                    b"1".to_vec(),
+                ],
+            ];
+            let request: Vec<_> = commands
+                .iter()
+                .flat_map(|args| command(args.clone()).get_packed_command())
+                .collect();
+            let size = MAX_RESPONSE_BYTES - 16 + extra;
+            let send = async {
+                let mut received = vec![0; request.len()];
+                peer.read_exact(&mut received).await.unwrap();
+                assert_eq!(received, request);
+                peer.write_all(format!(":-1\r\n:1\r\n*1\r\n${size}\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                peer.write_all(&vec![b'x'; size]).await.unwrap();
+                peer.write_all(b"\r\n").await.unwrap();
+            };
+            let (page, ()) = tokio::join!(connection.read_page(commands), send);
+            if extra == 0 {
+                let [_, _, redis::Value::Array(values)] = page.unwrap() else {
+                    panic!("expected list")
+                };
+                assert_eq!(values, [redis::Value::BulkString(vec![b'x'; size])]);
+            } else {
+                assert_eq!(page, Err(RedisError::Limit));
+            }
+        }
     }
 
     #[tokio::test]

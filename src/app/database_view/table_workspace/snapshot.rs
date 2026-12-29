@@ -3,9 +3,9 @@ use super::*;
 pub(in crate::app::database_view) struct TableSnapshot {
     info: TableInfo,
     schema: Option<TableSchema>,
-    page: Option<TablePage>,
+    page: Option<Arc<LoadedPage>>,
     request: PageRequest,
-    changes: BTreeMap<usize, PendingRow>,
+    changes: Arc<BTreeMap<usize, PendingRow>>,
     submission_uncertain: bool,
     section: TableAction,
     sections: HashMap<TableAction, GridSnapshot>,
@@ -18,7 +18,7 @@ pub(in crate::app::database_view) struct TableSnapshot {
 
 #[derive(PartialEq, Eq)]
 pub(in crate::app::database_view) struct DiscardState {
-    changes: BTreeMap<usize, PendingRow>,
+    changes: Arc<BTreeMap<usize, PendingRow>>,
     submission_uncertain: bool,
     edit: Option<(usize, usize, String, CellMode)>,
 }

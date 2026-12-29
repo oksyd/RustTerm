@@ -113,6 +113,19 @@ impl FolderHistory {
         }
     }
 
+    pub(super) fn failed(&mut self, visit: &Visit, error: &io::Error) {
+        // revisit returns NotFound only after exhausting the whole direction.
+        // Keep the history available for retry on other errors.
+        if let Visit::History(direction) = visit
+            && error.kind() == io::ErrorKind::NotFound
+        {
+            match direction {
+                NavigationDirection::Back => self.back.clear(),
+                NavigationDirection::Forward => self.forward.clear(),
+            }
+        }
+    }
+
     pub(super) fn arrived(
         &mut self,
         previous: &Directory,

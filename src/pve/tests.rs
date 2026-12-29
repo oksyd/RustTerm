@@ -423,7 +423,7 @@ async fn check_console_login(auth: crate::config::PveAuth) {
         loop {
             display.changed().await.unwrap();
             match &*display.borrow_and_update() {
-                Display::Frame(image) if image.bgra == [1, 2, 3, 255] => {
+                Display::Frame(image) if image.tiles[0].bgra.as_slice() == [1, 2, 3, 255] => {
                     assert_eq!((image.width, image.height), (1, 1));
                     break;
                 }

@@ -52,7 +52,7 @@ fn presents_each_frame_crop_fullscreen_on_its_requested_wayland_output() {
                 y: y as u16,
                 width: (r - x) as u16,
                 height: (b - y) as u16,
-                pixels: vec![100 + index as u8; ((r - x) * (b - y) * 4) as usize],
+                pixels: vec![100 + index as u8; ((r - x) * (b - y) * 4) as usize].into(),
             })
         })
         .collect();

@@ -1256,6 +1256,41 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn menu_copy_during_a_remote_copy_never_publishes_the_previous_selection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        cx.update(|window, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string("host text".into()));
+            view.update(cx, |view, cx| {
+                let previous = view.clipboard.revision();
+                view.clipboard
+                    .receive(previous, RdpClipboardEvent::Text("old selection".into()));
+                assert!(view.start_remote_copy(cx));
+                view.handle_event(
+                    RdpEvent::Clipboard {
+                        revision: previous,
+                        event: RdpClipboardEvent::Text("delayed old reply".into()),
+                    },
+                    window,
+                    cx,
+                );
+                view.copy_clipboard(cx);
+                assert_eq!(view.read_clipboard(cx), Ok(Some("host text".into())));
+                let revision = view.clipboard.revision();
+                for event in [
+                    RdpClipboardEvent::Offer,
+                    RdpClipboardEvent::Text("new selection".into()),
+                ] {
+                    view.handle_event(RdpEvent::Clipboard { revision, event }, window, cx);
+                }
+                assert_eq!(view.read_clipboard(cx), Ok(Some("new selection".into())));
+            });
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn terminal_copy_then_immediate_shift_paste_preserves_the_remote_selection(
         app: &mut gpui::TestAppContext,
     ) {
