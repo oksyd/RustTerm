@@ -3,6 +3,10 @@
 ### ⚡ Performance
 
 - Reduce rendering, data browsing, and file transfer overhead
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.60
 ## [0.1.59] - 2026-12-28
 
 ### 🐛 Bug Fixes
