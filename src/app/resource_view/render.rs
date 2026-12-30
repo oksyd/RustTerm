@@ -77,18 +77,11 @@ impl Render for ResourceView {
             .text_size(px(12.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.modifiers.modified() {
-                    return;
+                if ui::prompt::scroll_details(&this.scroll, event) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                match event.keystroke.key.as_str() {
-                    "home" => this.scroll.set_offset(Default::default()),
-                    "end" => this.scroll.set_offset(-this.scroll.max_offset()),
-                    key if ui::prompt::page_body(&this.scroll, key) => {}
-                    _ => return,
-                }
-                window.prevent_default();
-                cx.stop_propagation();
-                cx.notify();
             }))
             .on_mouse_down(
                 MouseButton::Left,

@@ -374,6 +374,17 @@ struct Dialog {
     scroll: ScrollHandle,
 }
 
+// Only use Home and End for scrolling when the body has no list selection.
+pub(in crate::app) fn scroll_details(scroll: &ScrollHandle, event: &KeyDownEvent) -> bool {
+    match super::popup::command_key(event) {
+        Some("home") => scroll.set_offset(Default::default()),
+        Some("end") => scroll.set_offset(-scroll.max_offset()),
+        Some(key) => return page_body(scroll, key),
+        None => return false,
+    }
+    true
+}
+
 pub(in crate::app) fn page_body(scroll: &ScrollHandle, key: &str) -> bool {
     let height = scroll.bounds().size.height;
     // Leave one row in view for continuity, even when the footer wraps.

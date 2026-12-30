@@ -44,9 +44,33 @@ pub(crate) fn create_if_absent(destination: &Path, contents: &[u8]) -> Result<bo
     }
 }
 
+/// Holds an exclusive lock until the owner finishes its transaction.
+#[derive(Debug)]
+pub(crate) struct FileLock(fs::File);
+
+impl FileLock {
+    pub(crate) fn try_acquire(file: fs::File) -> std::result::Result<Self, fs::TryLockError> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+
+    #[cfg(all(test, unix))]
+    pub(crate) fn inherited_descriptor(&self) -> fs::File {
+        self.0.try_clone().unwrap()
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep a duplicate open until exec. Closing our
+        // descriptor alone would leave the next transaction locked out.
+        let _ = self.0.unlock();
+    }
+}
+
 /// Exclusively owns a configuration directory for the lifetime of this guard.
 pub struct ConfigLock {
-    file: fs::File,
+    _lock: FileLock,
 }
 
 impl ConfigLock {
@@ -66,19 +90,11 @@ impl ConfigLock {
         }
         let file = options.open(&path)?;
         check_file(&path, &file.metadata()?)?;
-        file.try_lock().map_err(|error| match error {
+        let lock = FileLock::try_acquire(file).map_err(|error| match error {
             fs::TryLockError::WouldBlock => ConfigError::AlreadyRunning,
             fs::TryLockError::Error(error) => ConfigError::Io(error),
         })?;
-        Ok(Self { file })
-    }
-}
-
-impl Drop for ConfigLock {
-    fn drop(&mut self) {
-        // A concurrent fork can keep a duplicate open until exec. Closing our
-        // descriptor alone would leave the next transaction locked out.
-        let _ = self.file.unlock();
+        Ok(Self { _lock: lock })
     }
 }
 
@@ -212,7 +228,7 @@ fn config_lock_can_be_reacquired_while_an_inherited_descriptor_is_open() {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("git-sync");
     let prepare = ConfigLock::acquire(&directory).unwrap();
-    let inherited = prepare.file.try_clone().unwrap();
+    let inherited = prepare._lock.inherited_descriptor();
     drop(prepare);
 
     let _apply = ConfigLock::acquire(&directory).unwrap();

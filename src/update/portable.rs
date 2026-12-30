@@ -1,6 +1,7 @@
 //! Verified Windows ZIP payloads and replacement transactions. No downloaded code
 //! runs during preparation; the existing executable supplies the update helper.
 use super::*;
+use crate::config::storage::FileLock;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -26,7 +27,7 @@ pub(super) struct Prepared {
     pub(super) store: Store,
     pub(super) directory: tempfile::TempDir,
     pub(super) plan_sha256: [u8; 32],
-    _lock: File,
+    _lock: FileLock,
 }
 impl Prepared {
     pub(super) fn handoff(self) {

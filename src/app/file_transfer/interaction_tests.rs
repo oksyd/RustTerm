@@ -1562,13 +1562,25 @@ fn sftp_cancelled_parent_click_keeps_the_address_draft(app: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
-fn holding_alt_up_visits_only_one_parent_folder(app: &mut gpui::TestAppContext) {
+fn sftp_double_click_and_held_alt_up_each_visit_one_parent_folder(app: &mut gpui::TestAppContext) {
     let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
     let (server, files) = test_support::open_files(&ws, dir.path(), cx);
     select_report(&files, cx);
     let client = files.read_with(cx, |view, _| view.client.clone());
     server.block_on(client.mkdir("/data/team")).unwrap();
     files.update_in(cx, |view, _, cx| view.navigate("/data/team".into(), cx));
+    finish_listing(&files, cx);
+
+    // A fast server can return the first listing between clicks.
+    let parent = cx.debug_bounds("sftp-parent").unwrap().center();
+    click(cx, "sftp-parent");
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| assert_eq!(view.directory, "/data"));
+    second_click(cx, parent);
+    finish_listing(&files, cx);
+    files.read_with(cx, |view, _| assert_eq!(view.directory, "/data"));
+
+    cx.simulate_keystrokes("enter");
     finish_listing(&files, cx);
     files.read_with(cx, |view, _| assert_eq!(view.directory, "/data/team"));
 

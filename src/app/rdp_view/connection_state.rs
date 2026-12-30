@@ -310,9 +310,7 @@ impl RdpView {
             .child(self.connection_details(scroll.clone(), window, cx))
             .on_key_down(
                 cx.listener(move |_, event: &gpui::KeyDownEvent, window, cx| {
-                    if let Some(key) = ui::popup::command_key(event)
-                        && ui::prompt::page_body(&scroll, key)
-                    {
+                    if ui::prompt::scroll_details(&scroll, event) {
                         window.prevent_default();
                         cx.stop_propagation();
                         cx.notify();
@@ -448,6 +446,20 @@ mod tests {
         );
         assert!(next.top() + details.size.height > initial.top());
         cx.simulate_keystrokes("pageup");
+        assert_eq!(cx.debug_bounds("rdp-connection-error").unwrap(), initial);
+
+        // Leave room for the retry reason and the previous desktop notice together.
+        cx.simulate_resize(gpui::size(px(320.), px(300.)));
+        cx.run_until_parked();
+        let details = cx.debug_bounds("rdp-state-details").unwrap();
+        let initial = cx.debug_bounds("rdp-connection-error").unwrap();
+        cx.simulate_keystrokes("end");
+        let reason = cx.debug_bounds("rdp-retry-reason").unwrap();
+        assert!(
+            ui::fully_visible(reason, details),
+            "End left the retry reason {reason:?} outside {details:?}"
+        );
+        cx.simulate_keystrokes("home");
         assert_eq!(cx.debug_bounds("rdp-connection-error").unwrap(), initial);
         let mut events = cx.cx.events(&view);
         cx.simulate_keystrokes("enter");

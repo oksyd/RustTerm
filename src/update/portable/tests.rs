@@ -488,6 +488,9 @@ fn abandoned_preparation_is_reclaimed_only_in_the_private_store() {
     let unrelated = store.prefix.join(stage.file_name().unwrap());
     fs::create_dir(&unrelated).unwrap();
     fs::write(unrelated.join("notes"), b"keep").unwrap();
+    // Model a concurrent fork that still has the descriptor when cleanup starts.
+    #[cfg(unix)]
+    let _inherited = prepared._lock.inherited_descriptor();
     prepared.handoff();
     recovery::cleanup_stage(&store, &unrelated, |_| Ok(())).unwrap();
     recovery::cleanup_stage(&store, &stage, |_| Ok(())).unwrap();

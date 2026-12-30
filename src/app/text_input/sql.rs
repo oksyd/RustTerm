@@ -244,6 +244,7 @@ impl TextInput {
         if command && key == "space" {
             if !self.read_only {
                 editor.complete(&self.content, self.cursor);
+                self.reveal_cursor = true;
                 cx.notify();
             }
             return true;
@@ -337,15 +338,15 @@ impl TextInput {
     }
 
     pub(super) fn render_sql_completions(
-        &self,
-        window: &gpui::Window,
+        &mut self,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let completion = self.sql.as_ref()?.completion.as_ref()?;
-        if !self.accepts_text(window) {
+        if self.sql.as_ref()?.completion.is_none() || !self.accepts_text(window) {
             return None;
         }
-        let bounds = self.bounds?;
+        let bounds = self.layout_for_input(window, cx)?;
+        let completion = self.sql.as_ref()?.completion.as_ref()?;
         let line = self
             .layout
             .iter()

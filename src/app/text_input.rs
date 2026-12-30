@@ -571,6 +571,7 @@ impl TextInput {
         if self.password_revealed {
             self.password_revealed = false;
             self.layout.clear();
+            self.reveal_cursor = true;
         }
     }
 
@@ -676,6 +677,7 @@ impl TextInput {
             self.index_lines();
             self.anchor = original.anchor;
             self.cursor = original.cursor;
+            self.reveal_edit_cursor();
             if let Some(editor) = &mut self.sql {
                 editor.refresh(&self.content);
             }
@@ -683,7 +685,6 @@ impl TextInput {
             editor.completion = None;
         }
         self.marked = None;
-        self.reveal_edit_cursor();
     }
 
     fn accepts_text(&self, window: &Window) -> bool {
@@ -1213,10 +1214,10 @@ impl TextInput {
         }
     }
 
-    fn layout_for_ime(&mut self, window: &mut Window, cx: &App) -> Option<Bounds<Pixels>> {
+    fn layout_for_input(&mut self, window: &mut Window, cx: &App) -> Option<Bounds<Pixels>> {
         let bounds = self.bounds?;
-        // The IME can ask for either side of the text/point mapping before
-        // paint. A pending caret reveal also changes the viewport offset.
+        // IME and completion popups need current glyphs and scroll offsets
+        // before the next paint, even when an edit invalidated the caret row.
         if self.reveal_cursor && self.focus.is_focused(window) {
             self.layout(bounds, window, cx);
         } else {
@@ -1891,7 +1892,7 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let bounds = self.layout_for_ime(window, cx)?;
+        let bounds = self.layout_for_input(window, cx)?;
         let range = from_utf16(&self.content, range);
         let line = self
             .layout
@@ -1917,7 +1918,7 @@ impl EntityInputHandler for TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<usize> {
-        self.layout_for_ime(window, cx)?;
+        self.layout_for_input(window, cx)?;
         Some(
             self.content[..self.index_at(point, selection::Unit::Caret)]
                 .encode_utf16()

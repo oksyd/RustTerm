@@ -332,6 +332,10 @@ impl WheelState {
             },
         };
         let take = |remainder: &mut f32, delta: f32| {
+            // A partial step must not eat the first step in the opposite direction.
+            if *remainder * delta < 0. {
+                *remainder = 0.;
+            }
             let total = (*remainder + delta).clamp(-100., 100.);
             let steps = total.trunc() as i32;
             *remainder = total - steps as f32;
@@ -2705,6 +2709,14 @@ mod tests {
             );
             assert_eq!(size, 13.5);
         }
+    }
+
+    #[test]
+    fn reversing_wheel_zoom_responds_to_the_first_full_step() {
+        let mut wheel = WheelState::default();
+        let pixels = |y| ScrollDelta::Pixels(gpui::point(px(0.), px(y)));
+        assert_eq!(wheel.zoom(pixels(60.), 14.), 15.);
+        assert_eq!(wheel.zoom(pixels(-40.), 15.), 14.);
     }
 
     #[test]

@@ -1647,7 +1647,7 @@ impl FileTransferView {
                 )
                 .debug_selector(|| "sftp-parent".into())
                 .map(|button| self.keep_editor_focus(button, cx))
-                .on_click(cx.listener(|this, _, window, cx| this.visit_parent(window, cx))),
+                .on_click(ui::first_click(cx, Self::visit_parent)),
             )
             .child(
                 div()

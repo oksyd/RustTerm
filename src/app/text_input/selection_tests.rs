@@ -316,6 +316,49 @@ fn multiline_layout_tracks_composition_cancellation_undo_and_redo(app: &mut gpui
 }
 
 #[gpui::test]
+fn switching_windows_keeps_the_scrolled_editor_and_selection_until_typing(
+    app: &mut gpui::TestAppContext,
+) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_terminal_paste(cx);
+        field.set_value(
+            format!("command {}\n", "argument ".repeat(80)).repeat(50),
+            cx,
+        );
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.simulate_resize(size(px(400.), px(260.)));
+    cx.simulate_keystrokes("ctrl-home ctrl-shift-right");
+    cx.run_until_parked();
+    let position = input.read_with(cx, |field, _| field.bounds.unwrap().center());
+    cx.simulate_event(gpui::ScrollEvent {
+        position,
+        delta: gpui::ScrollDelta::Pixels(point(px(-200.), px(-350.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    let offset = input.read_with(cx, |field, _| field.scroll_offset());
+    assert!(offset.x > px(0.) && offset.y > px(0.));
+
+    crate::app::switch_windows(cx);
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.scroll_offset(), offset);
+        assert_eq!(field.selected_text(), Some("command "));
+    });
+    cx.simulate_input("show ");
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| {
+        assert!(field.value().starts_with("show argument"));
+        assert_eq!(field.scroll_y, px(0.));
+        let caret = field.line_x(&field.layout[0], field.cursor) - field.scroll_x;
+        assert!((px(0.)..field.bounds.unwrap().size.width).contains(&caret));
+    });
+}
+
+#[gpui::test]
 fn resizing_an_editor_keeps_a_visible_caret_without_interrupting_reading(
     app: &mut gpui::TestAppContext,
 ) {
@@ -451,20 +494,63 @@ fn sql_suggestions_close_on_blur(app: &mut gpui::TestAppContext) {
     assert!(cx.debug_bounds("sql-completion-menu").is_none());
 }
 
+fn scroll_past_sql_caret(input: &gpui::Entity<TextInput>, cx: &mut gpui::VisualTestContext) {
+    let bounds = input.read_with(cx, |field, _| field.bounds.unwrap());
+    cx.simulate_event(gpui::ScrollEvent {
+        position: bounds.origin + point(px(5.), px(5.)),
+        delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-280.))),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| assert!(field.scroll_y > px(0.)));
+    assert!(cx.debug_bounds("sql-completion-menu").is_none());
+}
+
+#[gpui::test]
+fn requesting_sql_suggestions_returns_to_the_caret_before_accepting(
+    app: &mut gpui::TestAppContext,
+) {
+    let query = format!("SELECT * FROM cust{}", "\n-- comment".repeat(20));
+    let (input, cx) = sql_suggestions(app, 180., &query);
+    scroll_past_sql_caret(&input, cx);
+    cx.simulate_keystrokes("ctrl-space");
+    cx.run_until_parked();
+    let menu = cx
+        .debug_bounds("sql-completion-menu")
+        .expect("suggestions at the caret");
+    assert!(ui::fully_visible(
+        cx.debug_bounds("sql-completion-0").unwrap(),
+        menu
+    ));
+    input.read_with(cx, |field, _| assert_eq!(field.scroll_y, px(0.)));
+    cx.simulate_keystrokes("enter");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), query.replacen("cust", "customer_00", 1))
+    });
+}
+
+#[gpui::test]
+fn typing_a_sql_prefix_keeps_the_filtered_suggestions_visible(app: &mut gpui::TestAppContext) {
+    let (input, cx) = sql_suggestions(app, 180., "SELECT * FROM cust");
+    cx.simulate_input("omer_2");
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("sql-completion-0").is_some(),
+        "invisible completion after typing"
+    );
+    cx.simulate_keystrokes("down enter");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), "SELECT * FROM customer_21")
+    });
+}
+
 #[gpui::test]
 fn scrolling_the_query_dismisses_suggestions_and_returns_enter_to_the_editor(
     app: &mut gpui::TestAppContext,
 ) {
     let query = format!("SELECT * FROM cust{}", "\n-- comment".repeat(20));
     let (input, cx) = sql_suggestions(app, 180., &query);
-    let bounds = input.read_with(cx, |field, _| field.bounds.unwrap());
-    cx.simulate_event(gpui::ScrollEvent {
-        position: bounds.origin + gpui::point(px(5.), px(5.)),
-        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-280.))),
-        ..Default::default()
-    });
-    cx.run_until_parked();
-    input.read_with(cx, |field, _| assert!(field.scroll_y > px(0.)));
+    scroll_past_sql_caret(&input, cx);
     cx.simulate_keystrokes("enter");
     input.read_with(cx, |field, _| {
         assert_eq!(field.value(), query.replacen("cust", "cust\n", 1))

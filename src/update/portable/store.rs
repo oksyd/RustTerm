@@ -36,22 +36,20 @@ impl Store {
         Ok(())
     }
 
-    pub(in crate::update) fn lock(&self) -> Result<File> {
+    pub(in crate::update) fn lock(&self) -> Result<FileLock> {
         fs::create_dir_all(&self.root)?;
         self.validate_root()?;
         let path = self.root.join("update.lock");
         if path.try_exists()? {
             regular(&path, false)?;
         }
-        let lock = fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)?;
-        lock.try_lock()
-            .context("Another update is using this portable folder")?;
-        Ok(lock)
+        FileLock::try_acquire(file).context("Another update is using this portable folder")
     }
 
     fn validate_root(&self) -> Result<()> {
