@@ -1,3 +1,13 @@
+## [0.1.62] - 2026-12-30
+
+### 🐛 Bug Fixes
+
+- Improve editor navigation, terminal input, and update locking
+## [0.1.61] - 2026-12-30
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.61
 ## [0.1.60] - 2026-12-29
 
 ### ⚡ Performance
