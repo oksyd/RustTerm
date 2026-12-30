@@ -2,23 +2,20 @@ use super::connections;
 use super::{Modal, Workspace};
 use crate::app::forms::{ProbeScope, ProfileForm, ProfileTest};
 use crate::app::ui::prompt::{
-    CertificateUse, SshHostContext, confirm_ssh_host, pve_certificate_prompt,
+    CertificateUse, ServerTrust, TrustChoice, TrustOrigin, pve_certificate_prompt,
 };
-use futures_util::future::Either;
-use gpui::{App, Context, PromptLevel, Window};
+use gpui::{App, Context, Window};
 use rustterm::config::CredentialStore;
 use rustterm::config::{Connection, CredentialRef, ProcessCredentialStore, Secret, VpnGateway};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
-use std::time::Duration;
 
 use rustterm::{
     connection_probe::{self, ProbeOutcome, ProbePrompts, ProbeRequest},
-    rdp::{CertificateDecision, RdpEvent},
-    session::HostKeyChallenge,
+    rdp::RdpEvent,
 };
 use std::time::Instant;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 impl Workspace {
@@ -157,15 +154,22 @@ impl Workspace {
                         return;
                     },
                     Some(challenge) = hosts.recv() => {
-                        let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
-                            this.prompt_probe_trust(id, ProbeTrust::Ssh(challenge), window, cx);
+                        let _ = this.update(cx, |_, cx| {
+                            Self::prompt_probe_trust(id, ServerTrust::Ssh(challenge), cx);
                         });
                     },
                     Some(event) = certificate_events.recv() => {
-                        if let RdpEvent::CertificateChallenge {host,port,fingerprint,previous_fingerprint,reply}=event {
-                            let (title,detail)=crate::app::ui::prompt::rdp_trust(&host,port,&fingerprint,previous_fingerprint.as_deref());
-                            let _ = Self::update_host(&this, cx.window_handle(), cx, |this, window, cx| {
-                                this.prompt_probe_trust(id, ProbeTrust::Rdp { title,detail,reply }, window, cx);
+                        if let RdpEvent::CertificateChallenge {
+                            host, port, fingerprint, previous_fingerprint, reply,
+                        } = event {
+                            let challenge = ServerTrust::Rdp {
+                                endpoint: rustterm::config::ssh::endpoint(&host, port),
+                                previous_fingerprint,
+                                fingerprint,
+                                reply,
+                            };
+                            let _ = this.update(cx, |_, cx| {
+                                Self::prompt_probe_trust(id, challenge, cx);
                             });
                         }
                     },
@@ -205,7 +209,15 @@ impl Workspace {
             ));
         }
         let mut profile = form.profile(&self.config.profiles, cx)?;
-        let credentials = form.secret_for_test(&self.config.profiles, cx)?;
+        let (reference, provided) = form.secret_for_test(&self.config.profiles, cx)?;
+        let required = connections::needs_password(&profile);
+        if required
+            && provided
+                .as_ref()
+                .is_some_and(|secret| secret.expose().is_empty())
+        {
+            return Err(form.missing_test_credential());
+        }
         let vpn_secret = form.route_password_override(&self.config.profiles, cx)?;
         let tunnel = profile.connection.ssh_profile().map(|id| {
             self.config.profiles.iter()
@@ -213,19 +225,19 @@ impl Workspace {
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!(tr(i18n_key::REDIS_THE_SELECTED_SSH_PROFILE_IS_NO_LONGER_AVAILABLE_CHOOSE_ANOTHER)))
         }).transpose()?;
-        if credentials.1.is_some() {
+        if provided.is_some() {
             profile.connection.set_credential(None);
         }
         let known_hosts = self.path.join("known_hosts.toml");
         Ok(cx.background_executor().spawn(rustterm::connection_progress::Progress::inherit(async move {
-            let secret = resolve_secret(credentials)?;
-            if connections::needs_password(&profile) && secret.expose().is_empty() {
-                return Err(i18n_key::WORKSPACE_ENTER_A_PASSWORD_NO_AUTHENTICATION_REQUEST_HAS_BEEN_SENT.into());
+            let secret = resolve_secret(reference, provided)?;
+            if required && secret.expose().is_empty() {
+                return Err(i18n_key::CONNECTIONS_THE_SAVED_CREDENTIAL_IS_NO_LONGER_AVAILABLE_CHOOSE_REPLACE_AND.into());
             }
             let mut ssh = if let Connection::Ssh(config) = &profile.connection {
                 Some(rustterm::session::SshOptions::from_config(config, &secret, known_hosts))
             } else if let Some(tunnel) = tunnel {
-                let secret = resolve_secret((tunnel.connection.credential_ref(), None))?;
+                let secret = resolve_secret(tunnel.connection.credential_ref(), None)?;
                 if connections::needs_password(&tunnel) && secret.expose().is_empty() {
                     return Err(i18n_key::CONNECTIONS_SAVE_A_PASSWORD_IN_THE_SSH_TUNNEL_PROFILE_BEFORE_TESTING.into());
                 }
@@ -245,60 +257,23 @@ impl Workspace {
         })))
     }
 
-    fn prompt_probe_trust(
-        &mut self,
-        id: usize,
-        challenge: ProbeTrust,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let prompts = self.primary.state.prompts.clone();
-        // Keep native prompts and their permit alive until answered. Cancelling the
-        // test invalidates the answer without allowing another prompt to replace it.
-        cx.spawn_in(window, async move |this, cx| {
-            let permit = loop {
-                if challenge.is_closed() {
-                    return;
-                }
-                let state = this
-                    .update(cx, |this, cx| {
-                        this.profile_test_current(id, cx).then(|| {
-                            this.primary
-                                .state
-                                .visibility
-                                .is_visible()
-                                .then(|| prompts.acquire())
-                                .flatten()
-                        })
-                    })
-                    .ok()
-                    .flatten();
-                match state {
-                    Some(Some(permit)) => break permit,
-                    Some(None) => {
-                        cx.background_executor()
-                            .timer(Duration::from_millis(100))
-                            .await;
-                    }
-                    None => return,
-                }
-            };
-            let response = cx.update(|window, cx| challenge.prompt(window, cx));
-            let accepted = match response {
-                Ok(response) => response.await,
-                Err(_) => false,
-            };
-            let current = this
-                .update(cx, |this, cx| this.profile_test_current(id, cx))
-                .unwrap_or(false);
-            challenge.respond(accepted && current && permit.is_valid());
+    fn prompt_probe_trust(id: usize, mut challenge: ServerTrust, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let answer = challenge
+                .review(TrustOrigin::ProfileTest, &this, cx, |this, cx| {
+                    this.profile_test_current(id, cx)
+                        .then(|| (this.primary.state.clone(), true))
+                })
+                .await;
+            challenge.respond(answer.unwrap_or(TrustChoice::Reject));
         })
         .detach();
     }
 }
 
 fn resolve_secret(
-    (reference, provided): (Option<CredentialRef>, Option<Secret>),
+    reference: Option<CredentialRef>,
+    provided: Option<Secret>,
 ) -> Result<Secret, Message> {
     match (reference, provided) {
         (_, Some(secret)) => Ok(secret),
@@ -306,59 +281,5 @@ fn resolve_secret(
             .get(reference)
             .map_err(Message::from_error),
         (None, None) => Ok(Secret::new(String::new())),
-    }
-}
-
-enum ProbeTrust {
-    Ssh(HostKeyChallenge),
-    Rdp {
-        title: &'static str,
-        detail: Message,
-        reply: oneshot::Sender<CertificateDecision>,
-    },
-}
-
-impl ProbeTrust {
-    fn prompt(&self, window: &mut Window, cx: &mut App) -> impl Future<Output = bool> + use<> {
-        match self {
-            Self::Ssh(challenge) => Either::Left(confirm_ssh_host(
-                challenge,
-                SshHostContext::Probe,
-                window,
-                cx,
-            )),
-            Self::Rdp { title, detail, .. } => {
-                let response = window.prompt(
-                    PromptLevel::Warning,
-                    tr(title),
-                    Some(&detail.render()),
-                    &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::RDP_TRUST_ONCE)],
-                    cx,
-                );
-                Either::Right(async move { response.await == Ok(1) })
-            }
-        }
-    }
-
-    fn is_closed(&self) -> bool {
-        match self {
-            Self::Ssh(challenge) => challenge.reply.is_closed(),
-            Self::Rdp { reply, .. } => reply.is_closed(),
-        }
-    }
-
-    fn respond(self, accepted: bool) {
-        match self {
-            Self::Ssh(challenge) => {
-                let _ = challenge.reply.send(accepted);
-            }
-            Self::Rdp { reply, .. } => {
-                let _ = reply.send(if accepted {
-                    CertificateDecision::Once
-                } else {
-                    CertificateDecision::Reject
-                });
-            }
-        }
     }
 }

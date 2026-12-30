@@ -1,5 +1,6 @@
 use super::menus::{Menu, MenuAction};
 use super::panes::ProfileOpen;
+use super::viewport::RowScroll;
 use super::{
     Workspace,
     connection_labels::{
@@ -7,7 +8,7 @@ use super::{
     },
 };
 use crate::app::connection_kind::ConnectionKind;
-use crate::app::route_labels::{RouteLabels, connection_query, matches_terms};
+use crate::app::route_labels::{ConnectionQuery, RouteLabels, matches_terms};
 use crate::app::ui;
 use crate::app::ui::{Icon, icon, icon_button};
 use crate::app::workspace::targets::PaneProfiles;
@@ -25,9 +26,7 @@ use std::{
 mod drag;
 pub(super) use drag::LibraryDragPreview;
 mod search;
-mod viewport;
 pub(super) use search::LibrarySearch;
-pub(super) use viewport::LibraryScroll;
 
 #[cfg(test)]
 thread_local! { static PROFILE_ROWS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
@@ -75,11 +74,7 @@ pub(super) struct LibraryPosition {
 }
 
 impl LibraryPosition {
-    fn capture(
-        rows: &[LibraryRow],
-        selection: Option<LibraryItem>,
-        scroll: &LibraryScroll,
-    ) -> Self {
+    fn capture(rows: &[LibraryRow], selection: Option<LibraryItem>, scroll: &RowScroll) -> Self {
         let (index, offset) = scroll.logical_scroll_top();
         Self {
             selection,
@@ -144,6 +139,7 @@ struct LibrarySection {
     profiles: Vec<usize>,
     count: usize,
     matched: bool,
+    visible: bool,
     collapsed: bool,
 }
 
@@ -284,6 +280,9 @@ fn indexed_sections(
                             .matches(&config.profiles[index], query)
                 })
                 .collect();
+            let matched = !profiles.is_empty()
+                || (kind.is_none()
+                    && (query.is_empty() || matches_terms(&path.to_lowercase(), query)));
             LibrarySection {
                 header: 0,
                 id,
@@ -291,9 +290,8 @@ fn indexed_sections(
                 name,
                 depth,
                 count: profiles.len(),
-                matched: !profiles.is_empty()
-                    || (kind.is_none()
-                        && (query.is_empty() || matches_terms(&path.to_lowercase(), query))),
+                matched,
+                visible: matched,
                 collapsed: collapsed.contains(&id),
                 path,
                 profiles,
@@ -311,7 +309,7 @@ fn indexed_sections(
             .and_then(|id| indices.get(&id).copied())
         {
             sections[parent].count += sections[index].count;
-            sections[parent].matched |= sections[index].matched;
+            sections[parent].visible |= sections[index].visible;
         }
     }
     let mut hidden_depth = None;
@@ -324,7 +322,7 @@ fn indexed_sections(
             return false;
         }
         hidden_depth = None;
-        if !section.matched {
+        if !section.visible {
             return false;
         }
         if section.collapsed {
@@ -344,6 +342,8 @@ fn indexed_sections(
 #[derive(Default)]
 pub(super) struct LibraryCache {
     pub(super) labels: RefCell<SavedLabels>,
+    // A retry may restore the user's choice only while the same tree is displayed.
+    pub(super) rejected_selection: Option<LibraryItem>,
     tree: RefCell<Option<Rc<LibraryTree>>>,
     repeated: OnceCell<HashSet<Uuid>>,
 }
@@ -351,6 +351,7 @@ pub(super) struct LibraryCache {
 impl LibraryCache {
     fn invalidate_tree(&mut self) {
         self.tree.get_mut().take();
+        self.rejected_selection = None;
     }
 }
 
@@ -362,6 +363,22 @@ struct LibraryTree {
     positions: HashMap<LibraryItem, usize>,
     edges: Rc<[gpui::Pixels]>,
     rows: OnceCell<Rc<[LibraryRow]>>,
+    matches: RefCell<Option<search::Matches>>,
+}
+
+impl LibraryTree {
+    fn filter_choices(&self, current: Option<usize>) -> impl Iterator<Item = usize> {
+        self.sections.iter().flat_map(move |section| {
+            let header = section.header;
+            // A folded heading stands in for hidden matches, including empty
+            // subgroups when the search found no connections.
+            let heading = current == Some(header)
+                || (section.collapsed && section.count != 0)
+                || (!self.has_profiles && (section.matched || section.collapsed));
+            let start = if heading { header } else { header + 1 };
+            start..header + 1 + section.profiles.len()
+        })
+    }
 }
 
 impl Workspace {
@@ -378,7 +395,7 @@ impl Workspace {
         let sections = indexed_sections(
             &self.config,
             &self.library_folds,
-            &self.connection_query,
+            &self.connection_query.text,
             self.connection_type,
             &mut self.library_cache.labels.borrow_mut(),
         );
@@ -405,6 +422,7 @@ impl Workspace {
             positions,
             edges: edges.into(),
             rows: OnceCell::new(),
+            matches: RefCell::default(),
         });
         *cache = Some(tree.clone());
         tree
@@ -412,7 +430,7 @@ impl Workspace {
 
     fn active_folds(&mut self) -> &mut HashSet<Option<Uuid>> {
         self.library_cache.invalidate_tree();
-        if LibraryFolds::filtering(&self.connection_query, self.connection_type) {
+        if LibraryFolds::filtering(&self.connection_query.text, self.connection_type) {
             &mut self.library_folds.filtered
         } else {
             &mut self.library_folds.normal
@@ -428,16 +446,13 @@ impl Workspace {
 
     pub(super) fn escape_connection_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let filter = self.session_filter.read(cx);
-        let has_query = !filter.value().is_empty() || filter.edit_rejected();
-        if self.connection_type.is_some() && has_query {
-            self.session_filter.update(cx, |input, cx| input.clear(cx));
-            self.apply_connection_filter(self.connection_type, cx);
-            return;
-        }
-        let filtered = self.connection_type.is_some() || has_query;
-        self.clear_connection_filter(cx);
-        if filtered && self.sidebar_overlay_active() {
-            self.focus_library(window, cx);
+        // Keep typing in the field until Escape is pressed with no filters left.
+        if !filter.value().is_empty() || filter.edit_rejected() {
+            self.session_filter
+                .update(cx, |input, cx| input.replace_value("", cx));
+        } else if self.connection_type.is_some() {
+            self.apply_connection_filter(None, cx);
+            cx.notify();
         } else {
             self.leave_library(window, cx);
         }
@@ -449,7 +464,7 @@ impl Workspace {
     }
 
     fn reuse_type_view(&mut self) -> bool {
-        let type_only = self.connection_query.is_empty();
+        let type_only = self.connection_query.text.is_empty();
         let previous = self.library_folds.type_view.take();
         let Some(kind) = self.connection_type else {
             return false;
@@ -484,18 +499,22 @@ impl Workspace {
         kind: Option<ConnectionKind>,
         cx: &mut Context<Self>,
     ) {
-        let query = connection_query(self.session_filter.read(cx).value());
+        let query = ConnectionQuery::new(self.session_filter.read(cx).value());
         if self.connection_type == kind && self.connection_query == query {
+            if !self.session_filter.read(cx).edit_rejected()
+                && let Some(item) = self.library_cache.rejected_selection.take()
+            {
+                self.library_selection.get_or_insert(item);
+            }
             return;
         }
         self.connection_type = kind;
         self.connection_query = query;
         self.library_cache.invalidate_tree();
-        cx.notify();
         if self.reuse_type_view() {
             return;
         }
-        let query = self.connection_query.as_str();
+        let query = self.connection_query.text.as_str();
         self.library_folds.filtered.clear();
         if LibraryFolds::filtering(query, self.connection_type) {
             self.library_filter_origin.get_or_insert_with(|| {
@@ -505,9 +524,14 @@ impl Workspace {
                 LibraryPosition::capture(&rows, self.library_selection, &self.sidebar_scroll)
             });
             let tree = self.library_tree();
+            if !tree.has_profiles {
+                self.reveal_library_row(&self.library_rows(), tree.filter_choices(None).next());
+                return;
+            }
             self.library_selection = profile_rows(&tree.sections, &self.config.profiles)
                 .min_by_key(|(_, profile, path)| {
-                    ConnectionRank::profile(profile, query).with_group(Some(path), query)
+                    ConnectionRank::profile(profile, &self.connection_query)
+                        .with_group(Some(path), query)
                 })
                 .map(|(index, profile, _)| {
                     self.sidebar_scroll.scroll_to_item(index);
@@ -535,13 +559,9 @@ impl Workspace {
 
     fn move_filter_selection(&mut self, event: &KeyDownEvent) {
         let rows = self.library_rows();
-        let profiles: Vec<_> = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| matches!(row.item, LibraryItem::Profile(_)).then_some(index))
-            .collect();
-        let current = self.library_index(Some(&profiles));
-        self.move_library_selection(&rows, current, Some(&profiles), event);
+        let current = self.library_index(None);
+        let choices: Vec<_> = self.library_tree().filter_choices(current).collect();
+        self.move_library_selection(&rows, current, Some(&choices), event);
     }
 
     fn library_index(&self, choices: Option<&[usize]>) -> Option<usize> {
@@ -605,7 +625,7 @@ impl Workspace {
                 }
             }
         }
-        cx.notify();
+        window.refresh();
     }
 
     pub(super) fn sidebar_key(
@@ -653,18 +673,19 @@ impl Workspace {
             &self.library_search.query
         };
         // Keep the original keyboard target until the drag is dropped or cancelled.
-        if (cx.has_active_drag() && key != "escape")
-            || ui::speed_search::blocks_activation(field, event, cx)
-        {
+        if cx.has_active_drag() && key != "escape" {
             cx.stop_propagation();
             window.prevent_default();
+            return true;
+        }
+        if ui::speed_search::handle_rejected_key(field, event, window, cx) {
             return true;
         }
         if navigating_filter && vertical {
             self.move_filter_selection(event);
             cx.stop_propagation();
             window.prevent_default();
-            cx.notify();
+            window.refresh();
             return true;
         }
         let input = self.library_search.query.read(cx);
@@ -678,14 +699,18 @@ impl Workspace {
             return false;
         }
         let rows = self.library_rows();
-        let matches = searching.then(|| search::matching_rows(&rows, query));
+        let matches = searching.then(|| self.library_matches(query));
         let activating = context_menu
             || key == "enter"
             || (!searching && matches!(key, "left" | "right" | "f2" | "delete"));
         let current = self.library_index(matches.as_deref()).filter(|&row| {
-            !activating || (!event.is_held && self.sidebar_scroll.ensure_visible(row, cx))
+            !activating || (!event.is_held && self.sidebar_scroll.ensure_visible(row, window))
         });
         if moving {
+            // An arrow can dismiss a rejected first paste and resume normal browsing.
+            if !searching {
+                self.library_search.origin = None;
+            }
             self.move_library_selection(&rows, current, matches.as_deref(), event);
         } else if context_menu {
             if let Some(index) = current
@@ -706,13 +731,11 @@ impl Workspace {
         } else {
             match key {
                 "enter" => {
-                    if let Some(index) = current
-                        && (!navigating_filter || self.selected_library_profile().is_some())
-                    {
+                    if let Some(index) = current {
                         let item = rows[index].item;
                         self.clear_library_search(cx);
                         match item {
-                            LibraryItem::Group(group) if searching => {
+                            LibraryItem::Group(group) if searching || navigating_filter => {
                                 self.active_folds().remove(&group);
                             }
                             LibraryItem::Group(group) => self.toggle_library_group(group),
@@ -791,18 +814,32 @@ impl Workspace {
         }
         cx.stop_propagation();
         window.prevent_default();
-        cx.notify();
+        window.refresh();
         true
     }
 
     // Use visible siblings, not config order. Removing a group also reparents
     // its children, so the same row number may belong to a different branch.
-    pub(super) fn selection_after_deleting(&self, item: LibraryItem) -> Option<LibraryItem> {
+    pub(super) fn selection_after_deleting(
+        &self,
+        item: LibraryItem,
+        cx: &gpui::App,
+    ) -> Option<LibraryItem> {
         if self.library_selection != Some(item) {
             return self.library_selection;
         }
         let rows = self.library_rows();
         let index = self.library_index(None)?;
+        // Speed search leaves unrelated rows visible. Follow its navigation order.
+        let query = self.library_search.query.read(cx).accepted_value()?.trim();
+        if !query.is_empty() {
+            let matches = self.library_matches(query);
+            let current = matches.binary_search(&index).ok()?;
+            return matches
+                .get(current + 1)
+                .or_else(|| matches[..current].last())
+                .map(|&row| rows[row].item);
+        }
         rows[index + 1..]
             .iter()
             .chain(rows[..index].iter().rev())
@@ -929,6 +966,7 @@ impl Workspace {
                     .child(
                         div()
                             .id("group-disclosure")
+                            .debug_selector(move || format!("group-disclosure-{group_index}"))
                             .size(px(16.))
                             .flex()
                             .items_center()
@@ -942,14 +980,15 @@ impl Workspace {
                                 })
                                 .size(px(12.)),
                             )
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(ui::first_click(cx, move |this, window, cx| {
                                 this.clear_library_search(cx);
                                 this.library_selection = Some(LibraryItem::Group(group));
                                 this.release_rdp_control(cx);
                                 this.focus_library(window, cx);
                                 this.toggle_library_group(group);
                                 cx.stop_propagation();
-                                cx.notify();
+                                window.refresh();
                             })),
                     )
                     .child(
@@ -960,7 +999,7 @@ impl Workspace {
                             .overflow_hidden()
                             .text_ellipsis()
                             .child(search::highlighted(
-                                if self.connection_query.is_empty() {
+                                if self.connection_query.text.is_empty() {
                                     name.clone()
                                 } else {
                                     path.clone()
@@ -991,10 +1030,11 @@ impl Workspace {
         self.library_drop_target(heading, LibraryItem::Group(group), parent, cx)
     }
 
-    pub(super) fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_sidebar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         #[cfg(test)]
         PROFILE_ROWS_BUILT.set(0);
-        let query = self.connection_query.as_str();
+        let sidebar_id = ui::press_scope("connection-sidebar", window, cx);
+        let query = self.connection_query.text.as_str();
         let speed_query = self.library_search.query.read(cx).value().trim();
         let selected = self.selected_library_profile();
         let show_details = self.config.settings.sidebar_connection_details;
@@ -1002,7 +1042,7 @@ impl Workspace {
             .connection_type
             .map_or(tr(i18n_key::WORKSPACE_ALL_TYPES), ConnectionKind::label);
         let sidebar = div()
-            .id("connection-sidebar")
+            .id(sidebar_id)
             .track_focus(&self.sidebar_focus)
             .relative()
             .capture_key_down(cx.listener(|this, event, window, cx| {
@@ -1087,7 +1127,27 @@ impl Workspace {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .child(div().pl_2().child(icon(Icon::Search).size(px(12.))))
+                    .child(
+                        div()
+                            .debug_selector(|| "connection-filter-icon".into())
+                            .pl_2()
+                            .flex()
+                            .items_center()
+                            .h(px(30.))
+                            .cursor_text()
+                            .capture_any_mouse_down(cx.listener(Self::preserve_library_input))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.session_filter
+                                        .read(cx)
+                                        .focus_handle()
+                                        .focus(window, cx);
+                                    cx.stop_propagation();
+                                }),
+                            )
+                            .child(icon(Icon::Search).size(px(12.))),
+                    )
                     .child(div().flex_1().min_w_0().child(self.session_filter.clone()))
                     .child(
                         div()
@@ -1129,13 +1189,12 @@ impl Workspace {
                                 i18n_key::WORKSPACE_CLEAR_FILTER,
                             )
                             .debug_selector(|| "clear-filter".into())
+                            .capture_any_mouse_down(cx.listener(Self::preserve_library_input))
                             .on_click(cx.listener(
                                 |this, _, window, cx| {
-                                    this.clear_connection_filter(cx);
                                     this.session_filter
-                                        .read(cx)
-                                        .focus_handle()
-                                        .focus(window, cx);
+                                        .update(cx, |input, cx| input.choose_value("", window, cx));
+                                    this.apply_connection_filter(None, cx);
                                 },
                             )),
                         )
@@ -1148,9 +1207,15 @@ impl Workspace {
             .library_selection
             .and_then(|item| library.positions.get(&item).copied());
         let search = self.render_library_search(selected_row, window, cx);
+        let viewport = self.sidebar_scroll.bounds();
+        let height = if viewport.is_empty() {
+            window.viewport_size().height
+        } else {
+            viewport.size.height
+        };
         let (tree, visible, after) =
             self.sidebar_scroll
-                .layout(&library.edges, selected_row, window, cx);
+                .layout(&library.edges, selected_row, height);
         let mut tree = tree
             .id("session-tree")
             .capture_any_mouse_down(cx.listener(Self::preserve_library_input))
@@ -1421,8 +1486,8 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::repeat_key;
     use crate::app::workspace::test_support::workspace;
+    use crate::app::{repeat_key, second_click};
     use rustterm::config::LocalConfig;
 
     fn filter_workspace(
@@ -1443,6 +1508,48 @@ mod tests {
         });
         cx.run_until_parked();
         (dir, owner, cx)
+    }
+
+    #[gpui::test]
+    fn connection_filter_icon_takes_typing_from_the_library(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = filter_workspace(app, library());
+        let group = cx.debug_bounds("group-name-2").unwrap().center();
+        cx.simulate_click(group, Default::default());
+        let icon = cx.debug_bounds("connection-filter-icon").unwrap().center();
+        cx.simulate_click(icon, Default::default());
+        cx.simulate_input("project");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.session_filter.read(cx).value(), "project");
+            assert!(ws.selected_library_profile().is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn escape_clears_the_filter_before_returning_input_to_the_session(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = filter_workspace(app, library());
+        cx.simulate_input("project");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let field = owner.read(cx).session_filter.read(cx);
+            assert!(field.value().is_empty());
+            assert!(
+                field.focus_handle().is_focused(window),
+                "typing would go to the session"
+            );
+        });
+        cx.simulate_keystrokes("ctrl-z");
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.session_filter.read(cx).value(), "project")
+        });
+        cx.simulate_keystrokes("escape escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            assert!(owner.read(cx).session_focus(window, cx).is_focused(window))
+        });
     }
 
     #[gpui::test]
@@ -1472,6 +1579,120 @@ mod tests {
         assert_eq!(selected(cx), group(0), "Page Up moved past the first group");
         cx.simulate_keystrokes("pagedown");
         assert_eq!(selected(cx), group(2));
+    }
+
+    #[gpui::test]
+    fn library_search_prefers_the_complete_visible_name_and_keeps_other_matches_reachable(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let mut config = library();
+        config.profiles[0].name = "Build-backup".into();
+        config.profiles[1].name = "Build".into();
+        let [backup, build] = [0, 1].map(|i| Some(LibraryItem::Profile(config.profiles[i].id)));
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("home");
+        let selected =
+            |cx: &gpui::VisualTestContext| owner.read_with(cx, |ws, _| ws.library_selection);
+        let origin = selected(cx);
+        cx.simulate_input("buil");
+        assert_eq!(selected(cx), backup);
+        cx.simulate_input("d");
+        assert_eq!(selected(cx), build);
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(cx), backup);
+        cx.simulate_keystrokes("up");
+        assert_eq!(selected(cx), build);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(selected(cx), origin);
+    }
+
+    #[gpui::test]
+    fn library_search_reuses_matches_until_the_query_or_tree_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let config = library();
+        let group = |index: usize| Some(LibraryItem::Group(Some(config.groups[index].id)));
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config.clone());
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("home");
+        let selected =
+            |cx: &gpui::VisualTestContext| owner.read_with(cx, |ws, _| ws.library_selection);
+        search::MATCH_SCANS.set(0);
+        cx.simulate_input("j");
+        assert_eq!(selected(cx), group(1));
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(cx), group(3));
+        cx.simulate_keystrokes("up");
+        assert_eq!(selected(cx), group(1));
+        assert_eq!(
+            search::MATCH_SCANS.get(),
+            1,
+            "navigation rescanned the tree"
+        );
+
+        owner.update(cx, |ws, cx| {
+            ws.toggle_library_group(Some(config.groups[0].id));
+            cx.notify();
+        });
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(cx), group(3));
+        assert_eq!(search::MATCH_SCANS.get(), 2);
+        cx.simulate_input("x");
+        assert_eq!(selected(cx), None);
+        assert_eq!(search::MATCH_SCANS.get(), 3);
+    }
+
+    #[gpui::test]
+    fn library_switching_windows_preserves_an_unmatched_search(app: &mut gpui::TestAppContext) {
+        let config = library();
+        let target = config.profiles[1].id;
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_input("data");
+        assert_eq!(
+            owner.read_with(cx, |ws, _| ws.selected_library_profile()),
+            Some(target)
+        );
+        cx.simulate_input("x");
+        cx.deactivate_window();
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("shift-f10");
+        owner.read_with(cx, |ws, _| assert!(ws.primary.ui.menu.open.is_none()));
+        cx.simulate_keystrokes("backspace shift-f10");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.ui.menu.open, Some(Menu::Profile(target)));
+        });
+    }
+
+    #[gpui::test]
+    fn library_search_escape_restores_the_row_after_a_rejected_first_paste(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let config = library();
+        let first = config.profiles[0].id;
+        let last = config.profiles[1].id;
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("end");
+        let selected = |cx: &gpui::VisualTestContext| {
+            owner.read_with(cx, |ws, _| ws.selected_library_profile())
+        };
+        assert_eq!(selected(cx), Some(last));
+        crate::app::text_input::paste_oversized_text(cx);
+        assert_eq!(selected(cx), None);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(selected(cx), Some(last));
+
+        crate::app::text_input::paste_oversized_text(cx);
+        cx.simulate_keystrokes("down down down");
+        assert_eq!(selected(cx), Some(first));
+        cx.simulate_input("database");
+        assert_eq!(selected(cx), Some(last));
+        cx.simulate_keystrokes("escape");
+        assert_eq!(selected(cx), Some(first));
     }
 
     #[gpui::test]
@@ -1756,6 +1977,38 @@ mod tests {
     }
 
     #[gpui::test]
+    fn library_search_delete_stays_with_matching_connections(app: &mut gpui::TestAppContext) {
+        let mut config = long_library();
+        config.profiles.truncate(26);
+        let [first, middle, last] = [5, 15, 25].map(|i| config.profiles[i].id);
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("home");
+        cx.simulate_input("5");
+        for (keys, removed, expected) in [
+            ("shift-f10 delete", first, Some(middle)),
+            ("down shift-f10 delete", last, Some(middle)),
+            ("shift-f10 delete", middle, None),
+        ] {
+            cx.simulate_keystrokes(keys);
+            cx.cx
+                .simulate_prompt_answer(tr(i18n_key::WORKSPACE_DELETE_PROFILE_ONLY));
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, cx| {
+                assert_eq!(ws.library_search.query.read(cx).value(), "5");
+                assert!(!ws.config.profiles.iter().any(|p| p.id == removed));
+                assert_eq!(ws.library_selection, expected.map(LibraryItem::Profile));
+            });
+        }
+        cx.simulate_keystrokes("shift-f10");
+        assert!(owner.read_with(cx, |ws, _| ws.primary.ui.menu.open.is_none()));
+        cx.simulate_keystrokes("escape");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.library_selection, Some(LibraryItem::Group(None)));
+        });
+    }
+
+    #[gpui::test]
     fn library_delete_keeps_the_next_group_selected_when_children_move_up(
         app: &mut gpui::TestAppContext,
     ) {
@@ -1980,6 +2233,126 @@ mod tests {
         assert!(index(cx) + 1 < before);
         cx.simulate_keystrokes("escape");
         assert_eq!(index(cx), before);
+    }
+
+    #[gpui::test]
+    fn library_clear_keeps_the_pending_filter_replacement(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = filter_workspace(app, long_library());
+        cx.simulate_input("node 5");
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        let clear = cx.debug_bounds("clear-filter").unwrap().center();
+        cx.simulate_click(clear, Default::default());
+        cx.update(|_, cx| copy.publish("node 07".into(), cx));
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.session_filter.read(cx).value(), "node 07");
+            assert_eq!(
+                ws.selected_library_profile(),
+                Some(ws.config.profiles[7].id)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn library_clear_can_be_undone_in_the_filter(app: &mut gpui::TestAppContext) {
+        for mouse in [false, true] {
+            let (_dir, owner, ref mut cx) = filter_workspace(app, long_library());
+            owner.update_in(cx, |ws, window, cx| {
+                ws.menu_action(
+                    MenuAction::FilterType(Some(ConnectionKind::Local)),
+                    window,
+                    cx,
+                );
+            });
+            cx.simulate_input("node 07");
+            if mouse {
+                let clear = cx.debug_bounds("clear-filter").unwrap().center();
+                cx.simulate_click(clear, Default::default());
+            } else {
+                cx.simulate_keystrokes("escape");
+            }
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, cx| {
+                assert!(ws.session_filter.read(cx).value().is_empty());
+            });
+            cx.simulate_keystrokes("ctrl-z");
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, cx| {
+                assert_eq!(
+                    ws.connection_type,
+                    (!mouse).then_some(ConnectionKind::Local)
+                );
+                assert_eq!(ws.session_filter.read(cx).value(), "node 07");
+                assert_eq!(
+                    ws.selected_library_profile(),
+                    Some(ws.config.profiles[7].id)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn switching_windows_during_a_filter_clear_keeps_the_browsed_connection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = filter_workspace(app, long_library());
+        cx.simulate_input("node 5");
+        cx.simulate_keystrokes("down");
+        crate::app::interrupt_click(cx, "clear-filter");
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.session_filter.read(cx).value(), "node 5");
+            assert_eq!(
+                ws.selected_library_profile(),
+                Some(ws.config.profiles[51].id)
+            );
+        });
+        let clear = cx.debug_bounds("clear-filter").unwrap().center();
+        cx.simulate_click(clear, Default::default());
+        owner.read_with(cx, |ws, cx| {
+            assert!(ws.session_filter.read(cx).value().is_empty())
+        });
+    }
+
+    #[gpui::test]
+    fn library_search_survives_dismissing_a_matching_rows_context_menu(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = filter_workspace(app, long_library());
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_keystrokes("home");
+        cx.simulate_input("node 5");
+        cx.simulate_keystrokes("down shift-f10");
+        owner.read_with(cx, |ws, _| assert!(ws.primary.ui.menu.open.is_some()));
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert!(ws.primary.ui.menu.open.is_none());
+            assert_eq!(ws.library_search.query.read(cx).value(), "node 5");
+            assert_eq!(
+                ws.selected_library_profile(),
+                Some(ws.config.profiles[51].id)
+            );
+        });
+        cx.simulate_keystrokes("escape");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.library_selection, Some(LibraryItem::Group(None)))
+        });
+    }
+
+    #[gpui::test]
+    fn leaving_the_matching_rows_menu_for_an_editor_ends_library_search(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = filter_workspace(app, long_library());
+        owner.update_in(cx, |ws, window, cx| ws.focus_library(window, cx));
+        cx.simulate_input("node 5");
+        cx.simulate_keystrokes("shift-f10 f2");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            assert!(ws.primary.ui.dialog.modal.is_some());
+            assert!(ws.library_search.query.read(cx).value().is_empty());
+        });
     }
 
     #[gpui::test]
@@ -2227,6 +2600,47 @@ mod tests {
     }
 
     #[gpui::test]
+    fn library_filter_accepts_a_valid_retry_of_the_same_address_after_rejection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let mut config = library();
+        config.profiles[0].connection = Connection::Rdp(Box::new(rustterm::config::RdpConfig {
+            host: "reports.test".into(),
+            ..Default::default()
+        }));
+        for changed in [false, true] {
+            let (_dir, owner, ref mut cx) = filter_workspace(app, config.clone());
+            cx.simulate_input("reports.test");
+            crate::app::text_input::paste_oversized_text(cx);
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("input-validation-error").is_some());
+            assert!(cx.debug_bounds("connection-auth-dialog").is_none());
+            if changed {
+                owner.update(cx, |ws, cx| {
+                    let mut next = ws.config.clone();
+                    let Connection::Rdp(rdp) = &mut next.profiles[0].connection else {
+                        panic!("expected RDP");
+                    };
+                    rdp.port = 3390;
+                    ws.adopt_committed_config(next, true, cx);
+                });
+            }
+            cx.cx
+                .write_to_clipboard(gpui::ClipboardItem::new_string("reports.test".into()));
+            cx.simulate_keystrokes("ctrl-a ctrl-v");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("input-validation-error").is_none());
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert_eq!(
+                cx.debug_bounds("connection-auth-dialog").is_some(),
+                !changed
+            );
+        }
+    }
+
+    #[gpui::test]
     fn library_filter_requires_a_new_choice_after_the_destination_changes(
         app: &mut gpui::TestAppContext,
     ) {
@@ -2278,23 +2692,13 @@ mod tests {
         let point = owner.read_with(cx, |ws, _| {
             ws.sidebar_scroll.bounds_for_item(1).unwrap().center()
         });
-        let second_click = |cx: &mut gpui::VisualTestContext| {
-            cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
-            cx.simulate_event(gpui::MouseUpEvent {
-                position: point,
-                button: MouseButton::Left,
-                modifiers: Default::default(),
-                click_count: 2,
-            });
-            cx.run_until_parked();
-        };
         cx.simulate_click(point, Default::default());
         owner.update(cx, |ws, cx| {
             ws.config.profiles.swap(0, 1);
             cx.notify();
         });
         cx.run_until_parked();
-        second_click(cx);
+        second_click(cx, point);
         owner.read_with(cx, |ws, _| {
             assert_eq!(ws.selected_library_profile(), Some(second));
             assert!(
@@ -2303,7 +2707,7 @@ mod tests {
             );
         });
         cx.simulate_click(point, Default::default());
-        second_click(cx);
+        second_click(cx, point);
         assert!(cx.debug_bounds("connection-auth-dialog").is_some());
     }
 
@@ -2682,6 +3086,7 @@ mod tests {
         cx.run_until_parked();
         owner.update_in(cx, |ws, window, cx| {
             assert!(ws.connection_type.is_none());
+            assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
             assert_eq!(
                 ws.selected_library_profile(),
                 Some(ws.config.profiles[1].id)
@@ -2748,6 +3153,116 @@ mod tests {
             assert_eq!(ws.connection_type, Some(ConnectionKind::Local));
             assert_eq!(ws.selected_library_profile(), Some(second));
             assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn filter_selects_empty_groups_for_their_first_connection(app: &mut gpui::TestAppContext) {
+        let mut config = library();
+        config.profiles.clear();
+        let first = config.groups[1].id;
+        let second = config.groups[3].id;
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        cx.simulate_input("project");
+        assert_eq!(
+            owner.read_with(cx, |ws, _| ws.selected_library_group()),
+            Some(first)
+        );
+        cx.simulate_keystrokes("down");
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.selected_library_group(), Some(second));
+            assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+        });
+        let add = cx.debug_bounds("add-connection").unwrap();
+        cx.simulate_click(add.center(), Default::default());
+        cx.simulate_keystrokes("end enter enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.config.profiles.len(), 1);
+            assert_eq!(ws.config.profiles[0].group, Some(second));
+        });
+    }
+
+    #[gpui::test]
+    fn filter_arrows_reach_empty_groups_inside_folded_branches(app: &mut gpui::TestAppContext) {
+        let mut config = library();
+        config.profiles.clear();
+        let company = config.groups[0].id;
+        let project = config.groups[1].id;
+        let other = config.groups[3].id;
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        cx.simulate_input("project");
+        let arrow = cx.debug_bounds("group-disclosure-0").unwrap();
+        cx.simulate_click(arrow.center(), Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+        });
+        for (keys, group) in [("down", other), ("up", company), ("enter down", project)] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.selected_library_group()),
+                Some(group),
+                "after {keys}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn filter_arrows_continue_from_the_selected_group(app: &mut gpui::TestAppContext) {
+        let config = library();
+        let group = config.groups[2].id;
+        let first = config.profiles[0].id;
+        let second = config.profiles[1].id;
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        cx.simulate_input("project");
+        for (key, expected) in [("down", second), ("up", first)] {
+            let heading = cx.debug_bounds("group-name-2").unwrap();
+            cx.simulate_click(heading.center(), Default::default());
+            owner.update_in(cx, |ws, window, cx| {
+                assert_eq!(ws.library_selection, Some(LibraryItem::Group(Some(group))));
+                ws.session_filter.read(cx).focus_handle().focus(window, cx);
+            });
+            cx.simulate_keystrokes(key);
+            owner.read_with(cx, |ws, _| {
+                assert_eq!(ws.selected_library_profile(), Some(expected), "{key}");
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn filter_arrows_reach_matches_inside_folded_branches(app: &mut gpui::TestAppContext) {
+        let config = library();
+        let company = config.groups[0].id;
+        let other = config.groups[2].id;
+        let first = config.profiles[0].id;
+        let second = config.profiles[1].id;
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        cx.simulate_input("project");
+        for selector in ["group-disclosure-0", "group-disclosure-1"] {
+            let arrow = cx.debug_bounds(selector).unwrap();
+            cx.simulate_click(arrow.center(), Default::default());
+        }
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.library_rows().len(), 2);
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+        });
+        cx.simulate_keystrokes("up");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.selected_library_group(), Some(company));
+        });
+        cx.simulate_keystrokes("enter down");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.selected_library_profile(), Some(first));
+        });
+        cx.simulate_keystrokes("down");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.selected_library_group(), Some(other));
+        });
+        cx.simulate_keystrokes("enter down");
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.selected_library_profile(), Some(second));
+            assert!(ws.session_filter.read(cx).focus_handle().is_focused(window));
+            assert_eq!(ws.session_filter.read(cx).value(), "project");
         });
     }
 
@@ -2995,6 +3510,41 @@ mod tests {
         owner.read_with(cx, |ws, _| {
             assert_eq!(ws.primary.ui.menu.open, Some(Menu::Profile(original)));
         });
+    }
+
+    #[gpui::test]
+    fn switching_windows_cancels_a_library_drag_before_drop(app: &mut gpui::TestAppContext) {
+        let config = library();
+        let moved = config.profiles[1].id;
+        let original = config.profiles[1].group;
+        let destination = Some(config.groups[0].id);
+        let (_dir, owner, ref mut cx) = filter_workspace(app, config);
+        let group = |cx: &gpui::VisualTestContext| {
+            owner.read_with(cx, |ws, _| {
+                ws.config
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == moved)
+                    .unwrap()
+                    .group
+            })
+        };
+        let from = owner.read_with(cx, |ws, _| {
+            ws.sidebar_scroll.bounds_for_item(5).unwrap().center()
+        });
+        let to = cx.debug_bounds("group-name-0").unwrap().center();
+        start_library_drag(cx, from);
+        cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+        cx.deactivate_window();
+        cx.run_until_parked();
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(group(cx), original);
+        drag_library_row(cx, from, to);
+        assert_eq!(group(cx), destination);
     }
 
     #[gpui::test]
@@ -3318,6 +3868,36 @@ mod tests {
             );
             assert_eq!(ws.selected_library_group(), None);
         });
+    }
+
+    #[gpui::test]
+    fn group_disclosure_toggles_once_per_gesture(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = filter_workspace(app, library());
+        let heading = cx.debug_bounds("group-name-0").unwrap();
+        let arrow = cx.debug_bounds("group-disclosure-0").unwrap().center();
+        let rows =
+            |cx: &gpui::VisualTestContext| owner.read_with(cx, |ws, _| ws.library_rows().len());
+        cx.simulate_click(arrow, Default::default());
+        assert_eq!(rows(cx), 4);
+        second_click(cx, arrow);
+        assert_eq!(rows(cx), 4);
+        cx.simulate_click(heading.center(), Default::default());
+        assert_eq!(rows(cx), 4);
+        second_click(cx, heading.center());
+        assert_eq!(rows(cx), 6);
+    }
+
+    #[gpui::test]
+    fn group_disclosure_does_not_start_a_group_drag(app: &mut gpui::TestAppContext) {
+        let (_dir, _owner, ref mut cx) = filter_workspace(app, library());
+        let heading = cx.debug_bounds("group-name-0").unwrap();
+        let arrow = cx.debug_bounds("group-disclosure-0").unwrap().center();
+        cx.simulate_mouse_down(arrow, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(heading.center(), MouseButton::Left, Default::default());
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(heading.center(), MouseButton::Left, Default::default());
+        start_library_drag(cx, heading.center());
+        cx.simulate_mouse_up(heading.center(), MouseButton::Left, Default::default());
     }
 
     #[gpui::test]

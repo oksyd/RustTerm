@@ -1,7 +1,7 @@
 use super::*;
-use gpui::PromptLevel;
+use crate::app::ui::prompt::{ServerTrust, TrustChoice, TrustOrigin};
 use rustterm::i18n::messages as i18n_key;
-use rustterm::rdp::{CertificateDecision, RdpError, monitors};
+use rustterm::rdp::{RdpError, monitors};
 use std::time::Duration;
 
 impl RdpView {
@@ -358,6 +358,34 @@ impl RdpView {
         }
     }
 
+    fn request_trust(&mut self, mut challenge: ServerTrust, cx: &mut Context<Self>) {
+        self.release_control(cx);
+        let waiting = match challenge {
+            ServerTrust::Ssh(_) => State::WaitingHostKey,
+            ServerTrust::Rdp { .. } => State::WaitingCertificate,
+        };
+        self.state = waiting;
+        let target = self.config.host.clone();
+        let port = self.config.port;
+        cx.spawn(async move |this, cx| {
+            let answer = challenge
+                .review(TrustOrigin::Rdp(&target, port), &this, cx, |view, _| {
+                    (!view.closed && view.state == waiting)
+                        .then(|| (view.window_state.clone(), view.visible))
+                })
+                .await;
+            if answer.is_some() {
+                let _ = this.update(cx, |view, cx| {
+                    view.state = State::Connecting;
+                    cx.emit(PaneEvent::Activity);
+                    cx.notify();
+                });
+            }
+            challenge.respond(answer.unwrap_or(TrustChoice::Reject));
+        })
+        .detach();
+    }
+
     pub(super) fn handle_event(
         &mut self,
         event: RdpEvent,
@@ -473,6 +501,8 @@ impl RdpView {
                 self.feedback = Default::default();
                 self.clipboard = clipboard::ClipboardState::default();
                 self.release_control(cx);
+                self.error = None;
+                self.notice = None;
                 self.logon = None;
                 #[cfg(feature = "rdp-enterprise")]
                 {
@@ -530,7 +560,11 @@ impl RdpView {
                     self.release_control(cx);
                 }
             }
-            RdpEvent::RefreshReady(ready) => self.displays.refresh_ready = ready,
+            RdpEvent::RefreshReady(ready) => {
+                self.displays.refresh_ready = ready;
+                cx.notify();
+                return;
+            }
             RdpEvent::DisplayControlReady(ready) => {
                 self.displays.ready = ready;
                 self.sync_monitor_watch(cx);
@@ -597,67 +631,7 @@ impl RdpView {
                 }
             }
             RdpEvent::SshHostKey(challenge) => {
-                self.state = State::WaitingHostKey;
-                let prompts = self.window_state.prompts.clone();
-                let target = self.config.host.clone();
-                let target_port = self.config.port;
-                let prompt_window = self.event_window.clone();
-                cx.spawn(async move |this, cx| {
-                    let permit = loop {
-                        if challenge.reply.is_closed() {
-                            return;
-                        }
-                        let current = this
-                            .update(cx, |this, _| {
-                                (
-                                    !this.closed && this.state == State::WaitingHostKey,
-                                    this.surface_visible(),
-                                )
-                            })
-                            .ok();
-                        match current {
-                            Some((true, true)) => {
-                                if let Some(permit) = prompts.acquire() {
-                                    break permit;
-                                }
-                            }
-                            Some((true, false)) => {}
-                            _ => return,
-                        }
-                        cx.background_executor()
-                            .timer(Duration::from_millis(100))
-                            .await;
-                    };
-                    let response = prompt_window.get().update(cx, |_, window, cx| {
-                        ui::prompt::confirm_ssh_host(
-                            &challenge,
-                            ui::prompt::SshHostContext::Rdp(&target, target_port),
-                            window,
-                            cx,
-                        )
-                    });
-                    let trusted = match response {
-                        Ok(response) => response.await,
-                        Err(_) => false,
-                    };
-                    let current = this
-                        .update(cx, |this, cx| {
-                            let valid = permit.is_valid()
-                                && !this.closed
-                                && !this.window_state.is_locked()
-                                && this.state == State::WaitingHostKey;
-                            if valid {
-                                this.state = State::Connecting;
-                                cx.emit(PaneEvent::Activity);
-                                cx.notify();
-                            }
-                            valid
-                        })
-                        .unwrap_or(false);
-                    let _ = challenge.reply.send(trusted && current);
-                    drop(permit);
-                })
-                .detach();
+                self.request_trust(ServerTrust::Ssh(challenge), cx);
             }
             RdpEvent::CertificateChallenge {
                 host,
@@ -666,87 +640,15 @@ impl RdpView {
                 previous_fingerprint,
                 reply,
             } => {
-                self.release_control(cx);
-                self.state = State::WaitingCertificate;
-                let prompts = self.window_state.prompts.clone();
-                // Only a pending trust challenge waits on a timer. An idle
-                // desktop has no polling or redraw timer.
-                let prompt_window = self.event_window.clone();
-                cx.spawn(async move |this, cx| {
-                    let permit = loop {
-                        if reply.is_closed() {
-                            return;
-                        }
-                        let current = this
-                            .update(cx, |this, _| {
-                                (
-                                    !this.closed && this.state == State::WaitingCertificate,
-                                    this.surface_visible(),
-                                )
-                            })
-                            .ok();
-                        match current {
-                            Some((true, true)) => {
-                                if let Some(permit) = prompts.acquire() {
-                                    break permit;
-                                }
-                            }
-                            Some((true, false)) => {}
-                            _ => return,
-                        }
-                        cx.background_executor()
-                            .timer(Duration::from_millis(100))
-                            .await;
-                    };
-                    let (title, detail) = ui::prompt::rdp_trust(
-                        &host,
-                        port,
-                        &fingerprint,
-                        previous_fingerprint.as_deref(),
-                    );
-                    let response = prompt_window.get().update(cx, |_, window, cx| {
-                        window.prompt(
-                            PromptLevel::Warning,
-                            tr(title),
-                            Some(&detail.render()),
-                            &[
-                                tr(i18n_key::COMMON_CANCEL),
-                                tr(i18n_key::RDP_TRUST_ONCE),
-                                tr(i18n_key::TERMINAL_TRUST_AND_SAVE),
-                            ],
-                            cx,
-                        )
-                    });
-                    let answer = match response {
-                        Ok(response) => response.await.ok(),
-                        Err(_) => None,
-                    };
-                    let valid = permit.is_valid();
-                    let current = this
-                        .update(cx, |this, cx| {
-                            let current = valid
-                                && !this.window_state.is_locked()
-                                && !this.closed
-                                && this.state == State::WaitingCertificate;
-                            if current {
-                                this.state = State::Connecting;
-                                cx.emit(PaneEvent::Activity);
-                                cx.notify();
-                            }
-                            current
-                        })
-                        .unwrap_or(false);
-                    let decision = match (current, answer) {
-                        (true, Some(1)) => CertificateDecision::Once,
-                        (true, Some(2)) => CertificateDecision::Save,
-                        _ => CertificateDecision::Reject,
-                    };
-                    let _ = reply.send(decision);
-                    // A native prompt cannot be dismissed programmatically.
-                    // Its permit remains exclusive even when its pane closes.
-                    drop(permit);
-                })
-                .detach();
+                self.request_trust(
+                    ServerTrust::Rdp {
+                        endpoint: rustterm::config::ssh::endpoint(&host, port),
+                        previous_fingerprint,
+                        fingerprint,
+                        reply,
+                    },
+                    cx,
+                );
             }
             RdpEvent::Clipboard {
                 revision,
@@ -1097,6 +999,47 @@ mod tests {
                 assert!(v.can_retry_now());
             });
         }
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn redirection_clears_previous_request_errors_and_display_warnings(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            view.handle_event(RdpEvent::DisplayControlReady(true), window, cx);
+            view.request_virtual_layout(cx);
+            view.handle_event(RdpEvent::MonitorLayoutRejected, window, cx);
+            assert!(view.feedback_row(cx).is_some());
+            let error = RdpError::ClipboardUnavailable;
+            let reason = error.to_string();
+            view.handle_event(RdpEvent::RequestRejected(error), window, cx);
+            assert!(view.status_details().contains(&reason));
+
+            view.handle_event(RdpEvent::Connecting, window, cx);
+            assert_eq!(view.status_details(), view.target());
+            view.handle_event(RdpEvent::Connected, window, cx);
+            assert!(view.feedback_row(cx).is_none());
+        });
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn refresh_capability_changes_do_not_badge_a_background_desktop(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            view.set_visible(false, cx);
+            for ready in [true, false] {
+                view.handle_event(RdpEvent::RefreshReady(ready), window, cx);
+                assert_eq!(view.can_refresh_desktop(), ready);
+                assert!(!view.has_unread());
+            }
+            view.handle_event(RdpEvent::Failed(RdpError::Timeout), window, cx);
+            assert!(view.has_unread());
+        });
     }
 
     #[cfg(not(windows))]

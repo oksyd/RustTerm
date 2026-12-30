@@ -29,6 +29,7 @@ struct CommandMenu {
     target: Execution,
     position: Point<Pixels>,
     index: usize,
+    return_to_output: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -53,12 +54,14 @@ pub struct CommandHistoryView {
     run: Option<Uuid>,
     records: Arc<[ShellCommand]>,
     selection: Selection,
+    page_up_target: Option<Execution>,
     integration_enabled: bool,
     integration_available: bool,
     insertion_available: bool,
     location_unavailable: Option<&'static str>,
     focus: FocusHandle,
     focused_output: Option<(Execution, FocusHandle)>,
+    resume_output: bool,
     scroll: ScrollHandle,
     bounds: Option<Bounds<Pixels>>,
     menu: Option<CommandMenu>,
@@ -111,12 +114,14 @@ impl CommandHistoryView {
             run,
             records,
             selection: Selection::Latest,
+            page_up_target: None,
             integration_enabled,
             integration_available,
             insertion_available,
             location_unavailable,
             focus,
             focused_output: None,
+            resume_output: false,
             scroll: ScrollHandle::new(),
             bounds: None,
             menu: None,
@@ -135,13 +140,14 @@ impl CommandHistoryView {
         cx: &mut Context<Self>,
     ) -> [Subscription; 3] {
         [
-            cx.on_blur(menu_focus, window, |this, _, cx| {
-                if this.menu.take().is_some() {
-                    this.pressed = None;
-                    cx.notify();
+            cx.on_blur(menu_focus, window, Self::close_menu),
+            cx.on_focus_out(focus, window, |this, _, window, _| {
+                this.pressed = None;
+                // Switching windows keeps logical focus on the history list.
+                if !this.focus.is_focused(window) {
+                    this.resume_output = false;
                 }
             }),
-            cx.on_focus_out(focus, window, |this, _, _, _| this.pressed = None),
             cx.observe_window_activation(window, |this, window, _| {
                 if !window.is_window_active() {
                     this.pressed = None;
@@ -154,6 +160,7 @@ impl CommandHistoryView {
         self.menu = None;
         self.pressed = None;
         self.focused_output = None;
+        self.resume_output = false;
         self.bounds = None;
         self._window_events = Self::window_events(&self.focus, &self.menu_focus, window, cx);
     }
@@ -258,6 +265,7 @@ impl CommandHistoryView {
                 .position(|command| command.id == id)
         {
             self.pressed = None;
+            self.page_up_target = None;
             self.selection = if row == 0 {
                 Selection::Latest
             } else {
@@ -291,6 +299,33 @@ impl CommandHistoryView {
         ui::popup::ensure_selection_visible(&self.scroll, row, cx)
     }
 
+    fn page_wrapped_command(&self, row: usize, next: usize, key: &str) -> bool {
+        let Some(bounds) = self.scroll.bounds_for_item(row) else {
+            return false;
+        };
+        let viewport = self.scroll.bounds();
+        let command = bounds + self.scroll.offset();
+        if command.size.height <= viewport.size.height || !command.intersects(&viewport) {
+            return false;
+        }
+        // Read the rest of an expanded row before switching commands. At the
+        // list edge reselecting the same row would jump back to its first line.
+        if (next > row && command.bottom() <= viewport.bottom())
+            || (next < row && command.top() >= viewport.top())
+            || !ui::prompt::page_body(&self.scroll, key)
+        {
+            return false;
+        }
+        // Keep the last page on the selected command so Enter can reveal it.
+        let mut offset = self.scroll.offset();
+        offset.y = offset.y.clamp(
+            viewport.bottom() - bounds.bottom(),
+            viewport.top() - bounds.top(),
+        );
+        self.scroll.set_offset(offset);
+        true
+    }
+
     fn selected_record(&self, target: Execution, cx: &App) -> Option<&ShellCommand> {
         let terminal = self.terminal.read(cx);
         let (_, command) = self.selected_row()?;
@@ -301,7 +336,26 @@ impl CommandHistoryView {
         .then_some(command)
     }
 
+    // A newly selected command expands during layout. Enter it from the end
+    // when paging backwards so the reader doesn't skip all its later lines.
+    fn finish_page_up(&mut self) -> bool {
+        let viewport = self.scroll.bounds();
+        if let Some(target) = self.page_up_target.take()
+            && self.selection_target() == Some(target)
+            && let Some((row, _)) = self.selected_row()
+            && let Some(bounds) = self.scroll.bounds_for_item(row)
+            && bounds.size.height > viewport.size.height
+        {
+            let mut offset = self.scroll.offset();
+            offset.y = viewport.bottom() - bounds.bottom();
+            self.scroll.set_offset(offset);
+            return true;
+        }
+        false
+    }
+
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.resume_output = false;
         if self.action_key_down(event, window, cx) {
             return;
         }
@@ -336,14 +390,26 @@ impl CommandHistoryView {
         }
         let page = (f32::from(self.scroll.bounds().size.height) / COMMAND_ROW_HEIGHT) as usize;
         let current = current.map(|(index, _)| index);
-        let Some(next) = ui::list_destination(&event.keystroke.key, current, rows.len(), page)
-        else {
+        let key = event.keystroke.key.as_str();
+        let Some(next) = ui::list_destination(key, current, rows.len(), page) else {
             return;
         };
-        if ui::can_move_selection(event, current)
+        if current == Some(next) && matches!(key, "up" | "down") {
+            self.pressed = None;
+            self.ensure_command_visible(cx);
+        } else if current.is_some_and(|row| self.page_wrapped_command(row, next, key)) {
+            self.pressed = None;
+            cx.notify();
+        } else if ui::can_move_selection(event, current)
             && let Some(record) = rows.nth(next)
         {
-            self.select(run, record.id, cx);
+            let command = record.id;
+            self.select(run, command, cx);
+            if key == "end" && self.selection_target() == Some(Execution { run, command }) {
+                self.scroll.scroll_to_bottom();
+            } else if key == "pageup" && current.is_some_and(|row| next < row) {
+                self.page_up_target = Some(Execution { run, command });
+            }
         }
         window.prevent_default();
         cx.stop_propagation();
@@ -383,7 +449,11 @@ impl CommandHistoryView {
             }))
             .cursor_pointer()
             .hover(|style| style.bg(rgb(ui::colors().hover)))
-            .on_click(cx.listener(move |this, _, _, cx| this.select(run, id, cx)))
+            .when(!selected, |row| {
+                row.on_click(ui::first_click(cx, move |this, _, cx| {
+                    this.select(run, id, cx)
+                }))
+            })
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -525,9 +595,6 @@ impl CommandHistoryView {
                 };
                 let preview = Self::output_preview(target, text, window, cx);
                 if available < MIN_MULTILINE_HEIGHT {
-                    if preview.read(cx).focus_handle().is_focused(window) {
-                        self.focus.focus(window, cx);
-                    }
                     return None;
                 }
                 let height = 20. * (1 + text.lines().take(7).count()) as f32;
@@ -593,7 +660,8 @@ impl Render for CommandHistoryView {
             .when_some(selected, |list, (row, _)| {
                 ui::keep_selection_visible(list, &self.scroll, row, cx)
             })
-            .id("command-history-list")
+            // A press on the old run must not follow a reused row ID after reconnect.
+            .id(self.run.unwrap_or_default())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -620,8 +688,23 @@ impl Render for CommandHistoryView {
             .run
             .zip(selected)
             .and_then(|(run, (_, command))| self.detail(run, command, window, cx));
+        // A compact layout borrows focus for the list only until the user
+        // acts on it. Otherwise Ctrl+C must still copy the output selection.
+        if let Some((_, output)) = &self.focused_output {
+            if detail.is_none() && output.is_focused(window) {
+                self.resume_output = true;
+                self.focus.focus(window, cx);
+            } else if detail.is_some()
+                && std::mem::take(&mut self.resume_output)
+                && self.focus.is_focused(window)
+            {
+                output.focus(window, cx);
+            }
+        } else {
+            self.resume_output = false;
+        }
         div()
-            .id("command-history")
+            .id(ui::press_scope("command-history", window, cx))
             .relative()
             .size_full()
             .min_w_0()
@@ -632,13 +715,16 @@ impl Render for CommandHistoryView {
             .text_color(rgb(ui::colors().text))
             .text_size(px(12.))
             .track_focus(&self.focus)
+            .when(self.menu.is_none(), |panel| {
+                panel.map(ui::popup::cancel_on_interrupt(cx, |this, _| this.pressed = None))
+            })
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::action_key_up))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
+                    this.resume_output = false;
                     if !window.default_prevented() {
-                        this.pressed = None;
                         this.focus.focus(window, cx);
                     }
                     cx.stop_propagation();
@@ -652,7 +738,8 @@ impl Render for CommandHistoryView {
             .children(detail)
             .child(ui::popup::measure_button(cx, |this, bounds| {
                 let previous = this.bounds.replace(bounds);
-                previous.map(|b| b.size.height) != Some(bounds.size.height)
+                this.finish_page_up()
+                    || previous.map(|b| b.size.height) != Some(bounds.size.height)
                     || (this.menu.is_some() && previous != Some(bounds))
             }))
             .children(self.render_menu(window, cx))
@@ -793,15 +880,30 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    fn older_command(
+        history: &Entity<CommandHistoryView>,
+        cx: &gpui::VisualTestContext,
+    ) -> Point<Pixels> {
+        history.read_with(cx, |view, _| {
+            (view.scroll.bounds_for_item(1).unwrap() + view.scroll.offset()).center()
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    fn copy_from_history(cx: &mut gpui::VisualTestContext) -> Option<String> {
+        cx.simulate_keystrokes("ctrl-c");
+        release(cx, "ctrl-c");
+        cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+    }
+
+    #[cfg(target_os = "linux")]
     #[gpui::test]
     fn history_mouse_down_cancels_reveal_before_the_new_row_is_selected(
         app: &mut gpui::TestAppContext,
     ) {
         with_commands(app, |history, cx, _, records| {
             let mut events = cx.cx.events(&history);
-            let older = history.read_with(cx, |view, _| {
-                (view.scroll.bounds_for_item(1).unwrap() + view.scroll.offset()).center()
-            });
+            let older = older_command(&history, cx);
             cx.simulate_keystrokes("enter");
             cx.simulate_mouse_down(older, MouseButton::Left, Default::default());
             release(cx, "enter");
@@ -819,6 +921,51 @@ mod tests {
             assert!(matches!(events.try_recv(),
                 Ok(CommandHistoryEvent::Reveal { command, .. }) if command == records[0].id
             ));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_release_after_switching_windows_keeps_the_original_copy_target(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |history, cx, _, _| {
+            let older = older_command(&history, cx);
+            cx.simulate_mouse_down(older, MouseButton::Left, Default::default());
+            crate::app::switch_windows(cx);
+            cx.simulate_mouse_up(older, MouseButton::Left, Default::default());
+            assert_eq!(copy_from_history(cx).as_deref(), Some("whoami"));
+            cx.simulate_click(older, Default::default());
+            assert_eq!(copy_from_history(cx).as_deref(), Some("pwd"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_click_cannot_follow_a_command_id_across_reconnect(app: &mut gpui::TestAppContext) {
+        with_commands(app, |history, cx, _, records| {
+            let dir = tempfile::tempdir().unwrap();
+            let output = concat!(
+                "\x1b]133;P;RustTerm=bash\x07",
+                "\x1b]133;A\x07$ \x1b]133;B\x07date\r\n\x1b]133;C\x07today\r\n\x1b]133;D;0\x07",
+                "\x1b]133;A\x07$ \x1b]133;B\x07hostname\r\n\x1b]133;C\x07build\r\n\x1b]133;D;0\x07",
+            );
+            let (_server, _, [next]) = crate::app::test_ssh::with_output(dir.path(), output);
+            assert_eq!(next.command_history()[0].id, records[0].id);
+            let older = older_command(&history, cx);
+            cx.simulate_mouse_down(older, MouseButton::Left, Default::default());
+            history.update_in(cx, |view, _, cx| {
+                view.terminal
+                    .update(cx, |terminal, cx| terminal.reconnect(next, cx));
+            });
+            cx.run_until_parked();
+            history.read_with(cx, |view, _| {
+                assert_eq!(view.selected_row().unwrap().1.command, "hostname");
+            });
+            cx.simulate_mouse_up(older, MouseButton::Left, Default::default());
+            assert_eq!(copy_from_history(cx).as_deref(), Some("hostname"));
+            cx.simulate_click(older, Default::default());
+            assert_eq!(copy_from_history(cx).as_deref(), Some("date"));
         });
     }
 
@@ -867,6 +1014,123 @@ mod tests {
                 Some("pwd")
             );
             assert!(history.read_with(cx, |view, _| view.menu.is_none()));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn dragging_off_copy_output_does_not_redirect_enter_to_another_action(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |history, cx, _, records| {
+            let mut events = cx.cx.events(&history);
+            cx.simulate_keystrokes("shift-f10 end");
+            cx.run_until_parked();
+            let scroll = history.read_with(cx, |view, _| view.menu_scroll.clone());
+            let row = |i| (scroll.bounds_for_item(i).unwrap() + scroll.offset()).center();
+            cx.simulate_mouse_down(row(3), MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(row(0), MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(row(0), MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert!(events.try_recv().is_err());
+            assert!(cx.read(|cx| cx.read_from_clipboard().is_none()));
+            cx.simulate_keystrokes("enter");
+            release(cx, "enter");
+            assert!(
+                events.try_recv().is_err(),
+                "Enter revealed a different action"
+            );
+            assert_eq!(
+                cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref(),
+                records[1].output.as_deref()
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_menu_click_cancels_a_held_reveal(app: &mut gpui::TestAppContext) {
+        with_commands(app, |history, cx, _, _| {
+            let mut events = cx.cx.events(&history);
+            cx.simulate_keystrokes("down shift-f10");
+            cx.run_until_parked();
+            let copy = history.read_with(cx, |view, _| {
+                (view.menu_scroll.bounds_for_item(2).unwrap() + view.menu_scroll.offset()).center()
+            });
+            cx.simulate_event(gpui::MouseMoveEvent {
+                position: copy,
+                ..Default::default()
+            });
+            cx.simulate_keystrokes("home space");
+            cx.simulate_mouse_down(copy, MouseButton::Left, Default::default());
+            release(cx, "space");
+            cx.simulate_mouse_up(copy, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert!(
+                events.try_recv().is_err(),
+                "Space activated a command during Copy"
+            );
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref(),
+                Some("pwd")
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn overlapping_history_keys_do_not_confirm_the_menu_or_leave_the_panel(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |history, cx, _, _| {
+            let mut events = cx.cx.events(&history);
+            cx.simulate_keystrokes("shift-f10 home");
+            for (first, other) in [("space", "enter"), ("enter", "space")] {
+                cx.simulate_keystrokes(first);
+                cx.simulate_keystrokes(other);
+                release(cx, other);
+                release(cx, first);
+                assert!(
+                    events.try_recv().is_err(),
+                    "unexpected activation after {first} + {other}"
+                );
+                assert!(history.read_with(cx, |view, _| view.menu.is_some()));
+            }
+            cx.simulate_keystrokes("enter");
+            release(cx, "enter");
+            assert!(matches!(
+                events.try_recv(),
+                Ok(CommandHistoryEvent::Reveal { .. })
+            ));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn interrupted_history_press_keeps_the_selection_and_clipboard(app: &mut gpui::TestAppContext) {
+        with_commands(app, |history, cx, _, _| {
+            let mut events = cx.cx.events(&history);
+            let text = |cx: &mut gpui::VisualTestContext| {
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+            };
+            cx.simulate_keystrokes("enter");
+            release(cx, "ctrl-enter");
+            assert!(events.try_recv().is_err(), "Ctrl+Enter left history");
+            cx.simulate_keystrokes("down enter");
+            cx.simulate_modifiers_change(gpui::Modifiers::shift());
+            cx.simulate_modifiers_change(Default::default());
+            release(cx, "enter");
+            assert!(events.try_recv().is_err(), "interrupted Enter left history");
+            cx.simulate_keystrokes("shift-f10 end up space");
+            cx.simulate_modifiers_change(gpui::Modifiers::control());
+            cx.simulate_modifiers_change(Default::default());
+            release(cx, "space");
+            assert!(text(cx).is_none(), "interrupted Space copied a command");
+            cx.simulate_keystrokes("enter");
+            release(cx, "enter");
+            assert_eq!(text(cx).as_deref(), Some("pwd"));
         });
     }
 
@@ -931,6 +1195,87 @@ mod tests {
             cx.simulate_keystrokes("escape");
             release(cx, "escape");
             assert!(matches!(events.try_recv(), Ok(CommandHistoryEvent::Close)));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn moving_the_history_menu_on_the_same_command_keeps_the_selected_output(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |history, cx, _, _| {
+            let preview = cx.debug_bounds("command-output-preview").unwrap().center();
+            cx.simulate_click(preview, Default::default());
+            cx.simulate_keystrokes("ctrl-home shift-right shift-right shift-right");
+            let command = cx.debug_bounds("history-command-selected").unwrap();
+            for y in [command.bottom() - px(4.), command.top() + px(4.)] {
+                let hit = point(command.center().x, y);
+                cx.simulate_mouse_down(hit, MouseButton::Right, Default::default());
+                cx.simulate_mouse_up(hit, MouseButton::Right, Default::default());
+                cx.run_until_parked();
+                assert!(history.read_with(cx, |view, _| view.menu.is_some()));
+            }
+            cx.simulate_keystrokes("escape");
+            release(cx, "escape");
+            assert!(history.read_with(cx, |view, _| view.menu.is_none()));
+            assert_eq!(copy_from_history(cx).as_deref(), Some("tes"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn dismissing_the_command_menu_returns_copy_to_the_same_output_selection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |history, cx, _, _| {
+            let preview = cx.debug_bounds("command-output-preview").unwrap().center();
+            cx.simulate_click(preview, Default::default());
+            cx.simulate_keystrokes("ctrl-home shift-right shift-right shift-right");
+            cx.run_until_parked();
+            for (row, switch_window, compact, expected) in [
+                (0, false, false, "tes"),
+                (0, true, false, "tes"),
+                (0, false, true, "tes"),
+                (0, true, true, "tes"),
+                (1, false, false, "pwd"),
+            ] {
+                let point = history.read_with(cx, |view, _| {
+                    (view.scroll.bounds_for_item(row).unwrap() + view.scroll.offset()).center()
+                });
+                cx.simulate_mouse_down(point, MouseButton::Right, Default::default());
+                cx.simulate_mouse_up(point, MouseButton::Right, Default::default());
+                cx.run_until_parked();
+                assert!(history.read_with(cx, |v, _| v.menu.is_some()));
+                if compact {
+                    cx.simulate_resize(gpui::size(px(275.), px(132.)));
+                    cx.run_until_parked();
+                    assert!(cx.debug_bounds("command-output-preview").is_none());
+                }
+                if switch_window {
+                    cx.deactivate_window();
+                    cx.update(|window, _| window.activate_window());
+                    cx.run_until_parked();
+                } else {
+                    cx.simulate_keystrokes("escape");
+                    release(cx, "escape");
+                }
+                assert!(history.read_with(cx, |v, _| v.menu.is_none()));
+                if compact {
+                    cx.simulate_resize(gpui::size(px(275.), px(390.)));
+                    cx.run_until_parked();
+                }
+                cx.update(|_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string("old".into()))
+                });
+                cx.simulate_keystrokes("ctrl-c");
+                release(cx, "ctrl-c");
+                assert_eq!(
+                    cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                        .as_deref(),
+                    Some(expected),
+                    "row={row}, switch_window={switch_window}, compact={compact}"
+                );
+            }
         });
     }
 
@@ -1166,6 +1511,40 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn history_resize_returns_copy_to_the_output_that_was_being_read(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_commands(app, |_, cx, _, _| {
+            let output = cx.debug_bounds("command-output-preview").unwrap();
+            cx.simulate_click(output.center(), Default::default());
+            cx.simulate_keystrokes("ctrl-home shift-right shift-right shift-right");
+            cx.simulate_resize(gpui::size(px(300.), px(132.)));
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("command-output-preview").is_none());
+            cx.simulate_resize(gpui::size(px(300.), px(420.)));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref(),
+                Some("tes")
+            );
+            cx.simulate_resize(gpui::size(px(300.), px(132.)));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("down");
+            cx.simulate_resize(gpui::size(px(300.), px(420.)));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("ctrl-c");
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref(),
+                Some("pwd")
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn history_compact_window_keeps_a_command_accessible_and_restores_its_output(
         app: &mut gpui::TestAppContext,
     ) {
@@ -1203,12 +1582,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn with_wrapped_command(
         app: &mut gpui::TestAppContext,
+        earlier: &str,
         test: impl FnOnce(Entity<CommandHistoryView>, &mut gpui::VisualTestContext),
     ) {
         let dir = tempfile::tempdir().unwrap();
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().into())).unwrap();
         let output = format!(
-            "\x1b]133;P;RustTerm=bash\x07\x1b]133;A\x07$ \x1b]133;B\x07echo {}\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
+            "\x1b]133;P;RustTerm=bash\x07{earlier}\x1b]133;A\x07$ \x1b]133;B\x07echo {}\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
             "long argument ".repeat(36)
         );
         let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), &output);
@@ -1230,7 +1610,7 @@ mod tests {
     fn history_activation_accepts_a_wrapped_command_taller_than_the_list(
         app: &mut gpui::TestAppContext,
     ) {
-        with_wrapped_command(app, |history, cx| {
+        with_wrapped_command(app, "", |history, cx| {
             let mut events = cx.cx.events(&history);
             cx.simulate_keystrokes("enter");
             release(cx, "enter");
@@ -1238,6 +1618,145 @@ mod tests {
                 events.try_recv(),
                 Ok(CommandHistoryEvent::Reveal { .. })
             ));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_navigation_respects_the_edges_of_a_wrapped_command(app: &mut gpui::TestAppContext) {
+        let older = format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07ls {}\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07",
+            "old argument ".repeat(36)
+        );
+        for (earlier, last) in [("", 0), (older.as_str(), 1)] {
+            with_wrapped_command(app, earlier, |history, cx| {
+                let scroll = history.read_with(cx, |view, _| view.scroll.clone());
+                let viewport = scroll.bounds();
+                let command = |index| scroll.bounds_for_item(index).unwrap() + scroll.offset();
+                for key in ["end", "down", "end"] {
+                    cx.simulate_keystrokes(key);
+                    cx.run_until_parked();
+                    assert!(command(last).size.height > viewport.size.height);
+                    assert_eq!(command(last).bottom(), viewport.bottom(), "after {key}");
+                }
+                cx.simulate_keystrokes("home");
+                cx.run_until_parked();
+                assert_eq!(command(0).top(), viewport.top());
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_page_keys_read_the_whole_wrapped_command(app: &mut gpui::TestAppContext) {
+        let older = "\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07/srv\r\n\x1b]133;D;0\x07";
+        for earlier in ["", older] {
+            with_wrapped_command(app, earlier, |history, cx| {
+                let mut events = cx.cx.events(&history);
+                let scroll = history.read_with(cx, |view, _| view.scroll.clone());
+                let viewport = scroll.bounds();
+                let command = || scroll.bounds_for_item(0).unwrap() + scroll.offset();
+                assert_eq!(command().top(), viewport.top());
+                cx.simulate_keystrokes("pagedown");
+                cx.run_until_parked();
+                assert!(command().top() < viewport.top());
+                assert!(command().top() > viewport.top() - viewport.size.height);
+                assert!(command().bottom() > viewport.bottom());
+                cx.simulate_keystrokes("pageup");
+                cx.run_until_parked();
+                assert_eq!(command().top(), viewport.top());
+                while command().bottom() > viewport.bottom() {
+                    let before = command().bottom();
+                    cx.simulate_keystrokes("pagedown");
+                    cx.run_until_parked();
+                    assert!(command().bottom() < before);
+                }
+                cx.simulate_keystrokes("enter");
+                release(cx, "enter");
+                assert!(matches!(
+                    events.try_recv(),
+                    Ok(CommandHistoryEvent::Reveal { .. })
+                ));
+                cx.simulate_keystrokes("pagedown");
+                cx.run_until_parked();
+                if earlier.is_empty() {
+                    assert_eq!(command().bottom(), viewport.bottom());
+                } else {
+                    history.read_with(cx, |view, _| {
+                        assert_eq!(view.selected_row().unwrap().1.command, "pwd")
+                    });
+                    cx.simulate_keystrokes("pageup");
+                    cx.run_until_parked();
+                    assert_eq!(command().bottom(), viewport.bottom());
+                }
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn double_click_keeps_the_command_below_a_collapsing_row(app: &mut gpui::TestAppContext) {
+        let earlier = (1..=8)
+            .map(|n| {
+                format!(
+                    "\x1b]133;A\x07$ \x1b]133;B\x07cmd{n}\r\n\x1b]133;C\x07ok\r\n\x1b]133;D;0\x07"
+                )
+            })
+            .collect::<String>();
+        with_wrapped_command(app, &earlier, |history, cx| {
+            cx.simulate_resize(gpui::size(px(780.), px(680.)));
+            cx.run_until_parked();
+            let scroll = history.read_with(cx, |view, _| view.scroll.clone());
+            let point = (scroll.bounds_for_item(1).unwrap() + scroll.offset()).center();
+            cx.simulate_click(point, Default::default());
+            cx.run_until_parked();
+            let selected = cx.debug_bounds("history-command-selected").unwrap();
+            assert!(!selected.contains(&point));
+            crate::app::second_click(cx, point);
+            cx.simulate_keystrokes("ctrl-c");
+            release(cx, "ctrl-c");
+            assert_eq!(
+                cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
+                    .as_deref(),
+                Some("cmd8")
+            );
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn history_clicking_a_wrapped_command_preserves_the_reading_position(
+        app: &mut gpui::TestAppContext,
+    ) {
+        with_wrapped_command(app, "", |history, cx| {
+            let scroll = history.read_with(cx, |view, _| view.scroll.clone());
+            let position = scroll.bounds().center();
+            cx.simulate_event(gpui::ScrollEvent {
+                position,
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-85.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let offset = scroll.offset();
+            assert!(offset.y < px(0.));
+            for button in [MouseButton::Left, MouseButton::Right] {
+                cx.simulate_mouse_down(position, button, Default::default());
+                cx.simulate_mouse_up(position, button, Default::default());
+                cx.run_until_parked();
+                assert_eq!(scroll.offset(), offset, "{button:?}");
+            }
+            assert!(history.read_with(cx, |view, _| view.menu.is_some()));
+            cx.simulate_keystrokes("ctrl-c");
+            release(cx, "ctrl-c");
+            let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+            assert_eq!(
+                copied,
+                history.read_with(cx, |view, _| Some(view.records[0].command.clone()))
+            );
+            assert_eq!(scroll.offset(), offset);
+            cx.simulate_keystrokes("home");
+            cx.run_until_parked();
+            assert_eq!(scroll.offset().y, px(0.));
         });
     }
 
@@ -1251,7 +1770,7 @@ mod tests {
             collapsed = history.read_with(cx, |view, _| view.scroll.bounds_for_item(1));
         });
         let added = collapsed.unwrap().size.height;
-        with_wrapped_command(app, |history, cx| {
+        with_wrapped_command(app, "", |history, cx| {
             let scroll = history.read_with(cx, |view, _| view.scroll.clone());
             cx.simulate_event(gpui::ScrollEvent {
                 position: scroll.bounds().center(),

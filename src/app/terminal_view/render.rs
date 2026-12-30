@@ -94,7 +94,8 @@ impl TerminalView {
             let terminal = cx.entity().downgrade();
             let run = self.history_run();
             let query_id = snapshot.search.query_id;
-            bar.with_vertical_markers(snapshot.search_markers.clone(), move |marker, cx| {
+            let markers = snapshot.search_markers.clone();
+            bar.with_vertical_markers(markers, move |marker, window, cx| {
                 let _ = terminal.update(cx, |view, cx| {
                     if view.history_run() == run
                         && !view.chrome_blocked(cx)
@@ -102,6 +103,7 @@ impl TerminalView {
                             s.search.query_id == query_id && view.is_current_search(&s.search, cx)
                         })
                     {
+                        view.search_input.read(cx).focus_handle().focus(window, cx);
                         view.send(
                             Command::SelectSearchMarker {
                                 query_id,
@@ -166,8 +168,7 @@ impl TerminalView {
     pub fn render_header(&self, window: &Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let focused = self.focus.is_focused(window)
             || self.menu_focus.is_focused(window)
-            || (self.search_origin.is_some()
-                && self.search_input.read(cx).focus_handle().is_focused(window));
+            || self.search_focus.contains_focused(window, cx);
         let pane_index = self.index;
         let header_entity = cx.entity();
         let address = match self.kind {
@@ -251,17 +252,13 @@ impl TerminalView {
                                 .text_size(px(11.))
                                 .child(tr(label))
                         })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .on_click(cx.listener(
-                            |this, event: &gpui::ClickEvent, window, cx| {
-                                if this.visible && !this.chrome_blocked(cx) {
-                                    this.send(Command::ScrollToBottom, cx);
-                                    if event.is_keyboard() {
-                                        this.focus.focus(window, cx);
-                                    }
-                                }
-                            },
-                        )),
+                        .map(ui::preserve_input_focus)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if this.visible && !this.chrome_blocked(cx) {
+                                this.restore_input_focus(window, cx);
+                                this.send(Command::ScrollToBottom, cx);
+                            }
+                        })),
                     )
                 },
             )
@@ -356,6 +353,16 @@ impl Render for TerminalView {
             let hovering_link = self.hovered_link(cx).is_some();
             body = body
                 .pr(px(ui::SCROLLBAR_WIDTH))
+                .when(self.search_origin.is_some(), |body| {
+                    let query = self.search_input.clone();
+                    body.capture_any_mouse_down(move |_, window, cx| {
+                        // Keep unfinished Find input out of the shell, including on middle-click.
+                        if query.read(cx).has_pending_input() {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    })
+                })
                 .when(hovering_link, |body| {
                     let view = entity.downgrade();
                     body.tooltip(move |_, cx| cx.new(|_| LinkHint(view.clone())).into())
@@ -373,11 +380,13 @@ impl Render for TerminalView {
                             cx.stop_propagation();
                             return;
                         }
+                        let reports_mouse = this.reports_mouse();
                         let intent = super::input::selection_intent(
                             this.focus.is_focused(window),
                             this.selection_contains(event.position),
                             event.click_count,
                             event.modifiers,
+                            reports_mouse,
                         );
                         this.focus.focus(window, cx);
                         if this.show_final_alternate {
@@ -389,7 +398,7 @@ impl Render for TerminalView {
                             super::input::local_selection_kind(
                                 event.click_count,
                                 event.modifiers,
-                                this.snapshot.as_ref().is_some_and(|s| s.mouse_reporting),
+                                reports_mouse,
                                 this.viewed_run + 1 < this.runs.len(),
                             )
                         };
@@ -415,7 +424,7 @@ impl Render for TerminalView {
                         if !event.modifiers.shift
                             && !this.show_final_alternate
                             && this.viewed_run + 1 == this.runs.len()
-                            && this.snapshot.as_ref().is_some_and(|s| s.mouse_reporting)
+                            && this.reports_mouse()
                         {
                             this.focus.focus(window, cx);
                             this.mouse(event.position, 2, true, false, event.modifiers, cx);
@@ -470,13 +479,16 @@ impl Render for TerminalView {
                         this.mouse(event.position, 2, false, false, event.modifiers, cx)
                     }),
                 )
-                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                     this.update_link_hover(
                         event.position,
                         event.modifiers,
                         event.pressed_button.is_some(),
                         cx,
                     );
+                    if this.reading_search_results(window) {
+                        return;
+                    }
                     let button = match event.pressed_button {
                         Some(MouseButton::Left) => 0,
                         Some(MouseButton::Middle) => 1,
@@ -550,8 +562,9 @@ impl Render for TerminalView {
             .on_key_down(cx.listener(Self::key_down))
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui::ModifiersChangedEvent, window, cx| {
-                    if !super::links::link_modifier(event.modifiers) {
-                        this.link_press = None;
+                    if let Some(press) = &mut this.link_press {
+                        // Releasing Ctrl cancels navigation, but the press can still become a selection.
+                        press.update(window.mouse_position(), event.modifiers);
                     }
                     this.update_link_hover(
                         window.mouse_position(),
@@ -658,12 +671,16 @@ mod tests {
                 && !view.resize.is_pending()
         });
         let bounds = pane.read_with(cx, |view, _| view.bounds.unwrap());
+        // The user can return to the shell without closing Find. Ordinary
+        // track clicks should leave typing there until a result is selected.
+        cx.simulate_click(bounds.center(), Default::default());
         let x = bounds.right() + px(ui::SCROLLBAR_WIDTH - 4.);
         cx.simulate_click(gpui::point(x, bounds.center().y), Default::default());
         wait_for_terminal(&pane, cx, "page up on empty track", |view, _| {
             view.snapshot.as_ref().is_some_and(|s| s.display_offset > 0)
         });
-        let before = pane.read_with(cx, |view, _| {
+        let before = pane.update_in(cx, |view, window, _| {
+            assert!(view.focus.is_focused(window));
             let frame = view.snapshot.as_ref().unwrap();
             assert_eq!(frame.search.current, None);
             assert!(frame.display_offset < frame.history_size);
@@ -687,6 +704,15 @@ mod tests {
                 .as_ref()
                 .is_some_and(|s| s.search.current == Some(1))
         });
+        cx.simulate_keystrokes("escape");
+        wait_for_terminal(&pane, cx, "return to the prompt", |view, _| {
+            view.search_origin.is_none()
+                && view
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.display_offset == 0)
+        });
+        pane.update_in(cx, |view, window, _| assert!(view.focus.is_focused(window)));
     }
 
     #[gpui::test]
@@ -719,7 +745,10 @@ mod tests {
                 });
             } else {
                 cx.simulate_keystrokes("ctrl-shift-f");
-                cx.simulate_input("log");
+                cx.simulate_input("logX");
+                cx.simulate_keystrokes("shift-left");
+                cx.update(|window, cx| window.focus_next(cx)); // Match case
+                cx.run_until_parked();
                 let bottom = cx.debug_bounds("terminal-scroll-to-bottom").unwrap();
                 cx.simulate_click(bottom.center(), Default::default());
             }

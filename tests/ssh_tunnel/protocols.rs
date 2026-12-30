@@ -112,7 +112,7 @@ async fn telnet_routes_session_and_probe_without_local_dns_or_a_remote_shell() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         session
-            .send(Command::Input(b"telnet-via-ssh\r\n".to_vec()))
+            .send(Command::Paste("telnet-via-ssh\r\n".into()))
             .unwrap();
         let mut received = Vec::new();
         while !received

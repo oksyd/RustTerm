@@ -97,6 +97,12 @@ pub(super) struct Activity {
     pub metric: Option<String>,
 }
 
+/// The visible name and the source and destination paths of one SFTP job.
+pub(super) struct TransferFile {
+    pub name: String,
+    pub paths: [String; 2],
+}
+
 /// Owned by the destination view. A second jump replaces the old timer.
 pub(super) struct Highlight {
     pub source: Source,

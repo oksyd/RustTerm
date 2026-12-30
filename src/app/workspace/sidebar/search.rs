@@ -1,6 +1,6 @@
 use super::super::targets::saved_target_changed;
 use super::{
-    LibraryItem, LibraryPosition, LibraryRow, LibrarySection, Workspace, library_sections,
+    LibraryItem, LibraryPosition, LibraryRow, LibrarySection, Menu, Workspace, library_sections,
 };
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::ui;
@@ -13,8 +13,16 @@ use ui::speed_search::match_ranges;
 
 pub(in crate::app::workspace) struct LibrarySearch {
     pub(in crate::app::workspace) query: Entity<TextInput>,
-    origin: Option<LibraryPosition>,
+    pub(super) origin: Option<LibraryPosition>,
+    menu_focus: Option<Subscription>,
     _subscriptions: Vec<Subscription>,
+}
+
+// Row indices belong to one visible tree. Rebuilding it after a fold, filter
+// or profile edit drops the previous matches with it.
+pub(super) struct Matches {
+    query: String,
+    indices: Rc<[usize]>,
 }
 
 impl LibrarySearch {
@@ -24,28 +32,54 @@ impl LibrarySearch {
             cx.subscribe(&query, |this, _, event, cx| {
                 if !this.lock_screen.locked {
                     match event {
-                        InputEvent::Changed => this.update_library_match(cx),
-                        InputEvent::Rejected(_) => this.library_selection = None,
+                        InputEvent::Changed | InputEvent::Rejected(_) => {
+                            this.update_library_match(cx)
+                        }
                         InputEvent::Submit => {}
                     }
                 }
             }),
-            // Preedit also reveals the temporary field; only committed text
-            // changes the selection, so IME candidate navigation stays intact.
-            cx.observe(&query, |_, _, cx| cx.notify()),
-            cx.on_blur(&query.read(cx).focus_handle(), window, |this, _, cx| {
-                this.clear_library_search(cx);
-            }),
+            cx.on_blur(
+                &query.read(cx).focus_handle(),
+                window,
+                Workspace::leave_library_search,
+            ),
         ];
         Self {
             query,
             origin: None,
+            menu_focus: None,
             _subscriptions: subscriptions,
         }
     }
 }
 
 impl Workspace {
+    fn leave_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = self.library_search.query.read(cx);
+        if input.focus_handle().is_focused(window) {
+            self.library_search.menu_focus = None;
+            return;
+        }
+        // A matching row's menu borrows focus. On dismissal, check whether
+        // focus returned to the search or moved to an editor or session.
+        let menu = &self.primary.ui.menu;
+        if matches!(menu.open, Some(Menu::Group(_) | Menu::Profile(_)))
+            && menu.focus.is_focused(window)
+            && let Some(query) = input.accepted_value().map(str::trim)
+            && !query.is_empty()
+            && self
+                .library_index(Some(&self.library_matches(query)))
+                .is_some()
+        {
+            self.library_search
+                .menu_focus
+                .get_or_insert_with(|| cx.on_blur(&menu.focus, window, Self::leave_library_search));
+        } else {
+            self.clear_library_search(cx);
+        }
+    }
+
     pub(super) fn render_library_search(
         &self,
         selected: Option<usize>,
@@ -54,11 +88,8 @@ impl Workspace {
     ) -> AnyElement {
         let input = self.library_search.query.read(cx);
         let active = ui::speed_search::active(&self.library_search.query, window, cx);
-        let matches = if active {
-            matching_rows(&self.library_rows(), input.value().trim())
-        } else {
-            Vec::new()
-        };
+        let result = active.then(|| self.library_matches(input.value().trim()));
+        let matches = result.as_deref().unwrap_or_default();
         let position = selected
             .and_then(|index| matches.binary_search(&index).ok())
             .map_or(0, |index| index + 1);
@@ -76,9 +107,25 @@ impl Workspace {
         let tree = self.library_tree();
         tree.rows
             .get_or_init(|| {
-                rows_for_sections(&self.config, &tree.sections, &self.connection_query).into()
+                rows_for_sections(&self.config, &tree.sections, &self.connection_query.text).into()
             })
             .clone()
+    }
+
+    pub(super) fn library_matches(&self, query: &str) -> Rc<[usize]> {
+        let tree = self.library_tree();
+        let mut cached = tree.matches.borrow_mut();
+        if let Some(matches) = cached.as_ref()
+            && matches.query == query
+        {
+            return matches.indices.clone();
+        }
+        let indices = Rc::from(matching_rows(&self.library_rows(), query));
+        *cached = Some(Matches {
+            query: query.to_owned(),
+            indices: Rc::clone(&indices),
+        });
+        indices
     }
 
     pub(in crate::app::workspace) fn focus_library(&self, window: &mut Window, cx: &mut App) {
@@ -126,11 +173,14 @@ impl Workspace {
 
     // Explicit actions such as a click or Enter retain the chosen row.
     pub(in crate::app::workspace) fn clear_library_search(&mut self, cx: &mut Context<Self>) {
+        self.library_search.menu_focus = None;
         self.library_search.origin = None;
+        if let Some(tree) = self.library_cache.tree.get_mut() {
+            tree.matches.take();
+        }
         self.library_search
             .query
             .update(cx, |input, cx| input.clear(cx));
-        cx.notify();
     }
 
     pub(in crate::app::workspace) fn selected_library_profile(&self) -> Option<Uuid> {
@@ -153,9 +203,14 @@ impl Workspace {
         }
     }
 
-    pub(super) fn update_library_match(&mut self, cx: &mut Context<Self>) {
-        let query = self.library_search.query.read(cx).value().trim();
-        if query.is_empty() {
+    fn update_library_match(&mut self, cx: &mut Context<Self>) {
+        let query = self
+            .library_search
+            .query
+            .read(cx)
+            .accepted_value()
+            .map(str::trim);
+        if query == Some("") {
             self.cancel_library_search(cx);
             return;
         }
@@ -163,15 +218,14 @@ impl Workspace {
         let origin = self.library_search.origin.get_or_insert_with(|| {
             LibraryPosition::capture(&rows, self.library_selection, &self.sidebar_scroll)
         });
-        let matches = matching_rows(&rows, query);
         let anchor = self.library_selection.or(origin.selection);
-        let cursor = rows.iter().position(|row| Some(row.item) == anchor);
-        let selected = ui::speed_search::nearest_match(&matches, cursor);
-        self.library_selection = selected.map(|index| rows[index].item);
-        if let Some(index) = selected {
-            self.sidebar_scroll.scroll_to_item(index);
-        }
-        cx.notify();
+        let selected = query.and_then(|query| {
+            let cursor = anchor.and_then(|item| self.library_tree().positions.get(&item).copied());
+            ui::speed_search::preferred_match(&self.library_matches(query), cursor, query, |i| {
+                rows.get(i).map(|row| row.name.as_str())
+            })
+        });
+        self.reveal_library_row(&rows, selected);
     }
 }
 
@@ -214,7 +268,14 @@ fn rows_for_sections(
 }
 
 pub(super) fn matching_rows(rows: &[LibraryRow], query: &str) -> Vec<usize> {
+    #[cfg(test)]
+    MATCH_SCANS.update(|n| n + 1);
     ui::speed_search::matching_names(rows.iter().map(|row| &row.name), query)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static MATCH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 use super::super::FocusRow;
 use super::{ProfileForm, TextInput, Uuid, input, ui};
 use crate::app::route_labels::{
-    ConnectionRank, DestinationRank, connection_query, matches_ssh_target, matches_terms,
+    ConnectionQuery, ConnectionRank, DestinationRank, matches_ssh_target, matches_terms,
 };
 use crate::app::text_input::InputEvent;
 use gpui::{
@@ -52,7 +52,8 @@ impl Choice {
         }
     }
 
-    fn rank(&self, field: Field, query: &str) -> DestinationRank {
+    fn rank(&self, field: Field, search: &ConnectionQuery) -> DestinationRank {
+        let query = search.text.as_str();
         let rank = ConnectionRank::name(&self.title, query);
         if field == Field::Group {
             // A group displays its full path, but users can also type just the project name.
@@ -63,7 +64,7 @@ impl Choice {
         }
         self.address
             .as_deref()
-            .map_or(rank, |address| rank.with_address(address, query))
+            .map_or(rank, |address| rank.with_address(address, search))
             .with_group(self.group.as_deref(), query)
     }
 }
@@ -86,6 +87,7 @@ struct Picker {
     query: Entity<TextInput>,
     _changes: Subscription,
     options: Vec<Choice>,
+    last_query: String,
     visible: Vec<usize>,
     selected: Option<usize>,
     cursor: Option<usize>,
@@ -97,19 +99,24 @@ impl Picker {
         self.cursor.and_then(|row| self.visible.get(row).copied())
     }
 
-    fn highlight(&mut self, row: Option<usize>) {
+    fn highlight(&mut self, row: Option<usize>, strategy: ScrollStrategy) {
         self.cursor = row;
         if let Some(row) = row {
-            self.scroll.scroll_to_item(row, ScrollStrategy::Center);
+            self.scroll.scroll_to_item(row, strategy);
         }
     }
 
     fn filter(&mut self, query: &str) {
-        let candidate = self.candidate();
-        let query = match self.field {
-            Field::Route => connection_query(query),
-            Field::Group => query.trim().to_lowercase(),
+        let search = match self.field {
+            Field::Group => ConnectionQuery::group(query),
+            Field::Route => ConnectionQuery::new(query),
         };
+        let query = search.text.as_str();
+        // Keep a manual choice, but restore a match cleared by a rejected paste.
+        if self.cursor.is_some() && self.last_query == search.key() {
+            return;
+        }
+        let candidate = self.candidate();
         self.visible.clear();
         let cursor = if query.is_empty() {
             self.visible.extend(0..self.options.len());
@@ -127,7 +134,7 @@ impl Picker {
                             .address
                             .as_deref()
                             .is_some_and(|login| matches_ssh_target(login, authority)),
-                        None => matches_terms(&item.caption().to_lowercase(), &query),
+                        None => matches_terms(&item.caption().to_lowercase(), query),
                     };
                     matches.then_some(index)
                 }));
@@ -138,14 +145,15 @@ impl Picker {
                 .enumerate()
                 .min_by_key(|&(_, &index)| {
                     (
-                        self.options[index].rank(self.field, &query),
+                        self.options[index].rank(self.field, &search),
                         Some(index) != candidate,
                         Some(index) != self.selected,
                     )
                 })
                 .map(|(row, _)| row)
         };
-        self.highlight(cursor);
+        search.key().clone_into(&mut self.last_query);
+        self.highlight(cursor, ScrollStrategy::Center);
     }
 
     fn navigate(&mut self, key: &str) {
@@ -161,7 +169,7 @@ impl Picker {
                 ui::list_destination(key, self.cursor, len, page)
             }
         };
-        self.highlight(next);
+        self.highlight(next, ui::navigation_scroll(key));
     }
 
     fn row_height(&self) -> f32 {
@@ -224,7 +232,7 @@ impl ProfileForm {
             match event {
                 InputEvent::Changed => open.filter(query.read(cx).value()),
                 InputEvent::Rejected(reason) => {
-                    open.highlight(None);
+                    open.cursor = None;
                     query.update(cx, |field, cx| field.show_rejection(reason, cx));
                 }
                 InputEvent::Submit => return,
@@ -241,6 +249,7 @@ impl ProfileForm {
             field,
             query,
             _changes: changes,
+            last_query: String::new(),
             visible: Vec::with_capacity(options.len()),
             options,
             selected,
@@ -301,10 +310,11 @@ impl ProfileForm {
                     cx.notify();
                 }
             }
+            // The first Escape may already have cancelled a pending filter paste.
+            "escape" | "enter" | "return" if event.is_held => {}
             "escape" => self.finish_picker(None, window, cx),
             "enter" | "return" => {
-                if !event.is_held
-                    && let Some(row) = picker.cursor
+                if let Some(row) = picker.cursor
                     && let Some(&index) = picker.visible.get(row)
                     && ui::ensure_uniform_selection_visible(
                         &picker.scroll,
@@ -385,7 +395,7 @@ impl ProfileForm {
                     this.picker.button = bounds;
                     changed && this.picker.open.is_some()
                 }));
-        FocusRow::new(field.trigger(), trigger, self.profile_page_scroll()).into_any_element()
+        FocusRow::new(field.trigger(), trigger, self.scroll_handle()).into_any_element()
     }
 
     pub(super) fn with_picker(

@@ -1,94 +1,9 @@
-use super::{CopyField, prompt_with_fields};
+use super::{CertificateService, CertificateUse, TrustChoice};
 use crate::app::interaction::WindowState;
-use gpui::{App, Context, PromptButton, PromptLevel, Window};
-use rustterm::{
-    i18n::{messages as key, tr},
-    pve::CertificateChallenge,
-};
+use gpui::{App, Context};
+use rustterm::pve::CertificateChallenge;
 use std::time::Duration;
 use tokio::sync::mpsc;
-
-#[derive(Clone, Copy)]
-pub(crate) enum CertificateUse {
-    Connection,
-    ProfileTest,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Decision {
-    Reject,
-    Once,
-    Save,
-}
-
-fn fingerprint_text(hex: &str) -> String {
-    let mut text = String::with_capacity(95);
-    for (index, digit) in hex.char_indices() {
-        if index > 0 && index.is_multiple_of(2) {
-            text.push(':');
-        }
-        text.push(digit.to_ascii_uppercase());
-    }
-    text
-}
-
-fn confirm(
-    endpoint: &str,
-    previous: Option<&str>,
-    fingerprint: &str,
-    usage: CertificateUse,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl Future<Output = Decision> + use<> {
-    let mut fields = Vec::new();
-    let (level, title, detail) = match previous {
-        Some(saved) => {
-            fields.push(CopyField {
-                label: tr(key::PVE_CERTIFICATE_SAVED_SHA256).into(),
-                value: fingerprint_text(saved),
-            });
-            (
-                PromptLevel::Critical,
-                key::PVE_CERTIFICATE_CHANGED,
-                key::PVE_CERTIFICATE_VERIFY_CHANGE,
-            )
-        }
-        None => (
-            PromptLevel::Warning,
-            key::PVE_CERTIFICATE_VERIFY,
-            key::PVE_CERTIFICATE_VERIFY_FIRST,
-        ),
-    };
-    fields.push(CopyField {
-        label: tr(key::PVE_CERTIFICATE_PRESENTED_SHA256).into(),
-        value: fingerprint_text(fingerprint),
-    });
-    let save = match usage {
-        CertificateUse::ProfileTest => key::PVE_CERTIFICATE_REMEMBER_IN_DRAFT,
-        CertificateUse::Connection if previous.is_some() => key::PVE_CERTIFICATE_REPLACE,
-        CertificateUse::Connection => key::TERMINAL_TRUST_AND_SAVE,
-    };
-    let answer = prompt_with_fields(
-        level,
-        tr(title),
-        &rustterm::trf!(detail, endpoint = endpoint),
-        fields,
-        &[
-            PromptButton::cancel(tr(key::COMMON_CANCEL)),
-            PromptButton::new(tr(key::RDP_TRUST_ONCE)),
-            PromptButton::new(tr(save)),
-        ],
-        window,
-        cx,
-    );
-    async move {
-        match answer.await {
-            Some(1) => Decision::Once,
-            Some(2) => Decision::Save,
-            _ => Decision::Reject,
-        }
-    }
-}
 
 /// Only the initiating pane or profile test can authorize this handshake.
 pub(crate) fn pve_certificate_prompt<V: 'static>(
@@ -123,7 +38,7 @@ pub(crate) fn pve_certificate_prompt<V: 'static>(
         };
         let endpoint = rustterm::config::ssh::endpoint(&challenge.host, challenge.port);
         let Ok(answer) = window.update(cx, |_, window, cx| {
-            confirm(
+            CertificateService::Pve.confirm(
                 &endpoint,
                 challenge.previous_fingerprint.as_deref(),
                 &challenge.fingerprint,
@@ -154,9 +69,9 @@ pub(crate) fn pve_certificate_prompt<V: 'static>(
                     return false;
                 }
                 match decision {
-                    Decision::Once => true,
-                    Decision::Save => remember(view, &challenge, cx),
-                    Decision::Reject => false,
+                    TrustChoice::Once => true,
+                    TrustChoice::Save => remember(view, &challenge, cx),
+                    TrustChoice::Reject => false,
                 }
             })
             .unwrap_or(false);
@@ -175,8 +90,8 @@ mod tests {
     ) {
         use futures_util::FutureExt;
         let cx = app.add_empty_window();
-        let ask = |window: &mut Window, cx: &mut App| {
-            confirm(
+        let ask = |window: &mut gpui::Window, cx: &mut App| {
+            CertificateService::Pve.confirm(
                 "node:8006",
                 Some("aa12"),
                 "bb34",
@@ -188,7 +103,7 @@ mod tests {
         let cancelled = cx.update(ask);
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
-        assert_eq!(cancelled.now_or_never(), Some(Decision::Reject));
+        assert_eq!(cancelled.now_or_never(), Some(TrustChoice::Reject));
         let answer = cx.update(ask);
         cx.run_until_parked();
         cx.simulate_keystrokes("home enter");
@@ -206,7 +121,7 @@ mod tests {
             )
         });
         cx.simulate_keystrokes("end enter");
-        assert_eq!(answer.now_or_never(), Some(Decision::Save));
+        assert_eq!(answer.now_or_never(), Some(TrustChoice::Save));
     }
 
     #[gpui::test]

@@ -366,7 +366,7 @@ redis-the-redis-key-has-a-different-type-refresh-it-before = The Redis key has a
 
 redis-the-redis-request-or-response-exceeds-the-size-limit-a = The Redis request or response exceeds the size limit. A submitted write may have completed; check before retrying.
 
-redis-the-redis-ssh-host-key-changed-authentication-was-blocked = The Redis SSH host key changed; authentication was blocked
+redis-the-redis-ssh-host-key-changed-authentication-was-blocked = Authentication blocked because the Redis SSH host key changed. Verify the change independently before updating Connections → Manage trusted hosts.
 
 redis-the-redis-ssh-host-key-was-rejected = The Redis SSH host key was rejected
 

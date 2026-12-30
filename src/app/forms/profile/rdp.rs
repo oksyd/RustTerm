@@ -106,7 +106,7 @@ pub(super) fn initial_fields(
     profile: Option<&Profile>,
     values: &mut Vec<(&'static str, String)>,
 ) -> RdpFormState {
-    let settings = profile
+    let mut settings = profile
         .and_then(|profile| match &profile.connection {
             Connection::Rdp(settings) => Some((**settings).clone()),
             _ => None,
@@ -161,7 +161,13 @@ pub(super) fn initial_fields(
             settings.parallel_ports.join(", "),
         ),
     ]);
-    let app = settings.remote_app.clone().unwrap_or_default();
+    // The fields own the launch details. Keep only the mode in the draft so
+    // switching back to RemoteApp compares equal to the original selection.
+    let app = settings
+        .remote_app
+        .as_mut()
+        .map(std::mem::take)
+        .unwrap_or_default();
     values.extend([
         (PROGRAM[0], settings.session.alternate_shell.clone()),
         (PROGRAM[1], settings.session.working_directory.clone()),

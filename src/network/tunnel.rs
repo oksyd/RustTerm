@@ -7,12 +7,12 @@ use russh::client;
 use std::{
     io::ErrorKind,
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     task::{Context as TaskContext, Poll},
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::{mpsc, oneshot},
+    sync::{Notify, futures::OwnedNotified, mpsc, oneshot},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -30,12 +30,87 @@ pub(crate) struct TcpRequest {
     pub reply: oneshot::Sender<SshResult<russh::ChannelStream<client::Msg>>>,
 }
 
+/// russh eagerly batches channel data before returning to the packet reader.
+/// Admit one batch per hop until the wire makes progress. A notification never
+/// reserves the next write for a channel that may have cancelled its upload.
+pub(crate) struct UploadWindow {
+    state: Mutex<UploadState>,
+    ready: Arc<Notify>,
+}
+
+enum UploadState {
+    Idle,
+    Busy,
+    Closed,
+}
+
+impl UploadWindow {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: Mutex::new(UploadState::Idle),
+            ready: Arc::default(),
+        }
+    }
+
+    pub(crate) fn flushed(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, UploadState::Busy) {
+            *state = UploadState::Idle;
+            drop(state);
+            self.ready.notify_waiters();
+        }
+    }
+
+    pub(crate) fn close(&self) {
+        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = UploadState::Closed;
+        self.ready.notify_waiters();
+    }
+}
+
+struct Upload {
+    window: Arc<UploadWindow>,
+    wait: Pin<Box<OwnedNotified>>,
+}
+
+impl Upload {
+    fn poll_write(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        channel: Pin<&mut russh::ChannelStream<client::Msg>>,
+        bytes: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        // Leave room for framing and control traffic even if russh drains
+        // its ten pending messages together after a burst of control flushes.
+        const BATCH: usize = 2 * 1024;
+        let mut state = self.window.state.lock().unwrap_or_else(|e| e.into_inner());
+        match *state {
+            UploadState::Closed => Poll::Ready(Err(ErrorKind::BrokenPipe.into())),
+            UploadState::Busy => {
+                // Discard an earlier wake if another channel went first.
+                while self.wait.as_mut().poll(cx).is_ready() {
+                    self.wait.set(self.window.ready.clone().notified_owned());
+                }
+                Poll::Pending
+            }
+            UploadState::Idle => {
+                // The wire can flush on another thread as soon as the nonblocking
+                // channel enqueue succeeds. Publish both under the same lock.
+                let n =
+                    std::task::ready!(channel.poll_write(cx, &bytes[..bytes.len().min(BATCH)]))?;
+                *state = UploadState::Busy;
+                Poll::Ready(Ok(n))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct TunnelConnector(Arc<TunnelConnection>);
 struct TunnelConnection {
     requests: mpsc::Sender<TcpRequest>,
     stop: CancellationToken,
     info: Arc<TunnelInfo>,
+    upload: Option<Arc<UploadWindow>>,
 }
 impl Drop for TunnelConnection {
     fn drop(&mut self) {
@@ -46,12 +121,14 @@ impl TunnelConnector {
     pub(crate) fn channel(
         stop: CancellationToken,
         info: Arc<TunnelInfo>,
+        upload: Option<Arc<UploadWindow>>,
     ) -> (Self, mpsc::Receiver<TcpRequest>) {
         let (requests, receiver) = mpsc::channel(32);
         let connection = Self(Arc::new(TunnelConnection {
             requests,
             stop,
             info,
+            upload,
         }));
         (connection, receiver)
     }
@@ -99,15 +176,36 @@ impl TunnelConnector {
             _ = self.closed() => return Err(cancelled()),
             result = response => result.map_err(|e| (FailureKind::Network, e.to_string()))??,
         };
-        Ok(DirectTcpStream {
+        Ok(DirectTcpStream::new(
             stream,
-            _connection: self.clone(),
-        })
+            self.0.upload.clone(),
+            Some(self.clone()),
+        ))
     }
 }
 pub(crate) struct DirectTcpStream {
     stream: russh::ChannelStream<client::Msg>,
-    _connection: TunnelConnector,
+    upload: Option<Upload>,
+    // A jump channel's parent handle is owned by the next SSH session.
+    _connection: Option<TunnelConnector>,
+}
+
+impl DirectTcpStream {
+    pub(crate) fn new(
+        stream: russh::ChannelStream<client::Msg>,
+        window: Option<Arc<UploadWindow>>,
+        connection: Option<TunnelConnector>,
+    ) -> Self {
+        let upload = window.map(|window| Upload {
+            wait: Box::pin(window.ready.clone().notified_owned()),
+            window,
+        });
+        Self {
+            stream,
+            upload,
+            _connection: connection,
+        }
+    }
 }
 impl AsyncRead for DirectTcpStream {
     fn poll_read(
@@ -124,7 +222,12 @@ impl AsyncWrite for DirectTcpStream {
         cx: &mut TaskContext<'_>,
         bytes: &[u8],
     ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.get_mut().stream).poll_write(cx, bytes)
+        let this = self.get_mut();
+        let channel = Pin::new(&mut this.stream);
+        match &mut this.upload {
+            Some(upload) => upload.poll_write(cx, channel, bytes),
+            None => channel.poll_write(cx, bytes),
+        }
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.get_mut().stream).poll_flush(cx)

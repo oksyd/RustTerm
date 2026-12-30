@@ -1,6 +1,6 @@
 use super::super::test_support::workspace;
 use super::*;
-use rustterm::config::{RdpConfig, TelnetConfig};
+use rustterm::config::{KnownHosts, RdpConfig, TelnetConfig};
 use rustterm::connection_progress::Step;
 
 fn unavailable_port() -> (tokio::net::TcpSocket, u16) {
@@ -88,6 +88,7 @@ fn login_password_rejection_requests_fresh_input_only_for_the_rejected_reference
     });
     let profile = ssh_password_profile(port, Some(CredentialRef::new()));
     let id = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
         ws.config.profiles.push(profile.clone());
         let slot = ws.reserve_pane(None, None);
         let id = slot.id;
@@ -108,6 +109,21 @@ fn login_password_rejection_requests_fresh_input_only_for_the_rejected_reference
     await_result(cx, |cx| {
         owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
     });
+    let review = cx.debug_bounds("review-connection-settings").unwrap();
+    cx.simulate_click(review.center(), Default::default());
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
+            panic!("expected SSH settings");
+        };
+        let inputs = form.read(cx).inputs(cx);
+        let focused = inputs
+            .iter()
+            .find(|input| input.read(cx).focus_handle().is_focused(window))
+            .expect("focused SSH input");
+        assert_eq!(focused.read(cx).value(), "test", "review the SSH username");
+    });
+    cx.simulate_keystrokes("escape");
     owner.update_in(cx, |ws, window, cx| {
         assert_eq!(
             ws.connection_note(id, cx).unwrap().current,
@@ -999,6 +1015,20 @@ fn saving_a_changed_destination_requires_review_before_retry(app: &mut gpui::Tes
         assert!(ws.panes[&id].connection_failed(cx));
         assert_eq!(ws.primary.tabs.len(), 2);
     });
+    assert!(
+        cx.debug_bounds("retry-stop").is_none(),
+        "no retry is running"
+    );
+    assert!(cx.debug_bounds("retry-now").is_none());
+    let review = cx.debug_bounds("open-updated-profile").unwrap();
+    cx.simulate_click(review.center(), Default::default());
+    cx.run_until_parked();
+    let (_, detail) = cx
+        .cx
+        .pending_prompt()
+        .expect("review the replacement again");
+    assert!(detail.contains(&port.to_string()));
+    cx.cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
 }
 
 #[gpui::test]

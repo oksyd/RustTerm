@@ -433,8 +433,19 @@ impl Render for RdpView {
                 && shortcuts.redirect(self.fullscreen) != shortcuts.redirect(immersive);
             self.fullscreen = immersive;
             if self.menu.is_some() {
-                self.close_menu(window, cx);
-            } else if self.toolbar_focus.focused(window).is_some() {
+                self.finish_menu_selection(window, cx);
+            } else if immersive
+                && (self.toolbar_focus.windowed_actions.is_focused(window)
+                    || self.toolbar_focus.windowed_display.is_focused(window))
+            {
+                // In fullscreen the display options live inside Actions.
+                self.toolbar_focus
+                    .handle(fullscreen::ToolbarButton::Actions)
+                    .focus(window, cx);
+            } else if let Some(button) = self.toolbar_focus.focused(window)
+                && (button != fullscreen::ToolbarButton::Fullscreen
+                    || self.toolbar_focus.resume_remote.is_some())
+            {
                 self.return_from_toolbar(window, cx);
             } else if reroute {
                 // Release held input before transferring ownership of system keys.
@@ -478,7 +489,10 @@ impl Render for RdpView {
             .when(self.config.remote_app.is_none(), |header| {
                 header.child(self.render_display_button(cx))
             })
-            .child(self.render_menu_button(cx))
+            .child(
+                self.render_menu_button(cx)
+                    .track_focus(&self.toolbar_focus.windowed_actions),
+            )
             .when(self.config.remote_app.is_none(), |header| {
                 header.child(
                     ui::icon_button(
@@ -500,7 +514,7 @@ impl Render for RdpView {
                         cx,
                     ))
                     .when(fullscreen, |button| button.bg(rgb(ui::colors().selected)))
-                    .tab_index(0)
+                    .track_focus(&self.toolbar_focus.fullscreen_button(self.fullscreen))
                     .on_mouse_down(MouseButton::Left, |_, window, cx| {
                         window.prevent_default();
                         cx.stop_propagation();
@@ -667,7 +681,9 @@ impl Render for RdpView {
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(Self::key_up))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
-            .when(!self.fullscreen, |d| d.child(header))
+            .when(!self.fullscreen, |d| {
+                d.child(header.id(ui::press_scope("rdp-header", window, cx)))
+            })
             .child(body)
             .children(warning)
             .children(self.render_menu_backdrop(cx))

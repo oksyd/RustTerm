@@ -339,6 +339,8 @@ impl PveView {
             PanelLayout::Wide
         };
         if self.layout != layout {
+            // The scroll bounds still describe the previous row height.
+            self.keep_guest_visible();
             self.layout = layout;
             self.menu = None;
             cx.notify();
@@ -473,12 +475,24 @@ impl PveView {
             Ok(vms) => {
                 self.error = None;
                 self.snapshot = Snapshot::Current;
-                self.vms = vms;
+                // A status change can move a sorted guest. Respect manual scrolling away.
+                let visible =
+                    ui::visible_uniform_rows(&self.scroll, inventory::row_height(self.compact()));
+                let follow = self
+                    .selected_row()
+                    .is_some_and(|row| visible.contains(&row));
                 let previous = self.selected;
+                self.vms = vms;
                 self.sync_selection(cx);
                 self.reconcile_power_menu();
-                if self.selected == previous && self.acl.is_none() {
-                    self.load_permissions(cx);
+                if self.selected == previous {
+                    if follow && let Some(row) = self.selected_row() {
+                        self.scroll
+                            .scroll_to_item(row, gpui::ScrollStrategy::Nearest);
+                    }
+                    if self.acl.is_none() {
+                        self.load_permissions(cx);
+                    }
                 }
             }
             Err(error) if self.has_snapshot() && transient_inventory_failure(&error) => {

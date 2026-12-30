@@ -22,8 +22,6 @@ const SCRIPT: &str = include_str!("resources/collect.sh");
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResourceError {
-    #[error("{}", crate::i18n::tr(i18n_key::CONNECTIONS_PRODUCTION_BLOCKED))]
-    Protected,
     #[error(
         "{}",
         crate::i18n::tr(i18n_key::CONNECTIONS_THE_SSH_CONNECTION_IS_DISCONNECTED)
@@ -91,9 +89,15 @@ struct Inner {
 pub struct ResourceClient(Arc<Inner>);
 
 impl ResourceClient {
-    pub(super) fn new(stop: CancellationToken) -> (Self, mpsc::Receiver<Request>) {
+    pub(super) fn new(
+        protection: super::SessionProtection,
+        stop: CancellationToken,
+    ) -> Option<(Self, mpsc::Receiver<Request>)> {
+        if !protection.allows_enhancements() {
+            return None;
+        }
         let (requests, receive) = mpsc::channel(1);
-        (
+        Some((
             Self(Arc::new(Inner {
                 requests,
                 stop,
@@ -102,7 +106,7 @@ impl ResourceClient {
                 sampler: Mutex::new(Some(parse::Sampler::default())),
             })),
             receive,
-        )
+        ))
     }
 
     pub fn is_connected(&self) -> bool {

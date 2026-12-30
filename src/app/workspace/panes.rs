@@ -267,7 +267,7 @@ impl Workspace {
             self.focus_pane(destination, window, cx);
             return;
         }
-        target.update(cx, |view, cx| view.reveal_fullscreen_bar(cx));
+        target.update(cx, |view, cx| view.activate_from_switcher(source, cx));
         self.focus_pane(destination, window, cx);
     }
 
@@ -1041,7 +1041,7 @@ impl Workspace {
             self.primary.ui.area
         };
         let area = self.split_area(secondary.unwrap_or(&self.primary), area);
-        let layout = self.fitted_layout(&tabs[tab], area, cx);
+        let layout = self.fitted_layout(tabs[tab].layout.clone(), area, cx);
         let extent = layout.pane_size(target, area).ok_or(CLOSED)?;
         let ratio = if area == (0., 0.) {
             // Initial local panes are created before the first layout pass.
@@ -1074,9 +1074,11 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let id = self.id();
-        self.host_mut(window)
-            .tabs
-            .push(Tab::single(id, pane, title));
+        self.insert_hosted_tab(
+            Tab::single(id, pane, title),
+            self.host(window).tabs.len(),
+            window,
+        );
         self.select_hosted_tab(id, window, cx);
     }
 
@@ -1109,12 +1111,16 @@ impl Workspace {
         self.pane_profiles.bind(id, profile, &self.config.profiles);
         self.refresh_session_name(id, cx);
         if let Some(index) = destination {
-            if self.tab_host_for_pane(id).is_some() {
+            if let Some(host) = self.detached.values_mut().find(|host| host.contains(id)) {
+                host.regroup(&self.pane_profiles, false);
                 self.bind_detached_pane(id, window, cx);
                 self.focus_pane(id, window, cx);
             } else {
                 self.primary.tabs[index].focused = id;
-                self.set_active(index, window, cx);
+                let reveal = self.primary.active != index;
+                self.primary.active = index;
+                self.primary.regroup(&self.pane_profiles, reveal);
+                self.set_active(self.primary.active, window, cx);
             }
         } else {
             self.open_hosted_tab(id, title, window, cx);

@@ -97,12 +97,14 @@ pub(super) fn terminal_pane(
     // A real session worker can wake the view from outside GPUI's test thread.
     app.background_executor.allow_parking();
     let paths = AppPaths::discover(Some(directory.path().into())).unwrap();
+    let settings = Settings::default();
+    super::configure_history(&settings);
     crate::app::test_window(app, |window, cx| {
         let mut view = TerminalView::new(
             index,
             profile.as_ref().map_or("test", |p| p.name.as_str()).into(),
             Ok(session),
-            &Settings::default(),
+            &settings,
             WindowState::new(window, &paths),
             window,
             cx,

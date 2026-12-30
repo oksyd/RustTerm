@@ -152,6 +152,17 @@ pub struct PanePosition {
     pub selected_key: Option<Vec<u8>>,
 }
 
+impl PanePosition {
+    pub fn redis_database(&self, config: &super::RedisConfig) -> u32 {
+        if config.topology == super::RedisTopology::Cluster {
+            return 0;
+        }
+        self.database
+            .filter(|db| *db <= i32::MAX as u32)
+            .unwrap_or(config.database)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SshSessionPosition {

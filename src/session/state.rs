@@ -183,6 +183,7 @@ pub(super) struct Shared {
     pub(super) search: Mutex<Option<Arc<crate::terminal::SearchStatus>>>,
     pub(super) command_completion: watch::Sender<Option<ShellCommand>>,
     pub(super) command_history: Mutex<Arc<[ShellCommand]>>,
+    pub(super) cache_command_output: Arc<AtomicBool>,
     pub(super) shell_state: Mutex<ShellState>,
     pub(super) revision: watch::Sender<u64>,
     pub(super) output_revision: AtomicU64,
@@ -221,6 +222,7 @@ impl Shared {
             search: Mutex::new(None),
             command_completion: watch::Sender::new(None),
             command_history: Mutex::new(terminal.command_history()),
+            cache_command_output: terminal.cache_command_output.clone(),
             shell_state: Mutex::new(ShellState {
                 current_directory: terminal.current_directory().map(str::to_owned),
                 can_insert_command: terminal.can_insert_command(),

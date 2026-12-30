@@ -153,7 +153,8 @@ impl TerminalView {
                         cx.stop_propagation();
                     }),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus.focus(window, cx);
                     this.send(Command::RevealCommandBlock { id }, cx);
                     cx.stop_propagation();
                 }))
@@ -161,13 +162,19 @@ impl TerminalView {
         )
     }
 
-    pub(super) fn search_command(&self) -> Option<u64> {
+    pub(super) fn search_command(&self, cx: &gpui::App) -> Option<u64> {
         let snapshot = self.snapshot.as_ref()?;
         if let Some(block) = snapshot.focused_command_block() {
             return Some(block.marker.id);
         }
         if snapshot.has_selection {
             return keyboard_block(snapshot);
+        }
+        // Find moves the highlight, while the shell cursor stays at the prompt.
+        if let Some(row) = snapshot.current_search_row
+            && self.is_current_search(&snapshot.search, cx)
+        {
+            return block_at_row(snapshot, row);
         }
         snapshot
             .sticky_command
@@ -412,9 +419,7 @@ impl TerminalView {
                 cx.stop_propagation();
             })
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                if !this.search_input.read(cx).focus_handle().is_focused(window) {
-                    this.focus.focus(window, cx);
-                }
+                this.restore_input_focus(window, cx);
                 if event.click_count() == 1 && marker.output_rows > 0 {
                     this.send(Command::ToggleCommandFold { id: marker.id }, cx);
                 }
@@ -451,6 +456,8 @@ mod tests {
             view.cell_origin(view.bounds.unwrap(), 0, 0)
                 + gpui::point(-view.cell_width, view.line_height * 0.5)
         });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
         cx.simulate_click(toggle, Default::default());
         wait_for_terminal(&pane, cx, "folded command", |view, _| {
             view.snapshot
@@ -496,10 +503,18 @@ mod tests {
         pane.read_with(cx, |view, _| {
             assert_eq!(view.snapshot.as_ref().unwrap().display_offset, 0)
         });
+        // Start on a header control, then follow the pinned command into Find.
+        cx.update(|window, cx| {
+            window.focus_next(cx);
+            assert!(!pane.read(cx).focus.is_focused(window));
+        });
         cx.simulate_click(hit, Default::default());
         wait_for_terminal(&pane, cx, "command revealed", |view, _| {
             view.snapshot.as_ref().is_some_and(|s| s.display_offset > 0)
         });
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("terminal-search-input").is_some());
     }
     use rustterm::terminal::{SelectionKind, Terminal};
 

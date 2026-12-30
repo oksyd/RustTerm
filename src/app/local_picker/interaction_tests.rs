@@ -1,4 +1,5 @@
 use super::{Purpose, pick};
+use crate::app::switch_windows;
 use crate::app::ui::prompt::dismiss;
 use futures_util::FutureExt;
 use gpui::{AppContext, ClipboardItem, Modifiers, TestAppContext, VisualTestContext};
@@ -33,17 +34,26 @@ fn click_row(cx: &mut VisualTestContext, selector: &'static str, modifiers: Modi
 }
 
 fn second_click(cx: &mut VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+    second_click_with(cx, position, Modifiers::none());
+}
+
+fn second_click_with(
+    cx: &mut VisualTestContext,
+    position: gpui::Point<gpui::Pixels>,
+    modifiers: Modifiers,
+) {
     cx.simulate_event(gpui::MouseDownEvent {
         position,
         button: gpui::MouseButton::Left,
+        modifiers,
         click_count: 2,
         ..Default::default()
     });
     cx.simulate_event(gpui::MouseUpEvent {
         position,
         button: gpui::MouseButton::Left,
+        modifiers,
         click_count: 2,
-        ..Default::default()
     });
     cx.run_until_parked();
 }
@@ -82,18 +92,226 @@ fn picking_a_file_ends_both_pending_and_erased_searches(app: &mut TestAppContext
 }
 
 #[gpui::test]
-fn rdp_import_enter_opens_the_cursor_even_when_another_file_is_checked(app: &mut TestAppContext) {
+fn rdp_import_follows_the_keyboard_selection_for_both_enter_and_open(app: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     let [a, b] = ["a.rdp", "b.RDP"].map(|name| root.path().join(name));
     std::fs::write(a, "").unwrap();
     std::fs::write(&b, "").unwrap();
+    for confirm in ["enter", "click", "tab tab enter"] {
+        let cx = app.add_empty_window();
+        let answer = cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx));
+        enter_path(cx, root.path());
+        click_row(cx, "picker-row-0", Modifiers::none());
+        cx.simulate_keystrokes("down");
+        if confirm == "click" {
+            accept(cx);
+        } else {
+            cx.simulate_keystrokes(confirm);
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![b.clone()])),
+            "{confirm}"
+        );
+    }
+}
+
+#[gpui::test]
+fn rdp_import_cancelling_a_search_returns_enter_to_the_previous_file(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let old = root.path().join("home.rdp");
+    std::fs::write(&old, "").unwrap();
+    std::fs::write(root.path().join("work.rdp"), "").unwrap();
+    for cancel in ["escape", "ctrl-a backspace", "ctrl-l tab", "ctrl-l enter"] {
+        let cx = app.add_empty_window();
+        let answer = cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx));
+        enter_path(cx, &old);
+        cx.simulate_input("work");
+        cx.simulate_keystrokes(cancel);
+        cx.run_until_parked();
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(String::new())));
+        cx.simulate_keystrokes("ctrl-c enter");
+        cx.run_until_parked();
+        let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), old.to_str(), "{cancel}");
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![old.clone()])),
+            "{cancel}"
+        );
+    }
+}
+
+#[gpui::test]
+fn cancelling_an_rdp_search_without_a_selection_leaves_nothing_to_open(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().join("home.rdp");
+    std::fs::write(&home, "").unwrap();
+    std::fs::write(root.path().join("work.rdp"), "").unwrap();
+    for cancel in ["escape", "ctrl-a backspace", "ctrl-l tab", "ctrl-l enter"] {
+        let cx = app.add_empty_window();
+        let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx)));
+        enter_path(cx, root.path());
+        cx.simulate_input("work");
+        cx.simulate_keystrokes(cancel);
+        cx.run_until_parked();
+        accept(cx);
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "Open after {cancel}"
+        );
+        cx.simulate_keystrokes("enter");
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "Enter after {cancel}"
+        );
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![home.clone()])),
+            "{cancel}"
+        );
+    }
+}
+
+#[gpui::test]
+fn cancelling_an_rdp_search_returns_enter_to_the_previous_folder(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let team = root.path().join("team");
+    std::fs::create_dir(&team).unwrap();
+    let home = team.join("home.rdp");
+    std::fs::write(&home, "").unwrap();
+    std::fs::write(root.path().join("work.rdp"), "").unwrap();
     let cx = app.add_empty_window();
-    let answer = cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx));
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx)));
     enter_path(cx, root.path());
     click_row(cx, "picker-row-0", Modifiers::none());
-    cx.simulate_keystrokes("down enter");
+    cx.simulate_input("work");
+    cx.simulate_keystrokes("escape enter");
     cx.run_until_parked();
-    assert_eq!(answer.now_or_never(), Some(Some(vec![b])));
+    assert!(answer.as_mut().now_or_never().is_none());
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(answer.now_or_never(), Some(Some(vec![home])));
+}
+
+#[gpui::test]
+fn rdp_import_open_and_copy_follow_the_file_restored_by_back(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let file = root.path().join("office.rdp");
+    std::fs::write(&file, "").unwrap();
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx));
+    enter_path(cx, &file);
+    enter_path(cx, other.path());
+    cx.simulate_keystrokes("alt-left");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-c");
+    let copied = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), file.to_str());
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![file])));
+}
+
+#[gpui::test]
+fn rdp_import_selecting_a_folder_cannot_open_a_previous_file(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("team")).unwrap();
+    let old = root.path().join("home.rdp");
+    std::fs::write(&old, "").unwrap();
+    for by_mouse in [false, true] {
+        let cx = app.add_empty_window();
+        let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx)));
+        enter_path(cx, &old);
+        if by_mouse {
+            click_row(cx, "picker-row-0", Modifiers::none());
+        } else {
+            cx.simulate_keystrokes("up");
+        }
+        accept(cx);
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "by_mouse={by_mouse}"
+        );
+        cx.simulate_keystrokes("down enter");
+        assert_eq!(answer.now_or_never(), Some(Some(vec![old.clone()])));
+    }
+}
+
+#[gpui::test]
+fn tabbing_to_open_keeps_the_rdp_file_selected_by_search(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [old, target] = ["home.rdp", "work.rdp"].map(|name| root.path().join(name));
+    std::fs::write(&old, "").unwrap();
+    std::fs::write(&target, "").unwrap();
+    for initial in [old.as_path(), root.path()] {
+        let cx = app.add_empty_window();
+        let answer = cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx));
+        enter_path(cx, initial);
+        cx.simulate_input("work");
+        cx.simulate_keystrokes("tab tab enter");
+        cx.run_until_parked();
+        assert_eq!(answer.now_or_never(), Some(Some(vec![target.clone()])));
+    }
+
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx)));
+    enter_path(cx, &old);
+    cx.simulate_input("missing");
+    cx.simulate_keystrokes("tab");
+    accept(cx);
+    assert!(
+        answer.as_mut().now_or_never().is_none(),
+        "restored a stale selection"
+    );
+    cx.simulate_keystrokes("escape");
+    assert_eq!(answer.now_or_never(), Some(None));
+}
+
+#[gpui::test]
+fn rdp_import_open_follows_the_search_and_escape_restores_the_checked_file(
+    app: &mut TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let [old, target] = ["home.rdp", "work.rdp"].map(|name| root.path().join(name));
+    std::fs::write(&old, "").unwrap();
+    std::fs::write(&target, "").unwrap();
+    for checked in [true, false] {
+        let cx = app.add_empty_window();
+        let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx)));
+        enter_path(cx, root.path());
+        if checked {
+            click_row(cx, "picker-row-0", Modifiers::none());
+        }
+        cx.simulate_input("workx");
+        accept(cx);
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "an unmatched search opened the previous file"
+        );
+        cx.simulate_keystrokes("backspace");
+        accept(cx);
+        assert_eq!(answer.now_or_never(), Some(Some(vec![target.clone()])));
+    }
+
+    for click in [false, true] {
+        let cx = app.add_empty_window();
+        let answer = cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx));
+        enter_path(cx, &old);
+        cx.simulate_input("work");
+        if click {
+            click_row(cx, "picker-row-0", Modifiers::none());
+        } else {
+            cx.simulate_keystrokes("escape");
+        }
+        accept(cx);
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![old.clone()])),
+            "click={click}"
+        );
+    }
 }
 
 #[gpui::test]
@@ -169,6 +387,34 @@ fn save_as_cannot_submit_a_folder_as_the_download_filename(app: &mut TestAppCont
 }
 
 #[gpui::test]
+fn undo_after_picking_a_save_name_restores_the_typed_filename(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let existing = root.path().join("existing.txt");
+    std::fs::write(&existing, "").unwrap();
+    for via_address in [false, true] {
+        let cx = app.add_empty_window();
+        let answer = cx.update(|w, cx| pick(Purpose::SaveFile("draft.txt".into()), "test", w, cx));
+        enter_path(cx, root.path());
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("my-report");
+        if via_address {
+            enter_path(cx, &existing);
+        } else {
+            let row = cx.debug_bounds("picker-row-0").unwrap().center();
+            cx.simulate_click(row, Modifiers::none());
+            second_click(cx, row);
+        }
+        cx.simulate_keystrokes("ctrl-z enter");
+        cx.run_until_parked();
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![root.path().join("my-report.txt")])),
+            "via_address={via_address}"
+        );
+    }
+}
+
+#[gpui::test]
 fn double_click_in_save_as_edits_only_the_stem_without_submitting(app: &mut TestAppContext) {
     let cx = app.add_empty_window();
     for (purpose, suffix) in [
@@ -194,6 +440,40 @@ fn double_click_in_save_as_edits_only_the_stem_without_submitting(app: &mut Test
 }
 
 #[gpui::test]
+fn adjusting_a_batch_between_clicks_does_not_open_the_folder(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("reports");
+    let file = root.path().join("index.txt");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(&file, "").unwrap();
+    let cx = app.add_empty_window();
+    for (first, second, select_all) in [
+        (Modifiers::control(), Modifiers::none(), false),
+        (Modifiers::shift(), Modifiers::none(), false),
+        (Modifiers::none(), Modifiers::control(), false),
+        (Modifiers::none(), Modifiers::none(), true),
+    ] {
+        let answer = cx.update(|w, cx| pick(Purpose::UploadItems("/srv".into()), "test", w, cx));
+        enter_path(cx, root.path());
+        if !select_all {
+            click_row(cx, "picker-row-1", Modifiers::none());
+        }
+        let row = cx.debug_bounds("picker-row-0").unwrap().center();
+        cx.simulate_click(row, first);
+        if select_all {
+            cx.simulate_keystrokes("ctrl-a");
+        }
+        second_click_with(cx, row, second);
+        accept(cx);
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![folder.clone(), file.clone()])),
+            "{first:?} {second:?} select_all={select_all}"
+        );
+    }
+}
+
+#[gpui::test]
 fn double_click_opens_an_rdp_file_but_does_not_submit_an_upload(app: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("office.rdp");
@@ -212,6 +492,39 @@ fn double_click_opens_an_rdp_file_but_does_not_submit_an_upload(app: &mut TestAp
         }
         assert_eq!(answer.now_or_never(), Some(Some(vec![path.clone()])));
     }
+}
+
+#[gpui::test]
+fn an_ime_search_interrupts_a_double_click_on_the_previous_rdp_file(app: &mut TestAppContext) {
+    use gpui::EntityInputHandler;
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().join("工作.rdp");
+    std::fs::write(root.path().join("home.rdp"), "").unwrap();
+    std::fs::write(&target, "").unwrap();
+    let (picker, cx) = app.add_window_view(|w, cx| {
+        super::Picker::new(
+            Purpose::OpenRdp,
+            "Open".into(),
+            Default::default(),
+            Some(root.path().to_owned()),
+            w,
+            cx,
+        )
+    });
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let row = cx.debug_bounds("picker-row-0").unwrap().center();
+    cx.simulate_click(row, Modifiers::none());
+    let (query, output) = picker.read_with(cx, |view, _| (view.query.clone(), view.output.clone()));
+    query.update_in(cx, |input, window, cx| {
+        input.replace_and_mark_text_in_range(None, "gongzuo", None, window, cx);
+        input.replace_text_in_range(None, "工作", window, cx);
+    });
+    cx.run_until_parked();
+    second_click(cx, row);
+    assert!(output.borrow().is_none());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(*output.borrow(), Some(vec![target]));
 }
 
 #[gpui::test]
@@ -336,6 +649,126 @@ fn picker_typing_finds_names_without_losing_uploads_and_escape_only_exits_search
     cx.simulate_keystrokes("escape space");
     accept(cx);
     assert_eq!(answer.now_or_never(), Some(Some(vec![a, c, d])));
+}
+
+#[gpui::test]
+fn picker_search_prefers_the_complete_filename_and_still_cycles_to_the_backup(
+    app: &mut TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let [backup, file] = ["backup-report.csv", "report.csv"].map(|name| root.path().join(name));
+    for path in [&backup, &file] {
+        std::fs::write(path, "").unwrap();
+    }
+    for (keys, expected) in [("enter", file), ("down enter", backup)] {
+        let cx = app.add_empty_window();
+        let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+        enter_path(cx, root.path());
+        cx.simulate_input("report.csv");
+        cx.simulate_keystrokes(keys);
+        accept(cx);
+        assert_eq!(answer.now_or_never(), Some(Some(vec![expected])));
+    }
+}
+
+#[gpui::test]
+fn picker_narrows_filename_candidates_and_finds_excluded_names_after_backspace(
+    app: &mut TestAppContext,
+) {
+    use crate::app::ui::speed_search::SEARCH_VISITS;
+    let directory = tempfile::tempdir().unwrap();
+    for name in ["alpha", "delta", "log-1", "LOG-2"] {
+        std::fs::write(directory.path().join(name), "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    cx.simulate_input("log-");
+    cx.run_until_parked();
+    SEARCH_VISITS.set(0);
+    cx.simulate_input("2");
+    cx.run_until_parked();
+    assert_eq!(SEARCH_VISITS.get(), 2);
+    cx.simulate_keystrokes("backspace 1 enter");
+    accept(cx);
+    assert_eq!(
+        answer.now_or_never(),
+        Some(Some(vec![directory.path().join("log-1")]))
+    );
+}
+
+#[gpui::test]
+fn picker_scrolling_or_switching_windows_interrupts_an_rdp_double_click(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    for n in 0..32 {
+        std::fs::write(root.path().join(format!("{n:02}.rdp")), "").unwrap();
+    }
+    let file = root.path().join("00.rdp");
+    let cx = app.add_empty_window();
+    for scroll in [false, true] {
+        let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx)));
+        enter_path(cx, root.path());
+        let row = cx.debug_bounds("picker-row-0").unwrap().center();
+        cx.simulate_click(row, Modifiers::none());
+        if scroll {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: row,
+                delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-8.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let moved = cx.debug_bounds("picker-row-0").unwrap();
+            assert!(moved.center().y < row.y && moved.contains(&row));
+        } else {
+            switch_windows(cx);
+        }
+        second_click(cx, row);
+        assert!(answer.as_mut().now_or_never().is_none(), "scroll={scroll}");
+        accept(cx);
+        assert_eq!(answer.now_or_never(), Some(Some(vec![file.clone()])));
+    }
+}
+
+#[gpui::test]
+fn picker_window_switch_cancels_upload_press_but_keeps_the_selection(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("report.pdf");
+    std::fs::write(&file, "").unwrap();
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+    enter_path(cx, &file);
+    let button = cx.debug_bounds("picker-accept").unwrap().center();
+    cx.simulate_mouse_down(button, gpui::MouseButton::Left, Modifiers::none());
+    switch_windows(cx);
+    cx.simulate_mouse_up(button, gpui::MouseButton::Left, Modifiers::none());
+    cx.run_until_parked();
+    assert!(
+        answer.as_mut().now_or_never().is_none(),
+        "interrupted click started an upload"
+    );
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![file])));
+}
+
+#[gpui::test]
+fn picker_switching_windows_preserves_an_unmatched_search(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [old, target] = ["home.rdp", "work.rdp"].map(|name| root.path().join(name));
+    std::fs::write(old, "").unwrap();
+    std::fs::write(&target, "").unwrap();
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx)));
+    enter_path(cx, root.path());
+    click_row(cx, "picker-row-0", Modifiers::none());
+    cx.simulate_input("workx");
+    switch_windows(cx);
+    cx.simulate_keystrokes("enter");
+    assert!(
+        answer.as_mut().now_or_never().is_none(),
+        "Enter opened the previous file despite an unmatched search"
+    );
+    cx.simulate_keystrokes("backspace enter");
+    assert_eq!(answer.now_or_never(), Some(Some(vec![target])));
 }
 
 #[gpui::test]
@@ -470,7 +903,11 @@ fn picker_waits_for_a_copied_path_before_leaving_the_address_or_uploading(
         std::fs::write(path, "").unwrap();
     }
     let cx = app.add_empty_window();
-    for keys in ["ctrl-v enter", "ctrl-l ctrl-v enter"] {
+    for keys in [
+        "ctrl-v enter",
+        "ctrl-l ctrl-v enter",
+        "tab tab shift-insert enter",
+    ] {
         let mut answer =
             std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
         enter_path(cx, &old);
@@ -526,7 +963,7 @@ fn copied_files(paths: &[std::path::PathBuf]) -> ClipboardItem {
 }
 
 #[gpui::test]
-fn picker_pastes_one_copied_file_in_the_list_or_address_without_submitting(
+fn picker_pastes_one_copied_file_without_submitting_the_previous_selection(
     app: &mut TestAppContext,
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -541,6 +978,12 @@ fn picker_pastes_one_copied_file_in_the_list_or_address_without_submitting(
         "shift-insert",
         "ctrl-l ctrl-v",
         "ctrl-l shift-insert",
+        "tab tab shift-insert",
+        "tab tab ctrl-v",
+        "tab tab ctrl-shift-v",
+        "o l d ctrl-v",
+        "o l d ctrl-shift-v",
+        "o l d shift-insert",
     ] {
         let mut answer =
             std::pin::pin!(cx.update(|window, cx| pick(Purpose::UploadFiles, "test", window, cx)));
@@ -565,19 +1008,130 @@ fn picker_pastes_one_copied_file_in_the_list_or_address_without_submitting(
 }
 
 #[gpui::test]
-fn picker_secondary_pastes_search_text_and_check_files_without_reusing_a_selection(
-    app: &mut TestAppContext,
-) {
+fn holding_paste_cannot_reopen_a_cancelled_file_address(app: &mut TestAppContext) {
     let root = tempfile::tempdir().unwrap();
-    let [a, b] = ["alpha.txt", "beta.txt"].map(|name| root.path().join(name));
-    for path in [&a, &b] {
+    let [old, new] = ["old.txt", "new.txt"].map(|name| root.path().join(name));
+    for path in [&old, &new] {
         std::fs::write(path, "").unwrap();
     }
     let cx = app.add_empty_window();
-    for keys in ["ctrl-shift-v", "shift-insert"] {
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, &old);
+    cx.update(|_, cx| cx.write_to_clipboard(copied_files(&[new])));
+    cx.simulate_keystrokes("ctrl-v escape");
+    crate::app::repeat_key(cx, "ctrl-v");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert_eq!(answer.now_or_never(), Some(Some(vec![old])));
+}
+
+#[gpui::test]
+fn picker_pasted_paths_replace_a_search_before_upload_review(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [old, next] = ["old.txt", "new file.txt"].map(|name| root.path().join(name));
+    for path in [&old, &next] {
+        std::fs::write(path, "").unwrap();
+    }
+    let uri = url::Url::from_file_path(&next).unwrap();
+    let cx = app.add_empty_window();
+    for (keys, text) in [
+        ("o ctrl-v", next.to_str().unwrap()),
+        ("o ctrl-shift-v", uri.as_str()),
+        ("o shift-insert", "./new file.txt"),
+        ("ctrl-shift-v", next.to_str().unwrap()),
+        ("shift-insert", uri.as_str()),
+        #[cfg(windows)]
+        ("o ctrl-v", &format!(r#""{}""#, next.display())),
+    ] {
+        let mut answer =
+            std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+        enter_path(cx, &old);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string(text.into())));
+        cx.simulate_keystrokes(keys);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "{keys} skipped review"
+        );
+        accept(cx);
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![next.clone()])),
+            "{keys}"
+        );
+    }
+}
+
+#[gpui::test]
+fn picker_routes_a_pending_terminal_path_after_copy_finishes(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [old, next] = ["old.txt", "next.txt"].map(|name| root.path().join(name));
+    for path in [&old, &next] {
+        std::fs::write(path, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+    enter_path(cx, &old);
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("o ctrl-v enter");
+    accept(cx);
+    assert!(
+        answer.as_mut().now_or_never().is_none(),
+        "an outstanding paste submitted the previous selection"
+    );
+    cx.update(|_, cx| copy.publish(next.to_str().unwrap().into(), cx));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(answer.as_mut().now_or_never().is_none());
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![next])));
+}
+
+#[gpui::test]
+fn picker_pasting_parent_uses_the_address_for_every_paste_shortcut(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let child = root.path().join("reports");
+    std::fs::create_dir(&child).unwrap();
+    let cx = app.add_empty_window();
+    for shortcut in ["ctrl-v", "ctrl-shift-v", "shift-insert"] {
+        let answer = cx.update(|w, cx| pick(Purpose::DownloadDirectory, "test", w, cx));
+        enter_path(cx, &child);
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("..".into())));
+        cx.simulate_keystrokes(shortcut);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        accept(cx);
+        let paths = answer.now_or_never().unwrap().unwrap();
+        assert_eq!(
+            paths[0].canonicalize().unwrap(),
+            root.path().canonicalize().unwrap(),
+            "{shortcut}"
+        );
+    }
+}
+
+#[gpui::test]
+fn picker_pastes_text_into_a_file_search_without_replacing_the_selection(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [a, partial, b] =
+        ["alpha.txt", "backup.txt", "beta.txt"].map(|name| root.path().join(name));
+    for path in [&a, &partial, &b] {
+        std::fs::write(path, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    for keys in [
+        "ctrl-v",
+        "ctrl-shift-v",
+        "shift-insert",
+        "b ctrl-v",
+        "b ctrl-shift-v",
+        "b shift-insert",
+    ] {
         let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
         enter_path(cx, &a);
-        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("bet".into())));
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("et".into())));
         cx.simulate_keystrokes(keys);
         cx.simulate_keystrokes("enter");
         accept(cx);
@@ -590,7 +1144,82 @@ fn picker_secondary_pastes_search_text_and_check_files_without_reusing_a_selecti
 }
 
 #[gpui::test]
-fn picker_rejects_a_copied_batch_without_reusing_an_earlier_upload(app: &mut TestAppContext) {
+fn confirming_a_file_search_does_not_upload_an_already_checked_match(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("release.txt");
+    std::fs::write(&file, "data").unwrap();
+    let cx = app.add_empty_window();
+    for purpose in [
+        Purpose::UploadFiles,
+        Purpose::UploadItems("/srv".into()),
+        Purpose::CopyToRemoteClipboard,
+    ] {
+        let mut answer = std::pin::pin!(cx.update(|w, cx| pick(purpose, "test", w, cx)));
+        enter_path(cx, &file);
+        cx.simulate_input("release");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "search submitted a transfer"
+        );
+        cx.simulate_keystrokes("enter");
+        assert_eq!(answer.now_or_never(), Some(Some(vec![file.clone()])));
+    }
+}
+
+#[gpui::test]
+fn escape_after_a_rejected_paste_restores_the_valid_rdp_search(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [old, found] = ["home.rdp", "work.rdp"].map(|name| root.path().join(name));
+    std::fs::write(&old, "").unwrap();
+    std::fs::write(&found, "").unwrap();
+    for (cancel, file) in [("escape", &found), ("escape escape", &old)] {
+        let cx = app.add_empty_window();
+        let answer = cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx));
+        enter_path(cx, &old);
+        cx.simulate_input("work");
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("one\ntwo".into())));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        assert!(cx.debug_bounds("input-validation-error").is_some());
+        cx.simulate_keystrokes(cancel);
+        accept(cx);
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![file.clone()])),
+            "{cancel}"
+        );
+    }
+}
+
+#[gpui::test]
+fn picker_search_never_opens_a_file_by_joining_pasted_lines(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("office vpn.rdp");
+    std::fs::write(&file, "").unwrap();
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx)));
+    enter_path(cx, root.path());
+    for keys in ["ctrl-v", "shift-f10"] {
+        cx.simulate_input("office");
+        cx.simulate_keystrokes("ctrl-a");
+        cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("office\nvpn".into())));
+        cx.simulate_keystrokes(keys);
+        if keys == "shift-f10" {
+            click_row(cx, "input-edit-paste", Modifiers::none());
+        }
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(answer.as_mut().now_or_never().is_none(), "{keys}");
+        assert!(cx.debug_bounds("input-validation-error").is_some());
+        cx.simulate_keystrokes("escape");
+    }
+    cx.simulate_keystrokes("enter");
+    assert_eq!(answer.now_or_never(), Some(Some(vec![file])));
+}
+
+#[gpui::test]
+fn picker_rejects_unusable_pastes_without_reusing_an_earlier_upload(app: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let paths = ["old.txt", "new.txt"].map(|name| dir.path().join(name));
     for path in &paths {
@@ -605,22 +1234,50 @@ fn picker_rejects_a_copied_batch_without_reusing_an_earlier_upload(app: &mut Tes
     unreadable
         .entries
         .push(paths[1].to_str().unwrap().to_owned().into());
-    for item in [
-        copied_files(&paths),
-        unreadable,
-        ClipboardItem::new_string(String::new()),
+    for (keys, item) in [
+        ("ctrl-v", copied_files(&paths)),
+        ("ctrl-v", unreadable),
+        ("ctrl-v", ClipboardItem::new_string(String::new())),
+        ("ctrl-shift-v", ClipboardItem { entries: vec![] }),
+        ("shift-insert", ClipboardItem::new_string(String::new())),
+        ("o l d ctrl-v", ClipboardItem::new_string(String::new())),
+        ("ctrl-v", copied_files(&paths)),
     ] {
         cx.update(|_, cx| cx.write_to_clipboard(item));
-        cx.simulate_keystrokes("ctrl-v enter");
+        cx.simulate_keystrokes(keys);
+        cx.simulate_keystrokes("enter");
         cx.run_until_parked();
+        assert!(answer.as_mut().now_or_never().is_none(), "{keys}");
         accept(cx);
-        assert!(answer.as_mut().now_or_never().is_none());
+        assert!(answer.as_mut().now_or_never().is_none(), "{keys}");
         assert!(cx.debug_bounds("input-validation-error").is_some());
         cx.simulate_keystrokes("escape");
     }
     enter_path(cx, &paths[1]);
     accept(cx);
     assert_eq!(answer.now_or_never(), Some(Some(vec![paths[1].clone()])));
+}
+
+#[gpui::test]
+fn picker_cancelled_terminal_copy_cannot_submit_the_previous_match(app: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("old.txt");
+    std::fs::write(&file, "").unwrap();
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+    enter_path(cx, &file);
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("o l d ctrl-v");
+    drop(copy);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("enter enter");
+    cx.run_until_parked();
+    assert!(answer.as_mut().now_or_never().is_none());
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+    cx.simulate_keystrokes("escape enter");
+    assert!(answer.as_mut().now_or_never().is_none());
+    cx.simulate_keystrokes("enter");
+    assert_eq!(answer.now_or_never(), Some(Some(vec![file])));
 }
 
 #[gpui::test]
@@ -750,7 +1407,7 @@ fn picker_refresh_does_not_submit_another_match_when_the_current_file_disappears
         }
         assert!(cx.debug_bounds("picker-row-1").is_none());
         crate::app::repeat_key(cx, "down");
-        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes("enter enter");
         cx.run_until_parked();
         assert!(
             answer.as_mut().now_or_never().is_none(),
@@ -758,6 +1415,10 @@ fn picker_refresh_does_not_submit_another_match_when_the_current_file_disappears
         );
         cx.simulate_keystrokes("down enter");
         cx.run_until_parked();
+        if searching {
+            assert!(answer.as_mut().now_or_never().is_none());
+            cx.simulate_keystrokes("enter");
+        }
         assert_eq!(answer.now_or_never(), Some(Some(vec![checked])));
     }
 }
@@ -772,12 +1433,17 @@ fn picker_rejected_search_paste_cannot_submit_the_previous_file(app: &mut TestAp
     enter_path(cx, &file);
     cx.simulate_input("report");
     crate::app::text_input::paste_oversized_text(cx);
-    cx.simulate_keystrokes("ctrl-down enter");
+    cx.simulate_keystrokes("ctrl-down enter enter");
     cx.run_until_parked();
     assert!(answer.as_mut().now_or_never().is_none());
     assert!(cx.debug_bounds("input-validation-error").is_some());
+    accept(cx);
+    assert!(
+        answer.as_mut().now_or_never().is_none(),
+        "a rejected paste confirmed the previous file by mouse"
+    );
     click_row(cx, "picker-locations", Modifiers::none());
-    cx.simulate_keystrokes("down escape enter");
+    cx.simulate_keystrokes("down escape enter enter");
     cx.run_until_parked();
     assert!(
         answer.as_mut().now_or_never().is_none(),
@@ -786,7 +1452,31 @@ fn picker_rejected_search_paste_cannot_submit_the_previous_file(app: &mut TestAp
     assert!(cx.debug_bounds("input-validation-error").is_some());
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
+    assert!(answer.as_mut().now_or_never().is_none());
+    cx.simulate_keystrokes("enter");
     assert_eq!(answer.now_or_never(), Some(Some(vec![file])));
+}
+
+#[gpui::test]
+fn picker_first_arrow_after_a_rejected_paste_selects_the_next_file(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [first, next] = ["a.rdp", "b.rdp"].map(|name| root.path().join(name));
+    std::fs::write(&first, "").unwrap();
+    std::fs::write(&next, "").unwrap();
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::OpenRdp, "test", w, cx)));
+    enter_path(cx, &first);
+    cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("one\ntwo".into())));
+    cx.simulate_keystrokes("ctrl-v");
+    crate::app::repeat_key(cx, "down");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(answer.as_mut().now_or_never().is_none());
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    assert_eq!(answer.now_or_never(), Some(Some(vec![next])));
 }
 
 #[gpui::test]
@@ -835,6 +1525,70 @@ fn picker_typing_while_opening_a_folder_finds_the_new_folders_match(app: &mut Te
 }
 
 #[gpui::test]
+fn save_address_never_replaces_the_filename_with_a_missing_subfolder(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let folder = root.path().join("reports");
+    let cx = app.add_empty_window();
+    for (address, was_listed, purpose, filename) in [
+        (
+            "reports/",
+            false,
+            Purpose::SaveFile("draft.csv".into()),
+            "draft.csv",
+        ),
+        (
+            "reports/.",
+            false,
+            Purpose::SaveFile("draft.csv".into()),
+            "draft.csv",
+        ),
+        (
+            "reports",
+            true,
+            Purpose::SaveFile("draft.csv".into()),
+            "draft.csv",
+        ),
+        (
+            folder.to_str().unwrap(),
+            true,
+            Purpose::SaveRdp("office.rdp".into()),
+            "office.rdp",
+        ),
+    ] {
+        if was_listed {
+            std::fs::create_dir(&folder).unwrap();
+        }
+        let mut answer = std::pin::pin!(cx.update(|w, cx| pick(purpose, "test", w, cx)));
+        enter_path(cx, root.path());
+        if was_listed {
+            std::fs::remove_dir(&folder).unwrap();
+        }
+        paste_path(cx, address);
+        accept(cx);
+        assert_eq!(answer.as_mut().now_or_never(), None, "{address}");
+        #[cfg(unix)]
+        {
+            let other = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(other.path(), &folder).unwrap();
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            accept(cx);
+            assert_eq!(answer.as_mut().now_or_never(), None, "replacement link");
+            std::fs::remove_file(&folder).unwrap();
+        }
+        std::fs::create_dir(&folder).unwrap();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        accept(cx);
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![folder.join(filename)]))
+        );
+        std::fs::remove_dir(&folder).unwrap();
+    }
+}
+
+#[gpui::test]
 fn reentering_a_missing_save_folder_never_turns_its_name_into_a_file(app: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let folder = directory.path().join("volume 1");
@@ -874,6 +1628,40 @@ fn reentering_a_missing_save_folder_never_turns_its_name_into_a_file(app: &mut T
             Some(Some(vec![folder.join("report.csv")]))
         );
     }
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn picker_refresh_does_not_transfer_checks_through_a_replacement_link(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [folder, moved, other] = ["reports", "moved", "other"].map(|name| root.path().join(name));
+    for dir in [&folder, &other] {
+        std::fs::create_dir(dir).unwrap();
+        std::fs::write(dir.join("report.csv"), "").unwrap();
+    }
+    let checked = folder.join("report.csv");
+    let cx = app.add_empty_window();
+    let mut answer = std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+    enter_path(cx, &checked);
+    std::fs::rename(&folder, &moved).unwrap();
+    std::os::unix::fs::symlink(&other, &folder).unwrap();
+    for keys in ["f5", "ctrl-l enter"] {
+        cx.simulate_keystrokes(keys);
+        cx.run_until_parked();
+        accept(cx);
+        assert!(
+            answer.as_mut().now_or_never().is_none(),
+            "{keys} submitted the other report"
+        );
+    }
+
+    cx.simulate_keystrokes("escape");
+    std::fs::remove_file(&folder).unwrap();
+    std::fs::rename(&moved, &folder).unwrap();
+    cx.simulate_keystrokes("f5");
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![checked])));
 }
 
 #[gpui::test]
@@ -1005,6 +1793,101 @@ fn choosing_an_existing_save_name_after_a_failed_visit_confirms_its_directory(
 }
 
 #[gpui::test]
+fn reopening_a_share_never_expands_the_checked_folder_to_its_parent(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let child = root.path().join("share");
+    std::fs::create_dir(&child).unwrap();
+    let cx = app.add_empty_window();
+    let share = cx.update(|w, cx| pick(Purpose::ShareReadOnlyFolder, "test", w, cx));
+    enter_path(cx, root.path());
+    click_row(cx, "picker-row-0", Modifiers::none());
+    accept(cx);
+    assert_eq!(share.now_or_never(), Some(Some(vec![child.clone()])));
+
+    let reopened = cx.update(|w, cx| pick(Purpose::ShareReadOnlyFolder, "test", w, cx));
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(reopened.now_or_never(), Some(Some(vec![child])));
+}
+
+#[gpui::test]
+fn a_missing_remembered_folder_needs_a_new_destination_before_confirmation(
+    app: &mut TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    let cx = app.add_empty_window();
+    for (first, next) in [
+        (Purpose::ShareReadOnlyFolder, Purpose::ShareReadOnlyFolder),
+        (Purpose::DownloadDirectory, Purpose::DownloadItems(2)),
+    ] {
+        let folder = root.path().join("removable");
+        std::fs::create_dir(&folder).unwrap();
+        let initial = cx.update(|w, cx| pick(first, "test", w, cx));
+        enter_path(cx, &folder);
+        accept(cx);
+        assert_eq!(initial.now_or_never(), Some(Some(vec![folder.clone()])));
+        std::fs::remove_dir(folder).unwrap();
+        let mut reopened = std::pin::pin!(cx.update(|w, cx| pick(next, "test", w, cx)));
+        cx.run_until_parked();
+        accept(cx);
+        assert_eq!(reopened.as_mut().now_or_never(), None);
+        enter_path(cx, root.path());
+        accept(cx);
+        assert_eq!(
+            reopened.now_or_never(),
+            Some(Some(vec![root.path().to_owned()]))
+        );
+    }
+}
+
+#[gpui::test]
+fn confirming_an_unchanged_address_keeps_the_checked_subfolder(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let child = root.path().join("reports");
+    std::fs::create_dir(&child).unwrap();
+    let cx = app.add_empty_window();
+    for purpose in [
+        Purpose::ShareReadOnlyFolder,
+        Purpose::DownloadDirectory,
+        Purpose::DownloadItems(2),
+    ] {
+        let answer = cx.update(|w, cx| pick(purpose, "test", w, cx));
+        enter_path(cx, root.path());
+        cx.simulate_keystrokes("home space ctrl-l enter");
+        cx.run_until_parked();
+        accept(cx);
+        assert_eq!(answer.now_or_never(), Some(Some(vec![child.clone()])));
+    }
+}
+
+#[gpui::test]
+fn explicitly_pasting_the_parent_and_tabbing_confirms_the_new_download_folder(
+    app: &mut TestAppContext,
+) {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("reports")).unwrap();
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::DownloadDirectory, "test", w, cx));
+    enter_path(cx, root.path());
+    cx.simulate_keystrokes("home space ctrl-l ctrl-v tab");
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(
+        answer.now_or_never(),
+        Some(Some(vec![root.path().to_owned()]))
+    );
+}
+
+#[gpui::test]
+fn confirming_an_unchanged_address_never_widens_a_missing_destination(app: &mut TestAppContext) {
+    check_missing_destination(
+        app,
+        |cx| cx.simulate_keystrokes("home space"),
+        "ctrl-l enter",
+    );
+}
+
+#[gpui::test]
 fn picker_refresh_never_substitutes_the_parent_of_a_missing_destination(app: &mut TestAppContext) {
     check_missing_destination(
         app,
@@ -1061,6 +1944,10 @@ fn picker_refresh_requires_a_fresh_choice_even_if_the_folder_returns(app: &mut T
     std::fs::remove_dir(&chosen).unwrap();
     cx.simulate_keystrokes("f5");
     cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-l enter");
+    cx.run_until_parked();
+    accept(cx);
+    assert!(answer.as_mut().now_or_never().is_none());
     std::fs::create_dir(&chosen).unwrap();
     click_row(cx, "picker-refresh", Modifiers::none());
     cx.run_until_parked();
@@ -1278,6 +2165,57 @@ fn reopening_the_same_folder_and_refreshing_keeps_the_viewport_and_range_anchor(
     cx.simulate_keystrokes("shift-up");
     accept(cx);
     assert_eq!(answer.now_or_never(), Some(Some(files[37..].to_vec())));
+}
+
+#[gpui::test]
+fn picker_refresh_returns_to_the_list_when_the_checked_file_disappears(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [old, remaining] = ["a.txt", "b.txt"].map(|name| root.path().join(name));
+    std::fs::write(&remaining, "").unwrap();
+    let cx = app.add_empty_window();
+    for (before, after) in [("tab tab", "enter"), ("tab tab ctrl-l", "escape enter")] {
+        std::fs::write(&old, "").unwrap();
+        let mut answer =
+            std::pin::pin!(cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx)));
+        enter_path(cx, &old);
+        cx.simulate_keystrokes(before);
+        std::fs::remove_file(&old).unwrap();
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        cx.simulate_keystrokes(after);
+        assert!(answer.as_mut().now_or_never().is_none());
+        cx.simulate_keystrokes("home space");
+        accept(cx);
+        assert_eq!(answer.now_or_never(), Some(Some(vec![remaining.clone()])));
+    }
+}
+
+#[gpui::test]
+fn picker_can_adjust_a_batch_from_the_keyboard_as_capacity_changes(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [a, b] = ["a.txt", "b.txt"].map(|name| root.path().join(name));
+    for file in [&a, &b] {
+        std::fs::write(file, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let slots = cx.update(|_, cx| cx.new(|_| 2));
+    let answer = cx.update(|w, cx| {
+        super::pick_with_capacity(
+            Purpose::UploadItems("/srv".into()),
+            "test",
+            Some(slots.clone()),
+            w,
+            cx,
+        )
+    });
+    enter_path(cx, root.path());
+    cx.simulate_keystrokes("ctrl-a tab tab");
+    cx.update(|_, cx| slots.write(cx, 1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("picker-over-capacity").is_some());
+    cx.simulate_keystrokes("end space");
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![a])));
 }
 
 #[gpui::test]
@@ -1649,7 +2587,7 @@ fn leaving_an_invalid_path_keeps_the_edit_and_never_confirms_the_old_folder(
     enter_path(cx, root.path());
     cx.simulate_keystrokes("ctrl-l");
     cx.simulate_input("report");
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("alt-left alt-up tab");
     cx.run_until_parked();
     accept(cx);
     assert!(answer.as_mut().now_or_never().is_none());
@@ -1684,6 +2622,79 @@ fn picker_locations_cancel_never_submits_the_old_directory_over_a_typed_path(
     cx.run_until_parked();
     accept(cx);
     assert_eq!(answer.now_or_never(), Some(Some(vec![nested])));
+}
+
+#[gpui::test]
+fn cancelling_address_edit_resumes_the_save_name_selection(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let cx = app.add_empty_window();
+    for (purpose, suffix) in [
+        (Purpose::SaveFile("old.csv".into()), ".csv"),
+        (Purpose::SaveRdp("old.rdp".into()), ".rdp"),
+    ] {
+        let answer = cx.update(|w, cx| pick(purpose, "test", w, cx));
+        enter_path(cx, directory.path());
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("report1");
+        cx.simulate_keystrokes("shift-left ctrl-l");
+        cx.simulate_input("discard");
+        cx.simulate_keystrokes("ctrl-l escape");
+        cx.simulate_input("2");
+        accept(cx);
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![
+                directory.path().join(format!("report2{suffix}"))
+            ]))
+        );
+    }
+}
+
+#[gpui::test]
+fn cancelling_address_edit_resumes_the_file_search(app: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let [other, target] = ["a2", "report2"].map(|name| directory.path().join(name));
+    for file in [&other, &target] {
+        std::fs::write(file, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    cx.simulate_input("report");
+    cx.simulate_keystrokes("ctrl-l escape");
+    cx.simulate_input("2");
+    cx.simulate_keystrokes("up enter");
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![target])));
+}
+
+#[gpui::test]
+fn file_search_survives_sorting_in_the_address_bar_but_ends_on_navigation(
+    app: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let next = tempfile::tempdir().unwrap();
+    let [a, b] = ["log-a", "log-b"].map(|name| directory.path().join(name));
+    let first = next.path().join("data");
+    for file in [&a, &b, &first, &next.path().join("log")] {
+        std::fs::write(file, "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    cx.simulate_keystrokes("l o g ctrl-l");
+    click_row(cx, "sort-name", Modifiers::none());
+    cx.simulate_keystrokes("escape down enter");
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![b])));
+
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, directory.path());
+    cx.simulate_input("log");
+    enter_path(cx, next.path());
+    cx.simulate_keystrokes("home space");
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![first])));
 }
 
 #[gpui::test]
@@ -1955,6 +2966,37 @@ fn picker_keyboard_shift_range_tracks_the_anchor_after_sorting(app: &mut TestApp
     cx.simulate_keystrokes("shift-up shift-up shift-down");
     accept(cx);
     assert_eq!(answer.now_or_never(), Some(Some(vec![c, b])));
+}
+
+#[gpui::test]
+fn picker_arrows_scroll_one_row_at_the_edge(app: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    for i in 0..32 {
+        std::fs::write(dir.path().join(format!("{i:02}")), "").unwrap();
+    }
+    let cx = app.add_empty_window();
+    cx.simulate_resize(gpui::size(gpui::px(480.), gpui::px(450.)));
+    let answer = cx.update(|w, cx| pick(Purpose::UploadFiles, "test", w, cx));
+    enter_path(cx, dir.path());
+    cx.simulate_keystrokes("home");
+    let first = cx.debug_bounds("picker-row-0").unwrap();
+    for i in 1..32 {
+        cx.simulate_keystrokes("down");
+        if cx.debug_bounds("picker-row-0") != Some(first) {
+            let second = cx
+                .debug_bounds("picker-row-1")
+                .expect("lost the adjacent row");
+            assert!(second.top() >= first.top());
+            cx.simulate_keystrokes("space");
+            accept(cx);
+            assert_eq!(
+                answer.now_or_never(),
+                Some(Some(vec![dir.path().join(format!("{i:02}"))]))
+            );
+            return;
+        }
+    }
+    panic!("the file list never scrolled");
 }
 
 #[gpui::test]
@@ -2486,7 +3528,7 @@ fn picker_navigation_waits_for_the_save_name_to_finish_pasting(app: &mut TestApp
         enter_path(cx, &child);
         click_row(cx, "picker-filename", Modifiers::none());
         let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
-        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        cx.simulate_keystrokes("ctrl-a ctrl-v alt-left alt-up");
         click_row(cx, button, Modifiers::none());
         cx.update(|_, cx| copy.publish("report.txt".into(), cx));
         cx.run_until_parked();
@@ -2498,6 +3540,44 @@ fn picker_navigation_waits_for_the_save_name_to_finish_pasting(app: &mut TestApp
             answer.now_or_never(),
             Some(Some(vec![child.join("report.txt")])),
             "{button}"
+        );
+    }
+}
+
+#[gpui::test]
+fn folder_navigation_while_renaming_keeps_typing_in_the_save_name(app: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let child = dir.path().join("child");
+    std::fs::create_dir(&child).unwrap();
+    for back in ["picker-back", "picker-parent-crumb", "alt-left", "alt-up"] {
+        let cx = app.add_empty_window();
+        let answer = cx.update(|w, cx| pick(Purpose::SaveFile("draft.csv".into()), "test", w, cx));
+        enter_path(cx, dir.path());
+        enter_path(cx, &child);
+        cx.simulate_keystrokes("tab");
+        cx.simulate_input("report");
+        if back.starts_with("picker-") {
+            click_row(cx, back, Modifiers::none());
+        } else {
+            cx.simulate_keystrokes(back);
+        }
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("picker-row-0").is_some(), "{back}");
+        cx.simulate_input("-2");
+        cx.simulate_keystrokes("alt-right");
+        cx.run_until_parked();
+        let folder = if back == "alt-left" || back == "picker-back" {
+            child.as_path()
+        } else {
+            dir.path()
+        };
+        cx.simulate_input("0");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(
+            answer.now_or_never(),
+            Some(Some(vec![folder.join("report-20.csv")])),
+            "{back}"
         );
     }
 }
@@ -2608,6 +3688,28 @@ fn folder_history_skips_a_removed_folder_without_using_it_as_a_filename(app: &mu
     cx.run_until_parked();
     accept(cx);
     assert_eq!(answer.now_or_never(), Some(Some(vec![one.join("keep")])));
+}
+
+#[cfg(unix)]
+#[gpui::test]
+fn folder_history_skips_a_folder_replaced_by_a_link(app: &mut TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let [first, replaced, current, unrelated] =
+        ["first", "replaced", "current", "unrelated"].map(|name| root.path().join(name));
+    for path in [&first, &replaced, &current, &unrelated] {
+        std::fs::create_dir(path).unwrap();
+    }
+    let cx = app.add_empty_window();
+    let answer = cx.update(|w, cx| pick(Purpose::ShareReadOnlyFolder, "test", w, cx));
+    for path in [&first, &replaced, &current] {
+        enter_path(cx, path);
+    }
+    std::fs::remove_dir(&replaced).unwrap();
+    std::os::unix::fs::symlink(&unrelated, &replaced).unwrap();
+    cx.simulate_keystrokes("alt-left");
+    cx.run_until_parked();
+    accept(cx);
+    assert_eq!(answer.now_or_never(), Some(Some(vec![first])));
 }
 
 #[gpui::test]

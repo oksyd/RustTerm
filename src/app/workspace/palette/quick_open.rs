@@ -1,4 +1,6 @@
-use super::super::connection_labels::{ConnectionRank, SavedLabels, matches_connection};
+use super::super::connection_labels::{
+    ConnectionRank, SavedLabels, SessionDatabase, matches_connection, session_query,
+};
 use super::super::targets::saved_target_changed;
 use super::*;
 use crate::app::route_labels::{DestinationRank, RouteLabels};
@@ -12,6 +14,7 @@ type ListOrder = HashMap<Uuid, (usize, usize)>;
 #[cfg(test)]
 thread_local! {
     pub(super) static PROFILES_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static SESSION_RANKINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 // Compare the requested destination before preferring an already open session.
@@ -22,6 +25,14 @@ struct SessionRank {
     unmatched_number: bool,
     inactive: bool,
     label: ConnectionRank,
+}
+
+// Keep the winning rank with each cached section. A displayed row no longer
+// carries the directory and other fields separately from its formatted text.
+#[derive(Clone)]
+pub(super) struct RankedItems {
+    pub(super) items: Rc<[Item]>,
+    best: Option<SessionRank>,
 }
 
 fn group_paths(config: &AppConfig) -> Groups {
@@ -35,15 +46,41 @@ fn group_paths(config: &AppConfig) -> Groups {
 #[derive(Default)]
 pub(super) struct QuickOpenResults {
     cached: Option<SavedMatches>,
+    live: Option<LiveMatches>,
     groups: OnceCell<Groups>,
     list_order: OnceCell<ListOrder>,
+}
+
+struct LiveMatches {
+    query: String,
+    profile: Option<Uuid>,
+    revision: u64,
+    current: usize,
+    order: QuickOpenOrder,
+    sessions: Vec<LiveSession>,
+    results: RankedItems,
+}
+
+// Only the live parts of a row can change without a profile revision. Compare
+// them in tab order, including sessions that did not match the previous search.
+#[derive(PartialEq)]
+struct LiveSession {
+    pane: usize,
+    main: bool,
+    other_window: bool,
+    inactive: bool,
+    alias: Option<String>,
+    status: String,
+    database: SessionDatabase,
+    directory: Option<String>,
+    visited: Option<std::time::Instant>,
 }
 
 struct SavedMatches {
     query: String,
     scope: PaletteScope,
     excluded: HashSet<Uuid>,
-    items: Rc<[Item]>,
+    results: RankedItems,
 }
 
 impl QuickOpenResults {
@@ -71,18 +108,19 @@ impl QuickOpenResults {
         config: &AppConfig,
         labels: &mut SavedLabels,
         recent: &[Uuid],
-        query: &str,
+        search: &ConnectionQuery,
         scope: PaletteScope,
         excluded: HashSet<Uuid>,
-    ) -> Rc<[Item]> {
+    ) -> RankedItems {
+        let query = search.text.as_str();
         let previous = self
             .cached
             .as_ref()
             .filter(|p| p.scope == scope && p.excluded == excluded);
         if let Some(previous) = previous
-            && previous.query == query
+            && previous.query == search.key()
         {
-            return Rc::clone(&previous.items);
+            return previous.results.clone();
         }
         // Only a single plain term is monotone. Login, compact paths, URIs and
         // one-letter terms in a multi-word query can all introduce new matches.
@@ -121,7 +159,7 @@ impl QuickOpenResults {
             let label = labels.get(profile, path, &routes);
             if label.matches(profile, query) {
                 let rank = (
-                    ConnectionRank::profile(profile, query).with_group(path, query),
+                    ConnectionRank::profile(profile, search).with_group(path, query),
                     recent.get(&profile.id).copied().unwrap_or(usize::MAX),
                     if initial {
                         group.map_or(0, |(order, _)| *order)
@@ -134,7 +172,7 @@ impl QuickOpenResults {
             }
         };
         if let Some(previous) = narrower {
-            for item in previous.items.iter() {
+            for item in previous.results.items.iter() {
                 if let Action::Connect { index, .. } | Action::EditRoute { index, .. } = item.action
                 {
                     visit(index);
@@ -144,7 +182,14 @@ impl QuickOpenResults {
             (0..config.profiles.len()).for_each(visit);
         }
         matches.sort_unstable_by_key(|(rank, ..)| *rank);
-        let items: Rc<[Item]> = matches
+        let best = matches.first().map(|((destination, ..), ..)| SessionRank {
+            destination: *destination,
+            previous_target: false,
+            unmatched_number: true,
+            inactive: true,
+            label: ConnectionRank::Name,
+        });
+        let items = matches
             .into_iter()
             .map(|((_, _, _, index), id, label, detail)| Item {
                 label,
@@ -155,13 +200,14 @@ impl QuickOpenResults {
                 },
             })
             .collect();
+        let results = RankedItems { items, best };
         self.cached = Some(SavedMatches {
-            query: query.to_owned(),
+            query: search.key().to_owned(),
             scope,
             excluded,
-            items: Rc::clone(&items),
+            results: results.clone(),
         });
-        items
+        results
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -181,10 +227,11 @@ pub(super) fn connection_items(
             config,
             &mut SavedLabels::default(),
             recent,
-            &connection_query(query),
+            &ConnectionQuery::new(query),
             scope,
             HashSet::new(),
         )
+        .items
         .to_vec()
 }
 
@@ -227,16 +274,68 @@ impl Workspace {
     }
 
     pub(super) fn session_items(
-        &self,
+        &mut self,
         profile: Option<Uuid>,
-        query: &str,
+        search: &ConnectionQuery,
         window: &Window,
         cx: &App,
-    ) -> Vec<Item> {
+    ) -> RankedItems {
+        self.match_sessions(profile, search, window, cx).0
+    }
+
+    fn match_sessions(
+        &mut self,
+        profile: Option<Uuid>,
+        search: &ConnectionQuery,
+        window: &Window,
+        cx: &App,
+    ) -> (RankedItems, HashSet<Uuid>) {
+        let query = search.text.as_str();
         let initial = profile.is_none() && query.is_empty();
         let current = self.window_focus(window);
-        let by_visit =
-            initial && self.config.settings.quick_open_order == QuickOpenOrder::RecentlyUsed;
+        let order = self.config.settings.quick_open_order;
+        let by_visit = initial && order == QuickOpenOrder::RecentlyUsed;
+        let revision = self.pane_profiles.revision();
+        let mut singletons = HashSet::new();
+        let sessions = self
+            .picker_sessions(profile)
+            .filter_map(|(host, pane, opened, view)| {
+                let inactive = !view.is_running(cx) && !view.is_connecting(cx);
+                // Opening this profile focuses the live session. Exclude the saved
+                // default even when only that default matches the database query.
+                if profile.is_none() && !matches!(opened.connection, Connection::Ssh(_)) {
+                    if inactive {
+                        return None;
+                    }
+                    singletons.insert(opened.id);
+                }
+                Some(LiveSession {
+                    pane,
+                    main: host == self.primary.state.handle.window_id(),
+                    other_window: host != window.window_handle().window_id(),
+                    inactive,
+                    alias: self.session_names.alias(pane).map(str::to_owned),
+                    status: view.connection_status_text(cx),
+                    database: SessionDatabase::selected(view, &opened.connection, cx),
+                    directory: self.session_directory(pane, &opened.connection, cx),
+                    visited: self
+                        .panes
+                        .mounted(pane)
+                        .filter(|_| by_visit)
+                        .and_then(|entry| entry.ui.last_visit),
+                })
+            })
+            .collect::<Vec<_>>();
+        if let Some(previous) = &self.ui_for(window).palette.quick_open.live
+            && previous.revision == revision
+            && previous.current == current
+            && previous.order == order
+            && previous.query == search.key()
+            && previous.profile == profile
+            && previous.sessions == sessions
+        {
+            return (previous.results.clone(), singletons);
+        }
         let list_order = (initial && !by_visit).then(|| {
             self.ui_for(window)
                 .palette
@@ -244,20 +343,13 @@ impl Workspace {
                 .list_order(&self.config)
         });
         let routes = RouteLabels::new(&self.config);
-        let mut items = self
-            .picker_sessions(profile)
-            .filter_map(|(host, pane, opened, view)| {
-                // Reconnecting a non-SSH profile and revealing a sign-in prompt
-                // belong to the saved profile action, not a stale switch target.
-                if profile.is_none()
-                    && !matches!(opened.connection, Connection::Ssh(_))
-                    && !view.is_running(cx)
-                    && !view.is_connecting(cx)
-                {
-                    return None;
-                }
+        let mut items = sessions
+            .iter()
+            .filter_map(|row| {
+                let pane = row.pane;
+                let opened = row.database.display(self.pane_profiles.get(&pane)?);
                 let name = self.session_names.name(pane, &opened.name);
-                let location = tr(if host == self.primary.state.handle.window_id() {
+                let location = tr(if row.main {
                     i18n_key::WORKSPACE_MAIN_WINDOW
                 } else {
                     i18n_key::WORKSPACE_DETACHED_WINDOW
@@ -265,35 +357,40 @@ impl Workspace {
                 let mut detail = format!(
                     "{} · {} · {}",
                     location,
-                    view.connection_status_text(cx),
-                    self.session_description(pane, opened, &routes)
+                    row.status,
+                    self.session_description(pane, &opened, &routes)
                 );
-                if self.pane_profiles.saved_target(pane)
-                    && let Some(group) = opened.group
-                    && let Some((_, path)) = self
-                        .ui_for(window)
-                        .palette
-                        .quick_open
-                        .groups(&self.config)
-                        .get(&group)
-                {
+                let group = opened
+                    .group
+                    .filter(|_| self.pane_profiles.saved_target(pane))
+                    .and_then(|id| {
+                        self.ui_for(window)
+                            .palette
+                            .quick_open
+                            .groups(&self.config)
+                            .get(&id)
+                    })
+                    .map(|(_, path)| path.as_str());
+                if let Some(path) = group {
                     detail.push_str(" · ");
                     detail.push_str(path);
                 }
-                if let Some(original) = self.original_name_if_aliased(pane) {
+                let original = self.original_name_if_aliased(pane);
+                if let Some(original) = &original {
                     detail.insert_str(0, &format!("{original} · "));
                 }
-                let directory = self.session_directory(pane, &opened.connection, cx);
-                if let Some(path) = &directory {
+                if let Some(path) = &row.directory {
                     detail.insert_str(0, &format!("{path} · "));
                 }
-                if profile.is_none() && self.pane_profiles.previous_target(pane) {
+                let previous_target = self.pane_profiles.previous_target(pane);
+                if profile.is_none() && previous_target {
                     detail.insert_str(
                         0,
                         &format!("{} · ", tr(i18n_key::WORKSPACE_PREVIOUS_TARGET)),
                     );
                 }
-                if !matches_connection(query, opened, &name, &detail) {
+                let query = &session_query(query, row.directory.as_deref());
+                if !matches_connection(query, &opened, &name, &detail) {
                     return None;
                 }
                 let item = Item {
@@ -304,82 +401,61 @@ impl Workspace {
                         pane,
                     },
                 };
-                let other_window = host != window.window_handle().window_id();
-                let visited = if by_visit {
-                    self.panes
-                        .mounted(pane)
-                        .and_then(|entry| entry.ui.last_visit)
-                } else {
-                    None
+                let mut label = ConnectionRank::name(&item.label, query);
+                if let Some(original) = original {
+                    label = label.min(ConnectionRank::name(&original, query));
+                }
+                let destination = label
+                    .min(ConnectionRank::name(&opened.name, query))
+                    .with_session_details(row.directory.as_deref(), query)
+                    .with_connection(&opened.connection, search)
+                    .with_group(group, query)
+                    .with_directory(row.directory.as_deref(), search);
+                let session = SessionRank {
+                    destination,
+                    previous_target,
+                    unmatched_number: !self.session_names.matches_number(pane, query),
+                    inactive: row.inactive,
+                    label,
                 };
-                let mut session = self.session_rank(&item, query, window, cx);
-                session.label = session
-                    .label
-                    .with_session_details(directory.as_deref(), query);
                 let rank = (
                     session,
                     initial && pane == current,
-                    Reverse(visited),
+                    Reverse(row.visited),
                     list_order
                         .and_then(|order| order.get(&opened.id))
                         .copied()
                         .unwrap_or((usize::MAX, usize::MAX)),
-                    other_window,
+                    row.other_window,
                 );
                 Some((rank, item))
             })
             .collect::<Vec<_>>();
+        #[cfg(test)]
+        SESSION_RANKINGS.update(|n| n + 1);
         items.sort_by_key(|(rank, _)| *rank);
-        items.into_iter().map(|(_, item)| item).collect()
-    }
-
-    fn session_rank(&self, item: &Item, query: &str, window: &Window, cx: &App) -> SessionRank {
-        let mut name = ConnectionRank::name(&item.label, query);
-        let saved = self.palette_connection_profile(item);
-        let profile = saved.map_or(name, |profile| ConnectionRank::profile(profile, query));
-        let group = saved
-            .filter(|_| !query.is_empty())
-            .and_then(|p| p.group)
-            .and_then(|id| {
-                self.ui_for(window)
-                    .palette
-                    .quick_open
-                    .groups(&self.config)
-                    .get(&id)
-            })
-            .map(|(_, path)| path.as_str());
-        let Action::Switch { pane, .. } = item.action else {
-            return SessionRank {
-                destination: profile.with_group(group, query),
-                previous_target: false,
-                unmatched_number: true,
-                inactive: true,
-                label: ConnectionRank::Name,
-            };
-        };
-        if let Some(original) = self.original_name_if_aliased(pane) {
-            name = name.min(ConnectionRank::name(&original, query));
-        }
-        let inactive = self
-            .panes
-            .get(&pane)
-            .is_none_or(|v| !v.is_running(cx) && !v.is_connecting(cx));
-        SessionRank {
-            destination: profile.min(name).with_group(group, query),
-            previous_target: self.pane_profiles.previous_target(pane),
-            unmatched_number: !self.session_names.matches_number(pane, query),
-            inactive,
-            label: name,
-        }
+        let best = items.first().map(|((session, ..), _)| *session);
+        let items = items.into_iter().map(|(_, item)| item).collect();
+        let results = RankedItems { items, best };
+        self.ui_for_mut(window).palette.quick_open.live = Some(LiveMatches {
+            query: search.key().to_owned(),
+            profile,
+            revision,
+            current,
+            order,
+            sessions,
+            results: results.clone(),
+        });
+        (results, singletons)
     }
 
     pub(super) fn saved_matches(
         &mut self,
         scope: PaletteScope,
-        query: &str,
+        query: &ConnectionQuery,
         window: &Window,
         excluded: HashSet<Uuid>,
-    ) -> Rc<[Item]> {
+    ) -> RankedItems {
         self.detached
             .get_mut(&window.window_handle().window_id())
             .map_or(&mut self.primary.ui, |host| &mut host.ui)
@@ -395,32 +471,18 @@ impl Workspace {
             )
     }
 
-    pub(super) fn quick_open_items(&mut self, query: &str, window: &Window, cx: &App) -> Results {
-        let sessions = self.session_items(None, query, window, cx);
-        let mut singletons = HashSet::new();
-        for item in &sessions {
-            if let Action::Switch { pane, profile } = item.action
-                && self
-                    .pane_profiles
-                    .get(&pane)
-                    .is_some_and(|p| !matches!(p.connection, Connection::Ssh(_)))
-            {
-                singletons.insert(profile);
-            }
-        }
+    pub(super) fn quick_open_items(
+        &mut self,
+        query: &ConnectionQuery,
+        window: &Window,
+        cx: &App,
+    ) -> Results {
+        let (sessions, singletons) = self.match_sessions(None, query, window, cx);
         let saved = self.saved_matches(PaletteScope::Connections, query, window, singletons);
-        // A direct name or suffix match beats incidental matches in addresses.
-        // On ties, prefer the live session and keep the new-session row explicit.
-        let saved_first = saved.first().is_some_and(|first| {
-            sessions.first().is_none_or(|best_session| {
-                self.session_rank(first, query, window, cx)
-                    <= self.session_rank(best_session, query, window, cx)
-            })
-        });
-        if saved_first {
-            Results::connections(saved, sessions.into())
+        if matches!((saved.best, sessions.best), (Some(saved), Some(live)) if saved <= live) {
+            Results::connections(saved.items, sessions.items)
         } else {
-            Results::connections(sessions.into(), saved)
+            Results::connections(sessions.items, saved.items)
         }
     }
 

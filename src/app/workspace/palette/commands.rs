@@ -91,6 +91,12 @@ thread_local! {
     pub(super) static PASTE_SNAPSHOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+fn sorted_words(text: &str) -> Vec<&str> {
+    let mut words: Vec<_> = text.split_whitespace().collect();
+    words.sort_unstable();
+    words
+}
+
 pub(super) fn saved_items(
     commands: &[QuickCommand],
     query: &str,
@@ -98,6 +104,9 @@ pub(super) fn saved_items(
 ) -> impl Iterator<Item = Item> {
     let names = CommandNames::new(commands);
     let detail = tr(i18n_key::WORKSPACE_SAVED_COMMAND);
+    let words = query
+        .contains(char::is_whitespace)
+        .then(|| sorted_words(query));
     let mut matches = Vec::new();
     for command in commands {
         let name = names.label(command);
@@ -108,8 +117,14 @@ pub(super) fn saved_items(
         let edit = rustterm::trf!(i18n_key::WORKSPACE_EDIT_SAVED_COMMAND_NAME, name = name);
         let edit = matches_label(&edit, "", query).then_some(edit);
         if paste.is_some() || edit.is_some() {
+            // Matching accepts words in any order. Keep a complete name ahead
+            // of longer variants while still preferring the exact phrase.
             let rank = ConnectionRank::name(command.name.trim(), query);
-            matches.push((rank, command, paste, edit));
+            let complete = rank == ConnectionRank::Name
+                || words
+                    .as_ref()
+                    .is_some_and(|terms| sorted_words(&command.name.to_lowercase()) == *terms);
+            matches.push(((!complete, rank), command, paste, edit));
         }
     }
     if !query.is_empty() {
@@ -181,7 +196,7 @@ impl Workspace {
             .update(cx, |input, cx| input.set_value(text, cx));
         panel.editing = Some(draft);
         panel.name.read(cx).focus_handle().focus(window, cx);
-        cx.notify();
+        window.refresh();
     }
 
     pub(super) fn request_palette_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -284,20 +299,24 @@ impl Workspace {
         }
         let Some(draft) = &panel.editing else { return };
         if draft.conflicted(&self.config.quick_commands) != copy {
+            if !copy {
+                // Reveal the conflict, but require a separate action to save a copy.
+                panel.editor_scroll.scroll_to_bottom();
+                panel.editor_save.focus(window, cx);
+            }
             cx.notify();
             return;
         }
         // A rejected paste leaves the previous field value intact.
         for field in [&panel.name, &panel.command] {
-            if field.read(cx).edit_rejected() {
-                field.read(cx).focus_handle().focus(window, cx);
+            if TextInput::focus_rejected(field, window, cx) {
                 return;
             }
         }
         let name = panel.name.read(cx).value().trim().to_owned();
         let command = panel.command.read(cx).value().to_owned();
         let invalid_name = name.is_empty() || name.len() > 256;
-        if invalid_name || command.is_empty() {
+        if invalid_name || command.trim().is_empty() {
             let field = if invalid_name {
                 &panel.name
             } else {
@@ -368,6 +387,7 @@ impl Workspace {
         card: gpui::Stateful<Div>,
         panel: &Palette,
         draft: &Draft,
+        window: &Window,
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let busy = self.modal_saving.then_some(i18n_key::WORKSPACE_SAVING);
@@ -378,17 +398,9 @@ impl Workspace {
             ("save-command", i18n_key::COMMON_SAVE)
         };
         let field = |input: &Entity<TextInput>, other: &Entity<TextInput>| {
-            let other = other.clone();
             div()
                 .flex_shrink_0()
-                .capture_any_mouse_down(move |event, window, cx| {
-                    if matches!(event.button, MouseButton::Left | MouseButton::Right)
-                        && other.read(cx).has_pending_input()
-                    {
-                        window.prevent_default();
-                        cx.stop_propagation();
-                    }
-                })
+                .capture_any_mouse_down(preserve_pending_input(other))
                 .child(input.clone())
         };
         let fields = div()
@@ -407,12 +419,10 @@ impl Workspace {
         card.child(tr(i18n_key::WORKSPACE_SAVED_COMMAND))
             .child(ui::scrollable(fields, Some(panel.editor_scroll.clone())))
             .child(
-                div()
-                    .flex()
+                ui::form_actions([&panel.name, &panel.command], window, cx)
                     .flex_shrink_0()
                     .gap_2()
                     .justify_end()
-                    .map(ui::preserve_input_focus)
                     .when(matches!(draft, Draft::Saved(_)) && !conflict, |row| {
                         row.child(
                             ui::text_button_with_reason(
@@ -436,6 +446,7 @@ impl Workspace {
                             i18n_key::COMMON_CANCEL,
                             ui::ButtonStyle::Neutral,
                         )
+                        .debug_selector(|| "cancel-command-edit".into())
                         .track_focus(&panel.editor_cancel)
                         .on_click(
                             cx.listener(|ws, _, window, cx| ws.request_palette_close(window, cx)),

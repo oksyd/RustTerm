@@ -128,7 +128,10 @@ fn location_uses_full_ancestor_paths_and_preserves_filename_spaces() {
     );
     assert!(resolve_path(current, "").is_err());
     if let Some(home) = dirs::home_dir() {
-        assert_eq!(resolve_path(current, "~/a").unwrap(), home.join("a"));
+        for suffix in ["a", "reports/", "reports/."] {
+            let resolved = resolve_path(current, &format!("~/{suffix}")).unwrap();
+            assert_eq!(resolved.as_os_str(), home.join(suffix).as_os_str());
+        }
         assert_eq!(
             breadcrumbs(&home.join("projects").join("build")),
             [
@@ -145,6 +148,21 @@ fn location_uses_full_ancestor_paths_and_preserves_filename_spaces() {
     for invalid in ["", ".", "..", "new/child", "name/"] {
         assert!(save_target(current, invalid).is_err());
     }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_linked_downloads_folder_refreshes_the_directory_the_user_opened() {
+    let temp = tempfile::tempdir().unwrap();
+    let downloads = temp.path().join("Downloads");
+    let storage = temp.path().join("storage");
+    fs::create_dir(&storage).unwrap();
+    std::os::unix::fs::symlink(&storage, &downloads).unwrap();
+    let opened = Directory::initial(Some(&downloads), PickerMode::SaveFile).unwrap();
+    fs::write(storage.join("new.txt"), "").unwrap();
+    let refreshed = Directory::reopen(&opened.path, PickerMode::SaveFile).unwrap();
+    assert_eq!(refreshed.path, opened.path);
+    assert_eq!(refreshed.row(0).unwrap().name, "new.txt");
 }
 
 #[test]

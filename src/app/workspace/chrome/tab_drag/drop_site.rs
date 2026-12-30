@@ -15,16 +15,24 @@ pub(super) fn insertion(
     pinned: bool,
     profile: Option<Uuid>,
 ) -> (Option<usize>, f32) {
-    // Only a member can land inside an automatic SSH group. For other
-    // connections its header and visible tabs form one drop target.
-    let mut hovered = 0;
-    for unit in slots.chunk_by(|a, b| a.group.is_some() && a.group == b.group && a.group != profile)
+    // The header moves the group. A member can only change its own position,
+    // including when joining the same connection in another window.
+    let hovered = if !pinned
+        && profile.is_some()
+        && let Some(header) = slots.iter().position(|slot| slot.group == profile)
     {
-        if x < unit[0].left.midpoint(unit[unit.len() - 1].right) {
-            break;
-        }
-        hovered += unit.len();
-    }
+        let members = &slots[header + 1..];
+        let count = members.iter().take_while(|s| s.group == profile).count();
+        // A folded group only exposes its two outer edges.
+        let start = header + usize::from(count > 0);
+        start + slots[start..=header + count].partition_point(|s| x > s.left.midpoint(s.right))
+    } else {
+        slots
+            .chunk_by(|a, b| a.group.is_some() && a.group == b.group)
+            .take_while(|unit| x > unit[0].left.midpoint(unit[unit.len() - 1].right))
+            .map(<[_]>::len)
+            .sum()
+    };
     let index = crate::app::workspace::tab_windows::tab_insertion_index(hovered, pin_count, pinned);
     if let Some(slot) = slots.get(index) {
         (Some(slot.first), slot.left)

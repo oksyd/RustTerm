@@ -143,9 +143,7 @@ pub(super) struct ShortcutKeys(std::cell::RefCell<Vec<String>>);
 
 impl ShortcutKeys {
     pub fn press(&self, event: &gpui::KeyDownEvent, cx: &gpui::App) -> bool {
-        // GPUI's X11 backend coalesces auto-repeat releases but reports every
-        // key down as a new press. Other backends supply the repeat flag.
-        !event.is_held && (cx.compositor_name() != "X11" || self.remember(&event.keystroke.key))
+        !self.is_repeat(event, true, cx)
     }
 
     pub fn consume(
@@ -159,32 +157,26 @@ impl ShortcutKeys {
         self.press(event, cx)
     }
 
-    /// A picker can close on key-down. Its repeats still belong to the picker
-    /// after focus returns to an interactive session.
-    pub fn navigation_repeat(
-        &self,
-        event: &gpui::KeyDownEvent,
-        navigating: bool,
-        cx: &gpui::App,
-    ) -> bool {
+    /// Once a local action claims a press, repeats belong to it until key-up,
+    /// even if the modifiers or focused pane change.
+    pub fn is_repeat(&self, event: &gpui::KeyDownEvent, claim: bool, cx: &gpui::App) -> bool {
         let key = &event.keystroke.key;
-        if !event.is_held && cx.compositor_name() != "X11" {
+        // X11 coalesces auto-repeat releases but reports each key down as new.
+        if !event.is_held && !self.0.borrow().is_empty() && cx.compositor_name() != "X11" {
             self.release(key);
         }
-        if navigating {
-            !self.remember(key) || event.is_held
-        } else {
-            self.0.borrow().contains(key)
-        }
+        self.track(key, claim) || (claim && event.is_held)
     }
 
-    fn remember(&self, key: &str) -> bool {
+    fn track(&self, key: &str, claim: bool) -> bool {
         let mut keys = self.0.borrow_mut();
         if keys.iter().any(|held| held.eq_ignore_ascii_case(key)) {
-            return false;
+            return true;
         }
-        keys.push(key.to_owned());
-        true
+        if claim {
+            keys.push(key.to_owned());
+        }
+        false
     }
 
     pub fn release(&self, key: &str) {
@@ -316,15 +308,16 @@ mod tests {
     fn x11_shortcuts_need_a_release_before_the_next_press() {
         let first = ShortcutKeys::default();
         let other = ShortcutKeys::default();
-        assert!(first.remember("V"));
-        assert!(!first.remember("v"));
-        assert!(other.remember("v"));
-        assert!(first.remember("enter"));
+        assert!(!first.track("V", true));
+        assert!(first.track("v", false));
+        assert!(first.track("v", true));
+        assert!(!other.track("v", true));
+        assert!(!first.track("enter", true));
         first.release("v");
-        assert!(!first.remember("enter"));
-        assert!(first.remember("v"));
+        assert!(first.track("enter", true));
+        assert!(!first.track("v", true));
         first.clear();
-        assert!(first.remember("enter"));
+        assert!(!first.track("enter", true));
     }
 
     #[gpui::test]

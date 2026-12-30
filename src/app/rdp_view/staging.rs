@@ -197,6 +197,58 @@ mod tests {
     }
 
     #[gpui::test]
+    fn cancelling_storage_review_keeps_the_search_selection(app: &mut gpui::TestAppContext) {
+        let (_dir, _ws, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        cx.update(|window, cx| {
+            window.activate_window();
+            let old = CancellationToken::new();
+            stage("file", &old, cx);
+            old.cancel();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        let search = cx.update(|window, cx| window.focused(cx).unwrap());
+        review(cx);
+        cx.cx.simulate_prompt_answer(tr(key::COMMON_CANCEL));
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| search.is_focused(window)));
+        cx.simulate_input("42");
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        let text = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(text.as_deref(), Some("error 42"));
+    }
+
+    #[gpui::test]
+    fn storage_review_waits_for_search_paste(app: &mut gpui::TestAppContext) {
+        let (_dir, _ws, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        cx.update(|window, cx| {
+            window.activate_window();
+            stage("file", &CancellationToken::new(), cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("error ");
+        let paste =
+            cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-v");
+        let badge = cx.debug_bounds("background-transfers").unwrap().center();
+        cx.simulate_click(badge, Default::default());
+        cx.run_until_parked();
+        assert!(cx.cx.pending_prompt().is_none());
+        cx.update(|_, cx| paste.publish("42".into(), cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        let text = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(text.as_deref(), Some("error 42"));
+        assert_eq!(review(cx).1, tr(key::RDP_STAGED_CURRENT));
+        cx.cx.simulate_prompt_answer(tr(key::COMMON_OK));
+    }
+
+    #[gpui::test]
     fn clipboard_storage_can_be_reviewed_after_closing_the_desktop(app: &mut gpui::TestAppContext) {
         let (_dir, _ws, ref mut cx) =
             crate::app::workspace::test_support::workspace(app, Default::default());

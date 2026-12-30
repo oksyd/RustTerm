@@ -39,17 +39,14 @@ impl ProfileForm {
         let options = PROTOCOLS.map(|protocol| {
             let kind = Some(VpnKind::Proxy(protocol));
             let label = protocol.name();
-            ui::choice_button(label, label, self.vpn_kind == kind, true)
-                .debug_selector(move || format!("proxy-{label}"))
-                .tab_index(0)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.vpn_kind != kind && !this.prompts.is_blocked() {
-                        this.vpn_kind = kind;
-                        this.clear_vpn_password(cx);
-                        this.test = None;
-                        cx.notify();
-                    }
-                }))
+            self.mode_button(label, self.vpn_kind == kind, cx, move |this, _, cx| {
+                if this.vpn_kind != kind {
+                    this.vpn_kind = kind;
+                    this.clear_vpn_password(cx);
+                    this.test = None;
+                    cx.notify();
+                }
+            })
         });
         row(
             key::CONNECTIONS_PROXY_PROTOCOL,

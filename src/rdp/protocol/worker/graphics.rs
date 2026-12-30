@@ -143,13 +143,25 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
     pub(super) async fn report_performance(&mut self) -> Result<Step> {
         let now = Instant::now();
         self.performance_deadline = now + Duration::from_secs(5);
-        if self.performance.packets == 0
-            && self.performance.frames == 0
-            && self.performance.network_rtt.is_none()
-        {
-            self.performance_started = now;
-        } else if let Ok(permit) = self.events.try_reserve() {
-            self.performance.interval = now - self.performance_started;
+        // Reserve before draining either queue. A busy UI keeps the entire interval.
+        if let Ok(permit) = self.events.try_reserve() {
+            let started = std::mem::replace(&mut self.performance_started, now);
+            self.performance.writer_latency = self.writer.take_latency();
+            let input_latency = self.input_worker.take_latency();
+            self.performance.command_latency.samples += input_latency.samples;
+            self.performance.command_latency.total += input_latency.total;
+            self.performance.command_latency.max =
+                self.performance.command_latency.max.max(input_latency.max);
+            // Input and write completion can occur in separate intervals while the peer is silent.
+            if self.performance.packets == 0
+                && self.performance.frames == 0
+                && self.performance.network_rtt.is_none()
+                && self.performance.command_latency.samples == 0
+                && self.performance.writer_latency.samples == 0
+            {
+                return Ok(Step::Skip);
+            }
+            self.performance.interval = now - started;
             self.performance.network_rtt = self.session.network_rtt();
             self.performance.surface_updates = self.session.info().surface_updates();
             self.performance.nscodec = self.session.info().nscodec();
@@ -158,12 +170,6 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             self.performance.graphics_codec = self.session.graphics_codec();
             self.performance.gfx_frame_timing =
                 self.session.take_graphics_frame_timing().map(Box::new);
-            self.performance.writer_latency = self.writer.take_latency();
-            let input_latency = self.input_worker.take_latency();
-            self.performance.command_latency.samples += input_latency.samples;
-            self.performance.command_latency.total += input_latency.total;
-            self.performance.command_latency.max =
-                self.performance.command_latency.max.max(input_latency.max);
             self.performance.udp_connections = self.sidebands.connected();
             self.performance.snapshot_audit = self
                 .graphics
@@ -174,7 +180,6 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 self.performance.avc_decode_audit = Some(self.session.take_avc_decode_counts());
             }
             permit.send(RdpEvent::Performance(std::mem::take(&mut self.performance)));
-            self.performance_started = now;
         }
         Ok(Step::Skip)
     }

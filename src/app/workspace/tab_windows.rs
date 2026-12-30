@@ -10,6 +10,13 @@ use view::DetachedWindow;
 #[cfg(test)]
 mod tests;
 
+/// Shared, read-only session data available while updating one window.
+pub(super) struct Sessions<'a> {
+    pub(super) profiles: &'a targets::PaneProfiles,
+    pub(super) names: &'a session_names::SessionNames,
+    pub(super) recovery: &'a recovery::Recovery,
+}
+
 /// A drag belongs to its source window. Startup belongs to the workspace,
 /// whose primary window can change while the native window is opening.
 pub(super) enum WindowRequest {
@@ -48,6 +55,8 @@ impl Tab {
 
 pub(super) struct SessionWindow {
     pub(super) tabs: Vec<Tab>,
+    // Rebuilt when tabs or their SSH associations change, never on selection.
+    pub(super) tab_groups: Vec<tab_groups::TabGroup>,
     pub(super) active: usize,
     pub(super) immersive: bool,
     pub(super) history: tab_history::TabHistory,
@@ -69,6 +78,7 @@ impl SessionWindow {
             dock: utilities::SessionDock::new(cx),
             state,
             tabs: Vec::new(),
+            tab_groups: Vec::new(),
             active: 0,
             immersive: false,
             history: tab_history::TabHistory::default(),
@@ -101,14 +111,6 @@ impl SessionWindow {
             .filter(|_| !self.dock.overlay || self.immersive)
             .flat_map(|tab| tab.layout.pane_ids())
             .filter(move |id| single.is_none_or(|only| *id == only))
-    }
-
-    pub(super) fn insert_preserving_selection(&mut self, tab: Tab, position: usize) {
-        let index = insert_at(&mut self.tabs, tab, position);
-        // The old pane still owns keyboard input until activation completes.
-        if index <= self.active && self.tabs.len() > 1 {
-            self.active += 1;
-        }
     }
 
     fn regroup_after_removal(
@@ -283,17 +285,20 @@ impl Workspace {
     pub(super) fn host_and_sessions(
         &mut self,
         id: WindowId,
-    ) -> Option<(
-        &mut SessionWindow,
-        &targets::PaneProfiles,
-        &session_names::SessionNames,
-    )> {
+    ) -> Option<(&mut SessionWindow, Sessions<'_>)> {
         let host = if id == self.primary.state.handle.window_id() {
             &mut self.primary
         } else {
             self.detached.get_mut(&id)?
         };
-        Some((host, &self.pane_profiles, &self.session_names))
+        Some((
+            host,
+            Sessions {
+                profiles: &self.pane_profiles,
+                names: &self.session_names,
+                recovery: &self.recovery,
+            },
+        ))
     }
 
     pub(super) fn host(&self, window: &Window) -> &SessionWindow {
@@ -425,6 +430,19 @@ impl Workspace {
     pub(super) fn tab_is_active(&self, id: usize) -> bool {
         self.hosts()
             .any(|host| host.selected().is_some_and(|tab| tab.id == id))
+    }
+
+    pub(super) fn insert_hosted_tab(&mut self, tab: Tab, position: usize, window: &Window) {
+        let Some((host, sessions)) = self.host_and_sessions(window.window_handle().window_id())
+        else {
+            return;
+        };
+        let index = insert_at(&mut host.tabs, tab, position);
+        // The old pane still owns keyboard input until activation completes.
+        if index <= host.active && host.tabs.len() > 1 {
+            host.active += 1;
+        }
+        host.regroup(sessions.profiles, false);
     }
 
     pub(super) fn select_hosted_tab(
@@ -677,7 +695,7 @@ impl Workspace {
             return;
         }
         let order = self.config.settings.tab_switch_order;
-        let Some((origin, profiles, _)) = self.host_and_sessions(source_id) else {
+        let Some((origin, sessions)) = self.host_and_sessions(source_id) else {
             return;
         };
         let old_index = origin.active;
@@ -688,12 +706,12 @@ impl Workspace {
         plan.remove_source(&mut origin.tabs, &mut origin.active, drag.tab());
         let activate_source = if let Some(previous) = previous {
             origin.restore_selection(order, &previous, old_index);
-            origin.regroup_after_removal(profiles, old_focus)
+            origin.regroup_after_removal(sessions.profiles, old_focus)
                 && (source_id == main || origin.selected().is_some())
         } else {
             false
         };
-        let Some((target, profiles, _)) = self.host_and_sessions(destination) else {
+        let Some((target, sessions)) = self.host_and_sessions(destination) else {
             return;
         };
         let id = plan.install(&mut target.tabs, &mut target.active, before);
@@ -710,7 +728,7 @@ impl Workspace {
         {
             target.active = index;
         }
-        target.regroup(profiles, select);
+        target.regroup(sessions.profiles, select);
         if main == source_id || main == destination {
             let _ = with_window(self.primary.state.handle, window, cx, |w, _| {
                 self.sync_session_title(w);
@@ -764,9 +782,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.lock_screen.locked
-            && ids
-                .iter()
-                .all(|&id| self.pane_window(id) == Some(window.window_handle()))
+            && !self.input_composing(window, cx)
+            && ids.iter().all(|&id| {
+                self.pane_window(id) == Some(window.window_handle())
+                    && self
+                        .panes
+                        .get(&id)
+                        .is_some_and(|pane| !pane.input_composing(cx))
+            })
         {
             self.confirm_close(ids, window, cx);
         }
@@ -787,12 +810,12 @@ impl Workspace {
         }
         let order = self.config.settings.tab_switch_order;
         self.remember_closed_tabs(host_id, ids, cx);
-        let Some((host, profiles, _)) = self.host_and_sessions(host_id) else {
+        let Some((host, sessions)) = self.host_and_sessions(host_id) else {
             return;
         };
         let previous = host.focused();
-        host.remove_panes(ids, order, profiles);
-        let changed = host.regroup_after_removal(profiles, previous);
+        host.remove_panes(ids, order, sessions.profiles);
+        let changed = host.regroup_after_removal(sessions.profiles, previous);
         let empty = host.tabs.is_empty();
         self.delete_pane_resources(ids, cx);
         if empty && window.window_handle() != self.primary.state.handle {

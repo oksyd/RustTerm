@@ -3,7 +3,7 @@ use super::locking;
 #[cfg(test)]
 use super::persistence::profile_reference;
 use super::sidebar::LibraryItem;
-use super::{CredentialState, LeaveAction, Modal, NoticeSource, Workspace};
+use super::{LeaveAction, Modal, NoticeSource, Workspace};
 use crate::app::forms::{
     ProfileForm, ProfileSource, SettingsAction, SettingsForm, SettingsSection,
 };
@@ -14,7 +14,6 @@ use gpui::{App, Context, Entity, PromptLevel, WeakFocusHandle, Window};
 use rustterm::config::{AppConfig, Connection, Group, Profile, Uuid};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, set_language, tr};
-use rustterm::session::Session;
 use std::time::Duration;
 
 mod credential_commit;
@@ -54,55 +53,36 @@ impl Modal {
 impl super::window_ui::DialogState {
     pub(super) fn inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
         match &self.modal {
-            Some(Modal::Auth {
-                auto_connect: true, ..
-            }) => Vec::new(),
             Some(Modal::Profile { form, .. }) => form.read(cx).inputs(cx),
             Some(Modal::Settings(form)) => form.read(cx).inputs(cx),
+            Some(Modal::Trust(trust)) => vec![trust.filter.clone()],
             Some(Modal::Group { input, .. } | Modal::SessionAlias { input, .. }) => {
                 vec![input.clone()]
             }
-            Some(Modal::Auth {
-                profile,
-                secret,
-                secondary_secret,
-                tunnel,
-                ..
-            }) => {
-                let editable = |profile: &Profile, input: &Entity<TextInput>| {
-                    super::auth_fields::credential(&profile.connection).is_some()
-                        && self.credential_state(input) == CredentialState::Manual
-                };
-                let mut inputs = Vec::new();
-                if editable(profile, secret) {
-                    inputs.push(secret.clone());
-                }
-                inputs.extend(secondary_secret.iter().cloned());
-                if let Some(tunnel) = tunnel
-                    && editable(&tunnel.profile, &tunnel.secret)
-                {
-                    inputs.push(tunnel.secret.clone());
-                }
-                inputs
+            Some(Modal::Auth { .. }) => {
+                self.auth_inputs().map(|(field, _)| field.clone()).collect()
             }
             _ => Vec::new(),
         }
     }
     pub(super) fn initial_input(&self, cx: &App) -> Option<Entity<TextInput>> {
         let inputs = self.inputs(cx);
-        if matches!(
-            &self.modal,
-            Some(Modal::Auth {
-                auto_connect: false,
-                ..
-            })
-        ) {
-            self.missing_auth_input(cx)
-                .cloned()
-                .or_else(|| inputs.into_iter().next())
-        } else {
-            inputs.into_iter().next()
+        if !matches!(self.modal, Some(Modal::Auth { .. })) {
+            return inputs.into_iter().next();
         }
+        inputs
+            .iter()
+            .find(|field| {
+                let input = field.read(cx);
+                input.edit_rejected() || input.validation_message().is_some()
+            })
+            .or_else(|| {
+                inputs
+                    .iter()
+                    .find(|field| field.read(cx).value().is_empty())
+            })
+            .or_else(|| inputs.first())
+            .cloned()
     }
 
     pub(super) fn has_pending_input(&self, cx: &App) -> bool {
@@ -119,11 +99,7 @@ impl super::window_ui::DialogState {
             }
             _ => crate::app::forms::rejected_input(self.inputs(cx), cx),
         };
-        let Some(input) = rejected else {
-            return false;
-        };
-        input.read(cx).focus_handle().focus(window, cx);
-        true
+        rejected.is_some_and(|field| TextInput::focus_rejected(&field, window, cx))
     }
 }
 impl Workspace {
@@ -234,7 +210,7 @@ impl Workspace {
         set_language(self.config.settings.language);
         crate::app::ui::set_theme(self.config.settings.app_theme, cx);
         crate::app::ui::set_file_icon_theme(self.config.settings.sftp_icon_theme, cx);
-        Session::set_global_history_budget(self.config.settings.global_history_bytes);
+        crate::app::terminal_view::configure_history(&self.config.settings);
         for (id, pane) in self.panes.iter() {
             let saved = self.pane_profiles.current(id).and_then(|original| {
                 self.config
@@ -320,7 +296,7 @@ impl Workspace {
         match event.keystroke.key.as_str() {
             "tab" => self.cycle_modal_focus(event.keystroke.modifiers.shift, window, cx),
             "escape" => {
-                if !event.is_held {
+                if !event.is_held && !self.clear_trust_filter(window, cx) {
                     self.request_leave_modal(LeaveAction::CloseModal, window, cx);
                 }
             }
@@ -374,10 +350,7 @@ impl Workspace {
         }
         let scroll = match &dialog.modal {
             Some(Modal::Settings(form)) => form.read(cx).scroll_handle(),
-            Some(Modal::Profile { form, .. }) => form
-                .read(cx)
-                .scroll_handle()
-                .unwrap_or_else(|| dialog.scroll.clone()),
+            Some(Modal::Profile { form, .. }) => form.read(cx).scroll_handle(),
             _ => dialog.scroll.clone(),
         };
         for input in &inputs {
@@ -402,10 +375,17 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(event, InputEvent::Submit) {
-            if let InputEvent::Rejected(reason) = event {
-                input.update(cx, |field, cx| field.show_rejection(reason, cx));
+        if let InputEvent::Rejected(reason) = event {
+            input.update(cx, |field, cx| field.show_rejection(reason, cx));
+        }
+        if let Some(Modal::Trust(trust)) = &mut self.ui_for_mut(window).dialog.modal {
+            if matches!(event, InputEvent::Changed) {
+                trust.refilter(cx);
+                cx.notify();
             }
+            return;
+        }
+        if !matches!(event, InputEvent::Submit) {
             if matches!(self.modal_in(window), Some(Modal::SessionAlias { .. })) {
                 let invalid =
                     !super::session_names::SessionNames::valid_alias(input.read(cx).value());
@@ -441,10 +421,8 @@ impl Workspace {
             if !self.modal_submit_enabled(window, cx) {
                 return;
             }
-            if let Some(missing) = self.ui_for(window).dialog.missing_auth_input(cx)
-                && missing != input
-            {
-                missing.read(cx).focus_handle().focus(window, cx);
+            if let Some(next) = self.ui_for(window).dialog.next_auth_input(input, cx) {
+                next.read(cx).focus_handle().focus(window, cx);
             } else {
                 self.authenticate(window, cx);
             }
@@ -1193,7 +1171,7 @@ impl Workspace {
                 if !valid {
                     return;
                 }
-                let selection = this.selection_after_deleting(LibraryItem::Profile(id));
+                let selection = this.selection_after_deleting(LibraryItem::Profile(id), cx);
                 let removed = match this.config.remove_profile(id) {
                     Ok(removed) => removed,
                     Err(error) => {
@@ -1243,7 +1221,7 @@ impl Workspace {
                     if !valid {
                         return;
                     }
-                    let selection = this.selection_after_deleting(LibraryItem::Group(Some(id)));
+                    let selection = this.selection_after_deleting(LibraryItem::Group(Some(id)), cx);
                     this.config.remove_group(id);
                     this.library_folds.forget(id);
                     this.select_visible_library_item(selection);

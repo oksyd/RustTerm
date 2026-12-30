@@ -14,7 +14,7 @@ use rustterm::i18n::tr;
 use rustterm::session::{Session, SessionState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum MenuKey {
+enum MenuKey {
     Escape,
     Enter,
     Space,
@@ -31,15 +31,23 @@ impl MenuKey {
     }
 }
 
+pub(super) struct MenuPress {
+    key: MenuKey,
+    epoch: u64,
+    interrupted: bool,
+}
+
 pub(super) struct TerminalMenu {
     pub(super) context: Option<super::context_menu::ContextTarget>,
     return_to_search: bool,
-    pub(super) pressed: Option<(MenuKey, u64)>,
+    pub(super) pressed: Option<MenuPress>,
 }
 
 impl TerminalMenu {
     pub(super) fn cancelling(&self) -> bool {
-        matches!(self.pressed, Some((MenuKey::Escape, _)))
+        self.pressed
+            .as_ref()
+            .is_some_and(|press| press.key == MenuKey::Escape)
     }
 }
 
@@ -166,8 +174,7 @@ impl TerminalView {
     ) {
         self.menu = Some(TerminalMenu {
             context,
-            return_to_search: self.search_origin.is_some()
-                && self.search_input.read(cx).focus_handle().is_focused(window),
+            return_to_search: self.search_focus.contains_focused(window, cx),
             pressed: None,
         });
         cx.emit(PaneEvent::Focused(self.index));
@@ -207,17 +214,22 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let query = self.search_input.read(cx).focus_handle();
+        self.restore_input_focus(window, cx);
+        self.dismiss_menu();
+        cx.notify();
+    }
+
+    pub(super) fn restore_input_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.window_state.is_locked() {
+            return;
+        }
         if self.search_origin.is_some()
-            && !self.window_state.is_locked()
-            && (query.is_focused(window)
+            && (self.search_focus.contains_focused(window, cx)
                 || self.menu.as_ref().is_some_and(|menu| menu.return_to_search))
         {
-            self.dismiss_menu();
-            query.focus(window, cx);
-            cx.notify();
+            self.search_input.read(cx).focus_handle().focus(window, cx);
         } else {
-            self.close_menu(window, cx);
+            self.focus.focus(window, cx);
         }
     }
 
@@ -503,10 +515,10 @@ impl TerminalView {
         // A held key can outlive the editor that received the press. Allow
         // repeats inside the editor, but never pass them on to the shell.
         let shell = self.focus.is_focused(window);
-        let repeat =
-            self.local_keys_down
-                .navigation_repeat(event, self.menu.is_some() || !shell, cx);
-        let Some(menu) = self.menu.as_ref() else {
+        let repeat = self
+            .local_keys_down
+            .is_repeat(event, self.menu.is_some() || !shell, cx);
+        let Some(menu) = self.menu.as_mut() else {
             if repeat && (shell || key == "escape") {
                 cx.stop_propagation();
                 window.prevent_default();
@@ -520,8 +532,14 @@ impl TerminalView {
         if menu.cancelling() {
             return;
         }
+        // A different key interrupts confirmation. It may move the highlight
+        // or cancel, but must not run a shortcut or arm a second action.
+        let confirming = menu.pressed.is_some();
+        if !repeat {
+            menu.pressed = None;
+        }
         if menu.context.is_some()
-            && menu.pressed.is_none()
+            && !confirming
             && !repeat
             && window.is_window_active()
             && self.menu_focus.is_focused(window)
@@ -540,10 +558,14 @@ impl TerminalView {
                 && self.menu_focus.is_focused(window)
                 && self.window_state.shortcuts.press(event, cx)
                 && (activation == MenuKey::Escape
-                    || (menu.pressed.is_none() && self.visible_menu_selection(cx).is_some()))
+                    || (!confirming && self.visible_menu_selection(cx).is_some()))
                 && let Some(menu) = &mut self.menu
             {
-                menu.pressed = Some((activation, self.window_state.prompts.lock_epoch()));
+                menu.pressed = Some(MenuPress {
+                    key: activation,
+                    epoch: self.window_state.prompts.lock_epoch(),
+                    interrupted: false,
+                });
             }
         } else if matches!(key, "up" | "down" | "tab" | "home" | "end")
             && let Some(menu) = &mut self.menu
@@ -589,22 +611,24 @@ impl TerminalView {
         };
         cx.stop_propagation();
         window.prevent_default();
-        let Some((key, epoch)) = menu
+        let Some(press) = menu
             .pressed
-            .take_if(|(pressed, _)| Some(*pressed) == MenuKey::from_key(&event.keystroke.key))
+            .take_if(|press| Some(press.key) == MenuKey::from_key(&event.keystroke.key))
         else {
             return;
         };
         if !self.menu_focus.is_focused(window)
             || !window.is_window_active()
-            || epoch != self.window_state.prompts.lock_epoch()
+            || press.epoch != self.window_state.prompts.lock_epoch()
             || !self.content_visible()
         {
             return;
         }
-        if key == MenuKey::Escape {
+        if press.key == MenuKey::Escape {
             self.close_menu_restoring_focus(window, cx);
-        } else if let Some(selection) = self.visible_menu_selection(cx) {
+        } else if let Some(selection) = self.visible_menu_selection(cx)
+            && !press.interrupted
+        {
             match selection {
                 MenuSelection::Context(action) => self.context_menu_action(action, window, cx),
                 MenuSelection::Pane(action) => self.menu_action(action, window, cx),
@@ -956,6 +980,24 @@ impl TerminalView {
             .into_any_element()
     }
 
+    pub(super) fn menu_surface(
+        &self,
+        id: &'static str,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        ui::popup::surface(self.window_state.rendering(cx), (id, self.index))
+            .overflow_y_scroll()
+            .map(ui::preserve_scroll_axes)
+            .track_scroll(&self.menu_scroll)
+            .track_focus(&self.menu_focus)
+            .map(ui::popup::cancel_on_interrupt(cx, |this, _| {
+                // Key-up still reveals a scrolled-away row or completes Escape.
+                if let Some(press) = this.menu.as_mut().and_then(|menu| menu.pressed.as_mut()) {
+                    press.interrupted = true;
+                }
+            }))
+    }
+
     pub(super) fn render_menu(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.menu.as_ref()?.context.is_some() {
             return None;
@@ -982,19 +1024,14 @@ impl TerminalView {
                 px(items.len() as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING),
             ),
         );
-        let rendering = self.window_state.rendering(cx);
-        let mut popup = ui::popup::surface(rendering, ("pane-menu", self.index))
+        let mut popup = self
+            .menu_surface("pane-menu", cx)
             .debug_selector(|| "terminal-menu-popup".into())
             .absolute()
             .left(bounds.origin.x)
             .top(bounds.origin.y)
             .w(bounds.size.width)
-            .max_h(bounds.size.height)
-            .overflow_y_scroll()
-            .map(ui::preserve_scroll_axes)
-            .track_scroll(&self.menu_scroll)
-            .track_focus(&self.menu_focus)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+            .max_h(bounds.size.height);
         for item in items {
             let action = item.action;
             let enabled = self.menu_action_enabled(action);
@@ -1007,7 +1044,7 @@ impl TerminalView {
                 .when(!enabled, |row| {
                     row.tooltip(ui::hint(tr(self.menu_disabled_reason(action))))
                 })
-                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                .on_mouse_move(ui::popup::select_on_hover(cx, move |this, _, cx| {
                     if enabled
                         && this.selected_pane_action != action
                         && let Some(menu) = &mut this.menu
@@ -1263,6 +1300,40 @@ mod menu_tests {
             cx.simulate_keystrokes("ctrl-c ctrl-a ctrl-v insert");
         });
         assert_eq!(sent, b"demodemo\x03\x01\x16\x1b[2~");
+    }
+
+    #[gpui::test]
+    fn interrupted_menu_confirmation_cannot_paste_into_the_shell(app: &mut gpui::TestAppContext) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("sample".into()))
+            });
+            for (confirm, interrupt) in [("enter", "ctrl-shift-c"), ("space", "enter")] {
+                cx.simulate_keystrokes("shift-f10");
+                cx.simulate_keystrokes(confirm);
+                cx.simulate_keystrokes(interrupt);
+                release(cx, interrupt);
+                release(cx, confirm);
+                if pane.read_with(cx, |view, _| view.menu.is_some()) {
+                    cx.simulate_keystrokes("escape");
+                    release(cx, "escape");
+                }
+            }
+            cx.simulate_keystrokes("shift-f10 enter");
+            let find = cx
+                .debug_bounds("terminal-context-workspace-search-terminal-output")
+                .unwrap()
+                .center();
+            cx.simulate_mouse_down(find, MouseButton::Left, Default::default());
+            release(cx, "enter");
+            cx.simulate_mouse_up(find, MouseButton::Left, Default::default());
+            assert!(pane.read_with(cx, |view, _| view.search_origin.is_some()));
+            cx.simulate_keystrokes("escape");
+            release(cx, "escape");
+            cx.simulate_keystrokes("shift-f10 enter");
+            release(cx, "enter");
+        });
+        assert_eq!(sent, b"sample");
     }
 
     #[gpui::test]
@@ -1527,6 +1598,8 @@ mod menu_tests {
         cx.run_until_parked();
         cx.simulate_input("error X");
         cx.simulate_keystrokes("shift-left");
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
         let live = cx.debug_bounds("terminal-return-to-live").unwrap();
         cx.simulate_click(live.center(), Default::default());
         cx.simulate_input("42");
@@ -1600,6 +1673,11 @@ mod menu_tests {
         });
         cx.run_until_parked();
         assert!(cx.debug_bounds("terminal-menu-popup").is_some());
+        cx.simulate_keystrokes("end enter");
+        cx.simulate_modifiers_change(gpui::Modifiers::shift());
+        cx.simulate_modifiers_change(gpui::Modifiers::none());
+        release(cx, "enter");
+        assert!(!close_requested(), "interrupted Enter closed the pane");
         cx.simulate_keystrokes("end space");
         assert!(!close_requested());
         cx.simulate_keystrokes("up");

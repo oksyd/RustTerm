@@ -113,12 +113,11 @@ impl SettingsForm {
                             (!can_reset).then_some(key::SETTINGS_ALREADY_DEFAULT),
                         )
                         .debug_selector(|| "word-delimiters-default".into())
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             this.fields.field(key::SETTINGS_WORD_DELIMITERS).update(
                                 cx,
                                 |field, cx| {
-                                    field.set_value(default_word_delimiters(), cx);
-                                    cx.emit(InputEvent::Changed);
+                                    field.choose_value(&default_word_delimiters(), window, cx)
                                 },
                             );
                         })),

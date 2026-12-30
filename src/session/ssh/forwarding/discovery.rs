@@ -1,6 +1,9 @@
 use super::docker::{Container, DockerClient};
 use super::*;
-use crate::{config::ssh::ServiceIdentity, session::exec::ExecClient};
+use crate::{
+    config::ssh::ServiceIdentity,
+    session::exec::{ExecClient, Probe},
+};
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -13,7 +16,6 @@ mod tests;
 
 const LIMIT: usize = 1024 * 1024;
 pub(super) const MAX_SERVICES: usize = 256;
-const COMMAND: &str = include_str!("listeners.sh");
 
 #[derive(Default)]
 pub(super) struct OutputHints {
@@ -105,7 +107,7 @@ pub(super) async fn collect_host(
 ) -> Result<Vec<DiscoveredService>, String> {
     let query = async {
         let stream = exec
-            .open(format!("sh -c '{}'", COMMAND.replace('\'', "'\\''")))
+            .open(Probe::Listeners)
             .await
             .map_err(|e| e.to_string())?;
         let mut bytes = Vec::new();

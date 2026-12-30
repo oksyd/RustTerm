@@ -1,39 +1,26 @@
 mod render;
-use crate::app::{
-    interaction::WindowState,
-    resource_monitor::{ResourceMonitor, ResourceState, memory_percent},
-};
-use gpui::{App, Context, Entity, EventEmitter, FocusHandle, Focusable, Subscription, Window};
+use crate::app::resource_monitor::{ResourceMonitor, ResourceState, memory_percent};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, Subscription, Window};
 pub(crate) use render::{bytes, percent, rate};
-
-#[derive(Clone, Copy, Debug)]
-pub enum ResourceEvent {
-    Close,
-}
 
 pub struct ResourceView {
     monitor: Entity<ResourceMonitor>,
-    window_state: WindowState,
     focus: FocusHandle,
+    scroll: gpui::ScrollHandle,
     _subscription: Subscription,
 }
-impl EventEmitter<ResourceEvent> for ResourceView {}
 impl Focusable for ResourceView {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus.clone()
     }
 }
 impl ResourceView {
-    pub fn new(
-        monitor: Entity<ResourceMonitor>,
-        window_state: WindowState,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(monitor: Entity<ResourceMonitor>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.observe(&monitor, |_, _, cx| cx.notify());
         Self {
             monitor,
-            window_state,
             focus: cx.focus_handle(),
+            scroll: gpui::ScrollHandle::new(),
             _subscription: subscription,
         }
     }

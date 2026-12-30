@@ -357,12 +357,7 @@ impl Manager {
         }
     }
 
-    fn control(
-        &mut self,
-        event: Control,
-        options: &mut SshOptions,
-        controller: &ForwardController,
-    ) -> bool {
+    fn control(&mut self, event: Control, controller: &ForwardController) -> bool {
         let mut retry = None;
         let mut acknowledged = None;
         match event {
@@ -422,12 +417,6 @@ impl Manager {
                     self.refresh_requested = true;
                     self.refresh_sent = false;
                 }
-            }
-            Control::Credentials(fresh) => {
-                options.auth = fresh.auth.clone();
-                options.authentication = fresh.authentication.clone();
-                options.keepalive_secs = fresh.keepalive_secs;
-                options.keepalive_max = fresh.keepalive_max;
             }
         }
         if let Some(id) = retry
@@ -621,7 +610,8 @@ fn same_endpoint(a: &PortForward, b: &PortForward) -> bool {
 pub(super) fn start(
     mut options: SshOptions,
     stop: CancellationToken,
-) -> (ForwardController, JoinHandle<()>) {
+    profile: Option<registry::Profile>,
+) -> (ForwardController, JoinHandle<()>, watch::Sender<SshOptions>) {
     let settings = ForwardSettings {
         rules: std::mem::take(&mut options.forwards),
         automatic: std::mem::take(&mut options.auto_forward),
@@ -647,18 +637,19 @@ pub(super) fn start(
     let active = controller.clone();
     let mut manager = Manager::new(settings);
     manager.protection = controller.protection;
-    let task = tokio::spawn(run(options, stop, active, controls, manager));
-    (controller, task)
+    let (credentials, options) = watch::channel(options);
+    let task = tokio::spawn(run(options, stop, active, controls, manager, profile));
+    (controller, task, credentials)
 }
 
 async fn run(
-    mut options: SshOptions,
+    mut options: watch::Receiver<SshOptions>,
     stop: CancellationToken,
     active: ForwardController,
     mut controls: mpsc::Receiver<Control>,
     mut manager: Manager,
+    profile: Option<registry::Profile>,
 ) {
-    let timeout = Duration::from_secs(options.timeout_secs.clamp(1, 600));
     let mut connect_requested = manager.needs_connection();
     let mut retry_at = None;
     let mut backoff = 1u64;
@@ -667,22 +658,35 @@ async fn run(
             break;
         }
         manager.reconcile(&active, None);
-        if !connect_requested || !manager.needs_connection() {
+        let idle = !manager.needs_connection();
+        if !connect_requested || idle {
+            let detached = async {
+                match &profile {
+                    Some(profile) => profile.retire_when_detached(&active).await,
+                    None => std::future::pending().await,
+                }
+            };
             let event = tokio::select! {
+                biased;
                 _ = stop.cancelled() => break,
                 event = controls.recv() => event,
+                _ = detached, if idle => break,
+                Ok(()) = options.changed(), if !idle => {
+                    connect_requested = true;
+                    continue;
+                },
             };
             let Some(event) = event else {
                 break;
             };
-            connect_requested |= manager.control(event, &mut options, &active);
+            connect_requested |= manager.control(event, &active);
             continue;
         }
         if let Some(at) = retry_at {
             tokio::select! {
                 _ = stop.cancelled() => break,
                 _ = tokio::time::sleep_until(at) => {},
-                event = controls.recv() => { if let Some(event) = event { manager.control(event, &mut options, &active); } else { break; } continue; },
+                event = controls.recv() => { if let Some(event) = event { manager.control(event, &active); } else { break; } continue; },
             }
             retry_at = None;
         }
@@ -694,9 +698,12 @@ async fn run(
                 set_state(&active, index, ForwardState::Starting);
             }
         }
+        let current = options.borrow_and_update().clone();
+        let timeout = Duration::from_secs(current.timeout_secs.clamp(1, 600));
+        let port = current.port;
         let handle = {
             let connecting = connect_authenticated(
-                options.clone(),
+                current,
                 Ui::Forwarding {
                     controller: active.clone(),
                     closed: closed.clone(),
@@ -709,12 +716,12 @@ async fn run(
                     _ = stop.cancelled() => break None,
                     event = controls.recv() => {
                         let Some(event) = event else { break None; };
-                        manager.control(event, &mut options, &active);
+                        manager.control(event, &active);
                         manager.reconcile(&active, None);
                         if !manager.needs_connection() { break None; }
                     }
                     result = &mut connecting => match result {
-                        Ok(handle) => break Some(handle),
+                        Ok(session) => break Some(session.handle),
                         Err((kind, error)) => {
                             for (index, rule) in manager.runtime.rules.iter_mut().enumerate() {
                                 if rule.desired { rule.phase = RulePhase::Failed; set_state(&active, index, ForwardState::Failed(error.clone())); }
@@ -738,7 +745,8 @@ async fn run(
             continue;
         };
         backoff = 1;
-        let connection = ForwardConnection::new(handle, connection_stop, closed, timeout);
+        let connection =
+            ForwardConnection::new(handle, active.protection, connection_stop, closed, timeout);
         let (refresh, refresh_rx) = watch::channel(0u64);
         let mut scanner = None::<(
             CancellationToken,
@@ -753,14 +761,13 @@ async fn run(
         let failure = loop {
             manager.reconcile(&active, Some(&connection));
             let scanning = manager.automatic_enabled() || manager.refresh_requested;
-            if scanning && scanner.is_none() {
+            if scanning
+                && scanner.is_none()
+                && let Some(exec) = &connection.exec
+            {
                 let cancel = connection.stop.child_token();
-                let (samples, task) = discovery::start(
-                    connection.exec.clone(),
-                    options.port,
-                    refresh_rx.clone(),
-                    cancel.clone(),
-                );
+                let (samples, task) =
+                    discovery::start(exec.clone(), port, refresh_rx.clone(), cancel.clone());
                 scanner = Some((cancel, samples, task));
                 active
                     .discovery
@@ -789,7 +796,7 @@ async fn run(
                 _ = connection.closed.cancelled() => { connect_requested = true; break Some(crate::i18n::tr(i18n_key::CONNECTIONS_THE_SSH_FORWARDING_CONNECTION_CLOSED).to_owned()); },
                 event = controls.recv() => {
                     let Some(event) = event else { break None; };
-                    manager.control(event, &mut options, &active);
+                    manager.control(event, &active);
                 },
                 sample = next_sample => if let Some(sample) = sample { manager.apply_sample(sample, &active); manager.refresh_requested = false; manager.refresh_sent = false; } else { connect_requested = true; break Some(crate::i18n::tr(i18n_key::PORTS_SCAN_FAILED).into()); },
                 _ = tokio::time::sleep(Duration::from_secs(1)) => {},

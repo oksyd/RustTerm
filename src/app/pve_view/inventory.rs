@@ -1,8 +1,8 @@
 use super::*;
 use filter::Column;
 use gpui::{
-    AnyElement, Div, FontWeight, KeyDownEvent, ScrollStrategy, SharedString, div, prelude::*, px,
-    rgb, rgba, uniform_list,
+    AnyElement, Div, FontWeight, KeyDownEvent, SharedString, div, prelude::*, px, rgb, rgba,
+    uniform_list,
 };
 
 pub(super) fn state_label(status: VmStatus) -> &'static str {
@@ -63,6 +63,10 @@ pub(super) fn guest_label(
 const ID_WIDTH: f32 = 76.;
 const NODE_WIDTH: f32 = 112.;
 const STATUS_WIDTH: f32 = 90.;
+
+pub(super) fn row_height(compact: bool) -> gpui::Pixels {
+    px(if compact { 48. } else { 36. })
+}
 
 fn column(width: f32) -> Div {
     div().w(px(width)).flex_none().truncate()
@@ -142,7 +146,17 @@ impl PveView {
             ))
     }
 
-    pub(super) fn inventory_list(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn keep_guest_visible(&self) {
+        ui::keep_uniform_selection_visible(
+            &self.scroll,
+            self.selected_row(),
+            row_height(self.compact()),
+        );
+    }
+
+    pub(super) fn inventory_list(&self, cx: &mut Context<Self>) -> AnyElement {
+        self.keep_guest_visible();
+        let compact = self.compact();
         let list = uniform_list(
             "pve-inventory",
             self.visible_rows.len(),
@@ -207,7 +221,7 @@ impl PveView {
             .id(("pve-vm", id as usize))
             .debug_selector(move || format!("pve-vm-{id}"))
             .w_full()
-            .h(px(if compact { 48. } else { 36. }))
+            .h(row_height(compact))
             .border_l_2()
             .border_color(if selected && focused {
                 rgb(c.accent)
@@ -263,27 +277,20 @@ impl PveView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.keystroke.modifiers.modified() || self.visible_rows.is_empty() {
+        if event.keystroke.modifiers.modified() {
             return;
         }
-        let last = self.visible_rows.len() - 1;
-        let (next, strategy) = match event.keystroke.key.as_str() {
-            "home" => (0, ScrollStrategy::Top),
-            "end" => (last, ScrollStrategy::Bottom),
-            "up" => (
-                self.selected_row().map_or(last, |i| i.saturating_sub(1)),
-                ScrollStrategy::Top,
-            ),
-            "down" => (
-                self.selected_row().map_or(0, |i| (i + 1).min(last)),
-                ScrollStrategy::Bottom,
-            ),
-            _ => return,
+        let key = event.keystroke.key.as_str();
+        let page = ui::page_rows(&self.scroll, row_height(self.compact()).into());
+        let Some(next) =
+            ui::list_destination(key, self.selected_row(), self.visible_rows.len(), page)
+        else {
+            return;
         };
         if let Some(vm) = self.vms.get(self.visible_rows[next]) {
             self.inventory_focus.focus(window, cx);
             self.select(Some(vm.id), cx);
-            self.scroll.scroll_to_item(next, strategy);
+            self.scroll.scroll_to_item(next, ui::navigation_scroll(key));
             window.prevent_default();
             cx.stop_propagation();
             cx.notify();
@@ -472,6 +479,98 @@ mod tests {
         });
         cx.run_until_parked();
         (view, cx)
+    }
+
+    fn long_inventory(app: &mut TestAppContext) -> (Entity<PveView>, gpui::VisualTestContext) {
+        let (view, mut cx) = searchable_inventory(app);
+        view.update_in(&mut cx, |view, _, cx| {
+            let mut guests = view.vms.clone();
+            guests.extend((200..240).map(|id| Vm {
+                id,
+                ..view.vms[0].clone()
+            }));
+            view.update_inventory(Ok(guests), cx);
+        });
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    #[gpui::test]
+    fn inventory_pages_move_by_the_visible_guest_count(app: &mut TestAppContext) {
+        let (view, ref mut cx) = long_inventory(app);
+        let first = cx.debug_bounds("pve-vm-8").unwrap();
+        cx.simulate_click(first.center(), Default::default());
+        let scroll = view.read_with(cx, |view, _| view.scroll.0.borrow().base_handle.clone());
+        let page = (scroll.bounds().size.height / first.size.height).floor() as usize;
+        assert!(page > 1);
+        for (key, row) in [("pagedown", page), ("pageup", 0)] {
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert_eq!(view.selected_row(), Some(row), "{key}");
+                assert!(ui::visible_uniform_rows(&view.scroll, first.size.height).contains(&row));
+            });
+        }
+    }
+
+    #[gpui::test]
+    fn selected_guest_stays_visible_when_the_inventory_shrinks(app: &mut TestAppContext) {
+        let (view, ref mut cx) = long_inventory(app);
+        let first = cx.debug_bounds("pve-vm-8").unwrap();
+        cx.simulate_click(first.center(), Default::default());
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        let scroll = view.read_with(cx, |view, _| view.scroll.0.borrow().base_handle.clone());
+        assert_eq!(view.read_with(cx, |view, _| view.selected), Some(239));
+        for (width, height) in [(1060., 510.), (1060., 330.), (460., 460.)] {
+            cx.simulate_resize(size(px(width), px(height)));
+            view.update_in(cx, |view, _, cx| view.set_layout_width(width, cx));
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("pve-vm-239")
+                    .is_some_and(|bounds| ui::fully_visible(bounds, scroll.bounds())),
+                "lost guest 239 at {width} x {height}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn refreshing_a_sorted_inventory_follows_only_an_on_screen_guest(app: &mut TestAppContext) {
+        let (view, ref mut cx) = long_inventory(app);
+        let state = cx.debug_bounds("pve-sort-state").unwrap().center();
+        cx.simulate_click(state, Default::default());
+        cx.run_until_parked();
+        let scroll = view.read_with(cx, |view, _| view.scroll.0.borrow().base_handle.clone());
+        let visible = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("pve-vm-8")
+                .is_some_and(|row| ui::fully_visible(row, scroll.bounds()))
+        };
+        assert!(visible(cx));
+        let refresh = |cx: &mut gpui::VisualTestContext, status| {
+            view.update_in(cx, |view, _, cx| {
+                let mut guests = view.vms.clone();
+                guests[0].status = status;
+                view.update_inventory(Ok(guests), cx);
+                assert_eq!(view.selected, Some(8));
+            });
+            cx.run_until_parked();
+        };
+        refresh(cx, VmStatus::Stopped);
+        assert!(
+            visible(cx),
+            "the selected guest disappeared when it stopped"
+        );
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(520.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(!visible(cx));
+        let offset = scroll.offset();
+        refresh(cx, VmStatus::Running);
+        assert_eq!(scroll.offset(), offset, "refresh undid manual scrolling");
     }
 
     #[gpui::test]

@@ -1,6 +1,109 @@
 use super::*;
 
 #[gpui::test]
+fn single_line_ime_tracks_the_caret_before_paint(app: &mut gpui::TestAppContext) {
+    let prefix = "中🙂";
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_value(prefix, cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.simulate_resize(size(px(125.), px(48.)));
+    cx.run_until_parked();
+    for preedit in ["n", "ni", "ni hao shi jie zhong wen shu ru fa", "你好"] {
+        let end = prefix.encode_utf16().count() + preedit.encode_utf16().count();
+        let before = input.read_with(cx, |field, _| field.rows_shaped);
+        let caret = input.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, preedit, None, window, cx);
+            let caret = field
+                .bounds_for_range(end..end, field.bounds.unwrap(), window, cx)
+                .expect("the IME needs a caret for its candidate window before paint");
+            assert_eq!(
+                field.character_index_for_point(caret.center(), window, cx),
+                Some(end)
+            );
+            caret
+        });
+        cx.run_until_parked();
+        input.update_in(cx, |field, window, cx| {
+            assert_eq!(
+                field.bounds_for_range(end..end, field.bounds.unwrap(), window, cx),
+                Some(caret)
+            );
+            assert_eq!(field.rows_shaped - before, 1);
+        });
+    }
+}
+
+#[gpui::test]
+fn clicking_during_ime_places_a_caret_without_selecting_the_rest_of_the_field(
+    app: &mut gpui::TestAppContext,
+) {
+    for suffix in ["example:22", "example\nnext line"] {
+        let (input, cx) = app.add_window_view(|window, cx| {
+            let mut field = TextInput::new("", false, cx);
+            if suffix.contains('\n') {
+                field.set_terminal_paste(cx);
+            }
+            field.set_value(format!("host.{suffix}"), cx);
+            window.activate_window();
+            field.focus_handle().focus(window, cx);
+            field
+        });
+        cx.run_until_parked();
+        input.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        });
+        cx.run_until_parked();
+        let at_dot = input.read_with(cx, |field, _| {
+            let bounds = field.bounds.unwrap();
+            bounds.origin + point(field.layout[0].shaped.x_for_index(4), px(10.))
+        });
+        cx.simulate_click(at_dot, Default::default());
+        input.read_with(cx, |field, _| {
+            assert!(!field.is_composing());
+            assert_eq!(field.selected_text(), None);
+        });
+        cx.simulate_input("2");
+        input.read_with(cx, |field, _| {
+            assert_eq!(field.value(), format!("host2.{suffix}"));
+        });
+    }
+}
+
+#[gpui::test]
+fn cancelling_a_preedit_keeps_the_hit_on_the_visible_suffix(app: &mut gpui::TestAppContext) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_value("生产环境.example:22", cx);
+        field.select_prefix("生产环境".len(), cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.run_until_parked();
+    input.update_in(cx, |field, window, cx| {
+        field.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+    });
+    cx.run_until_parked();
+    let before_port = input.read_with(cx, |field, _| {
+        let x = field.layout[0].shaped.x_for_index("ni.example".len());
+        field.bounds.unwrap().origin + point(x, px(10.))
+    });
+    cx.simulate_click(before_port, Default::default());
+    cx.simulate_input("2");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), "生产环境.example2:22")
+    });
+    cx.simulate_keystrokes("ctrl-z");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), "生产环境.example:22")
+    });
+}
+
+#[gpui::test]
 fn navigating_long_text_visits_only_the_visible_lines(app: &mut gpui::TestAppContext) {
     let (input, cx) = app.add_window_view(|window, cx| {
         let mut field = TextInput::new("", false, cx);
@@ -11,15 +114,162 @@ fn navigating_long_text_visits_only_the_visible_lines(app: &mut gpui::TestAppCon
         field.focus_handle().focus(window, cx);
         field
     });
-    cx.simulate_keystrokes("ctrl-home ctrl-end left shift-left");
+    cx.simulate_keystrokes("ctrl-home");
+    cx.run_until_parked();
+    let before = input.read_with(cx, |field, _| field.rows_shaped);
+    cx.simulate_keystrokes("ctrl-end left shift-left");
     cx.run_until_parked();
     input.read_with(cx, |field, _| {
         assert_eq!(field.selected_text(), Some("e\u{301}"));
-        let tail = field.layout.last().unwrap();
+        let tail = field.layout.back().unwrap();
         assert_eq!(tail.row, 1024);
         assert_eq!(tail.range, field.value().len()..field.value().len());
-        assert_eq!(field.layout_rows_visited, field.layout.len());
+        assert_eq!(field.rows_shaped - before, field.layout.len());
     });
+}
+
+#[gpui::test]
+fn sql_selection_and_scrolling_only_shape_newly_exposed_lines(app: &mut gpui::TestAppContext) {
+    let query = (0..40)
+        .map(|row| format!("SELECT {row} FROM users\n"))
+        .collect::<String>();
+    let (input, cx) = sql_suggestions(app, 130., &query);
+    cx.simulate_keystrokes("escape ctrl-home");
+    cx.run_until_parked();
+    let position = input.read_with(cx, |field, _| field.bounds.unwrap().center());
+    let mut before = input.read_with(cx, |field, _| field.rows_shaped);
+    cx.simulate_keystrokes("shift-end");
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.selected_text(), Some("SELECT 0 FROM users"));
+        assert_eq!(field.rows_shaped, before, "selection rebuilt visible lines");
+    });
+    for (delta, first) in [(-5., 0), (-20., 1), (20., 0)] {
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(delta))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |field, _| {
+            assert_eq!(field.layout[0].row, first);
+            assert_eq!(field.rows_shaped - before, usize::from(delta.abs() >= 20.));
+            before = field.rows_shaped;
+            for (offset, line) in field.layout.iter().enumerate() {
+                assert_eq!(line.row, first + offset);
+                assert_eq!(
+                    line.shaped.text.as_ref(),
+                    format!("SELECT {} FROM users", line.row)
+                );
+            }
+        });
+    }
+    cx.simulate_input("SELECT 9 FROM users");
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.layout[0].shaped.text.as_ref(), "SELECT 9 FROM users");
+    });
+}
+
+#[gpui::test]
+fn multiline_typing_and_preedit_reuse_unaffected_rows(app: &mut gpui::TestAppContext) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", false, cx);
+        field.set_terminal_paste(cx);
+        field.set_multiline_height(150., cx);
+        field.set_value("start\n中\n🙂\nend", cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.simulate_keystrokes("ctrl-home down end");
+    cx.run_until_parked();
+    let mut before = input.read_with(cx, |field, _| field.rows_shaped);
+    let mut check = |cx: &mut gpui::VisualTestContext, text: &str, shaped| {
+        cx.run_until_parked();
+        input.read_with(cx, |field, _| {
+            assert_eq!(field.content.as_str(), text);
+            assert_eq!(field.layout.len(), field.line_count());
+            for (row, line) in field.layout.iter().enumerate() {
+                assert_eq!(line.row, row);
+                assert_eq!(line.range, field.row_range(row));
+                assert_eq!(line.shaped.text.as_ref(), &text[line.range.clone()]);
+            }
+            assert_eq!(field.rows_shaped - before, shaped);
+            before = field.rows_shaped;
+        });
+    };
+    for preedit in ["n", "ni"] {
+        let caret = input.update_in(cx, |field, window, cx| {
+            field.replace_and_mark_text_in_range(None, preedit, None, window, cx);
+            let selected = field.selected_text_range(false, window, cx).unwrap();
+            field
+                .bounds_for_range(selected.range, field.bounds.unwrap(), window, cx)
+                .expect("the IME can query the caret before the next paint")
+        });
+        check(cx, &format!("start\n中{preedit}\n🙂\nend"), 1);
+        input.update_in(cx, |field, window, cx| {
+            let selected = field.selected_text_range(false, window, cx).unwrap();
+            assert_eq!(
+                field.bounds_for_range(selected.range, field.bounds.unwrap(), window, cx),
+                Some(caret)
+            );
+        });
+    }
+    cx.simulate_input("你");
+    check(cx, "start\n中你\n🙂\nend", 1);
+    cx.simulate_keystrokes("enter");
+    check(cx, "start\n中你\n\n🙂\nend", 2);
+    cx.simulate_keystrokes("backspace");
+    check(cx, "start\n中你\n🙂\nend", 1);
+}
+
+#[gpui::test]
+fn sql_edits_repaint_until_multiline_colors_are_stable(app: &mut gpui::TestAppContext) {
+    let (input, cx) = sql_suggestions(
+        app,
+        150.,
+        "SELECT * FROM users\nWHERE a = 2\nORDER BY a\nLIMIT 3",
+    );
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    let mut before = input.read_with(cx, |field, _| field.rows_shaped);
+    for (text, shaped) in [("1", 1), ("/*", 4), ("*/", 4)] {
+        input.update_in(cx, |field, window, cx| {
+            field.replace_text_in_range(None, text, window, cx);
+        });
+        cx.run_until_parked();
+        input.read_with(cx, |field, _| {
+            assert!(field.layout[0].shaped.text.ends_with(text));
+            assert_eq!(field.rows_shaped - before, shaped, "inserted {text}");
+            before = field.rows_shaped;
+        });
+    }
+}
+
+#[gpui::test]
+fn multiline_rows_refresh_on_theme_preview_and_display_change(app: &mut gpui::TestAppContext) {
+    use rustterm::config::AppTheme;
+
+    let (input, cx) = sql_suggestions(app, 130., "SELECT 1\n-- example");
+    let mut previous = input.read_with(cx, |field, _| field.rows_shaped);
+    let original = ui::current_theme();
+    let preview = if original == AppTheme::Light {
+        AppTheme::Dark
+    } else {
+        AppTheme::Light
+    };
+    for theme in [preview, original] {
+        cx.update(|_, cx| ui::set_theme(theme, cx));
+        cx.run_until_parked();
+        input.read_with(cx, |field, _| {
+            assert_eq!(field.rows_shaped - previous, 2);
+            previous = field.rows_shaped;
+        });
+    }
+    cx.simulate_scale_factor_change(1.25);
+    cx.run_until_parked();
+    input.read_with(cx, |field, _| assert_eq!(field.rows_shaped - previous, 2));
 }
 
 #[gpui::test]
@@ -38,7 +288,13 @@ fn multiline_layout_tracks_composition_cancellation_undo_and_redo(app: &mut gpui
             field
                 .layout
                 .iter()
-                .map(|line| field.content[line.range.clone()].to_owned())
+                .map(|line| {
+                    assert_eq!(
+                        line.shaped.text.as_ref(),
+                        &field.content[line.range.clone()]
+                    );
+                    line.shaped.text.to_string()
+                })
                 .collect::<Vec<_>>()
         })
     };
@@ -697,6 +953,38 @@ fn advance_drag(cx: &mut gpui::VisualTestContext) {
         cx.update(|window, cx| window.simulate_next_frame(cx));
         cx.run_until_parked();
     }
+}
+
+#[gpui::test]
+fn masked_password_clicks_and_deletions_follow_visible_characters(app: &mut gpui::TestAppContext) {
+    let (input, cx) = app.add_window_view(|window, cx| {
+        let mut field = TextInput::new("", true, cx);
+        field.set_value("e\u{301}👩‍💻中", cx);
+        window.activate_window();
+        field.focus_handle().focus(window, cx);
+        field
+    });
+    cx.run_until_parked();
+    let caret = input.read_with(cx, |field, _| {
+        let line = &field.layout[0];
+        assert_eq!(line.shaped.text.as_ref(), "•••");
+        let bounds = field.bounds.unwrap();
+        point(
+            bounds.left() + line.shaped.x_for_index("••".len()),
+            bounds.center().y,
+        )
+    });
+    cx.simulate_click(caret, Default::default());
+    cx.simulate_keystrokes("backspace");
+    input.read_with(cx, |field, _| {
+        assert_eq!(field.value(), "e\u{301}中");
+        let line = &field.layout[0];
+        assert_eq!(line.shaped.text.as_ref(), "••");
+        assert_eq!(
+            field.line_x(line, field.cursor),
+            line.shaped.x_for_index("•".len())
+        );
+    });
 }
 
 #[gpui::test]

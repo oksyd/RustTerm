@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::forms::FocusRow;
 use gpui::{Div, FontWeight};
 
 fn forward_route(rule: &PortForward, bound: Option<std::net::SocketAddr>) -> String {
@@ -54,7 +55,7 @@ impl PortSource {
 impl Render for TunnelPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
-            .id("ports-panel")
+            .id(ui::press_scope("ports-panel", window, cx))
             .debug_selector(|| "ports-panel".into())
             .track_focus(&self.focus)
             .size_full()
@@ -166,6 +167,14 @@ impl Render for TunnelPanel {
             .min_h_0()
             .min_w_0()
             .overflow_y_scroll()
+            // Source rows and rule actions share this space. A second press
+            // must not focus or activate the control that just appeared.
+            .capture_any_mouse_down(|event, window, cx| {
+                if event.button == gpui::MouseButton::Left && event.click_count > 1 {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            })
             .track_focus(&self.list_focus);
         if let Some(picker) = &self.picker {
             list = list
@@ -198,15 +207,15 @@ impl Render for TunnelPanel {
         } else {
             list = list
                 .child(
-                    ui::dock_section(tr(key::PORTS_RULES), self.statuses.len()).child(
-                        ui::icon_button("ports-add", ui::Icon::Plus, key::PORTS_ADD)
-                            .debug_selector(|| "ports-add".into())
-                            .on_click(
-                                cx.listener(|this, _, window, cx| {
+                    ui::dock_section(tr(key::PORTS_RULES), self.statuses.len())
+                        .child(
+                            ui::icon_button("ports-add", ui::Icon::Plus, key::PORTS_ADD)
+                                .debug_selector(|| "ports-add".into())
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     this.edit(None, None, window, cx)
-                                }),
-                            ),
-                    ),
+                                })),
+                        )
+                        .map(|row| self.focus_row("ports-rules-heading", row)),
                 )
                 .when(self.statuses.is_empty(), |d| {
                     d.child(ui::empty_state(ui::Icon::Link, tr(key::PORTS_EMPTY)))
@@ -230,13 +239,17 @@ impl Render for TunnelPanel {
 }
 
 impl TunnelPanel {
+    fn focus_row(&self, id: impl Into<gpui::ElementId>, row: impl IntoElement) -> FocusRow {
+        FocusRow::new(id, row, self.rules_scroll.clone())
+    }
+
     fn rule_row(
         &self,
         index: usize,
         status: &ForwardStatus,
         window: &Window,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> gpui::Stateful<Div> {
         let (state, color) = match &status.state {
             ForwardState::Starting => (key::CONNECTIONS_STARTING, ui::colors().muted),
             ForwardState::Running => (key::PORTS_LISTENING, ui::colors().success),
@@ -260,12 +273,13 @@ impl TunnelPanel {
         let id = status.rule.id;
         let expanded = self.expanded == Some(id);
         div()
+            .id(id)
             .min_w_0()
             .border_b_1()
             .border_color(rgb(ui::colors().border))
             .child(
                 div()
-                    .id(id)
+                    .id("port-rule")
                     .debug_selector(move || format!("port-rule-row-{index}"))
                     .min_w_0()
                     .px_3()
@@ -324,7 +338,9 @@ impl TunnelPanel {
             )
             .when(expanded, |row| {
                 if self.pending_removal() == Some(&status.rule) {
-                    return row.child(self.removal_confirmation(status, cx));
+                    return row.child(
+                        self.focus_row("port-removal", self.removal_confirmation(status, cx)),
+                    );
                 }
                 let mut row = row;
                 if let Some((url, _, _)) = address(status) {
@@ -347,7 +363,7 @@ impl TunnelPanel {
                         );
                     }
                 }
-                row.child(self.rule_actions(status, index, cx))
+                row.child(self.focus_row("port-rule-actions", self.rule_actions(status, cx)))
             })
             .when_some(status.target_error.as_ref(), |d, error| {
                 d.child(ui::feedback(
@@ -416,11 +432,12 @@ impl TunnelPanel {
             )
     }
 
-    fn rule_actions(&self, status: &ForwardStatus, index: usize, cx: &Context<Self>) -> Div {
+    fn rule_actions(&self, status: &ForwardStatus, cx: &Context<Self>) -> impl IntoElement {
         let id = status.rule.id;
         let toggle = status.clone();
         let edit = status.clone();
         let mut actions = div()
+            .id(("port-actions", self.actions_revision))
             .flex()
             .flex_wrap()
             .items_center()
@@ -429,7 +446,7 @@ impl TunnelPanel {
             .gap_1()
             .child(
                 ui::icon_button(
-                    ("port-toggle", index),
+                    "port-toggle",
                     if status.enabled {
                         ui::Icon::Stop
                     } else {
@@ -445,7 +462,7 @@ impl TunnelPanel {
                 .on_click(cx.listener(move |this, _, _, cx| this.toggle(&toggle, cx))),
             )
             .child(
-                ui::icon_button(("port-edit", index), ui::Icon::Edit, key::PORTS_EDIT)
+                ui::icon_button("port-edit", ui::Icon::Edit, key::PORTS_EDIT)
                     .debug_selector(|| "port-edit".into())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         let service = edit
@@ -473,36 +490,38 @@ impl TunnelPanel {
             );
         if matches!(status.state, ForwardState::Failed(_)) {
             actions = actions.child(
-                ui::icon_button(("port-retry", index), ui::Icon::Refresh, key::PORTS_RETRY)
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                ui::icon_button("port-retry", ui::Icon::Refresh, key::PORTS_RETRY).on_click(
+                    cx.listener(move |this, _, _, cx| {
                         if !this.state.is_locked() {
                             this.error =
                                 this.controller.retry_rule(id).err().map(|e| e.to_string());
                             cx.notify();
                         }
-                    })),
+                    }),
+                ),
             );
         }
         if let Some((url, browser, lan)) = address(status) {
             actions = actions.child(
-                ui::icon_button(("port-copy", index), ui::Icon::Copy, key::PORTS_COPY)
+                ui::icon_button("port-copy", ui::Icon::Copy, key::PORTS_COPY)
                     .on_click(cx.listener(move |this, _, _, cx| this.copy_listener(id, cx))),
             );
             if browser {
                 let open = url.clone();
                 actions = actions.child(
-                    ui::icon_button(("port-open", index), ui::Icon::Link, key::PORTS_OPEN)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    ui::icon_button("port-open", ui::Icon::Link, key::PORTS_OPEN).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             if !this.state.is_locked() {
                                 cx.open_url(&open);
                             }
-                        })),
+                        }),
+                    ),
                 );
             }
             if browser && lan {
                 actions = actions.child(
-                    ui::text_button(("port-qr", index), key::PORTS_QR, ui::ButtonStyle::Neutral)
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                    ui::text_button("port-qr", key::PORTS_QR, ui::ButtonStyle::Neutral).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             if !this.state.is_locked() {
                                 this.detail = if this.detail.is_some() {
                                     None
@@ -511,14 +530,15 @@ impl TunnelPanel {
                                 };
                                 cx.notify();
                             }
-                        })),
+                        }),
+                    ),
                 );
             }
         }
         if status.service.is_none() {
             let remove = status.rule.clone();
             actions = actions.child(div().flex_1()).child(
-                ui::icon_button(("port-remove", index), ui::Icon::Trash, key::PORTS_REMOVE)
+                ui::icon_button("port-remove", ui::Icon::Trash, key::PORTS_REMOVE)
                     .debug_selector(|| "port-remove".into())
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.request_removal(&remove, window, cx)
@@ -545,22 +565,25 @@ impl TunnelPanel {
             .count();
         let allowed = self.controller.protection().allows_enhancements();
         let mut body = div().min_w_0().child(
-            ui::dock_section(tr(key::PORTS_CANDIDATES), count).child(
-                ui::icon_button_with_reason(
-                    "ports-discover",
-                    ui::Icon::Refresh,
-                    key::PORTS_REFRESH,
-                    (!allowed)
-                        .then_some(key::CONNECTIONS_PRODUCTION_PORTS_DISABLED)
-                        .or(self.discovery.scanning.then_some(key::PORTS_DISCOVERY_BUSY)),
+            ui::dock_section(tr(key::PORTS_CANDIDATES), count)
+                .child(
+                    ui::icon_button_with_reason(
+                        "ports-discover",
+                        ui::Icon::Refresh,
+                        key::PORTS_REFRESH,
+                        (!allowed)
+                            .then_some(key::CONNECTIONS_PRODUCTION_PORTS_DISABLED)
+                            .or(self.discovery.scanning.then_some(key::PORTS_DISCOVERY_BUSY)),
+                    )
+                    .debug_selector(|| "ports-discover".into())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.state.is_locked() {
+                            this.error = this.controller.refresh().err().map(|e| e.to_string());
+                            cx.notify();
+                        }
+                    })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.state.is_locked() {
-                        this.error = this.controller.refresh().err().map(|e| e.to_string());
-                        cx.notify();
-                    }
-                })),
-            ),
+                .map(|row| self.focus_row("ports-discovery-heading", row)),
         );
         if !allowed {
             return body.child(ui::feedback(
@@ -571,6 +594,7 @@ impl TunnelPanel {
         let automatic = self.settings.automatic.enabled;
         body = body.child(
             ui::toggle_row("ports-auto", tr(key::PORTS_AUTO), None::<String>, automatic)
+                .id(("ports-auto", self.automatic_revision))
                 .mx_3()
                 .min_h(px(38.))
                 .py_1()
@@ -588,7 +612,8 @@ impl TunnelPanel {
                     let mut settings = this.controller.settings();
                     settings.automatic.enabled = !automatic;
                     this.apply(settings, cx);
-                })),
+                }))
+                .map(|row| self.focus_row("ports-auto-row", row)),
         );
         let mut last_project = None;
         for (index, service) in self.discovery.services.iter().enumerate() {
@@ -632,7 +657,8 @@ impl TunnelPanel {
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| this.project(&project, !enabled, cx),
                                 )),
-                            ),
+                            )
+                            .map(|row| self.focus_row(("port-project-row", index), row)),
                     );
                 }
             }
@@ -684,7 +710,8 @@ impl TunnelPanel {
                             .text_color(rgb(ui::colors().muted))
                             .child(tr(key::PORTS_UNPUBLISHED))
                             .into_any_element()
-                    }),
+                    })
+                    .map(|row| self.focus_row(("port-service-row", index), row)),
             );
         }
         body
@@ -697,13 +724,79 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn new_connection_keeps_the_highlighted_source_in_view(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = rustterm::config::AppPaths::discover(Some(dir.path().into())).unwrap();
+        let (_server, _, sessions) = crate::app::test_ssh::with_output::<3>(dir.path(), "Ready");
+        let mut sources: Vec<_> = sessions
+            .iter()
+            .zip(["Alpha", "Beta", "Zulu"])
+            .map(|(session, name)| PortSource {
+                id: Uuid::new_v4(),
+                name: name.into(),
+                detail: None,
+                controller: session.forwarding().unwrap(),
+            })
+            .collect();
+        let (panel, ref mut cx) = crate::app::test_window(app, |window, cx| {
+            window.activate_window();
+            TunnelPanel::new(
+                sources[1..].to_vec(),
+                sources[1].controller.clone(),
+                WindowState::new(window, &paths),
+                cx,
+            )
+        });
+        cx.simulate_resize(gpui::size(px(340.), px(140.)));
+        cx.run_until_parked();
+        let source = cx.debug_bounds("ports-source").unwrap();
+        cx.simulate_click(source.center(), Default::default());
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        let bottom = cx.debug_bounds("ports-panel").unwrap().bottom();
+        assert!(cx.debug_bounds("port-source-row-1").unwrap().bottom() <= bottom);
+
+        panel.update(cx, |panel, cx| {
+            panel.update_connections(&sources, None, false, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("port-source-row-2").unwrap().bottom() <= bottom);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, _| {
+            assert_eq!(panel.selected_source().unwrap().name, "Zulu");
+        });
+
+        cx.simulate_click(source.center(), Default::default());
+        cx.run_until_parked();
+        let middle = cx.debug_bounds("port-source-row-1").unwrap().center();
+        cx.simulate_event(gpui::ScrollEvent {
+            position: middle,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(250.))),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let zulu = cx.debug_bounds("port-source-row-2").unwrap();
+        assert!(zulu.bottom() > bottom);
+        sources[0].name = "Alpha 2".into();
+        panel.update(cx, |panel, cx| {
+            panel.update_connections(&sources, None, false, cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("port-source-row-2"), Some(zulu));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn copy_in_collapsed_rules_uses_the_selected_listener(app: &mut gpui::TestAppContext) {
         let dir = tempfile::tempdir().unwrap();
         let paths = rustterm::config::AppPaths::discover(Some(dir.path().into())).unwrap();
         let (_server, _, [session]) =
             crate::app::test_ssh::with_options(dir.path(), "Ready", |options| {
-                options.forwards =
-                    parse_forwards("D 127.0.0.1:1080; L 127.0.0.1:8080 web:80").unwrap();
+                options.forwards = parse_forwards(
+                    "D 127.0.0.1:1080; L 127.0.0.1:8080 web:80; D 127.0.0.1:1082; D 127.0.0.1:1083",
+                )
+                .unwrap();
                 for rule in &mut options.forwards {
                     rule.enabled = false;
                 }
@@ -731,10 +824,23 @@ mod tests {
             panel
         });
         assert!(cx.debug_bounds("port-rule-row-1").is_some());
+        cx.simulate_resize(gpui::size(px(340.), px(170.)));
         for shortcut in ["ctrl-c", "ctrl-insert"] {
             cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("old".into())));
             cx.simulate_keystrokes("home down");
+            cx.run_until_parked();
+            let row = cx.debug_bounds("port-rule-row-1").unwrap();
+            cx.simulate_event(gpui::ScrollEvent {
+                position: row.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-250.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let top = cx.debug_bounds("ports-source").unwrap().bottom();
+            assert!(cx.debug_bounds("port-rule-row-1").unwrap().bottom() < top);
             cx.simulate_keystrokes(shortcut);
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("port-rule-row-1").unwrap().top() >= top);
             assert!(cx.debug_bounds("port-edit").is_none());
             assert_eq!(
                 cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()))
@@ -752,7 +858,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
-    fn discovery_refresh_cannot_retarget_a_held_forwarding_action(app: &mut gpui::TestAppContext) {
+    fn discovery_refresh_cannot_retarget_a_forwarding_gesture(app: &mut gpui::TestAppContext) {
         use rustterm::config::{AppPaths, ssh::ServiceIdentity};
         let dir = tempfile::tempdir().unwrap();
         let paths = AppPaths::discover(Some(dir.path().into())).unwrap();
@@ -816,6 +922,15 @@ mod tests {
                 controller.settings(),
                 before,
                 "{selector} ignored a fresh click"
+            );
+            let after = controller.settings();
+            refresh(cx, "one");
+            assert!(cx.debug_bounds(selector).unwrap().contains(&point));
+            crate::app::second_click(cx, point);
+            assert_eq!(
+                controller.settings(),
+                after,
+                "{selector} also enabled the replacement on double click"
             );
         }
     }

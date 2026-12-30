@@ -87,11 +87,19 @@ impl Notices {
                 | NoticeSource::RdpFile
         );
         let text = message.render();
-        self.entries.retain(|item| {
-            item.scope != scope
-                || item.source != source
-                || (!replace && item.message.render() != text)
-        });
+        // A repeat moves to the front of the list without changing the selected notice.
+        if let Some(index) = self.entries.iter().position(|item| {
+            item.scope == scope && item.source == source && item.message.render() == text
+        }) && let Some(mut notice) = self.entries.remove(index)
+        {
+            notice.message = message;
+            self.entries.push_back(notice);
+            return;
+        }
+        if replace {
+            self.entries
+                .retain(|item| item.scope != scope || item.source != source);
+        }
         // Keep noisy connections from evicting failures in other sessions.
         let mut previous = self
             .entries
@@ -205,6 +213,9 @@ impl Workspace {
             })
             .on_click(
                 cx.listener(move |ws, event: &gpui::ClickEvent, window, cx| {
+                    if event.click_count() != 1 {
+                        return;
+                    }
                     dismiss(ws, window);
                     // Only keyboard activation needs a new focus target when the button disappears.
                     if event.is_keyboard() {
@@ -615,6 +626,94 @@ impl Workspace {
 mod tests {
     use super::super::test_support::workspace;
     use super::*;
+
+    fn open_notice_list(owner: &gpui::Entity<Workspace>, cx: &mut gpui::VisualTestContext) {
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            for text in ["oldest", "details\nsecond line", "later", "newest"] {
+                ws.notices
+                    .report(NoticeSource::Workspace, text.to_owned().into());
+            }
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let point = cx.debug_bounds("workspace-notice-count").unwrap().center();
+        cx.simulate_click(point, Default::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn repeated_notice_keeps_the_browsed_error_open(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        open_notice_list(&owner, cx);
+        cx.simulate_keystrokes("down down");
+        owner.update(cx, |ws, cx| {
+            ws.notices.report(
+                NoticeSource::Workspace,
+                "details\nsecond line".to_owned().into(),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("notice-item-3").is_some(),
+            "duplicate closed the list"
+        );
+        assert!(cx.debug_bounds("notice-item-4").is_none());
+        cx.simulate_keystrokes("ctrl-c");
+        let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("details\nsecond line"));
+    }
+
+    #[gpui::test]
+    fn copying_a_notice_follows_keyboard_selection_after_a_new_error(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        open_notice_list(&owner, cx);
+        cx.simulate_keystrokes("down down");
+        owner.update(cx, |ws, cx| {
+            ws.notices
+                .report(NoticeSource::Workspace, "another".to_owned().into());
+            cx.notify();
+        });
+        for shortcut in ["ctrl-c", "ctrl-insert"] {
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("initial".into()))
+            });
+            cx.simulate_keystrokes(shortcut);
+            cx.run_until_parked();
+            let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+            assert_eq!(
+                copied.as_deref(),
+                Some("details\nsecond line"),
+                "{shortcut}"
+            );
+            assert!(cx.debug_bounds("notice-item-4").is_some());
+        }
+    }
+
+    #[gpui::test]
+    fn double_clicking_dismiss_does_not_discard_the_next_notice(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        open_notice_list(&owner, cx);
+        for (button, next, count) in [
+            ("notice-dismiss-3", "notice-dismiss-2", 3),
+            ("dismiss-workspace-error", "dismiss-workspace-error", 2),
+        ] {
+            let point = cx.debug_bounds(button).unwrap().center();
+            cx.simulate_click(point, Default::default());
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(next).unwrap().contains(&point));
+            crate::app::second_click(cx, point);
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.notices.entries.len()),
+                count,
+                "{button}"
+            );
+            cx.simulate_keystrokes("escape");
+        }
+    }
 
     #[gpui::test]
     fn notice_list_copies_and_dismisses_one_error_and_can_reveal_an_older_session(

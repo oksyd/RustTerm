@@ -245,10 +245,6 @@ impl Workspace {
             window.set_window_title(&title);
             *last_title = title;
         }
-        if !window.is_window_active() {
-            self.host_mut(window).history.cancel();
-            self.dismiss_menu(window, cx);
-        }
         let toolbar = (!immersive).then(|| self.detached_titlebar(window, cx));
         let layout = self.session_layout(window, immersive, cx);
         let body = self.render_session_area(&layout, window, cx);

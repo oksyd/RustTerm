@@ -179,7 +179,7 @@ impl Picker {
             )
             .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
             .on_click(cx.listener(|this, _, _, cx| this.open_places(cx)));
-        let contents = if self.editing {
+        let contents = if self.editing_path() {
             div()
                 .min_w_0()
                 .flex_1()
@@ -240,7 +240,6 @@ impl Picker {
                                     if last {
                                         this.edit_path(window, cx);
                                     } else {
-                                        this.focus_control(Control::List, window, cx);
                                         this.navigate(parent.clone(), window, cx);
                                     }
                                 })),
@@ -262,7 +261,11 @@ impl Picker {
             .overflow_hidden()
             .rounded(px(7.))
             .border_1()
-            .border_color(rgb(if self.editing { c.accent } else { c.border }))
+            .border_color(rgb(if self.editing_path() {
+                c.accent
+            } else {
+                c.border
+            }))
             .bg(rgb(c.input))
             .child(locations)
             .child(div().w_px().h(px(18.)).bg(rgb(c.border)))
@@ -359,7 +362,7 @@ impl Picker {
         &self,
         i: usize,
         columns: Columns,
-        save_target: Option<&Path>,
+        file_target: Option<&Path>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(dir) = &self.directory else {
@@ -371,8 +374,9 @@ impl Picker {
         let c = ui::colors();
         let generation = self.generation;
         let mode = self.purpose.mode();
-        let selected = if mode == PickerMode::SaveFile {
-            !entry.is_dir && save_target == Some(entry.path.as_path())
+        let single_file = matches!(mode, PickerMode::SaveFile | PickerMode::RdpFile);
+        let selected = if single_file {
+            !entry.is_dir && file_target == Some(entry.path.as_path())
         } else {
             dir.is_selected(i)
         };
@@ -390,9 +394,8 @@ impl Picker {
             modified_time(modified, false)
         );
         let selectable = mode.accepts(entry.is_dir);
-        let opens_on_double_click =
-            entry.is_dir || matches!(mode, PickerMode::RdpFile | PickerMode::SaveFile);
-        let check = if selectable && mode != PickerMode::SaveFile {
+        let opens_on_double_click = entry.is_dir || single_file;
+        let check = if selectable && !single_file {
             selection_mark(usize::from(selected), 1)
         } else {
             div().size(px(15.)).flex_none()
@@ -483,11 +486,12 @@ impl Picker {
                         return;
                     }
                     let modifiers = event.modifiers();
+                    let can_open = opens_on_double_click && !modifiers.modified();
                     if event.click_count() == 1 {
                         if this.resolve_changed_path(Control::List, window, cx) {
                             return;
                         }
-                        this.first_click = Some((generation, i));
+                        this.first_click = can_open.then_some((generation, i));
                         let action = if modifiers.shift && this.purpose.mode().selects_sources() {
                             RowAction::Range {
                                 additive: modifiers.control || modifiers.platform,
@@ -496,10 +500,7 @@ impl Picker {
                             RowAction::Toggle
                         };
                         this.choose(i, action, window, cx);
-                    } else if event.click_count() == 2
-                        && first == Some((generation, i))
-                        && !modifiers.shift
-                        && opens_on_double_click
+                    } else if event.click_count() == 2 && can_open && first == Some((generation, i))
                     {
                         this.choose(i, RowAction::Open, window, cx);
                     }
@@ -512,7 +513,7 @@ impl Picker {
         let (checked, total) = self.directory.as_ref().map_or((0, 0), |dir| {
             (dir.selected_count(), dir.source_indices().len())
         });
-        let enabled = self.listing_ready() && !self.editing && !searching && total > 0;
+        let enabled = self.listing_ready() && !self.editing_path() && !searching && total > 0;
         let select = checked < total;
         let label = if select {
             key::COMMON_SELECT_ALL
@@ -552,7 +553,7 @@ impl Picker {
         let searching = ui::speed_search::active(&self.query, window, cx);
         let position = self
             .cursor
-            .and_then(|i| self.matches.binary_search(&i).ok())
+            .and_then(|i| self.matches.rows().binary_search(&i).ok())
             .map_or(0, |i| i + 1);
         let layout = if width >= 550. {
             Columns::Wide
@@ -562,7 +563,7 @@ impl Picker {
             Columns::Stacked
         };
         let header = |column| {
-            ui::preserve_input_focus(self.sort.header(column)).on_click(
+            ui::preserve_input_focus(ui::file_sort::header(self.sort, column)).on_click(
                 cx.listener(move |this, _, window, cx| this.sort_files(column, window, cx)),
             )
         };
@@ -667,7 +668,7 @@ impl Picker {
                 &self.query,
                 searching,
                 position,
-                self.matches.len(),
+                self.matches.rows().len(),
                 -1.,
             ))
     }
@@ -693,11 +694,7 @@ impl Picker {
         let unavailable = target.as_ref().err().copied();
         let over_capacity = self.capacity_error(cx);
         let enabled = unavailable.is_none() && over_capacity.is_none();
-        let name_error = unavailable
-            .filter(|reason| matches!(*reason, key::RDP_FILE_EXISTS | key::RDP_FILE_EXTENSION));
-        let info = if let Some(reason) = name_error {
-            Some(tr(reason).to_owned())
-        } else if self.purpose.mode().selects_sources() && count != 0 {
+        let info = if self.purpose.mode().selects_sources() && count != 0 {
             self.directory
                 .as_ref()
                 .and_then(|dir| dir.selected_size())
@@ -767,11 +764,7 @@ impl Picker {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .text_color(rgb(if name_error.is_some() {
-                                c.danger
-                            } else {
-                                c.muted
-                            }))
+                            .text_color(rgb(c.muted))
                             .child(info.unwrap_or_default()),
                     )
                     .child(
@@ -793,6 +786,8 @@ impl Picker {
                             ui::ButtonStyle::Primary,
                             enabled,
                         )
+                        // Blurring the search before mouse-up would restore the old file.
+                        .map(ui::preserve_input_focus)
                         .when_some(unavailable, |button, reason| {
                             button.on_hover(Self::hover_hint(tr(reason), cx))
                         })
@@ -809,9 +804,10 @@ impl Picker {
         let label = match self.purpose {
             Purpose::UploadItems(_) => key::PICKER_REMOTE_FOLDER,
             Purpose::ShareReadOnlyFolder => key::PICKER_SHARED_FOLDER,
-            Purpose::SaveFile(_) | Purpose::DownloadItems(_) | Purpose::DownloadDirectory => {
-                key::PICKER_SAVE_TO
-            }
+            Purpose::SaveFile(_)
+            | Purpose::SaveRdp(_)
+            | Purpose::DownloadItems(_)
+            | Purpose::DownloadDirectory => key::PICKER_SAVE_TO,
             _ => return None,
         };
         let c = ui::colors();
@@ -830,7 +826,19 @@ impl Picker {
                 std::path::MAIN_SEPARATOR,
             ),
             (_, Err(reason)) => {
-                return Some(row.child(div().min_w_0().truncate().child(tr(reason))));
+                let error = !matches!(
+                    *reason,
+                    key::TERMINAL_LOADING_FILES | key::PICKER_CONFIRM_PATH_FIRST
+                );
+                return Some(
+                    row.child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(error, |d| d.text_color(rgb(c.danger)))
+                            .child(tr(reason)),
+                    ),
+                );
             }
             (_, Ok(None)) => return None,
         };
@@ -860,6 +868,11 @@ impl Picker {
 
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // A window switch ends both GPUI's pending press and our row double-click.
+        let active = window.is_window_active();
+        if !active {
+            self.first_click = None;
+        }
         let viewport = window.viewport_size();
         let width = (f32::from(viewport.width) - 24.).clamp(1., 800.);
         let height = (f32::from(viewport.height) - 24.).clamp(1., 500.);
@@ -943,7 +956,7 @@ impl Render for Picker {
                 .children(self.places_menu(rendering, cx))
             });
         div()
-            .id("local-picker")
+            .id(("local-picker", usize::from(active)))
             .debug_selector(|| "local-picker".into())
             .size_full()
             .occlude()
@@ -969,7 +982,7 @@ impl Render for Picker {
             .on_key_down(cx.listener(|this, _, window, cx| {
                 // The platform commits ordinary text via the focused input handler
                 // only when the underlying key event propagates.
-                if !this.editing
+                if !this.editing_path()
                     && !this.query.read(cx).focus_handle().is_focused(window)
                     && !this
                         .filename
@@ -983,6 +996,7 @@ impl Render for Picker {
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(cx.listener(|this, _, _, cx| {
+                this.first_click = None;
                 this.clear_hint(cx);
                 cx.stop_propagation();
             }))
@@ -1070,6 +1084,35 @@ mod tests {
         let accept = cx.debug_bounds("picker-accept").unwrap();
         cx.simulate_click(accept.center(), Default::default());
         assert_eq!(*output.borrow(), Some(vec![child]));
+    }
+
+    #[gpui::test]
+    fn export_shows_the_same_rdp_filename_it_will_save(app: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let output = Rc::new(RefCell::new(None));
+        let (view, cx) = app.add_window_view(|w, cx| {
+            Picker::new(
+                Purpose::SaveRdp("office.rdp".into()),
+                "Export".into(),
+                output.clone(),
+                Some(dir.path().to_owned()),
+                w,
+                cx,
+            )
+        });
+        cx.simulate_resize(size(px(360.), px(420.)));
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        let name = cx.debug_bounds("picker-filename").unwrap().center();
+        cx.simulate_click(name, Default::default());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("work");
+        cx.run_until_parked();
+        let expected = dir.path().join("work.rdp");
+        assert_destination(&view, cx, expected.to_str().unwrap());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(*output.borrow(), Some(vec![expected]));
     }
 
     #[gpui::test]
@@ -1186,6 +1229,37 @@ mod tests {
             assert_eq!(picker.directory.as_ref().unwrap().path, dir.path());
         });
         assert!(cx.debug_bounds("picker-places-menu").is_some());
+    }
+
+    #[gpui::test]
+    fn choosing_the_current_location_replaces_a_checked_download_folder(app: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("reports");
+        std::fs::create_dir(&child).unwrap();
+        let output = Rc::new(RefCell::new(None));
+        let (view, cx) = app.add_window_view(|w, cx| {
+            Picker::new(
+                Purpose::DownloadDirectory,
+                "Download".into(),
+                output.clone(),
+                Some(dir.path().to_owned()),
+                w,
+                cx,
+            )
+        });
+        cx.update(|w, _| w.activate_window());
+        cx.run_until_parked();
+        let row = cx.debug_bounds("picker-row-0").unwrap();
+        cx.simulate_click(row.center(), Default::default());
+        cx.simulate_keystrokes("f5");
+        cx.run_until_parked();
+        assert_destination(&view, cx, child.to_str().unwrap());
+        show_volumes(&view, cx, &[dir.path()]);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        let accept = cx.debug_bounds("picker-accept").unwrap();
+        cx.simulate_click(accept.center(), Default::default());
+        assert_eq!(*output.borrow(), Some(vec![dir.path().to_owned()]));
     }
 
     #[gpui::test]
@@ -1333,6 +1407,7 @@ mod tests {
         });
         cx.run_until_parked();
         let row = cx.debug_bounds("picker-row-0").unwrap().center();
+        cx.simulate_keystrokes("alt-up");
         cx.simulate_click(row, Default::default());
         cx.run_until_parked();
         assert!(field.read_with(cx, |input, _| input.is_composing()));

@@ -169,7 +169,7 @@ impl RdpView {
                 self.reconcile_session_rows(previous);
             } else {
                 // A background window closing must not redirect the next key to the desktop.
-                self.close_menu_to_toolbar(window, cx);
+                self.close_menu_to_trigger(window, cx);
             }
         }
         if !self.can_switch_desktop()
@@ -254,7 +254,7 @@ impl RdpView {
         }
         let from = cx.entity_id();
         if from == to {
-            self.close_menu(window, cx);
+            self.finish_menu_selection(window, cx);
         } else {
             self.return_from_menu(false, window, cx);
             cx.emit(PaneEvent::SwitchDesktop {
@@ -320,7 +320,7 @@ impl RdpView {
                             session.status.other_window || session.status.badge.is_some(),
                             |row| row.child(session.status.render()),
                         )
-                        .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                        .on_mouse_move(ui::popup::select_on_hover(cx, move |this, _, cx| {
                             this.hover_menu_item(index, cx);
                         }))
                         .on_mouse_down(MouseButton::Left, |_, window, cx| {

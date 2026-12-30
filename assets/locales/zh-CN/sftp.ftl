@@ -22,6 +22,7 @@ sftp-queue-full = 这批文件未加入队列。队列上限为 { $limit } 项�
 sftp-could-not-create-folder-error = 新建文件夹失败：{ $error }
 
 sftp-copy-remote-path = 复制远程路径
+sftp-multiline-path = 路径中含有换行符，请单独复制。剪贴板内容未变。
 sftp-upload-into-folder = 上传到此文件夹
 
 sftp-could-not-read-directory-error = 读取目录失败：{ $error }

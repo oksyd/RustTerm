@@ -62,6 +62,7 @@ rdp-prevent-idle-help = After 30 seconds without input, briefly move the remote 
 
 rdp-connection-information = Connection information
 rdp-toolbar-metrics-help = Network round-trip time and desktop frame rate · Click for connection information
+rdp-toolbar-ssh-metrics-help = SSH round trip to the jump host · ≥ means the reply is pending · Click for details
 
 rdp-shortcuts-control = Click the remote desktop to take control
 rdp-shortcuts-bar = Full-screen connection bar
@@ -340,11 +341,7 @@ rdp-sent-file-count =
 
 rdp-server-certificates-are-verified-an-untrusted-certificate-requires-your = Server certificates are verified. An untrusted certificate requires your explicit approval when connecting.
 
-rdp-server-host-port-certificate-sha-256-fingerprint-verify-this-fingerprint =
-    Server: { $host }:{ $port }
-    Certificate SHA-256: { $fingerprint }
-
-    Verify this fingerprint with your administrator before continuing. Your credentials have not been sent.
+rdp-certificate-verify-first = Verify the certificate fingerprint for { $endpoint } with your administrator before continuing. Your credentials have not been sent.
 
 rdp-share-at-most-16-local-directories = Share at most 16 local directories.
 
@@ -398,13 +395,9 @@ rdp-the-rdp-message-queue-is-full-reconnect-to-continue = The RDP message queue 
 
 rdp-the-rdp-operation-timed-out = The RDP operation timed out
 
-rdp-the-rdp-server-certificate-has-changed-server-host-port-saved =
-    The RDP server certificate has changed.
-    Server: { $host }:{ $port }
-    Saved SHA-256: { $previous }
-    Presented SHA-256: { $fingerprint }
+rdp-certificate-changed = RDP server certificate changed
 
-    Verify the new fingerprint with your administrator before continuing. Your credentials have not been sent.
+rdp-certificate-verify-change = { $endpoint } presented a different certificate. Verify the new fingerprint with your administrator before continuing. Your credentials have not been sent.
 
 rdp-the-rdp-server-returned-an-error = The RDP server returned an error
 
@@ -900,10 +893,6 @@ rdp-portable-missing = Some devices are disconnected. Reattach to share them.
 rdp-portable-empty = No accessible devices. Unlock the device and enable file or photo transfer.
 
 rdp-portable-invalid = Select up to 16 portable devices or turn off sharing.
-
-    Check this fingerprint with the server administrator before continuing.
-
-    Check the new fingerprint with the server administrator before continuing.
 
 rdp-fewer-displays = Remove a virtual monitor
 

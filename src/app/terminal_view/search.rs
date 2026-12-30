@@ -15,12 +15,25 @@ pub(super) struct Origin {
     final_alternate: bool,
 }
 
-// Opening Find consumes one selection. Refocusing it must not replace edits
-// with the same, still-highlighted text. Replacing Reading cancels the request.
+// Each new terminal selection can seed Find once. Reopening or refocusing it
+// must not replace edits with the same, still-highlighted text.
 pub(super) enum Seed {
     Idle,
     Pending,
-    Reading { _request: gpui::Task<()> },
+    Reading {
+        _request: gpui::Task<()>,
+        navigation: Vec<bool>,
+    },
+}
+
+impl Seed {
+    // Closing Find or switching tabs cancels an in-flight read. A selection
+    // made since the last search is still available the next time Find opens.
+    pub(super) fn cancel_read(&mut self) {
+        if matches!(self, Self::Reading { .. }) {
+            *self = Self::Idle;
+        }
+    }
 }
 
 #[derive(Default)]
@@ -40,11 +53,6 @@ impl Scope {
     }
     pub(super) fn includes_history(&self) -> bool {
         matches!(self, Self::Retained(_))
-    }
-    pub(super) fn cancel_navigation(&mut self) {
-        if let Self::Retained(history) = self {
-            history.navigation = SearchSteps::default();
-        }
     }
 }
 
@@ -175,7 +183,7 @@ fn destination(
 
 impl TerminalView {
     fn begin_search_navigation(&mut self, cx: &mut Context<Self>) -> bool {
-        self.flush_motion(cx) && self.send_input(Command::BeginSearchNavigation, false, cx)
+        self.flush_motion(cx) && self.send_input(Command::BeginSearchNavigation, cx)
     }
 
     pub(super) fn resume_search(&mut self, cx: &mut Context<Self>) {
@@ -266,20 +274,35 @@ impl TerminalView {
         self.poll_wake.notify_one();
     }
 
+    pub(super) fn cancel_search_navigation(&mut self) {
+        if let Seed::Reading { navigation, .. } = &mut self.search_seed {
+            navigation.clear();
+        }
+        if let Scope::Retained(history) = &mut self.search_scope {
+            history.navigation = SearchSteps::default();
+        }
+    }
+
     pub(super) fn next_match(&mut self, backwards: bool, cx: &mut Context<Self>) {
-        if self.search_origin.is_none()
-            || self.chrome_blocked(cx)
-            || !self.find_status(cx).can_navigate()
-        {
+        if self.search_origin.is_none() || self.chrome_blocked(cx) {
             return;
         }
         // Deliver earlier touchpad motion before queuing the new jump.
         self.flush_motion(cx);
+        // The displayed query still belongs to the previous search until
+        // the session has read the selection.
+        if let Seed::Reading { navigation, .. } = &mut self.search_seed {
+            navigation.push(backwards);
+            return;
+        }
+        if !self.find_status(cx).can_navigate() {
+            return;
+        }
         if let Scope::Retained(history) = &mut self.search_scope {
             history.navigation.push(backwards);
             self.poll_wake.notify_one();
         } else {
-            self.send_input(Command::NextMatch { backwards }, false, cx);
+            self.send_input(Command::NextMatch { backwards }, cx);
         }
     }
 
@@ -365,7 +388,7 @@ impl TerminalView {
         return_to_origin: Option<&Window>,
         cx: &mut Context<Self>,
     ) {
-        self.search_seed = Seed::Idle;
+        self.search_seed.cancel_read();
         self.search_enter_pressed = false;
         let Some(origin) = self.search_origin.take() else {
             return;
@@ -414,7 +437,6 @@ impl TerminalView {
             }
             self.search_origin = Some(origin);
             self.sync_search(cx);
-            self.search_seed = Seed::Pending;
         }
         if matches!(self.search_seed, Seed::Pending) {
             self.seed_search(cx);
@@ -442,10 +464,14 @@ impl TerminalView {
         let lock_epoch = self.window_state.prompts.lock_epoch();
         let previous_query = self.search_input.read(cx).value().to_owned();
         let request = cx.spawn(async move |this, cx| {
-            let Ok(Some(query)) = receipt.await else {
-                return;
-            };
+            let result = receipt.await;
             let _ = this.update(cx, |this, cx| {
+                let Seed::Reading { navigation, .. } =
+                    std::mem::replace(&mut this.search_seed, Seed::Idle)
+                else {
+                    return;
+                };
+                let Ok(query) = result else { return };
                 let input = this.search_input.read(cx);
                 if this.search_origin.is_none()
                     || !this.visible
@@ -460,15 +486,23 @@ impl TerminalView {
                 {
                     return;
                 }
-                this.search_input.update(cx, |input, cx| {
-                    input.set_value(&query, cx);
-                    input.select_all(cx);
-                });
-                this.sync_search(cx);
+                if let Some(query) = query {
+                    this.search_input.update(cx, |input, cx| {
+                        input.set_value(&query, cx);
+                        input.select_all(cx);
+                    });
+                    this.sync_search(cx);
+                }
+                for backwards in navigation {
+                    this.next_match(backwards, cx);
+                }
                 cx.notify();
             });
         });
-        self.search_seed = Seed::Reading { _request: request };
+        self.search_seed = Seed::Reading {
+            _request: request,
+            navigation: Vec::new(),
+        };
     }
 
     pub(super) fn is_current_search(&self, status: &SearchStatus, cx: &gpui::App) -> bool {
@@ -479,7 +513,12 @@ impl TerminalView {
     }
 
     fn find_status(&self, cx: &gpui::App) -> FindStatus {
-        let Some(query) = Self::search_query(self.search_input.read(cx)) else {
+        let input = self.search_input.read(cx);
+        // During paste and IME composition the count and arrows still refer to the old query.
+        if input.has_pending_input() {
+            return FindStatus::Inactive("");
+        }
+        let Some(query) = Self::search_query(input) else {
             return FindStatus::Inactive(tr(i18n_key::TERMINAL_SEARCH_QUERY_TOO_LONG));
         };
         if query.is_empty() {
@@ -516,6 +555,46 @@ mod tests {
     use gpui::px;
 
     #[gpui::test]
+    fn keyboard_zoom_in_find_keeps_the_query_selected_and_the_current_match(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        let initial = pane.read_with(cx, |view, _| view.font_size);
+        peer.write_all(b"hit hit").unwrap();
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("hit");
+        wait_for_terminal(&pane, cx, "both matches", |view, _| {
+            view.snapshot.as_ref().unwrap().search.matches == 2
+        });
+        cx.simulate_keystrokes("enter ctrl-a");
+        wait_for_terminal(&pane, cx, "first match", |view, _| {
+            view.snapshot.as_ref().unwrap().search.current == Some(0)
+        });
+        for (key, delta) in [("ctrl-=", 1.), ("ctrl-0", 0.), ("ctrl--", -1.)] {
+            cx.simulate_keystrokes(key);
+            cx.update(|window, cx| {
+                let view = pane.read(cx);
+                assert_eq!(view.font_size, initial + delta, "{key}");
+                let input = view.search_input.read(cx);
+                assert!(input.focus_handle().is_focused(window));
+                assert_eq!(input.selected_text(), Some("hit"));
+            });
+            wait_for_terminal(&pane, cx, "current match after zoom", |view, _| {
+                !view.resize.is_pending()
+                    && view.snapshot.as_ref().unwrap().search.current == Some(0)
+            });
+        }
+        cx.simulate_keystrokes("enter");
+        wait_for_terminal(&pane, cx, "next match", |view, _| {
+            view.snapshot.as_ref().unwrap().search.current == Some(1)
+        });
+    }
+
+    #[gpui::test]
     fn paging_from_find_keeps_the_query_selected_and_enter_navigates(
         app: &mut gpui::TestAppContext,
     ) {
@@ -533,18 +612,21 @@ mod tests {
                 s.search.matches == 2 && s.display_offset == 0 && !view.resize.is_pending()
             })
         });
-        cx.simulate_keystrokes("home shift-end pageup");
-        wait_for_terminal(&pane, cx, "one page of earlier output", |view, _| {
-            view.snapshot.as_ref().unwrap().display_offset > 0
-        });
-        pane.read_with(cx, |view, _| {
-            let s = view.snapshot.as_ref().unwrap();
-            assert_eq!(s.display_offset, usize::from(s.rows - 1));
-        });
-        cx.simulate_keystrokes("pagedown");
-        wait_for_terminal(&pane, cx, "return to live output", |view, _| {
-            view.snapshot.as_ref().unwrap().display_offset == 0
-        });
+        cx.simulate_keystrokes("home shift-end");
+        for (up, down) in [("pageup", "pagedown"), ("shift-pageup", "shift-pagedown")] {
+            cx.simulate_keystrokes(up);
+            wait_for_terminal(&pane, cx, up, |view, _| {
+                view.snapshot.as_ref().unwrap().display_offset > 0
+            });
+            pane.read_with(cx, |view, _| {
+                let s = view.snapshot.as_ref().unwrap();
+                assert_eq!(s.display_offset, usize::from(s.rows - 1));
+            });
+            cx.simulate_keystrokes(down);
+            wait_for_terminal(&pane, cx, down, |view, _| {
+                view.snapshot.as_ref().unwrap().display_offset == 0
+            });
+        }
         cx.update(|window, cx| {
             let input = pane.read(cx).search_input.read(cx);
             assert!(input.focus_handle().is_focused(window));
@@ -554,6 +636,35 @@ mod tests {
         wait_for_terminal(&pane, cx, "first match", |view, _| {
             view.snapshot.as_ref().unwrap().search.current == Some(0)
         });
+    }
+
+    #[gpui::test]
+    fn up_and_down_step_through_matches_only_in_the_find_input(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{capture_terminal_input, wait_for_terminal};
+        use std::io::Write;
+
+        let sent = capture_terminal_input(app, |pane, cx, mut peer| {
+            peer.write_all(b"hit hit hit").unwrap();
+            cx.simulate_keystrokes("ctrl-shift-f");
+            cx.simulate_input("hit");
+            wait_for_terminal(pane, cx, "three matches", |view, _| {
+                view.snapshot.as_ref().unwrap().search.matches == 3
+            });
+            cx.simulate_keystrokes("ctrl-a");
+            for (key, index) in [("down", 0), ("up", 2), ("down", 0)] {
+                cx.simulate_keystrokes(key);
+                wait_for_terminal(pane, cx, key, |view, _| {
+                    view.snapshot.as_ref().unwrap().search.current == Some(index)
+                });
+            }
+            pane.read_with(cx, |view, cx| {
+                assert_eq!(view.search_input.read(cx).selected_text(), Some("hit"));
+            });
+            let canvas = pane.read_with(cx, |view, _| view.bounds.unwrap());
+            cx.simulate_click(canvas.center(), Default::default());
+            cx.simulate_keystrokes("up down");
+        });
+        assert_eq!(sent, b"\x1b[A\x1b[B");
     }
 
     #[gpui::test]
@@ -665,6 +776,9 @@ mod tests {
             input.replace_and_mark_text_in_range(None, "cuo", None, window, cx);
             assert!(input.is_composing());
         });
+        pane.update_in(cx, |view, _, cx| {
+            assert!(view.search_status_label(cx).is_empty())
+        });
         assert_stays_put(cx);
         assert!(query.read_with(cx, |input, _| input.is_composing()));
         cx.simulate_keystrokes("escape");
@@ -693,6 +807,75 @@ mod tests {
             s.search.query == "warning" && s.search.current == Some(0)
         });
         assert!(found.display_offset > 0);
+    }
+
+    #[gpui::test]
+    fn clicking_output_during_a_find_paste_keeps_the_query_and_its_focus(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(b"error 500").unwrap();
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("error X");
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("shift-left ctrl-v");
+        let output = pane.read_with(cx, |view, cx| {
+            assert!(view.search_input.read(cx).is_pasting());
+            view.bounds.unwrap().center()
+        });
+        for button in [
+            gpui::MouseButton::Left,
+            gpui::MouseButton::Right,
+            gpui::MouseButton::Middle,
+        ] {
+            cx.simulate_mouse_down(output, button, Default::default());
+            cx.simulate_mouse_up(output, button, Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let query = pane.read(cx).search_input.read(cx);
+                assert!(query.focus_handle().is_focused(window), "{button:?}");
+                assert!(query.is_pasting(), "{button:?}");
+            });
+        }
+        cx.update(|_, cx| copy.publish("500".into(), cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let query = pane.read(cx).search_input.read(cx);
+            assert_eq!(query.value(), "error 500");
+            assert!(query.focus_handle().is_focused(window));
+        });
+        cx.simulate_keystrokes("enter");
+        wait_for_terminal(&pane, cx, "pasted search hit", |view, _| {
+            view.snapshot.as_ref().unwrap().search.current == Some(0)
+        });
+        cx.simulate_click(output, Default::default());
+        cx.update(|window, cx| assert!(pane.read(cx).focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn switching_windows_during_a_find_click_keeps_typing_in_the_query(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            cx.simulate_keystrokes("ctrl-shift-f");
+            cx.simulate_input("error X");
+            cx.simulate_keystrokes("shift-left");
+            crate::app::interrupt_click(cx, "terminal-search-close");
+            cx.simulate_input("404");
+            cx.update(|window, cx| {
+                let input = pane.read(cx).search_input.read(cx);
+                assert!(input.focus_handle().is_focused(window));
+                assert_eq!(input.value(), "error 404");
+            });
+            let close = cx.debug_bounds("terminal-search-close").unwrap();
+            cx.simulate_click(close.center(), Default::default());
+            cx.simulate_input("ok");
+        });
+        assert_eq!(sent, b"ok");
     }
 
     #[gpui::test]
@@ -726,6 +909,7 @@ mod tests {
                     .is_focused(window)
             );
         });
+        crate::app::switch_windows(cx);
         cx.simulate_keystrokes("ctrl-shift-f");
         cx.update(|window, cx| {
             let input = pane.read(cx).search_input.read(cx);
@@ -741,38 +925,158 @@ mod tests {
         });
     }
 
+    fn write_command(peer: &mut impl std::io::Write, command: &str, output: &str) {
+        write!(
+            peer,
+            "\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]133;C\x07{output}\r\n\x1b]133;D;0\x07"
+        )
+        .unwrap();
+    }
+
+    #[gpui::test]
+    fn command_search_follows_the_current_hit_instead_of_the_prompt(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        write_command(&mut peer, "build", "error");
+        write_command(&mut peer, "test", "ok");
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("error");
+        wait_for_terminal(&pane, cx, "both commands and one result", |view, _| {
+            let frame = view.snapshot.as_ref().unwrap();
+            frame.command_blocks.len() == 2 && frame.search.matches == 1
+        });
+        cx.simulate_keystrokes("enter");
+        wait_for_terminal(&pane, cx, "current hit in build", |view, _| {
+            view.snapshot.as_ref().unwrap().search.current == Some(0)
+        });
+        let button = cx.debug_bounds("terminal-search-command").unwrap().center();
+        cx.simulate_click(button, Default::default());
+        wait_for_terminal(&pane, cx, "command results", |view, _| {
+            let search = &view.snapshot.as_ref().unwrap().search;
+            search.complete && matches!(search.scope, SearchScope::Command(_))
+        });
+        pane.read_with(cx, |view, _| {
+            let frame = view.snapshot.as_ref().unwrap();
+            assert_eq!(frame.search.matches, 1);
+            assert_eq!(
+                frame.search.scope,
+                SearchScope::Command(frame.command_blocks[0].marker.id)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn command_scope_keyboard_focus_survives_live_output(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("ready");
+        write_command(&mut peer, "build", "ready");
+        wait_for_terminal(&pane, cx, "first command", |view, cx| {
+            view.search_command(cx).is_some() && view.snapshot.as_ref().unwrap().search.matches == 1
+        });
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let view = pane.read(cx);
+            assert!(view.search_focus.contains_focused(window, cx));
+            assert!(!view.search_input.read(cx).focus_handle().is_focused(window));
+        });
+        write_command(&mut peer, "test", "ready");
+        wait_for_terminal(&pane, cx, "second command", |view, _| {
+            view.snapshot.as_ref().unwrap().search.matches == 2
+        });
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.update(|window, cx| {
+            let query = pane.read(cx).search_input.read(cx);
+            assert!(query.focus_handle().is_focused(window));
+            assert_eq!(query.selected_text(), Some("ready"));
+            window.focus_next(cx);
+        });
+        cx.run_until_parked();
+        peer.write_all(b"\x1bc").unwrap();
+        wait_for_terminal(&pane, cx, "cleared terminal", |view, cx| {
+            view.search_command(cx).is_none()
+        });
+        assert!(cx.debug_bounds("terminal-search-command").is_none());
+        cx.simulate_input("new");
+        cx.update(|window, cx| {
+            let query = pane.read(cx).search_input.read(cx);
+            assert!(query.focus_handle().is_focused(window));
+            assert_eq!(query.value(), "new");
+        });
+    }
+
+    #[gpui::test]
+    fn losing_the_last_archive_returns_history_button_focus_to_find(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{
+            focused_terminal, ready_terminal_pair, wait_for_terminal,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, _first_peer) = focused_terminal(app, &dir);
+        let (second, _second_peer) = ready_terminal_pair();
+        pane.update_in(cx, |view, window, cx| {
+            view.reconnect(second, cx);
+            view.choose_run(1, window, cx);
+            view.open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        cx.update(|window, cx| window.focus_next(cx)); // Search retained runs
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("search-retained-runs").is_some());
+        pane.update_in(cx, |view, window, cx| {
+            assert!(view.search_focus.contains_focused(window, cx));
+            assert!(!view.search_input.read(cx).focus_handle().is_focused(window));
+            view.runs[0]
+                .send(Command::SetHistoryBudget { lines: 0, bytes: 0 })
+                .unwrap();
+        });
+        wait_for_terminal(&pane, cx, "archive eviction", |view, _| {
+            view.runs.len() == 1
+        });
+        assert!(cx.debug_bounds("search-retained-runs").is_none());
+        cx.simulate_input("404");
+        cx.update(|window, cx| {
+            let input = pane.read(cx).search_input.read(cx);
+            assert!(input.focus_handle().is_focused(window));
+            assert_eq!(input.value(), "error 404");
+        });
+    }
+
     #[gpui::test]
     fn command_search_press_cannot_follow_new_output_to_another_command(
         app: &mut gpui::TestAppContext,
     ) {
         use super::super::test_support::{focused_terminal, wait_for_terminal};
-        use std::io::Write;
         let dir = tempfile::tempdir().unwrap();
         let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
         pane.update_in(cx, |view, window, cx| view.open_search(window, cx));
         cx.run_until_parked();
         cx.simulate_input("ready");
-        let mut command = |name: &str| {
-            write!(
-                peer,
-                "\x1b]133;A\x07$ \x1b]133;B\x07{name}\r\n\x1b]133;C\x07ready\r\n\x1b]133;D;0\x07"
-            )
-            .unwrap();
-        };
-        command("build");
-        wait_for_terminal(&pane, cx, "build command", |view, _| {
-            view.search_command().is_some()
+        write_command(&mut peer, "build", "ready");
+        wait_for_terminal(&pane, cx, "build command", |view, cx| {
+            view.search_command(cx).is_some()
                 && view
                     .snapshot
                     .as_ref()
                     .is_some_and(|s| s.search.matches == 1)
         });
-        let first = pane.read_with(cx, |view, _| view.search_command().unwrap());
+        let first = pane.read_with(cx, |view, cx| view.search_command(cx).unwrap());
         let point = cx.debug_bounds("terminal-search-command").unwrap().center();
         cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
-        command("test");
-        wait_for_terminal(&pane, cx, "test command", |view, _| {
-            view.search_command().is_some_and(|id| id != first)
+        write_command(&mut peer, "test", "ready");
+        wait_for_terminal(&pane, cx, "test command", |view, cx| {
+            view.search_command(cx).is_some_and(|id| id != first)
                 && view
                     .snapshot
                     .as_ref()
@@ -812,8 +1116,8 @@ mod tests {
             b"ready\r\n\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07ready\r\n\x1b]133;D;0\x07",
         )
         .unwrap();
-        wait_for_terminal(&pane, cx, "build command", |view, _| {
-            view.search_command().is_some()
+        wait_for_terminal(&pane, cx, "build command", |view, cx| {
+            view.search_command(cx).is_some()
         });
         let (second, _second_peer) = ready_terminal_pair();
         pane.update_in(cx, |view, window, cx| {
@@ -875,7 +1179,7 @@ mod tests {
         loop {
             cx.run_until_parked();
             if pane.update_in(cx, |view, _, cx| {
-                view.search_command().is_some()
+                view.search_command(cx).is_some()
                     && view.search_status_label(cx) == tr(i18n_key::TERMINAL_SEARCH_NO_MATCHES)
             }) {
                 break;
@@ -919,6 +1223,103 @@ mod tests {
                 .is_some_and(|s| s.search.scope_unavailable)
         });
         assert_fit(cx, 536.);
+    }
+
+    #[gpui::test]
+    fn releasing_a_find_arrow_after_paste_does_not_jump_in_the_new_query(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(b"alpha beta alpha beta").unwrap();
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("alpha");
+        wait_for_terminal(&pane, cx, "original query", |view, _| {
+            view.snapshot.as_ref().unwrap().search.matches == 2
+        });
+
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        cx.run_until_parked();
+        pane.update_in(cx, |view, _, cx| {
+            assert!(view.search_status_label(cx).is_empty())
+        });
+        let point = cx.debug_bounds("terminal-search-next").unwrap().center();
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        cx.update(|_, cx| copy.publish("beta".into(), cx));
+        wait_for_terminal(&pane, cx, "pasted query", |view, _| {
+            let search = &view.snapshot.as_ref().unwrap().search;
+            search.query == "beta" && search.matches == 2 && search.complete
+        });
+        assert!(
+            cx.debug_bounds("terminal-search-next")
+                .unwrap()
+                .contains(&point)
+        );
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        pane.update_in(cx, |view, _, cx| view.send(Command::SelectAll, cx));
+        wait_for_terminal(&pane, cx, "selection after release", |view, _| {
+            view.snapshot.as_ref().unwrap().has_selection
+        });
+        pane.read_with(cx, |view, _| {
+            assert_eq!(view.snapshot.as_ref().unwrap().search.current, None);
+        });
+        cx.simulate_click(point, Default::default());
+        wait_for_terminal(&pane, cx, "fresh click", |view, _| {
+            view.snapshot.as_ref().unwrap().search.current == Some(0)
+        });
+    }
+
+    #[gpui::test]
+    fn losing_find_results_returns_arrow_focus_to_the_query(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        cx.simulate_keystrokes("ctrl-shift-f");
+        for target in ["prev", "next", "shell"] {
+            peer.write_all(b"error 500 error 500").unwrap();
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input("error 500");
+            wait_for_terminal(&pane, cx, "two hits", |view, _| {
+                view.snapshot.as_ref().unwrap().search.matches == 2
+            });
+            cx.simulate_keystrokes("shift-left shift-left shift-left");
+            if target == "shell" {
+                let canvas = pane.read_with(cx, |view, _| view.bounds.unwrap());
+                cx.simulate_click(canvas.center(), Default::default());
+            } else {
+                cx.update(|window, cx| {
+                    window.focus_next(cx); // Match case
+                    window.focus_next(cx); // Previous match
+                    if target == "next" {
+                        window.focus_next(cx);
+                    }
+                });
+                cx.run_until_parked();
+                cx.update(|window, cx| {
+                    let view = pane.read(cx);
+                    assert!(view.search_navigation_focus.contains_focused(window, cx));
+                });
+            }
+            peer.write_all(b"\x1bcready").unwrap();
+            wait_for_terminal(&pane, cx, "hits cleared", |view, _| {
+                let search = &view.snapshot.as_ref().unwrap().search;
+                search.complete && search.matches == 0
+            });
+            if target == "shell" {
+                cx.update(|window, cx| assert!(pane.read(cx).focus.is_focused(window)));
+            } else {
+                cx.simulate_input("404");
+                pane.read_with(cx, |view, cx| {
+                    assert_eq!(view.search_input.read(cx).value(), "error 404", "{target}");
+                });
+            }
+        }
     }
 
     #[gpui::test]
@@ -1065,6 +1466,69 @@ mod tests {
         assert_ne!(counts.label(), tr(i18n_key::TERMINAL_SEARCH_NO_MATCHES));
     }
 
+    #[gpui::test]
+    async fn find_shortcuts_follow_the_selected_word_while_it_is_being_read(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(b"alpha beta alpha beta").unwrap();
+        wait_for_terminal(&pane, cx, "selectable output", |view, _| {
+            view.snapshot.as_ref().unwrap().lines[0].cells[20].text == "a"
+        });
+        for (keys, column, word, current) in [
+            ("ctrl-shift-f", 7, "beta", None),
+            ("ctrl-=", 0, "alpha", None),
+            ("enter", 7, "beta", Some(0)),
+            ("shift-f3", 0, "alpha", Some(1)),
+            ("enter enter", 7, "beta", Some(1)),
+            ("enter pageup enter", 0, "alpha", Some(0)),
+            ("tab", 7, "beta", None),
+            ("shift-tab", 0, "alpha", None),
+        ] {
+            let selection = pane.update_in(cx, |view, window, cx| {
+                view.send(
+                    Command::BeginSelection {
+                        column,
+                        row: 0,
+                        kind: rustterm::terminal::SelectionKind::Word,
+                    },
+                    cx,
+                );
+                view.open_search(window, cx);
+                // Deliver shortcuts before the session can return the selection.
+                for key in keys.split_whitespace() {
+                    view.search_key(
+                        &gpui::KeyDownEvent {
+                            keystroke: gpui::Keystroke::parse(key).unwrap(),
+                            is_held: key == "ctrl-shift-f",
+                            prefer_character_input: false,
+                        },
+                        window,
+                        cx,
+                    );
+                }
+                view.runs[view.viewed_run].selection_search_query().unwrap()
+            });
+            assert_eq!(selection.await.unwrap().as_deref(), Some(word));
+            cx.run_until_parked();
+            pane.read_with(cx, |view, cx| {
+                assert_eq!(
+                    view.search_input.read(cx).selected_text(),
+                    Some(word),
+                    "{keys}"
+                );
+            });
+            wait_for_terminal(&pane, cx, keys, |view, _| {
+                let result = &view.snapshot.as_ref().unwrap().search;
+                result.query == word && result.current == current
+            });
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[gpui::test]
     async fn paste_into_find_takes_priority_over_a_pending_selection(
@@ -1102,11 +1566,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
-    fn reopening_search_picks_up_a_new_terminal_selection_once(app: &mut gpui::TestAppContext) {
-        use std::time::{Duration, Instant};
+    async fn reopening_search_picks_up_a_new_terminal_selection_once(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::wait_for_terminal;
         let dir = tempfile::tempdir().unwrap();
         let (_server, _, [session]) = crate::app::test_ssh::with_output(dir.path(), "alpha beta");
-        let (pane, ref mut cx) = super::super::test_support::terminal(app, session, &dir);
+        let (pane, ref mut cx) = terminal(app, session, &dir);
         pane.update_in(cx, |view, window, cx| {
             window.activate_window();
             view.open_search(window, cx);
@@ -1114,32 +1580,24 @@ mod tests {
         });
         cx.run_until_parked();
         cx.simulate_input("alpha");
-        pane.update_in(cx, |view, window, cx| {
-            view.focus.focus(window, cx);
-            view.send(
-                Command::BeginSelection {
-                    column: 7,
-                    row: 0,
-                    kind: rustterm::terminal::SelectionKind::Word,
-                },
-                cx,
-            );
-        });
+        let select_beta = |cx: &mut gpui::VisualTestContext| {
+            pane.update_in(cx, |view, window, cx| {
+                view.focus.focus(window, cx);
+                view.send(
+                    Command::BeginSelection {
+                        column: 7,
+                        row: 0,
+                        kind: rustterm::terminal::SelectionKind::Word,
+                    },
+                    cx,
+                );
+            });
+        };
+        select_beta(cx);
         cx.simulate_keystrokes("ctrl-shift-f");
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            cx.run_until_parked();
-            let query =
-                pane.read_with(cx, |view, cx| view.search_input.read(cx).value().to_owned());
-            if query == "beta" {
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "expected selected word beta, got {query}"
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        wait_for_terminal(&pane, cx, "selected word", |view, cx| {
+            view.search_input.read(cx).value() == "beta"
+        });
         cx.simulate_input("custom");
         pane.update_in(cx, |view, window, cx| {
             view.focus.focus(window, cx);
@@ -1150,11 +1608,29 @@ mod tests {
             assert_eq!(view.search_input.read(cx).value(), "custom");
             assert!(view.search_scope.includes_history());
         });
-        cx.simulate_keystrokes("escape");
-        pane.update_in(cx, |view, _, cx| {
-            assert!(view.search_origin.is_none());
-            view.close(cx);
-        });
+        for (reselect, expected) in [(false, "custom"), (true, "beta")] {
+            if reselect {
+                select_beta(cx);
+                let close = cx.debug_bounds("terminal-search-close").unwrap().center();
+                cx.simulate_click(close, Default::default());
+            } else {
+                cx.simulate_keystrokes("escape");
+            }
+            let selection = pane.update_in(cx, |view, window, cx| {
+                assert!(view.search_origin.is_none());
+                view.set_visible(false, cx);
+                view.set_visible(true, cx);
+                view.open_search(window, cx);
+                view.runs[view.viewed_run].selection_search_query().unwrap()
+            });
+            // The original word is still highlighted after closing Find.
+            assert_eq!(selection.await.unwrap().as_deref(), Some("beta"));
+            cx.run_until_parked();
+            pane.read_with(cx, |view, cx| {
+                assert_eq!(view.search_input.read(cx).selected_text(), Some(expected));
+            });
+        }
+        pane.update_in(cx, |view, _, cx| view.close(cx));
     }
 
     #[test]
@@ -1191,6 +1667,43 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn reopening_find_from_the_final_screen_keeps_the_main_buffer_query(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::wait_for_terminal;
+        let dir = tempfile::tempdir().unwrap();
+        let (_server, _, [session]) =
+            crate::app::test_ssh::with_output(dir.path(), "build failed\r\n\x1b[?1049hfull screen");
+        let (pane, ref mut cx) = terminal(app, session, &dir);
+        pane.update_in(cx, |view, window, cx| {
+            window.activate_window();
+            view.focus.focus(window, cx);
+            view.disconnect(cx);
+        });
+        wait_for_terminal(&pane, cx, "saved full screen", |view, _| {
+            view.runs[0].final_alt_snapshot().is_some()
+        });
+        pane.update_in(cx, |view, _, cx| view.toggle_final_alternate(cx));
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("failed");
+        cx.simulate_keystrokes("enter");
+        wait_for_terminal(&pane, cx, "main buffer hit", |view, _| {
+            view.snapshot.as_ref().unwrap().search.current == Some(0)
+        });
+        cx.simulate_keystrokes("escape");
+        pane.read_with(cx, |view, _| {
+            assert!(view.snapshot.as_ref().unwrap().alternate_screen);
+        });
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.update(|window, cx| {
+            let input = pane.read(cx).search_input.read(cx);
+            assert!(input.focus_handle().is_focused(window));
+            assert_eq!(input.selected_text(), Some("failed"));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn terminal_actions_supersede_pending_retained_search_navigation(
         app: &mut gpui::TestAppContext,
     ) {
@@ -1220,9 +1733,9 @@ mod tests {
         );
         pane.update_in(cx, |view, window, cx| {
             // Both actions arrive before the next poll can switch connections.
-            for action in [Command::SelectAll, Command::Input(b"x".to_vec())] {
+            for action in [Command::SelectAll, Command::Text("x".into())] {
                 view.next_match(false, cx);
-                assert!(view.send_input(action, false, cx));
+                assert!(view.send_input(action, cx));
                 view.poll_history_search(window, cx);
                 assert_eq!(view.viewed_run, 1, "search interrupted the live terminal");
             }

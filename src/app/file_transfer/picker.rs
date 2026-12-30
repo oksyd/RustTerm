@@ -136,13 +136,7 @@ impl FileTransferView {
     }
 
     pub(super) fn download_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selected.is_empty() {
-            return;
-        }
-        if self.download_error().is_some() {
-            self.blocked_download = Some(self.selected.len());
-            self.error = None;
-            cx.notify();
+        if self.selected.is_empty() || !self.check_selection(SelectionAction::Download, cx) {
             return;
         }
         self.pick_transfer(

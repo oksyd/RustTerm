@@ -317,7 +317,7 @@ database-the-database-request-was-cancelled-and-the-connection-was-closed = The 
 
 database-the-database-returned-an-invalid-or-unsupported-response = The database returned an invalid or unsupported response
 
-database-the-database-ssh-host-key-was-rejected-or-changed = The database SSH host key was rejected or changed
+database-the-database-ssh-host-key-was-rejected-or-changed = The database SSH host key was rejected or changed. Verify any change independently before updating Connections → Manage trusted hosts.
 
 database-the-export-file-already-exists-choose-a-new-filename = The export file already exists. Choose a new filename.
 

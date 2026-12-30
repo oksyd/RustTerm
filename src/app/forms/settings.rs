@@ -198,7 +198,7 @@ impl SettingsForm {
             initial: settings.clone(),
             custom_palette: None,
             section: SettingsSection::General,
-            shortcut_editor: shortcuts::ShortcutEditor::new(cx),
+            shortcut_editor: shortcuts::ShortcutEditor::new(window, cx),
             word_preview,
             section_focus: std::array::from_fn(|_| cx.focus_handle()),
             scroll_handles: std::array::from_fn(|_| ScrollHandle::new()),
@@ -250,7 +250,7 @@ impl SettingsForm {
         form._subscriptions.push(cx.on_blur(
             &form.lock.idle.read(cx).focus_handle(),
             window,
-            |this, _, cx| this.refresh_lock_inputs(cx),
+            Self::leave_lock_timeout,
         ));
         form._subscriptions
             .push(cx.observe(&form.updates, |_, _, cx| cx.notify()));
@@ -278,7 +278,8 @@ impl SettingsForm {
                 saved.sftp_icon_theme != draft.sftp_icon_theme
                     || saved.app_theme != draft.app_theme
                     || saved.sidebar_connection_details != draft.sidebar_connection_details
-                    || self.fields.changed_in(FONT_FIELDS, cx)
+                    || self.field_text(i18n_key::WORKSPACE_MONOSPACE_FONT, cx) != saved.font_family
+                    || self.font_metrics(cx).ok() != Some((saved.font_size, saved.line_height))
                     || !self.draft_theme(cx).is_ok_and(|theme| theme == saved.theme)
             }
             SettingsSection::Terminal => {
@@ -288,7 +289,14 @@ impl SettingsForm {
                     || saved.highlight != draft.highlight
                     || saved.highlight_selection_matches != draft.highlight_selection_matches
                     || saved.sftp_follow_directory != draft.sftp_follow_directory
-                    || self.fields.changed_in(TERMINAL_FIELDS, cx)
+                    || self.field_text(i18n_key::SETTINGS_WORD_DELIMITERS, cx)
+                        != saved.word_delimiters
+                    || self.history_limits(cx).ok()
+                        != Some((
+                            saved.history_lines,
+                            saved.history_bytes,
+                            saved.global_history_bytes,
+                        ))
             }
             SettingsSection::Shortcuts => saved.shortcuts != draft.shortcuts,
             SettingsSection::Security => {
@@ -300,7 +308,7 @@ impl SettingsForm {
             SettingsSection::Updates => {
                 saved.check_updates != draft.check_updates
                     || saved.auto_download_portable_updates != draft.auto_download_portable_updates
-                    || self.fields.changed_in(&[i18n_key::UPDATES_PROXY], cx)
+                    || self.proxy_text(cx) != saved.update_proxy
             }
         }
     }
@@ -327,7 +335,7 @@ impl SettingsForm {
                 continue;
             }
             if let Some(input) = super::rejected_input(self.section_inputs(section, cx), cx) {
-                self.select_section(section, window, cx);
+                self.reveal_error_section(section, window, cx);
                 return Some(input);
             }
         }
@@ -368,9 +376,6 @@ impl SettingsForm {
         }
         self.section = section;
         self.section_focus[section as usize].focus(window, cx);
-        if section == SettingsSection::Updates && self.update_proxy(cx).is_err() {
-            self.expand_update_proxy(window, cx);
-        }
         cx.notify();
     }
 
@@ -736,6 +741,67 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tab_back_from_background_reveals_the_terminal_preview_link(app: &mut gpui::TestAppContext) {
+        let (form, cx) = appearance_page(app);
+        cx.simulate_resize(gpui::size(px(850.), px(360.)));
+        let scroll = form.update_in(cx, |form, window, cx| {
+            form.fields
+                .field(i18n_key::WORKSPACE_BACKGROUND_COLOR_RGB)
+                .read(cx)
+                .focus_handle()
+                .focus(window, cx);
+            form.scroll_handle()
+        });
+        cx.run_until_parked();
+        cx.update(|window, _| {
+            scroll.set_offset(Default::default());
+            window.refresh();
+        });
+        cx.run_until_parked();
+        let link = "terminal-preview-link";
+        assert!(cx.debug_bounds(link).unwrap().top() > scroll.bounds().bottom());
+        cx.update(|window, cx| window.focus_prev(cx));
+        cx.run_until_parked();
+        assert!(ui::fully_visible(
+            cx.debug_bounds(link).unwrap(),
+            scroll.bounds()
+        ));
+    }
+
+    #[gpui::test]
+    fn equivalent_values_clear_the_unsaved_marker_without_rewriting_the_edit(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = appearance_page(app);
+        use i18n_key::*;
+        let check = |cx: &mut gpui::VisualTestContext, marker, key, text: &str| {
+            let input = form.read_with(cx, |form, _| form.fields.field(key).clone());
+            cx.update(|window, cx| input.read(cx).focus_handle().focus(window, cx));
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input("invalid");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(marker).is_some(), "{key}");
+            cx.simulate_keystrokes("ctrl-a");
+            cx.simulate_input(text);
+            cx.run_until_parked();
+            input.read_with(cx, |field, _| assert_eq!(field.value(), text));
+            assert!(cx.debug_bounds(marker).is_none(), "{key} = {text:?}");
+            assert!(!form.read_with(cx, |form, cx| form.is_dirty(cx)));
+        };
+        let appearance = "dirty-connections-appearance";
+        check(cx, appearance, WORKSPACE_FONT_SIZE, "13.0");
+        check(cx, appearance, WORKSPACE_LINE_HEIGHT_MULTIPLIER, "1.60");
+        click(cx, CONNECTIONS_TERMINAL);
+        let terminal = "dirty-connections-terminal";
+        check(cx, terminal, WORKSPACE_HISTORY_LINE_LIMIT, "050000");
+        check(cx, terminal, WORKSPACE_HISTORY_PER_PANE_MIB, "64.0");
+        check(cx, terminal, WORKSPACE_GLOBAL_HISTORY_MIB, "512.00");
+        click(cx, UPDATES_TITLE);
+        click(cx, "update-proxy-toggle");
+        check(cx, "dirty-updates-title", UPDATES_PROXY, "  ");
+    }
+
+    #[gpui::test]
     fn restoring_the_saved_color_in_a_recovered_draft_clears_unsaved_changes(
         app: &mut gpui::TestAppContext,
     ) {
@@ -792,8 +858,9 @@ mod tests {
         cx.run_until_parked();
     }
 
-    #[gpui::test]
-    fn word_delimiters_reset_recovers_from_a_rejected_paste(app: &mut gpui::TestAppContext) {
+    fn word_delimiters_page(
+        app: &mut gpui::TestAppContext,
+    ) -> (Entity<SettingsForm>, &mut gpui::VisualTestContext) {
         let (form, cx) = appearance_page(app);
         cx.run_until_parked();
         click(cx, SettingsSection::Terminal.label());
@@ -806,6 +873,29 @@ mod tests {
                 .focus(window, cx);
         });
         cx.run_until_parked();
+        (form, cx)
+    }
+
+    #[gpui::test]
+    fn resetting_word_delimiters_keeps_the_custom_selection_undoable(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = word_delimiters_page(app);
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("-/；");
+        cx.simulate_keystrokes("shift-left");
+        click(cx, "word-delimiters-default");
+        assert!(!form.read_with(cx, |form, cx| form.is_dirty(cx)));
+        cx.simulate_keystrokes("ctrl-z");
+        cx.simulate_input("_");
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.settings(cx).unwrap().word_delimiters, "-/_");
+        });
+    }
+
+    #[gpui::test]
+    fn word_delimiters_reset_recovers_from_a_rejected_paste(app: &mut gpui::TestAppContext) {
+        let (form, cx) = word_delimiters_page(app);
         crate::app::text_input::paste_oversized_text(cx);
         assert!(cx.debug_bounds("input-validation-error").is_some());
         click(cx, "word-delimiters-default");

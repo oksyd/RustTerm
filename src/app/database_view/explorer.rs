@@ -613,7 +613,7 @@ impl DatabaseView {
                             .when_some(unavailable, |row, reason| row.tooltip(ui::hint(tr(reason))))
                             .child(ui::icon(icon))
                             .child(div().flex_1().min_w_0().truncate().child(tr(label)))
-                            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                            .on_mouse_move(ui::popup::select_on_hover(cx, move |this, _, cx| {
                                 if enabled
                                     && let Some(menu) = &mut this.object_menu
                                     && menu.selected != i

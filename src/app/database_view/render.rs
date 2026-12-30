@@ -185,29 +185,7 @@ impl DatabaseView {
     }
 
     fn render_header(&self, cx: &Context<Self>) -> Div {
-        let address = match &self.config {
-            DatabaseConfig::Mysql(config)
-            | DatabaseConfig::Postgres(config)
-            | DatabaseConfig::ClickHouse(config) => {
-                let host = if config.host.contains(':') && !config.host.starts_with('[') {
-                    format!("[{}]", config.host)
-                } else {
-                    config.host.clone()
-                };
-                let scheme = if self.engine() == SqlEngine::Mysql {
-                    "mysql"
-                } else if self.engine() == SqlEngine::ClickHouse {
-                    if config.tls { "https" } else { "http" }
-                } else {
-                    "postgresql"
-                };
-                format!(
-                    "{scheme}://{}@{host}:{}/{}",
-                    config.username, config.port, config.database
-                )
-            }
-            DatabaseConfig::Sqlite(config) => config.path.display().to_string(),
-        };
+        let address = crate::app::route_labels::database_address(&self.config);
         let compact = self.viewport_size.0 < 560.;
         let title = if compact {
             match &self.config {
@@ -258,15 +236,7 @@ impl DatabaseView {
                     .tooltip(ui::hint(address.clone())),
             )
             .when(!compact || !self.has_pending_transaction(), |d| {
-                d.child(
-                    ui::icon_button("database-copy-address", Icon::Copy, i18n_key::COMMON_COPY)
-                        .on_click(cx.listener(move |_, _, _, cx| {
-                            crate::app::clipboard::write(
-                                cx,
-                                ClipboardItem::new_string(address.clone()),
-                            )
-                        })),
-                )
+                d.child(ui::copy_address_button(address))
             })
             .when_some(
                 match &self.config {

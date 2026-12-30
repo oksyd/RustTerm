@@ -12,6 +12,7 @@ use std::{
 
 pub(super) enum Visit {
     Browse,
+    Refresh,
     Input {
         text: String,
         next: super::Control,
@@ -163,7 +164,7 @@ impl FolderHistory {
 
 fn revisit(entries: &[Arc<FolderPosition>], mode: PickerMode) -> io::Result<Directory> {
     for entry in entries.iter().rev() {
-        match Directory::browse(&entry.path, mode) {
+        match Directory::reopen(&entry.path, mode) {
             Err(err)
                 if matches!(
                     err.kind(),
@@ -180,7 +181,7 @@ fn revisit(entries: &[Arc<FolderPosition>], mode: PickerMode) -> io::Result<Dire
 
 impl Picker {
     pub(super) fn can_travel(&self, direction: NavigationDirection, cx: &gpui::App) -> bool {
-        !self.editing
+        !self.editing_path()
             && self.menu.is_none()
             && self.listing_state == ListingState::Idle
             && !self.history.stack(direction).is_empty()
@@ -208,7 +209,7 @@ impl Picker {
             .cloned()
             .collect();
         let mode = self.purpose.mode();
-        self.focus_control(super::Control::List, window, cx);
+        self.focus_for_navigation(window, cx);
         self.load(
             async move { revisit(&entries, mode) },
             Visit::History(direction),

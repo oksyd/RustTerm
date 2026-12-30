@@ -334,10 +334,83 @@ async fn moving_the_desktop_repaints_the_current_frame_with_the_same_connection(
 }
 
 #[gpui::test]
+fn changed_certificate_offers_both_fingerprints_without_approving_the_connection(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx, _connection) = connected_desktop(app);
+    let (reply, mut decision) = tokio::sync::oneshot::channel();
+    view.update_in(cx, |view, window, cx| {
+        window.activate_window();
+        ui::prompt::install(cx);
+        view.handle_event(
+            RdpEvent::CertificateChallenge {
+                host: "desktop.test".into(),
+                port: 3390,
+                fingerprint: "ab".repeat(32),
+                previous_fingerprint: Some("12".repeat(32)),
+                reply,
+            },
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    for (selector, pair) in [("prompt-copy-0", "12"), ("prompt-copy-1", "AB")] {
+        let button = cx.debug_bounds(selector).expect("copy fingerprint");
+        cx.simulate_click(button.center(), Default::default());
+        cx.run_until_parked();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some([pair; 32].join(":"))
+        );
+        assert_eq!(
+            decision.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        );
+    }
+    cx.simulate_keystrokes("tab enter");
+    cx.run_until_parked();
+    assert_eq!(
+        decision.try_recv(),
+        Ok(rustterm::rdp::CertificateDecision::Reject)
+    );
+}
+
+#[gpui::test]
+fn a_cancelled_ssh_tunnel_challenge_releases_its_dialog(app: &mut gpui::TestAppContext) {
+    let (view, cx, _connection) = connected_desktop(app);
+    let (reply, decision) = tokio::sync::oneshot::channel();
+    view.update_in(cx, |view, window, cx| {
+        window.activate_window();
+        ui::prompt::install(cx);
+        view.handle_event(
+            RdpEvent::SshHostKey(rustterm::session::HostKeyChallenge {
+                host: "jump.test".into(),
+                port: 22,
+                is_jump: false,
+                algorithm: "ssh-ed25519".into(),
+                fingerprint: "SHA256:test".into(),
+                previous: vec![],
+                reply,
+            }),
+            window,
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("prompt-answer-1").is_some());
+    drop(decision);
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("prompt-answer-1").is_none());
+    assert!(!view.read_with(cx, |pane, _| pane.window_state.prompts.is_busy()));
+}
+
+#[gpui::test]
 async fn a_pending_certificate_is_reviewed_in_the_window_that_received_the_desktop(
     app: &mut gpui::TestAppContext,
 ) {
     let (view, source, _connection) = connected_desktop(app);
+    let original_gate = view.read_with(source, |view, _| view.window_state.prompts.clone());
     let (reply, mut decision) = tokio::sync::oneshot::channel();
     let target = source
         .update(|window, cx| {
@@ -351,7 +424,7 @@ async fn a_pending_certificate_is_reviewed_in_the_window_that_received_the_deskt
                                 RdpEvent::CertificateChallenge {
                                     host: "test.local".into(),
                                     port: 3389,
-                                    fingerprint: "11:22".into(),
+                                    fingerprint: "11".repeat(32),
                                     previous_fingerprint: None,
                                     reply,
                                 },
@@ -369,15 +442,26 @@ async fn a_pending_certificate_is_reviewed_in_the_window_that_received_the_deskt
         })
         .await
         .unwrap();
-    source.cx.run_until_parked();
+    let mut moved = gpui::VisualTestContext::from_window(target.into(), &source.cx);
+    moved.run_until_parked();
     assert!(
-        source.cx.has_pending_prompt(),
+        moved.debug_bounds("prompt-copy-0").is_some(),
         "the trust challenge must follow its pane"
     );
-    source
-        .cx
-        .simulate_prompt_answer(tr(i18n_key::RDP_TRUST_ONCE));
-    source.cx.run_until_parked();
+    assert!(
+        !original_gate.is_busy(),
+        "the old window must be free for other prompts"
+    );
+    target
+        .update(&mut source.cx, |pane, _, _| {
+            assert!(
+                pane.window_state.prompts.is_busy(),
+                "the certificate must own the new window's prompt"
+            );
+        })
+        .unwrap();
+    moved.simulate_keystrokes("right enter");
+    moved.run_until_parked();
     assert_eq!(
         decision.try_recv(),
         Ok(rustterm::rdp::CertificateDecision::Once)

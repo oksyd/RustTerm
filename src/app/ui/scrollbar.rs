@@ -13,7 +13,7 @@ const THUMB_WIDTH: f32 = 6.;
 const MIN_THUMB: f32 = 20.;
 const INSET: f32 = 2.;
 type PositionChange = dyn Fn(f32, &mut Window, &mut App);
-type MarkerClick = dyn Fn(SearchMarker, &mut App);
+type MarkerClick = dyn Fn(SearchMarker, &mut Window, &mut App);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScrollAxis {
@@ -171,7 +171,7 @@ impl Scrollbars {
     pub fn with_vertical_markers(
         mut self,
         markers: SearchMarkers,
-        on_click: impl Fn(SearchMarker, &mut App) + 'static,
+        on_click: impl Fn(SearchMarker, &mut Window, &mut App) + 'static,
     ) -> Self {
         self.vertical_markers = Some((markers, Box::new(on_click)));
         self
@@ -649,7 +649,7 @@ fn bind_mouse(
                 )
                 .find(|(tick, _, _)| tick.contains(&event.position))
             {
-                on_click(marker, cx);
+                on_click(marker, window, cx);
                 return;
             }
             let direction = if position < bar.thumb.start { -1. } else { 1. };

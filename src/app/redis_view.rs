@@ -569,6 +569,10 @@ impl RedisView {
         }
     }
 
+    pub fn database(&self) -> u32 {
+        self.database
+    }
+
     pub fn save_position(&self, position: &mut rustterm::config::PanePosition) {
         position.database = Some(self.database);
         position.key_pattern = String::from_utf8(self.scan.pattern.clone())
@@ -585,14 +589,7 @@ impl RedisView {
         position: &rustterm::config::PanePosition,
         cx: &mut Context<Self>,
     ) {
-        self.database = if self.config.topology == rustterm::config::RedisTopology::Cluster {
-            0
-        } else {
-            position
-                .database
-                .filter(|db| *db <= i32::MAX as u32)
-                .unwrap_or(self.config.database)
-        };
+        self.database = position.redis_database(&self.config);
         self.database_input.update(cx, |input, cx| {
             input.set_value(self.database.to_string(), cx)
         });
@@ -917,13 +914,19 @@ impl RedisView {
         page: PageRequest,
         history: Vec<PageRequest>,
     ) {
-        let same_key = self.doc.selected_key.as_ref() == Some(&key)
+        let same_key = self.doc.database == self.database
+            && self.doc.selected_key.as_ref() == Some(&key)
             && self
                 .doc
                 .info
                 .as_ref()
                 .is_some_and(|old| old.kind == info.kind);
         let same_page = same_key && self.doc.detail_page == page;
+        // A new TTL alone does not invalidate folded JSON or change any value actions.
+        let same_preview = same_page
+            && self.doc.info.as_ref().is_some_and(|old| {
+                old.length == info.length && old.next == info.next && old.data == info.data
+            });
         self.doc.selected_row = if same_page {
             self.doc
                 .info
@@ -940,12 +943,13 @@ impl RedisView {
         self.doc.info = Some(info);
         self.doc.detail_page = page;
         self.doc.detail_history = history;
-        self.cache_preview();
+        if !same_preview {
+            self.cache_preview();
+        }
         self.refresh_entry_filter(same_key);
         if !same_page {
-            self.doc
-                .preview_scroll
-                .scroll_to_item_strict(0, ScrollStrategy::Top);
+            self.doc.raw_scroll = UniformListScrollHandle::default();
+            self.doc.json_scroll = UniformListScrollHandle::default();
             self.doc.row_scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
     }

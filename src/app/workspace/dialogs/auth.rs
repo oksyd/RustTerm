@@ -4,7 +4,7 @@ use crate::app::{
     ui,
     workspace::{CredentialState, Modal, auth_fields},
 };
-use gpui::{AnyElement, Context, Div, Entity, FontWeight, MouseButton, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Div, Entity, FontWeight, div, prelude::*, px, rgb};
 use rustterm::{
     config::{Connection, Profile},
     i18n::{messages as key, tr},
@@ -20,7 +20,7 @@ impl Workspace {
     pub(super) fn credential_fields(
         &self,
         modal: &Modal,
-        window: &gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Modal::Auth {
@@ -50,14 +50,13 @@ impl Workspace {
                 body.child(field_hint(key::CONNECTIONS_TELNET_IS_UNENCRYPTED_ENTER_LOGIN_CREDENTIALS_IN_THE_TERMINAL_WHEN))
             })
             .when_some(secondary, |body, input| {
-                if let Some(account)=profile.connection.rdp_gateway_account() {
-                    let text=rustterm::trf!(key::RDP_GATEWAY_PASSWORD_FOR,user=&account.username);
-                    return body.child(field_label(text,input.clone()));
-                }
-                body.child(field_label(
-                    tr(key::WORKSPACE_SENTINEL_PASSWORD_THIS_CONNECTION_ONLY),
-                    input.clone(),
-                ))
+                let field = if let Some(account) = profile.connection.rdp_gateway_account() {
+                    let label = rustterm::trf!(key::RDP_GATEWAY_PASSWORD_FOR, user = &account.username);
+                    ui::auth_field(label, input)
+                } else {
+                    ui::auth_field(tr(key::WORKSPACE_SENTINEL_PASSWORD_THIS_CONNECTION_ONLY), input)
+                };
+                body.child(field)
             })
             .when_some(tunnel, |body, tunnel| {
                 let name =
@@ -117,10 +116,16 @@ impl Workspace {
         profile: &Profile,
         input: &Entity<TextInput>,
         remember: bool,
-        window: &gpui::Window,
+        window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let field = auth_fields::credential(&profile.connection)?;
+        // The field retains keyboard focus across window switches independently
+        // of the button's pressed state, which belongs to one activation.
+        let action_focus =
+            window.use_keyed_state(("credential-action", input.entity_id()), cx, |_, cx| {
+                cx.focus_handle().tab_stop(true)
+            });
         let (edit_id, remember_id, scope) = match owner {
             Owner::Destination => ("edit-saved-target-secret", "remember-secret", "target"),
             Owner::Tunnel => (
@@ -164,6 +169,7 @@ impl Workspace {
                         )
                         .child(
                             ui::text_button(edit_id, field.change_label, ui::ButtonStyle::Neutral)
+                                .track_focus(action_focus.read(cx))
                                 .debug_selector(|| edit_id.to_owned())
                                 .flex_shrink_0()
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -183,15 +189,16 @@ impl Workspace {
                 .items_start()
                 .gap_1()
                 .w_full()
-                .child(field_label(tr(field.label), input.clone()))
+                .child(ui::auth_field(tr(field.label), input))
                 .when_some(field.hint, |group, hint| group.child(field_hint(hint)))
                 .when(!can_save, |group| {
                     group.child(field_hint(key::WORKSPACE_AUTH_SESSION_ONLY))
                 })
                 .when(can_save, |group| {
                     group.child(
-                        ui::checkbox(remember_id, field.remember_label, remember).on_click(
-                            cx.listener(move |this, _, window, cx| {
+                        ui::checkbox(remember_id, field.remember_label, remember)
+                            .track_focus(action_focus.read(cx))
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if let Some(Modal::Auth {
                                     remember, tunnel, ..
                                 }) = &mut this.ui_for_mut(window).dialog.modal
@@ -206,8 +213,7 @@ impl Workspace {
                                     }
                                     cx.notify();
                                 }
-                            }),
-                        ),
+                            })),
                     )
                 })
                 .into_any_element(),
@@ -221,25 +227,4 @@ fn field_hint(key: &'static str) -> Div {
         .text_size(px(ui::metrics::CAPTION))
         .text_color(rgb(ui::colors().muted))
         .child(tr(key))
-}
-
-fn field_label(label: impl IntoElement, input: Entity<TextInput>) -> Div {
-    let target = input.clone();
-    div()
-        .debug_selector(|| "connection-auth-field".into())
-        .flex()
-        .flex_col()
-        .gap_1()
-        .w_full()
-        .min_w_0()
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(label)
-                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    window.prevent_default();
-                    target.read(cx).focus_handle().focus(window, cx);
-                }),
-        )
-        .child(input)
 }

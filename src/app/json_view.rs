@@ -610,6 +610,18 @@ pub(super) trait JsonView: Sized + 'static {
 }
 
 #[cfg(test)]
+pub(super) fn scroll_preview(cx: &mut gpui::VisualTestContext, lines: usize) {
+    let row = cx.debug_bounds("preview-line-2").unwrap();
+    cx.simulate_event(gpui::ScrollEvent {
+        position: row.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), -row.size.height * lines as f32)),
+        ..Default::default()
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("preview-line-2").is_none());
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

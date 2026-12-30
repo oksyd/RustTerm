@@ -481,9 +481,9 @@ impl TerminalView {
                             ui::ButtonStyle::Neutral,
                         )
                         .debug_selector(|| "zmodem-cancel".into())
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.cancel_transfer(run_id, id, cx)),
-                        ),
+                        .on_click(ui::first_click(cx, move |this, _, cx| {
+                            this.cancel_transfer(run_id, id, cx)
+                        })),
                     )
                 })
                 .when(!active, |row| {
@@ -495,11 +495,9 @@ impl TerminalView {
                         )
                         .debug_selector(|| "zmodem-dismiss".into())
                         .size(px(ui::metrics::CONTROL_COMPACT))
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.dismiss_transfer(run_id, id, cx)
-                            }),
-                        ),
+                        .on_click(ui::first_click(cx, move |this, _, cx| {
+                            this.dismiss_transfer(run_id, id, cx)
+                        })),
                     )
                 })
                 .when_some(percent, |row, percent| {

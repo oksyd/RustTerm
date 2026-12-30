@@ -1,5 +1,5 @@
-use super::{ResourceEvent, ResourceMonitor, ResourceState, ResourceView, memory_percent};
-use crate::app::ui;
+use super::{ResourceMonitor, ResourceState, ResourceView, memory_percent};
+use crate::app::{forms::FocusRow, ui};
 use gpui::{
     AnyElement, Context, Div, FontWeight, IntoElement, MouseButton, PathBuilder, Render, Window,
     canvas, div, point, prelude::*, px, relative, rgb,
@@ -14,6 +14,7 @@ impl Render for ResourceView {
         let monitor = self.monitor.read(cx);
         let mut body = div()
             .id("resource-metrics")
+            .debug_selector(|| "resource-metrics".into())
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
@@ -38,7 +39,8 @@ impl Render for ResourceView {
                             ui::ButtonStyle::Neutral,
                         )
                         .tab_index(0)
-                        .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
+                        .on_click(cx.listener(|this, _, _, cx| this.retry(cx)))
+                        .map(|button| FocusRow::new("resource-retry", button, self.scroll.clone())),
                     ),
             );
         } else if matches!(
@@ -60,7 +62,7 @@ impl Render for ResourceView {
             body = body
                 .child(monitor.cpu())
                 .child(monitor.memory())
-                .child(monitor.network(cx))
+                .child(monitor.network(&self.scroll, cx))
                 .child(monitor.disks());
         }
         div()
@@ -74,6 +76,20 @@ impl Render for ResourceView {
             .text_color(rgb(ui::colors().text))
             .text_size(px(12.))
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.modified() {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "home" => this.scroll.set_offset(Default::default()),
+                    "end" => this.scroll.set_offset(-this.scroll.max_offset()),
+                    key if ui::prompt::page_body(&this.scroll, key) => {}
+                    _ => return,
+                }
+                window.prevent_default();
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -85,17 +101,8 @@ impl Render for ResourceView {
                     cx.stop_propagation();
                 }),
             )
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape"
-                    && !this.window_state.is_locked()
-                    && !this.window_state.prompts.is_busy()
-                {
-                    cx.emit(ResourceEvent::Close);
-                    cx.stop_propagation();
-                }
-            }))
             .child(monitor.header())
-            .child(ui::scrollable(body, None))
+            .child(ui::scrollable(body, Some(self.scroll.clone())))
     }
 }
 
@@ -202,7 +209,7 @@ impl ResourceMonitor {
         section
     }
 
-    fn network(&self, cx: &Context<ResourceView>) -> Div {
+    fn network(&self, scroll: &gpui::ScrollHandle, cx: &Context<ResourceView>) -> Div {
         let sample = self.current_snapshot();
         let network = sample.and_then(|sample| {
             sample
@@ -225,7 +232,7 @@ impl ResourceMonitor {
                     rate(network.and_then(|network| network.tx_bytes_per_sec))
                 )),
             ));
-        if sample.is_some() {
+        if let Some(sample) = sample {
             section = section.child(sparkline(
                 vec![
                     (
@@ -241,12 +248,9 @@ impl ResourceMonitor {
                 0.,
                 44.,
             ));
-            for (index, network) in sample
-                .into_iter()
-                .flat_map(|sample| &sample.networks)
-                .enumerate()
-            {
+            for network in &sample.networks {
                 let name = network.name.clone();
+                let id = gpui::ElementId::from(format!("resource-interface-{name}"));
                 section = section.child(
                     row(
                         detail(single_line(&network.name)),
@@ -256,10 +260,14 @@ impl ResourceMonitor {
                             rate(network.tx_bytes_per_sec)
                         )),
                     )
-                    .id(("resource-interface", index))
+                    .id(id.clone())
+                    .debug_selector(|| format!("resource-interface-{name}"))
                     .px_1()
                     .py_1()
                     .rounded_sm()
+                    .border_1()
+                    .border_color(gpui::transparent_black())
+                    .focus(|s| s.border_color(rgb(ui::colors().accent)))
                     .when(self.network.as_ref() == Some(&name), |row| {
                         row.bg(rgb(ui::colors().selected))
                     })
@@ -268,7 +276,8 @@ impl ResourceMonitor {
                     .tab_index(0)
                     .on_click(
                         cx.listener(move |this, _, _, cx| this.select_network(name.clone(), cx)),
-                    ),
+                    )
+                    .map(|row| FocusRow::new(id, row, scroll.clone())),
                 );
             }
         }

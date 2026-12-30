@@ -122,9 +122,12 @@ impl RdpView {
     }
 
     pub fn suspend_control(&mut self, cx: &mut Context<Self>) {
+        // Releasing control reveals the bar. A title drag also pauses auto-hide.
+        let had_control = self.captures_keyboard();
+        let interrupted_drag = self.toolbar_position.is_pressed();
         // Blur, deactivation and hiding a tab can all report the same loss of focus.
         // None of them should undo an explicit release or keep a native lease alive.
-        if self.captures_keyboard() {
+        if had_control {
             let resume = !self.relative.enabled && !self.window_state.is_locked();
             self.release_control(cx);
             if resume {
@@ -132,9 +135,10 @@ impl RdpView {
             }
         } else {
             self.release_notification_buttons(cx);
-            // A local toolbar drag can outlive remote keyboard control. Its
-            // mouse-up may go to another window while this one is inactive.
             self.cancel_toolbar_drag();
+        }
+        if had_control || interrupted_drag {
+            self.hide_fullscreen_bar_later(cx);
         }
     }
 
@@ -210,8 +214,9 @@ impl RdpView {
         }
     }
 
-    pub(super) fn interrupt_release_gesture(&mut self) {
+    pub(super) fn track_wheel(&mut self, modifiers: Modifiers) {
         self.release_gesture.interrupt();
+        self.reset_release_if_idle(modifiers);
         if let KeyboardControl::Pending(capture) | KeyboardControl::Active(capture) =
             &mut self.control
         {
@@ -253,7 +258,7 @@ impl RdpView {
         }
         let resume =
             self.resumes_on_left_press() && button == RdpMouseButton::Left && !modifiers.modified();
-        self.track_pointer_button(button, true);
+        self.track_pointer_button(button, true, modifiers);
         self.request_control(window, cx);
         resume && self.remote_input_enabled()
     }
@@ -267,6 +272,13 @@ impl RdpView {
             KeyboardControl::Limited(reason) => Some(ResumeControl::Limited(reason.clone())),
             _ => None,
         }
+    }
+
+    pub(super) fn take_menu_control(&mut self, cx: &mut Context<Self>) -> Option<ResumeControl> {
+        // A suspended desktop already has local input. Keep its first-click resume.
+        let resume = self.menu_control()?;
+        self.release_control(cx);
+        Some(resume)
     }
 
     pub(super) fn resume_control(

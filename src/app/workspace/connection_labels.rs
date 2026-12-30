@@ -1,9 +1,10 @@
 use crate::app::connection_kind::ConnectionKind;
-pub(super) use crate::app::route_labels::{ConnectionRank, host};
+use crate::app::pane::Pane;
 use crate::app::route_labels::{
-    RouteLabels, matches_authority, matches_ssh_target, matches_terms, redis_uri, ssh_login,
-    without_port,
+    ConnectionQuery, DestinationRank, RouteLabels, connection_query, database_address,
+    matches_authority, matches_ssh_target, matches_terms, redis_uri, ssh_login, without_port,
 };
+pub(super) use crate::app::route_labels::{ConnectionRank, host};
 use gpui::{Div, SharedString, TextOverflow, div, prelude::*};
 use rustterm::config::{Connection, Profile, RedisTopology, Uuid};
 use rustterm::i18n::{messages as key, tr};
@@ -194,11 +195,17 @@ pub(super) fn login_address(connection: &Connection, include_domain: bool) -> St
 }
 
 impl ConnectionRank {
-    pub(super) fn profile(profile: &Profile, query: &str) -> Self {
-        Self::name(&profile.name, query).with_connection(&profile.connection, query)
+    pub(super) fn profile(profile: &Profile, search: &ConnectionQuery) -> Self {
+        Self::name(&profile.name, &search.text).with_connection(&profile.connection, search)
     }
 
-    pub(super) fn with_connection(self, connection: &Connection, query: &str) -> Self {
+    pub(super) fn with_connection(self, connection: &Connection, search: &ConnectionQuery) -> Self {
+        let query = search.text.as_str();
+        if query.contains("://")
+            && let Some(endpoint) = web_endpoint(connection)
+        {
+            return self.with_web_endpoint(&endpoint, search);
+        }
         if query.is_empty() || self == Self::Name {
             return self;
         }
@@ -212,7 +219,176 @@ impl ConnectionRank {
             _ => self,
         };
         let address = login_address(connection, query.contains('\\'));
-        rank.with_address(&address, query)
+        rank.with_address(&address, search)
+    }
+
+    fn with_web_endpoint(self, endpoint: &str, search: &ConnectionQuery) -> Self {
+        // Hosts ignore case, but the path can identify a different tenant.
+        let short = endpoint.strip_suffix('/');
+        if search.key() == endpoint || short == Some(search.key()) {
+            return Self::Endpoint;
+        }
+        self.with_session_details(std::iter::once(endpoint).chain(short), &search.text)
+    }
+}
+
+pub(super) fn web_endpoint(connection: &Connection) -> Option<String> {
+    match connection {
+        Connection::Elasticsearch(es) => es.url(),
+        Connection::Pve(pve) => pve.url(),
+        _ => return None,
+    }
+    .ok()
+    .map(String::from)
+}
+
+pub(super) type SessionMatch = (bool, DestinationRank);
+
+/// The saved target stays bound to the configured database for change detection.
+/// Only the session label and its search results follow the selected database.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) enum SessionDatabase {
+    #[default]
+    Configured,
+    Sql(String),
+    Redis(u32),
+}
+
+impl SessionDatabase {
+    pub(super) fn selected(pane: &Pane, connection: &Connection, cx: &gpui::App) -> Self {
+        if let Connection::Redis(config) = connection {
+            let db = match pane {
+                Pane::Redis(view) => view.read(cx).database(),
+                Pane::Pending(view) => view.read(cx).position.redis_database(config),
+                _ => return Self::Configured,
+            };
+            if db != config.database {
+                return Self::Redis(db);
+            }
+        } else if let Some((_, config)) = connection.sql() {
+            let db = match pane {
+                Pane::Database(view) => Some(view.read(cx).database()),
+                Pane::Pending(view) => view.read(cx).position.sql_database.as_deref(),
+                _ => None,
+            };
+            if let Some(name) = db.filter(|name| *name != config.database) {
+                return Self::Sql(name.to_owned());
+            }
+        }
+        Self::Configured
+    }
+
+    pub(super) fn display<'a>(&self, profile: &'a Profile) -> Cow<'a, Profile> {
+        if *self == Self::Configured {
+            return Cow::Borrowed(profile);
+        }
+        let mut display = profile.clone();
+        match (&mut display.connection, self) {
+            (Connection::Redis(config), Self::Redis(db)) => config.database = *db,
+            (
+                Connection::Mysql(config)
+                | Connection::Postgres(config)
+                | Connection::ClickHouse(config),
+                Self::Sql(name),
+            ) => config.database.clone_from(name),
+            _ => {}
+        }
+        Cow::Owned(display)
+    }
+}
+
+/// Accept a pasted directory with its final slash. Keep the slash for other
+/// rows so that a search for /srv/build/ cannot also match /srv/build-old.
+pub(super) fn session_query<'q>(query: &'q str, directory: Option<&str>) -> Cow<'q, str> {
+    let Some(path) = directory else {
+        return Cow::Borrowed(query);
+    };
+    let separator = if path.starts_with('/') { '/' } else { '\\' };
+    if path.ends_with(separator) || !query.contains(separator) {
+        return Cow::Borrowed(query);
+    }
+    let path = path.to_lowercase();
+    if let Some((before, after)) = query.split_once(&format!("{path}{separator}"))
+        && (before.is_empty() || before.ends_with(char::is_whitespace))
+        && (after.is_empty() || after.starts_with(char::is_whitespace))
+    {
+        return Cow::Owned(format!("{before}{path}{after}"));
+    }
+    Cow::Borrowed(query)
+}
+
+/// Searchable address at the time a session was shown. Closed tabs need no profile copy.
+pub(super) enum SessionAddress {
+    Ssh(String),
+    Rdp(String),
+    Telnet(String),
+    Database { login: String, uri: String },
+    Web { login: String, endpoint: String },
+    Other(String),
+}
+
+impl SessionAddress {
+    pub(super) fn new(connection: &Connection) -> Self {
+        match connection {
+            Connection::Ssh(ssh) => Self::Ssh(ssh_login(ssh)),
+            Connection::Rdp(_) => Self::Rdp(login_address(connection, true)),
+            Connection::Telnet(_) => Self::Telnet(target(connection)),
+            Connection::Redis(redis) => Self::Database {
+                login: login_address(connection, true),
+                uri: redis_uri(redis, redis.database),
+            },
+            Connection::Sqlite(_) => Self::Other(target(connection)),
+            _ if let Some(db) = connection.database() => Self::Database {
+                login: login_address(connection, true),
+                uri: database_address(&db),
+            },
+            _ if let Some(endpoint) = web_endpoint(connection) => Self::Web {
+                login: login_address(connection, true),
+                endpoint,
+            },
+            _ => Self::Other(login_address(connection, true)),
+        }
+    }
+
+    pub(super) fn rank(&self, rank: ConnectionRank, search: &ConnectionQuery) -> ConnectionRank {
+        let login = match self {
+            Self::Web { endpoint, .. } if search.text.contains("://") => {
+                return rank.with_web_endpoint(endpoint, search);
+            }
+            Self::Ssh(login)
+            | Self::Rdp(login)
+            | Self::Telnet(login)
+            | Self::Web { login, .. }
+            | Self::Database { login, .. }
+            | Self::Other(login) => login,
+        };
+        rank.with_address(login, search)
+    }
+
+    // Only session URIs require a strict destination. Web URLs remain searchable as text.
+    pub(super) fn matches_uri(&self, query: &str) -> Option<bool> {
+        let (scheme, authority) = query.split_once("://")?;
+        Some(match (scheme, self) {
+            ("ssh", Self::Ssh(login)) => matches_ssh_target(login, authority),
+            ("rdp", Self::Rdp(login)) => {
+                matches_authority(&login.to_lowercase(), authority, ":3389")
+            }
+            ("telnet", Self::Telnet(address)) => {
+                matches_authority(&address.to_lowercase(), authority, ":23")
+            }
+            ("redis" | "rediss", Self::Database { uri, .. }) => {
+                // An endpoint alone finds all its databases. A database path is exact.
+                let uri = connection_query(uri);
+                let query = query.strip_suffix('/').unwrap_or(query);
+                uri == query
+                    || uri
+                        .strip_prefix(query)
+                        .is_some_and(|tail| tail.starts_with('/'))
+            }
+            (_, Self::Database { uri, .. }) => connection_query(uri) == query,
+            ("ssh" | "rdp" | "telnet" | "redis" | "rediss" | "mysql" | "postgresql", _) => false,
+            _ => return None,
+        })
     }
 }
 
@@ -222,25 +398,10 @@ pub(super) fn matches_connection(query: &str, profile: &Profile, name: &str, det
     if query.is_empty() {
         return true;
     }
-    // Match the address copied from a session header against the destination itself.
-    // Web profiles retain their normal URL and path search below.
-    if let Some((scheme, authority)) = query.split_once("://") {
-        let connection = &profile.connection;
-        match (scheme, connection) {
-            ("ssh", Connection::Ssh(ssh)) => return matches_ssh_target(&ssh_login(ssh), authority),
-            ("rdp", Connection::Rdp(_)) => {
-                let login = login_address(connection, true).to_lowercase();
-                return matches_authority(&login, authority, ":3389");
-            }
-            ("telnet", Connection::Telnet(_)) => {
-                return matches_authority(&target(connection).to_lowercase(), authority, ":23");
-            }
-            ("redis" | "rediss", Connection::Redis(redis)) => {
-                return redis_uri(redis).to_lowercase() == query;
-            }
-            ("ssh" | "rdp" | "telnet" | "redis" | "rediss", _) => return false,
-            _ => {}
-        }
+    if query.contains("://")
+        && let Some(matches) = SessionAddress::new(&profile.connection).matches_uri(query)
+    {
+        return matches;
     }
     matches_terms(
         &connection_text(profile, name, detail, query.contains('@')),
@@ -269,4 +430,31 @@ fn connection_text(profile: &Profile, name: &str, detail: &str, include_login: b
         _ => "",
     };
     format!("{name}\n{detail}\n{account}\n{ungrouped}\n{abbreviation}").to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_query;
+
+    #[test]
+    fn only_a_complete_working_directory_accepts_a_trailing_separator() {
+        for (directory, query, expected) in [
+            (
+                r"C:\Dev Tools",
+                r"c:\dev tools\ local",
+                r"c:\dev tools local",
+            ),
+            ("/Dev Tools", "ssh /dev tools/", "ssh /dev tools"),
+            ("/dev", "/dev/tools/", "/dev/tools/"),
+            ("/dev", "/src/dev/", "/src/dev/"),
+            (
+                "/dev",
+                "https://example.org/dev/",
+                "https://example.org/dev/",
+            ),
+            ("/", "/", "/"),
+        ] {
+            assert_eq!(session_query(query, Some(directory)), expected);
+        }
+    }
 }

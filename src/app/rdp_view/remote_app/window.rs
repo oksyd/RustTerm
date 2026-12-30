@@ -520,6 +520,12 @@ impl ApplicationWindow {
         if !self.keyboard_focused(window) || !self.preedit.is_empty() {
             return;
         }
+        // A paste key still belongs to the shortcut if Ctrl or Shift is released first.
+        if self.shortcuts.is_repeat(event, false, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         self.sync_layout(cx);
         self.sync_locks(window);
         let key = &event.keystroke;
@@ -554,7 +560,9 @@ impl ApplicationWindow {
         if let Some((scancode, modifiers)) =
             super::super::input::key_scancode(key, window.modifiers(), window.capslock().on)
         {
-            if self.sync_modifiers(modifiers)
+            // Focus loss releases every key. A repeat cannot start a new press.
+            if (!event.is_held || self.keys.contains(&scancode))
+                && self.sync_modifiers(modifiers)
                 && self.send(RdpCommand::Key {
                     scancode,
                     pressed: true,
@@ -896,6 +904,69 @@ mod tests {
                 prefer_character_input: false,
             });
             remote.read_with(cx, |app, _| assert!(app.keys.contains(&0x31)));
+        });
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn remote_app_stops_repeating_delete_after_switching_windows(app: &mut gpui::TestAppContext) {
+        with_remote_app(app, |remote, cx| {
+            let sender = remote.read_with(cx, |app, _| app.sender.clone());
+            cx.simulate_keystrokes("delete");
+            let typing = sender.watch_paste_input();
+            crate::app::repeat_key(cx, "delete");
+            assert!(typing.is_cancelled(), "ordinary Delete repeat was lost");
+
+            crate::app::switch_windows(cx);
+            let pending = sender.watch_paste_input();
+            crate::app::repeat_key(cx, "delete");
+            assert!(
+                !pending.is_cancelled(),
+                "held Delete resumed in the remote app"
+            );
+            cx.simulate_event(KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("delete").unwrap(),
+            });
+            cx.simulate_keystrokes("delete");
+            assert!(pending.is_cancelled(), "fresh Delete was lost");
+        });
+    }
+
+    #[cfg(any(target_os = "linux", windows))]
+    #[gpui::test]
+    fn remote_app_paste_survives_releasing_modifiers_first(app: &mut gpui::TestAppContext) {
+        with_remote_app(app, |remote, cx| {
+            let watch = |cx: &gpui::VisualTestContext| {
+                remote.read_with(cx, |app, _| app.sender.watch_paste_input())
+            };
+            for (shortcut, key) in [
+                ("ctrl-v", "v"),
+                ("ctrl-shift-v", "v"),
+                ("shift-insert", "insert"),
+            ] {
+                let up = KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                };
+                let repeat = KeyDownEvent {
+                    keystroke: up.keystroke.clone(),
+                    is_held: true,
+                    prefer_character_input: false,
+                };
+                cx.simulate_modifiers_change(gpui::Keystroke::parse(shortcut).unwrap().modifiers);
+                cx.simulate_keystrokes(shortcut);
+                let pending = watch(cx);
+                cx.simulate_modifiers_change(Modifiers::none());
+                cx.simulate_event(repeat.clone());
+                assert!(!pending.is_cancelled(), "{shortcut} repeated as {key}");
+                cx.simulate_event(up.clone());
+
+                cx.simulate_keystrokes(key);
+                assert!(pending.is_cancelled(), "lost fresh {key}");
+                let typing = watch(cx);
+                cx.simulate_event(repeat);
+                assert!(typing.is_cancelled(), "lost ordinary {key} repeat");
+                cx.simulate_event(up);
+            }
         });
     }
 

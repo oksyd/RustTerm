@@ -1,4 +1,4 @@
-use super::{DragTarget, HashSet, Modal, Tab, Workspace, tab_windows::SessionWindow};
+use super::{HashSet, Modal, Workspace, tab_windows::SessionWindow};
 use crate::app::layout::{Axis, DockPanel, PaneNode, WorkspaceLayout};
 use crate::app::pane::{LayoutActions, Pane, PaneCommand};
 use crate::app::ui;
@@ -9,7 +9,7 @@ use gpui::{
     AnyElement, App, Context, CursorStyle, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, Window, canvas, div, px, relative, rgb,
 };
-use rustterm::config::Profile;
+use rustterm::config::{Profile, WindowPanels};
 use rustterm::i18n::messages as key;
 
 /// One fitted tree supplies both the session surface and its split commands.
@@ -17,6 +17,53 @@ pub(super) struct SplitLayout {
     pub(super) tree: PaneNode,
     area: (f32, f32),
     full: bool,
+}
+
+// Only the rendered copy changes during a drag. Autosave sees the last committed layout.
+#[derive(Clone, Copy)]
+pub(super) enum DividerDrag {
+    Split {
+        id: usize,
+        offset: f32,
+        start: f32,
+        preview: Option<(f32, f32)>,
+    },
+    Panel {
+        panel: DockPanel,
+        start_x: gpui::Pixels,
+        start_width: f32,
+        preview: Option<f32>,
+    },
+}
+
+impl DividerDrag {
+    fn apply_split(self, tree: &mut PaneNode, minimum: &impl Fn(usize) -> (f32, f32)) -> bool {
+        let Self::Split {
+            id,
+            preview: Some((ratio, extent)),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        tree.set_ratio(id, ratio, extent, minimum)
+    }
+
+    pub(super) fn apply_panel(self, panels: &mut WindowPanels) -> bool {
+        let Self::Panel {
+            panel,
+            preview: Some(width),
+            ..
+        } = self
+        else {
+            return false;
+        };
+        let current = match panel {
+            DockPanel::Connections => &mut panels.sidebar_width,
+            DockPanel::Tools => &mut panels.files_width,
+        };
+        std::mem::replace(current, width) != width
+    }
 }
 
 enum SessionVisit {
@@ -85,7 +132,13 @@ impl Workspace {
         }
         true
     }
-    pub(super) fn cycle_workspace_focus(&self, backwards: bool, window: &mut Window, cx: &mut App) {
+    pub(super) fn cycle_workspace_focus(
+        &mut self,
+        backwards: bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.remember_pane_input(window, cx);
         if backwards {
             window.focus_prev(cx);
         } else {
@@ -129,8 +182,7 @@ impl Workspace {
         }
         self.window_dock(window).focus.focus(window, cx);
     }
-    pub(super) fn fitted_layout(&self, tab: &Tab, area: (f32, f32), cx: &App) -> PaneNode {
-        let mut node = tab.layout.clone();
+    pub(super) fn fitted_layout(&self, mut node: PaneNode, area: (f32, f32), cx: &App) -> PaneNode {
         let preferred = node.minimum_size(&|id| self.panes[&id].preferred_size(cx));
         let full_views = area.0 >= preferred.0 && area.1 >= preferred.1;
         node.fit(area, &|id| {
@@ -283,7 +335,7 @@ impl Workspace {
         {
             view.update(cx, |view, cx| view.suspend_control(cx));
         }
-        let Some((host, profiles, _)) = self.host_and_sessions(id) else {
+        let Some(host) = self.host_by_id_mut(id) else {
             return;
         };
         let index = index.min(host.tabs.len().saturating_sub(1));
@@ -297,7 +349,9 @@ impl Workspace {
             host.history.visit(tab.id);
         }
         host.active = index;
-        host.regroup(profiles, reveal);
+        if reveal {
+            host.reveal_selected_group();
+        }
         self.sync_tab_selection(true, window, cx);
     }
 
@@ -363,7 +417,7 @@ impl Workspace {
         } else {
             self.leave_library(window, cx);
         }
-        cx.notify();
+        window.refresh();
     }
 
     pub(super) fn leave_library(&mut self, window: &mut Window, cx: &mut App) {
@@ -386,6 +440,7 @@ impl Workspace {
             && tab.layout.is_split()
         {
             tab.zoomed = !tab.zoomed;
+            self.dismiss_menu(window, cx);
             self.mark_workspace_dirty(cx);
         }
         // Keep typing in the same field while zoom hides or restores neighbouring panes.
@@ -412,8 +467,12 @@ impl Workspace {
         let host = self.host(window);
         let tab = host.selected()?;
         let area = self.split_area(host, host.ui.area);
+        let mut tree = tab.layout.clone();
+        if let Some(drag) = host.ui.dragging {
+            drag.apply_split(&mut tree, &|id| self.panes[&id].minimum_size(cx));
+        }
         Some(SplitLayout {
-            tree: self.fitted_layout(tab, area, cx),
+            tree: self.fitted_layout(tree, area, cx),
             area,
             full: tab.layout.pane_ids().count() >= PaneNode::MAX_PANES,
         })
@@ -484,10 +543,35 @@ impl Workspace {
         actions
     }
 
-    fn finish_resize(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if self.ui_for_mut(window).dragging.take().is_some() {
+    pub(super) fn cancel_resize(&mut self, window: &mut Window) -> bool {
+        if self.ui_for_mut(window).dragging.take().is_none() {
+            return false;
+        }
+        window.refresh();
+        true
+    }
+
+    fn finish_resize(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let host = self
+            .detached
+            .get_mut(&window.window_handle().window_id())
+            .unwrap_or(&mut self.primary);
+        let Some(drag) = host.ui.dragging.take() else {
+            return;
+        };
+        cx.stop_propagation();
+        if !window.is_window_active() {
+            window.refresh();
+            return;
+        }
+        let changed = match drag {
+            DividerDrag::Panel { .. } => drag.apply_panel(&mut host.ui.panels),
+            DividerDrag::Split { .. } => host.tabs.get_mut(host.active).is_some_and(|tab| {
+                drag.apply_split(&mut tab.layout, &|id| self.panes[&id].minimum_size(cx))
+            }),
+        };
+        if changed {
             self.mark_workspace_dirty(cx);
-            cx.stop_propagation();
         }
     }
 
@@ -498,6 +582,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if event.button == MouseButton::Left {
+            if window.is_window_active() {
+                self.resize_divider(event.position, window, cx);
+            }
             self.finish_resize(window, cx);
         }
     }
@@ -515,6 +602,20 @@ impl Workspace {
         }
     }
 
+    fn split_pointer(
+        &self,
+        window: &Window,
+        id: usize,
+        position: gpui::Point<gpui::Pixels>,
+    ) -> Option<(f32, f32)> {
+        let (axis, bounds) = self.ui_for(window).split_bounds.get(&id)?;
+        let (distance, extent) = match axis {
+            Axis::Horizontal => (position.x - bounds.left(), bounds.size.width),
+            Axis::Vertical => (position.y - bounds.top(), bounds.size.height),
+        };
+        Some((distance.into(), extent.into()))
+    }
+
     pub(super) fn drag_resize(
         &mut self,
         event: &MouseMoveEvent,
@@ -522,70 +623,65 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // The compositor can deliver the release to a different window.
-        if self.ui_for(window).dragging.is_some()
-            && (!event.dragging() || !window.is_window_active())
-        {
-            self.finish_resize(window, cx);
-            return;
-        }
-        if let Some(DragTarget::Panel {
-            panel,
-            start_x,
-            start_width,
-        }) = self.ui_for(window).dragging
-        {
-            let viewport = WindowFrame::new(window).content_size(window.viewport_size());
-            let available = WorkspaceLayout::dock_space(
-                f32::from(viewport.width),
-                self.preferred_content_width(window, cx),
-            );
-            let width = panel.resized_width(
-                start_width,
-                f32::from(event.position.x - start_x),
-                available,
-            );
-            match panel {
-                DockPanel::Connections => self.ui_for_mut(window).panels.sidebar_width = width,
-                DockPanel::Tools => self.ui_for_mut(window).panels.files_width = width,
-            }
-            cx.notify();
-            return;
-        }
-        if let Some(DragTarget::Split(id)) = self.ui_for(window).dragging
-            && let Some(&(axis, bounds)) = self.ui_for(window).split_bounds.get(&id)
-        {
-            let ratio = match axis {
-                Axis::Horizontal => {
-                    f32::from(event.position.x - bounds.left()) / f32::from(bounds.size.width)
-                }
-                Axis::Vertical => {
-                    f32::from(event.position.y - bounds.top()) / f32::from(bounds.size.height)
-                }
-            };
-            let leaf = |id| self.panes[&id].minimum_size(cx);
-            let host = window.window_handle().window_id();
-            let tab = if let Some(host) = self.detached.get_mut(&host) {
-                host.tabs.get_mut(host.active)
+        if self.ui_for(window).dragging.is_some() {
+            if event.dragging() && window.is_window_active() {
+                self.resize_divider(event.position, window, cx);
             } else {
-                self.primary.tabs.get_mut(self.primary.active)
-            };
-            if let Some(tab) = tab {
-                let extent = f32::from(match axis {
-                    Axis::Horizontal => bounds.size.width,
-                    Axis::Vertical => bounds.size.height,
-                });
-                tab.layout.set_ratio(id, ratio, extent, &leaf);
+                self.finish_resize(window, cx);
             }
-            cx.notify();
-            return;
-        }
-        let focused = self.window_focus(window);
-        if let Some(Pane::Terminal(p)) = self.panes.get(&focused) {
+        } else if let Some(Pane::Terminal(p)) = self.panes.get(&self.window_focus(window)) {
             p.update(cx, |p, cx| {
                 p.drag_selection(event.position, false, window, cx)
             });
         }
     }
+
+    fn resize_divider(
+        &mut self,
+        position: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &App,
+    ) {
+        let Some(mut drag) = self.ui_for(window).dragging else {
+            return;
+        };
+        // Keep the saved dimensions when the pointer only slides along the divider.
+        let changed = match &mut drag {
+            DividerDrag::Panel {
+                panel,
+                start_x,
+                start_width,
+                preview,
+            } => {
+                let width = (position.x != *start_x).then(|| {
+                    let viewport = WindowFrame::new(window).content_size(window.viewport_size());
+                    let available = WorkspaceLayout::dock_space(
+                        viewport.width.into(),
+                        self.preferred_content_width(window, cx),
+                    );
+                    panel.resized_width(*start_width, (position.x - *start_x).into(), available)
+                });
+                std::mem::replace(preview, width) != width
+            }
+            DividerDrag::Split {
+                id,
+                offset,
+                start,
+                preview,
+            } => {
+                let Some((distance, extent)) = self.split_pointer(window, *id, position) else {
+                    return;
+                };
+                let ratio = (distance != *start).then_some(((distance - *offset) / extent, extent));
+                std::mem::replace(preview, ratio) != ratio
+            }
+        };
+        if changed {
+            self.ui_for_mut(window).dragging = Some(drag);
+            window.refresh();
+        }
+    }
+
     pub(super) fn panel_divider(
         &self,
         panel: DockPanel,
@@ -606,16 +702,52 @@ impl Workspace {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                    this.ui_for_mut(window).dragging = Some(DragTarget::Panel {
+                    this.ui_for_mut(window).dragging = Some(DividerDrag::Panel {
                         panel,
                         start_x: event.position.x,
                         start_width: width,
+                        preview: None,
                     });
                     cx.stop_propagation();
                 }),
             )
             .into_any_element()
     }
+
+    fn pane_switcher_key(
+        &mut self,
+        buttons: &[gpui::FocusHandle],
+        scroll: &gpui::ScrollHandle,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let direction = match ui::popup::command_key(event) {
+            Some("escape") => {
+                if self.host_state(window).shortcuts.consume(event, window, cx) {
+                    self.activate_pane(window, cx);
+                }
+                return;
+            }
+            Some("left") => "up",
+            Some("right") => "down",
+            Some(key @ ("home" | "end")) => key,
+            _ => return,
+        };
+        let current = buttons.iter().position(|button| button.is_focused(window));
+        if let Some(index) = ui::list_destination(direction, current, buttons.len(), 1) {
+            window.prevent_default();
+            cx.stop_propagation();
+            if current == Some(index) {
+                // Manual scrolling can hide a button without changing focus.
+                scroll.scroll_to_item(index);
+                window.refresh();
+            } else {
+                buttons[index].focus(window, cx);
+            }
+        }
+    }
+
     pub(super) fn render_pane_switcher(
         &self,
         window: &mut Window,
@@ -633,6 +765,7 @@ impl Workspace {
         let state = window.use_state(cx, |_, _| (gpui::ScrollHandle::new(), None));
         let scroll = state.read(cx).0.clone();
         let mut target = None;
+        let mut pane_buttons = Vec::new();
         let (tabs, active) = self.window_tabs(window.window_handle().window_id());
         if let Some(tab) = tabs.get(active) {
             let panes = tab
@@ -644,7 +777,9 @@ impl Workspace {
                     cx.focus_handle().tab_stop(true)
                 });
                 // Tab previews a button. Keep its pane inactive until GPUI delivers a click.
-                let focused = focus.read(cx).is_focused(window);
+                let focus = focus.read(cx);
+                let focused = focus.is_focused(window);
+                pane_buttons.push(focus.clone());
                 if focused || (target.is_none() && id == tab.focused) {
                     target = Some((id, position, focused));
                 }
@@ -655,7 +790,7 @@ impl Workspace {
                         .id(("compact-pane", id))
                         .debug_selector(move || format!("compact-pane-{position}"))
                         .tooltip(ui::hint(self.pane_display_name(id).unwrap_or_default()))
-                        .track_focus(focus.read(cx))
+                        .track_focus(focus)
                         .h_full()
                         .max_w(px(200.))
                         .flex_shrink_0()
@@ -670,7 +805,9 @@ impl Workspace {
                             d.bg(rgb(ui::colors().selected))
                                 .text_color(rgb(ui::colors().accent))
                         })
-                        .focus(|d| d.bg(rgb(ui::colors().selected)))
+                        .border_b_2()
+                        .border_color(gpui::rgba(0))
+                        .focus(|d| d.border_color(rgb(ui::colors().accent)))
                         .hover(|d| d.bg(rgb(ui::colors().hover)))
                         .child(ui::icon(glyph))
                         .child(self.session_label(id, &profile.name))
@@ -700,13 +837,23 @@ impl Workspace {
             }
             *previous = target;
         });
+        let navigation_scroll = scroll.clone();
         let strip = strip
             .when_some(target, |strip, (_, position, _)| {
                 ui::reveal_on_resize(strip, &scroll, position, cx)
             })
-            .id("compact-pane-switcher")
+            // Keep the focused pane button and scroll offset across Alt+Tab,
+            // but retire GPUI's pending Enter/Space press on its old controls.
+            .id((
+                "compact-pane-switcher",
+                usize::from(window.is_window_active()),
+            ))
             .debug_selector(|| "compact-pane-switcher".into())
             .track_focus(&self.ui_for(window).switcher)
+            .map(ui::ignore_activation_repeats)
+            .capture_key_down(cx.listener(move |this, event, window, cx| {
+                this.pane_switcher_key(&pane_buttons, &navigation_scroll, event, window, cx);
+            }))
             .overflow_x_scroll();
         ui::scrollable(strip, Some(scroll)).into_any_element()
     }
@@ -734,8 +881,17 @@ impl Workspace {
                     |leaf| leaf.child(super::chrome::tab_drag::pane_site(*id, self, window, cx)),
                 )
                 .children(self.render_reconnect_progress(*id, cx))
-                .when(*id == self.window_focus(window), |pane| {
-                    pane.children(self.session_authentication(window, cx).cloned())
+                .map(|pane| {
+                    if *id == self.window_focus(window) {
+                        return pane.children(self.session_authentication(window, cx).cloned());
+                    }
+                    // A neighboring pane takes focus on mouse-down, cancelling a pending paste.
+                    pane.capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                        if this.input_composing(window, cx) {
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }))
                 })
                 .into_any_element(),
             PaneNode::Split {
@@ -747,6 +903,7 @@ impl Workspace {
             } => {
                 let id = *id;
                 let axis = *axis;
+                let split_ratio = *ratio;
                 let weak = cx.weak_entity();
                 let (first_size, second_size) = match axis {
                     Axis::Horizontal => (
@@ -814,8 +971,18 @@ impl Workspace {
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    this.ui_for_mut(window).dragging = Some(DragTarget::Split(id));
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    if let Some((distance, extent)) =
+                                        this.split_pointer(window, id, event.position)
+                                    {
+                                        this.ui_for_mut(window).dragging =
+                                            Some(DividerDrag::Split {
+                                                id,
+                                                offset: distance - split_ratio * extent,
+                                                start: distance,
+                                                preview: None,
+                                            });
+                                    }
                                     cx.stop_propagation();
                                 }),
                             ),
@@ -853,8 +1020,69 @@ mod tests {
     use super::*;
     use gpui::{point, size};
 
+    fn split_divider(
+        owner: &gpui::Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> gpui::Point<gpui::Pixels> {
+        cx.update(|window, cx| {
+            let ws = owner.read(cx);
+            let PaneNode::Split { id, ratio, .. } = ws.split_layout(window, cx).unwrap().tree
+            else {
+                panic!("expected a split");
+            };
+            let (axis, bounds) = ws.ui_for(window).split_bounds[&id];
+            match axis {
+                Axis::Horizontal => point(
+                    bounds.left() + bounds.size.width * ratio + px(2.),
+                    bounds.center().y,
+                ),
+                Axis::Vertical => point(
+                    bounds.center().x,
+                    bounds.top() + bounds.size.height * ratio + px(2.),
+                ),
+            }
+        })
+    }
+
+    fn drag_divider(
+        cx: &mut gpui::VisualTestContext,
+        start: gpui::Point<gpui::Pixels>,
+        end: gpui::Point<gpui::Pixels>,
+    ) {
+        cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+    }
+
     #[gpui::test]
-    fn split_release_outside_the_window_cannot_resize_on_hover(app: &mut gpui::TestAppContext) {
+    fn escape_cancels_split_resize_without_closing_terminal_search(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        cx.simulate_resize(size(px(1600.), px(800.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.split(Axis::Horizontal, window, cx);
+            ws.panes[&ws.primary.focused()].open_search(window, cx);
+        });
+        cx.run_until_parked();
+        let search = cx.update(|window, cx| window.focused(cx).unwrap());
+        let start = split_divider(&owner, cx);
+        let end = start + point(px(85.), px(0.));
+        drag_divider(cx, start, end);
+        assert_ne!(split_divider(&owner, cx), start);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(
+            cx.update(|window, _| search.is_focused(window)),
+            "resize Escape closed Find"
+        );
+        assert_eq!(split_divider(&owner, cx), start);
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(split_divider(&owner, cx), start);
+    }
+
+    #[gpui::test]
+    fn zooming_during_a_split_drag_keeps_the_last_committed_layout(app: &mut gpui::TestAppContext) {
         let (_dir, owner, ref mut cx) = workspace(app, Default::default());
         cx.simulate_resize(size(px(1600.), px(800.)));
         owner.update_in(cx, |ws, window, cx| {
@@ -862,29 +1090,132 @@ mod tests {
             ws.split(Axis::Horizontal, window, cx);
         });
         cx.run_until_parked();
-        let divider = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|window, cx| {
-                let ws = owner.read(cx);
-                let PaneNode::Split { id, ratio, .. } = ws.split_layout(window, cx).unwrap().tree
-                else {
-                    panic!("expected a split");
-                };
-                let (_, bounds) = ws.ui_for(window).split_bounds[&id];
-                point(
-                    bounds.left() + bounds.size.width * ratio + px(2.),
-                    bounds.center().y,
-                )
+        let start = split_divider(&owner, cx);
+        let end = start + point(px(85.), px(0.));
+        drag_divider(cx, start, end);
+        assert_ne!(split_divider(&owner, cx), start);
+        cx.simulate_keystrokes("ctrl-shift-enter");
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().zoomed));
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("ctrl-shift-enter");
+        cx.run_until_parked();
+        assert_eq!(split_divider(&owner, cx), start);
+    }
+
+    #[gpui::test]
+    fn divider_previews_are_not_saved_before_release(app: &mut gpui::TestAppContext) {
+        let mut config = rustterm::config::AppConfig::default();
+        config.settings.sidebar_visible = true;
+        config.settings.sidebar_width = 300.;
+        let (_dir, owner, ref mut cx) = workspace(app, config);
+        cx.simulate_resize(size(px(1600.), px(800.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.split(Axis::Vertical, window, cx);
+        });
+        cx.run_until_parked();
+        let saved = |cx: &mut gpui::VisualTestContext| {
+            owner.read_with(cx, |ws, cx| {
+                let snapshot = ws.workspace_for_profiles(&ws.config.profiles, cx);
+                let window = &snapshot.windows[0];
+                (window.panels, window.tabs[0].layout.clone())
             })
         };
-        for outside_release in [true, false] {
+        for panel in [false, true] {
+            let divider = |cx: &mut gpui::VisualTestContext| {
+                if !panel {
+                    return split_divider(&owner, cx);
+                }
+                cx.update(|window, cx| {
+                    let content = WindowFrame::new(window).content_bounds(window.viewport_size());
+                    let width = owner
+                        .read(cx)
+                        .session_layout(window, false, cx)
+                        .dock_width()
+                        .unwrap();
+                    point(content.right() - px(width + 2.), content.center().y)
+                })
+            };
+            let before = saved(cx);
+            let start = divider(cx);
+            let end = start + point(px(40.), px(40.));
+            cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            let preview = divider(cx);
+            assert_ne!(preview, start);
+            assert_eq!(saved(cx), before, "autosave kept an unfinished drag");
+            cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert_eq!(divider(cx), preview);
+            assert_ne!(saved(cx), before);
+        }
+    }
+
+    #[gpui::test]
+    fn interrupting_a_tool_resize_drops_the_unfinished_drag(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        cx.simulate_resize(size(px(1400.), px(800.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_session_tool(super::super::SessionTool::Commands, window, cx);
+        });
+        cx.run_until_parked();
+        let dock = cx.debug_bounds("session-utility").unwrap();
+        let start = dock.left_center() - point(px(2.), px(0.));
+        let end = start - point(px(60.), px(0.));
+        drag_divider(cx, start, end);
+        assert_ne!(cx.debug_bounds("session-utility").unwrap(), dock);
+        crate::app::switch_windows(cx);
+        cx.simulate_mouse_move(end, None, Default::default());
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("session-utility").unwrap(), dock);
+
+        drag_divider(cx, start, end);
+        assert_ne!(cx.debug_bounds("session-utility").unwrap(), dock);
+        owner.update_in(cx, |ws, window, cx| ws.close_utility_panel(window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-utility").is_none());
+        cx.simulate_mouse_up(end, MouseButton::Left, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            ws.open_session_tool(super::super::SessionTool::Commands, window, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.debug_bounds("session-utility").unwrap(), dock);
+    }
+
+    #[gpui::test]
+    fn split_drag_keeps_the_grab_point_and_stops_after_an_outside_release(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        cx.simulate_resize(size(px(1600.), px(800.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.split(Axis::Horizontal, window, cx);
+        });
+        cx.run_until_parked();
+        let divider = |cx: &mut gpui::VisualTestContext| split_divider(&owner, cx);
+        for release_y in [Some(px(240.)), Some(px(-2.)), None] {
             let start = divider(cx);
             let end = point(start.x + px(60.), start.y);
             cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
             cx.simulate_mouse_move(end, MouseButton::Left, Default::default());
             cx.run_until_parked();
-            assert!(divider(cx).x > start.x + px(50.));
-            if outside_release {
-                cx.simulate_mouse_up(point(end.x, px(-2.)), MouseButton::Left, Default::default());
+            let moved = divider(cx);
+            assert!(
+                (moved.x - end.x).abs() < px(0.01),
+                "grab point moved from {end:?} to {moved:?}"
+            );
+            if let Some(y) = release_y {
+                let release = point(end.x + px(20.), y);
+                cx.simulate_mouse_up(release, MouseButton::Left, Default::default());
+                cx.run_until_parked();
+                assert!(
+                    (divider(cx).x - release.x).abs() < px(0.01),
+                    "divider stopped at {moved:?} before release at {release:?}"
+                );
             }
             let released = divider(cx);
             cx.simulate_mouse_move(start, None, Default::default());
@@ -892,8 +1223,49 @@ mod tests {
             assert_eq!(
                 divider(cx),
                 released,
-                "resized on hover, outside release={outside_release}"
+                "resized on hover, release={release_y:?}"
             );
+        }
+    }
+
+    #[gpui::test]
+    fn sliding_along_a_fitted_divider_preserves_the_split_ratio(app: &mut gpui::TestAppContext) {
+        for (axis, resize, along) in [
+            (
+                Axis::Horizontal,
+                point(px(220.), px(0.)),
+                point(px(0.), px(3.)),
+            ),
+            (
+                Axis::Vertical,
+                point(px(0.), px(170.)),
+                point(px(3.), px(0.)),
+            ),
+        ] {
+            let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+            let large = size(px(1600.), px(800.));
+            cx.simulate_resize(large);
+            owner.update_in(cx, |ws, window, cx| {
+                window.activate_window();
+                ws.split(axis, window, cx);
+            });
+            cx.run_until_parked();
+            let start = split_divider(&owner, cx);
+            cx.simulate_mouse_down(start, MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(start + resize, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            let expanded = split_divider(&owner, cx);
+            assert_ne!(expanded, start);
+            cx.simulate_resize(size(px(750.), px(520.)));
+            cx.run_until_parked();
+            let constrained = split_divider(&owner, cx);
+            cx.simulate_click(constrained, Default::default());
+            cx.simulate_mouse_down(constrained, MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(constrained + along, MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(constrained + along, MouseButton::Left, Default::default());
+            cx.simulate_resize(large);
+            cx.run_until_parked();
+            assert_eq!(split_divider(&owner, cx), expanded, "{axis:?}");
         }
     }
 
@@ -931,6 +1303,36 @@ mod tests {
             assert!(strip.contains_focused(window, cx) && !strip.is_focused(window));
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn clicking_a_neighboring_split_keeps_a_pending_search_paste(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+        cx.simulate_resize(size(px(1580.), px(760.)));
+        let right = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.split(Axis::Horizontal, window, cx);
+            ws.panes[&ws.primary.focused()].open_search(window, cx);
+            ws.primary.focused()
+        });
+        cx.run_until_parked();
+        cx.simulate_input("log X");
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("shift-left ctrl-v");
+        let left = point(px(140.), px(220.));
+        cx.simulate_click(left, Default::default());
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), right);
+        cx.update(|_, cx| copy.publish("42".into(), cx));
+        cx.run_until_parked();
+        cx.simulate_click(left, Default::default());
+        cx.run_until_parked();
+        assert_ne!(owner.read_with(cx, |ws, _| ws.primary.focused()), right);
+        cx.simulate_keystrokes("ctrl-shift-j");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("log 42"));
     }
 
     #[gpui::test]
@@ -984,6 +1386,65 @@ mod tests {
     }
 
     #[gpui::test]
+    fn compact_pane_arrows_preview_and_reveal_before_enter_switches(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = compact_panes(app);
+        let panes = owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().layout.leaves());
+        focus_first_button(&owner, cx);
+        let strip = cx.debug_bounds("compact-pane-switcher").unwrap();
+        for (keys, button) in [
+            ("end right", "compact-pane-2"),
+            ("home left", "compact-pane-0"),
+            ("right right", "compact-pane-2"),
+            ("left shift-left", "compact-pane-1"),
+        ] {
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            let bounds = cx.debug_bounds(button).unwrap();
+            assert!(
+                bounds.left() >= strip.left() && bounds.right() <= strip.right(),
+                "{keys}"
+            );
+            cx.update(|window, cx| {
+                let ws = owner.read(cx);
+                assert!(ws.ui_for(window).switcher.contains_focused(window, cx));
+                assert_eq!(ws.primary.focused(), panes[0]);
+            });
+        }
+        cx.simulate_keystrokes("enter");
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), panes[0]);
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), panes[1]);
+    }
+
+    #[gpui::test]
+    fn compact_pane_end_brings_a_hidden_last_button_back_into_view(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = compact_panes(app);
+        focus_first_button(&owner, cx);
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        let strip = cx.debug_bounds("compact-pane-switcher").unwrap();
+        let last_visible = |cx: &mut gpui::VisualTestContext| {
+            cx.debug_bounds("compact-pane-2").unwrap().right() <= strip.right()
+        };
+        assert!(last_visible(cx));
+        cx.simulate_event(gpui::ScrollEvent {
+            position: strip.center(),
+            delta: gpui::ScrollDelta::Lines(point(0., 20.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(!last_visible(cx));
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        assert!(last_visible(cx));
+    }
+
+    #[gpui::test]
     fn compact_pane_activation_requires_an_unmodified_key_release(app: &mut gpui::TestAppContext) {
         let (_dir, owner, ref mut cx) = compact_panes(app);
         let panes = owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().layout.leaves());
@@ -1008,6 +1469,97 @@ mod tests {
                 "{chord} up"
             );
         }
+    }
+
+    #[gpui::test]
+    fn compact_pane_activation_does_not_follow_a_window_switch(app: &mut gpui::TestAppContext) {
+        for key in ["enter", "space"] {
+            let (_dir, owner, ref mut cx) = compact_panes(app);
+            let panes = owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().layout.leaves());
+            focus_first_button(&owner, cx);
+            cx.simulate_keystrokes("tab");
+            let release = |cx: &mut gpui::VisualTestContext| {
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                });
+            };
+            for repeated in [false, true] {
+                cx.simulate_keystrokes(key);
+                cx.deactivate_window();
+                cx.update(|window, _| window.activate_window());
+                cx.run_until_parked();
+                if repeated {
+                    crate::app::repeat_key(cx, key);
+                }
+                release(cx);
+                assert_eq!(
+                    owner.read_with(cx, |ws, _| ws.primary.focused()),
+                    panes[0],
+                    "{key}"
+                );
+            }
+            cx.simulate_keystrokes(key);
+            release(cx);
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.focused()),
+                panes[1],
+                "{key}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn leaving_the_compact_switcher_restores_the_search_field_and_selection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for expand in [false, true] {
+            let (_dir, owner, ref mut cx) = compact_panes(app);
+            let switcher = owner.update_in(cx, |ws, window, cx| {
+                ws.panes[&ws.primary.focused()].open_search(window, cx);
+                ws.ui_for(window).switcher.clone()
+            });
+            cx.run_until_parked();
+            cx.simulate_input("log X");
+            let search = cx.update(|window, cx| window.focused(cx).unwrap());
+            cx.simulate_keystrokes("shift-left");
+            assert!((0..12).any(|_| {
+                cx.simulate_keystrokes("shift-tab");
+                cx.run_until_parked();
+                cx.update(|window, cx| switcher.contains_focused(window, cx))
+            }));
+            cx.simulate_keystrokes("left");
+            if expand {
+                cx.simulate_resize(size(px(1960.), px(900.)));
+                cx.run_until_parked();
+                assert!(cx.debug_bounds("compact-pane-switcher").is_none());
+            } else {
+                cx.simulate_keystrokes("escape");
+            }
+            cx.run_until_parked();
+            assert!(cx.update(|window, _| search.is_focused(window)));
+            cx.simulate_input("42");
+            cx.simulate_keystrokes("ctrl-a ctrl-c");
+            let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+            assert_eq!(copied.as_deref(), Some("log 42"));
+        }
+    }
+
+    #[gpui::test]
+    fn compact_pane_escape_returns_to_the_current_session(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = compact_panes(app);
+        let first = owner.read_with(cx, |ws, _| ws.primary.focused());
+        focus_first_button(&owner, cx);
+        cx.simulate_keystrokes("tab tab escape");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert_eq!(ws.primary.focused(), first);
+            assert!(
+                ws.panes[&first]
+                    .focus_handle(cx)
+                    .contains_focused(window, cx)
+            );
+        });
     }
 
     #[gpui::test]

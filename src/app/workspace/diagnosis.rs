@@ -169,6 +169,8 @@ impl Workspace {
                 let shared_gateway =
                     matches!(step, Step::Vpn | Step::Proxy) && profile.vpn_profile.is_some();
                 ws.edit_profile(profile.into(), window, cx);
+                // Apply the dialog's default focus before selecting the field for this failure.
+                ws.bind_modal(window, cx);
                 if let Some(Modal::Profile {
                     form,
                     retry: pending,

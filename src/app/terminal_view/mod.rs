@@ -48,6 +48,15 @@ use std::sync::Arc;
 const PADDING: f32 = 8.;
 const MAX_RETAINED_RUNS: usize = 8;
 
+pub(super) fn configure_history(settings: &Settings) {
+    let bytes = settings.global_history_bytes;
+    // Parallel GPUI tests run independent apps in one process. Give each
+    // worker one app's allowance in the process-wide session registry.
+    #[cfg(test)]
+    let bytes = bytes.saturating_mul(std::thread::available_parallelism().map_or(1, usize::from));
+    Session::set_global_history_budget(bytes);
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TerminalKind {
     Local,
@@ -84,6 +93,10 @@ pub struct TerminalView {
     window_state: WindowState,
     selection_drag: Option<input::SelectionDrag>,
     search_input: Entity<TextInput>,
+    search_focus: FocusHandle,
+    search_command_focus: FocusHandle,
+    search_history_focus: FocusHandle,
+    search_navigation_focus: FocusHandle,
     search_seed: search::Seed,
     search_origin: Option<search::Origin>,
     search_enter_pressed: bool,

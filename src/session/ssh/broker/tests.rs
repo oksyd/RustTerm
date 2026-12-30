@@ -191,10 +191,12 @@ impl server::Handler for Server {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum WireFault {
     Stalled,
     Reset,
+    PauseUntil(Mutex<Pin<Box<tokio::time::Sleep>>>),
+    PauseFlush(Mutex<Pin<Box<tokio::time::Sleep>>>),
 }
 
 // Measure the encrypted stream. A blocked upstream write can be released only
@@ -226,7 +228,14 @@ impl AsyncWrite for Wire {
         let result = match self.1.fault.get() {
             Some(WireFault::Stalled) => Poll::Pending,
             Some(WireFault::Reset) => Poll::Ready(Err(io::ErrorKind::ConnectionReset.into())),
-            None => Pin::new(&mut self.0).poll_write(cx, buf),
+            Some(WireFault::PauseUntil(timer))
+                if timer.lock().unwrap().as_mut().poll(cx).is_pending() =>
+            {
+                Poll::Pending
+            }
+            None | Some(WireFault::PauseUntil(_) | WireFault::PauseFlush(_)) => {
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
         };
         if result.is_pending() {
             self.1.upload_blocked.notify_one();
@@ -234,6 +243,9 @@ impl AsyncWrite for Wire {
         result
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if let Some(WireFault::PauseFlush(timer)) = self.1.fault.get() {
+            std::task::ready!(timer.lock().unwrap().as_mut().poll(cx));
+        }
         Pin::new(&mut self.0).poll_flush(cx)
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -268,9 +280,10 @@ struct Fixture {
     shell: Channel<client::Msg>,
     sftp: mpsc::Sender<OpenRequest>,
     forwards: mpsc::Sender<ForwardRequest>,
-    tunnel: mpsc::Sender<TcpRequest>,
+    discovery: Option<crate::session::exec::ExecClient>,
+    tunnel: crate::network::TunnelConnector,
     latency: tokio::sync::watch::Receiver<super::super::SshLatency>,
-    resources: ResourceClient,
+    resources: Option<ResourceClient>,
     stop: CancellationToken,
     broker: JoinHandle<Result<(), russh::Error>>,
     server: JoinHandle<()>,
@@ -316,7 +329,8 @@ impl Fixture {
         let (local, remote) = tokio::io::duplex(64 * 1024);
         let local = Wire(local, peer.clone());
         let stop = CancellationToken::new();
-        let local = traffic.stream(local, stop.clone());
+        let local = traffic.transport(Box::new(local), stop.clone());
+        let upload = local.upload();
         let client_config = traffic.client_config(0, 3);
         let server_peer = peer.clone();
         let server = tokio::spawn(async move {
@@ -339,9 +353,12 @@ impl Fixture {
         let shell = handle.channel_open_session().await.unwrap();
         let (sftp, sftp_rx) = mpsc::channel(16);
         let (forwards, forwards_rx) = mpsc::channel(32);
-        let (tunnel, tunnel_rx) = mpsc::channel(32);
+        let (discovery, probes) =
+            crate::session::exec::ExecClient::new(protection, stop.clone()).unzip();
+        let (tunnel, tunnel_rx) =
+            crate::network::TunnelConnector::channel(stop.clone(), Arc::default(), upload);
         let (latency_tx, latency) = tokio::sync::watch::channel(Default::default());
-        let (resources, resources_rx) = ResourceClient::new(stop.clone());
+        let (resources, resources_rx) = ResourceClient::new(protection, stop.clone()).unzip();
         let cancelled = stop.clone();
         let broker = tokio::spawn(async move {
             if tunnel_mode {
@@ -357,8 +374,8 @@ impl Fixture {
                 // A shared handle exercises each broker's request semantics;
                 // transport isolation is tested with distinct connections.
                 tokio::join!(
-                    run_shell(&handle, sftp_rx, resources_rx, protection, &cancelled),
-                    run_forwarding(&handle, forwards_rx, &cancelled, open_timeout),
+                    run_shell(&handle, sftp_rx, resources_rx, &cancelled),
+                    run_forwarding(&handle, forwards_rx, probes, &cancelled, open_timeout),
                 );
             }
             let _ = handle
@@ -371,6 +388,7 @@ impl Fixture {
             shell,
             sftp,
             forwards,
+            discovery,
             tunnel,
             latency,
             resources,
@@ -380,17 +398,11 @@ impl Fixture {
         }
     }
 
-    async fn desktop(&self) -> russh::ChannelStream<client::Msg> {
-        let (reply, ready) = oneshot::channel();
+    async fn desktop(&self) -> crate::network::tunnel::DirectTcpStream {
         self.tunnel
-            .send(TcpRequest {
-                host: "desktop.example".into(),
-                port: 3389,
-                reply,
-            })
+            .open("desktop.example".into(), 3389)
             .await
-            .unwrap();
-        ready.await.unwrap().unwrap()
+            .unwrap()
     }
 
     async fn open_forward(&self, host: &str) -> Result<russh::ChannelStream<client::Msg>, String> {
@@ -503,7 +515,7 @@ async fn stalled_sftp_opens_are_bounded_and_do_not_block_forwarding_or_the_shell
             .await
             .unwrap();
         assert!(matches!(receive.await.unwrap(), Err(SftpError::Busy)));
-        let mut sample = Box::pin(fixture.resources.sample(false));
+        let mut sample = Box::pin(fixture.resources.as_ref().unwrap().sample(false));
         loop {
             let changed = fixture.peer.changed.notified();
             if fixture.peer.held.lock().unwrap().len() == MAX_SFTP_OPENS + 1 {
@@ -541,7 +553,7 @@ async fn resource_exec_cancellation_preserves_the_shell_and_allows_resampling() 
     tokio::time::timeout(Duration::from_secs(3), async {
         let mut fixture = Fixture::new(false).await;
         fixture.peer.stall_exec.store(true, Ordering::SeqCst);
-        let client = fixture.resources.clone();
+        let client = fixture.resources.as_ref().unwrap().clone();
         let mut sample = Box::pin(client.sample(false));
         tokio::select! {
             result = &mut sample => panic!("exec was not held: {result:?}"),
@@ -577,7 +589,7 @@ async fn unsupported_host_is_probed_once_per_ssh_session() {
             *fixture.peer.resource_output.lock().unwrap() = b"RTRES_UNSUPPORTED\n".to_vec();
             for disks in [false, true, false] {
                 assert!(matches!(
-                    fixture.resources.clone().sample(disks).await,
+                    fixture.resources.as_ref().unwrap().sample(disks).await,
                     Err(ResourceError::Unsupported)
                 ));
             }
@@ -595,14 +607,14 @@ async fn resource_output_limit_and_nonzero_exit_do_not_disconnect_the_shell() {
         let mut fixture = Fixture::new(false).await;
         *fixture.peer.resource_output.lock().unwrap() = vec![b'x'; 128 * 1024 + 1];
         assert!(matches!(
-            fixture.resources.sample(false).await,
+            fixture.resources.as_ref().unwrap().sample(false).await,
             Err(ResourceError::OutputLimit)
         ));
         fixture.echo().await;
         fixture.peer.resource_output.lock().unwrap().clear();
         fixture.peer.resource_exit.store(17, Ordering::SeqCst);
         assert!(matches!(
-            fixture.resources.sample(false).await,
+            fixture.resources.as_ref().unwrap().sample(false).await,
             Err(ResourceError::ExitStatus(17))
         ));
         assert!(!fixture.stop.is_cancelled());
@@ -758,6 +770,119 @@ async fn rdp_simultaneous_frame_and_upload_finish_when_both_socket_buffers_fill(
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_blocked_input_write_does_not_freeze_incoming_desktop_pixels() {
+    let fixture = Fixture::desktop_tunnel().await;
+    let mut desktop = fixture.desktop().await;
+    desktop.write_all(b"duplex").await.unwrap();
+    fixture.peer.ready_for_upload.notified().await;
+    // The server sends a whole window of desktop updates only after the
+    // client's input actually hits a blocked socket. No later upload is needed.
+    fixture.peer.fault.set(WireFault::Stalled).unwrap();
+    desktop.write_all(b"input").await.unwrap();
+    let mut pixels = vec![0; 256 * 1024];
+    tokio::time::timeout(Duration::from_millis(500), desktop.read_exact(&mut pixels))
+        .await
+        .expect("inbound pixels waited for an unrelated outbound write")
+        .unwrap();
+    assert!(pixels.iter().all(|&byte| byte == 0x55));
+    let error = fixture.broker.await.unwrap().unwrap_err();
+    assert!(matches!(error, russh::Error::IO(e) if e.kind() == io::ErrorKind::TimedOut));
+    fixture.server.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn rdp_bulk_upload_preserves_inbound_pixels_and_recovers_on_the_same_tunnel() {
+    for size in [32, 64, 256] {
+        let mut fixture = Fixture::desktop_tunnel().await;
+        let mut stream = fixture.desktop().await;
+        fixture
+            .latency
+            .wait_for(|s| s.last_reply.is_some())
+            .await
+            .unwrap();
+        stream.write_all(b"duplex").await.unwrap();
+        fixture.peer.ready_for_upload.notified().await;
+        let pause = tokio::time::sleep(Duration::from_secs(2));
+        fixture
+            .peer
+            .fault
+            .set(WireFault::PauseUntil(Mutex::new(Box::pin(pause))))
+            .unwrap();
+        let (mut rx, mut tx) = tokio::io::split(stream);
+        let payload: Vec<_> = (0..size * 1024).map(|n| (n % 251) as u8).collect();
+        let upload = async {
+            tx.write_all(&payload).await.unwrap();
+            tx.write_all(b"input").await.unwrap();
+        };
+        let download = async {
+            let mut pixels = vec![0; 256 * 1024];
+            tokio::time::timeout(Duration::from_millis(500), rx.read_exact(&mut pixels))
+                .await
+                .unwrap_or_else(|_| panic!("{size} KiB upload blocked inbound pixels"))
+                .unwrap();
+            assert!(pixels.iter().all(|&b| b == 0x55));
+            fixture
+                .latency
+                .wait_for(|s| s.pending_since.is_some())
+                .await
+                .unwrap();
+            let mut echo = vec![0; payload.len()];
+            rx.read_exact(&mut echo).await.unwrap();
+            assert!(echo == payload);
+            fixture.peer.tunnel_input.notified().await;
+            fixture
+                .latency
+                .wait_for(|s| s.pending_since.is_none())
+                .await
+                .unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(upload, download)
+        })
+        .await
+        .expect("upload, input or ping failed to resume");
+        fixture.finish().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelled_upload_cannot_reserve_the_next_write_of_another_channel() {
+    let fixture = Fixture::desktop_tunnel().await;
+    let mut first = fixture.desktop().await;
+    let mut second = fixture.desktop().await;
+    first.write_u8(1).await.unwrap();
+    assert!(first.write_u8(2).now_or_never().is_none());
+    assert_eq!(first.read_u8().await.unwrap(), 1);
+    tokio::time::timeout(Duration::from_millis(500), second.write_u8(3))
+        .await
+        .expect("cancelled write still holds the next upload slot")
+        .unwrap();
+    assert_eq!(second.read_u8().await.unwrap(), 3);
+    assert!(first.read_u8().now_or_never().is_none());
+    fixture.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn desktop_releases_an_upload_as_soon_as_the_initial_flush_resumes() {
+    let fixture = Fixture::desktop_tunnel().await;
+    let mut stream = fixture.desktop().await;
+    let pause = tokio::time::sleep(Duration::from_millis(100));
+    fixture
+        .peer
+        .fault
+        .set(WireFault::PauseFlush(Mutex::new(Box::pin(pause))))
+        .unwrap();
+    stream.write_u8(1).await.unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), 1);
+    tokio::time::timeout(Duration::from_millis(500), stream.write_u8(2))
+        .await
+        .expect("upload needed an unrelated ping to resume")
+        .unwrap();
+    assert_eq!(stream.read_u8().await.unwrap(), 2);
+    fixture.finish().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn rdp_stalled_socket_closes_the_active_channel_and_reports_the_timeout() {
     desktop_write_failure(WireFault::Stalled, io::ErrorKind::TimedOut).await;
 }
@@ -804,18 +929,8 @@ async fn a_paused_ssh_peer_keeps_one_outstanding_probe_and_recovers() {
             .wait_for(|s| s.last_reply.is_some())
             .await
             .unwrap();
-        let (reply, response) = oneshot::channel();
-        fixture
-            .tunnel
-            .send(TcpRequest {
-                host: "paused.example".into(),
-                port: 3389,
-                reply,
-            })
-            .await
-            .unwrap();
         assert!(matches!(
-            response.await.unwrap(),
+            fixture.tunnel.open("paused.example".into(), 3389).await,
             Err((FailureKind::Timeout, _))
         ));
         let pending = *fixture
@@ -852,31 +967,15 @@ async fn stalled_tunnel_open_does_not_block_or_disconnect_other_destinations() {
 
     tokio::time::timeout(Duration::from_secs(3), async {
         let fixture = Fixture::new(true).await;
-        let (reply, stalled) = oneshot::channel();
-        fixture
+        let tunnel = fixture.tunnel.clone();
+        let mut stalled = std::pin::pin!(tunnel.open("held.example".into(), 22));
+        assert!(stalled.as_mut().now_or_never().is_none());
+        let mut stream = fixture
             .tunnel
-            .send(TcpRequest {
-                host: "held.example".into(),
-                port: 22,
-                reply,
-            })
+            .open("ready.example".into(), 22)
             .await
             .unwrap();
-        let (reply, ready) = oneshot::channel();
-        fixture
-            .tunnel
-            .send(TcpRequest {
-                host: "ready.example".into(),
-                port: 22,
-                reply,
-            })
-            .await
-            .unwrap();
-        let mut stream = ready.await.unwrap().unwrap();
-        assert!(matches!(
-            stalled.await.unwrap(),
-            Err((FailureKind::Timeout, _))
-        ));
+        assert!(matches!(stalled.await, Err((FailureKind::Timeout, _))));
         assert!(!fixture.stop.is_cancelled());
         stream.write_all(b"still connected").await.unwrap();
         let mut echo = [0; 15];
@@ -891,16 +990,45 @@ async fn stalled_tunnel_open_does_not_block_or_disconnect_other_destinations() {
 }
 
 #[tokio::test]
-async fn production_protection_rejects_resource_requests_before_opening_channels() {
+async fn production_forwarding_has_no_discovery_channel_and_supports_manual_forwards() {
     let fixture =
         Fixture::with_protection(false, crate::session::SessionProtection::Production).await;
     let channels = fixture.peer.sessions.load(Ordering::SeqCst);
-    for disks in [false, true] {
-        let result = tokio::time::timeout(Duration::from_secs(2), fixture.resources.sample(disks))
-            .await
-            .unwrap();
-        assert!(matches!(result, Err(ResourceError::Protected)));
-    }
+    assert!(fixture.discovery.is_none());
+    fixture.open_forward("manual.example").await.unwrap();
     assert_eq!(fixture.peer.sessions.load(Ordering::SeqCst), channels);
     assert!(fixture.peer.exec_commands.lock().unwrap().is_empty());
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn standard_forwarding_can_probe_the_remote_listeners() {
+    let fixture = Fixture::new(false).await;
+    let discovery = fixture.discovery.as_ref().unwrap();
+    let stream = discovery
+        .open(crate::session::exec::Probe::Listeners)
+        .await
+        .unwrap();
+    assert_eq!(fixture.peer.exec_commands.lock().unwrap().len(), 1);
+    drop(stream);
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn production_has_no_monitoring_client_but_can_open_sftp() {
+    let fixture =
+        Fixture::with_protection(false, crate::session::SessionProtection::Production).await;
+    assert!(fixture.resources.is_none());
+    let (reply, receive) = oneshot::channel();
+    fixture
+        .sftp
+        .send(OpenRequest {
+            reply,
+            cancel: CancellationToken::new(),
+        })
+        .await
+        .unwrap();
+    drop(receive.await.unwrap().unwrap());
+    assert!(fixture.peer.exec_commands.lock().unwrap().is_empty());
+    fixture.finish().await;
 }

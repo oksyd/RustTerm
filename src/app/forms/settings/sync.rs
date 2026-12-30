@@ -78,6 +78,7 @@ impl SyncForm {
             field.set_read_only(prefs.is_some(), cx);
         });
         self.saved = prefs;
+        self.restore = false;
         self.clear_secrets(cx);
     }
 
@@ -159,7 +160,6 @@ impl SyncForm {
 
     pub(crate) fn clear_secrets(&mut self, cx: &mut App) {
         self.clear_password_inputs(cx);
-        self.restore = false;
         self.recovery = Recovery::Closed;
     }
 }
@@ -195,7 +195,6 @@ impl SettingsForm {
     ) {
         self.values.clone_from(settings);
         self.initial.clone_from(settings);
-        self.fields.mark_saved(cx);
         self.custom_palette = None;
         self.sync.configuring_lock = false;
         if !self.lock.configured {
@@ -328,6 +327,43 @@ mod tests {
             }
             form
         })
+    }
+
+    #[gpui::test]
+    fn tab_reveals_sync_restore_and_recovery_before_activation(app: &mut gpui::TestAppContext) {
+        for (linked, id) in [(false, "sync-restore"), (true, "sync-recovery-toggle")] {
+            let (form, cx) = sync_page(app, linked);
+            cx.update(|window, _| window.activate_window());
+            cx.simulate_resize(gpui::size(px(850.), px(220.)));
+            cx.run_until_parked();
+            let scroll = form.read_with(cx, |form, _| form.scroll_handle());
+            let visible = |cx: &mut gpui::VisualTestContext| {
+                ui::fully_visible(cx.debug_bounds(id).unwrap(), scroll.bounds())
+            };
+            assert!(!visible(cx), "{id} should start offscreen");
+            cx.update(|window, cx| {
+                if linked {
+                    window.focus_prev(cx); // Disconnect
+                }
+                window.focus_prev(cx);
+            });
+            cx.run_until_parked();
+            assert!(visible(cx), "{id} received focus offscreen");
+            cx.simulate_keystrokes("space");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("space").unwrap(),
+            });
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let sync = &form.read(cx).sync;
+                let input = if linked {
+                    &sync.password
+                } else {
+                    &sync.remote_secret
+                };
+                assert!(input.read(cx).focus_handle().is_focused(window), "{id}");
+            });
+        }
     }
 
     #[gpui::test]
@@ -597,6 +633,52 @@ mod tests {
             assert!(!form.has_sync_edits(cx));
             assert!(form.allows_sync(SyncAction::Run(None), cx));
             assert!(!form.sync.include_credentials && !form.sync.include_keys);
+        });
+    }
+
+    #[gpui::test]
+    fn returning_to_sync_keeps_the_restore_choice_but_clears_both_passwords(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = sync_page(app, false);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_resize(gpui::size(px(920.), px(1100.)));
+        cx.run_until_parked();
+        let click = |cx: &mut gpui::VisualTestContext, id: &'static str| {
+            let target = cx.debug_bounds(id).expect(id);
+            cx.simulate_click(target.center(), Default::default());
+            cx.run_until_parked();
+        };
+        click(cx, "sync-address-input");
+        cx.simulate_input("https://example.invalid/personal.git");
+        click(cx, "sync-password-input");
+        cx.simulate_input("device password");
+        click(cx, "sync-restore");
+        cx.simulate_input("original password");
+        let run = SyncAction::Run(None);
+        assert!(form.read_with(cx, |form, cx| form.allows_sync(run, cx)));
+
+        click(cx, SettingsSection::Terminal.label());
+        click(cx, SettingsSection::Sync.label());
+        form.read_with(cx, |form, cx| {
+            assert!(form.sync.password.read(cx).value().is_empty());
+            assert!(form.sync.remote_secret.read(cx).value().is_empty());
+        });
+        click(cx, "sync-password-input");
+        cx.simulate_input("device password");
+        assert!(!form.read_with(cx, |form, cx| form.allows_sync(run, cx)));
+        // Tab past the restore toggle to the original password field.
+        for _ in 0..2 {
+            cx.update(|window, cx| window.focus_next(cx));
+            cx.run_until_parked();
+        }
+        cx.simulate_input("recovery key");
+        form.update_in(cx, |form, _, cx| {
+            assert!(form.allows_sync(run, cx));
+            let (prefs, _, backup) = form.sync.request(cx);
+            assert_eq!(backup.expose(), "recovery key");
+            form.sync.set_binding(Some(prefs), cx);
+            assert_eq!(form.inputs(cx), std::slice::from_ref(&form.sync.password));
         });
     }
 

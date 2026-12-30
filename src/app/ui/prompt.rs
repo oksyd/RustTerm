@@ -1,10 +1,16 @@
 //! One themed renderer for every existing window.prompt call on every platform.
+mod certificate;
 mod pve;
 mod ssh;
-pub(crate) use pve::{CertificateUse, pve_certificate_prompt};
+mod trust;
+use certificate::CertificateService;
+pub(crate) use certificate::CertificateUse;
+pub(crate) use pve::pve_certificate_prompt;
 pub use ssh::{
-    SshHostContext, changed_ssh_host_title, confirm_ssh_host, review_ssh_host_key, tunnel_trust,
+    SshHostContext, changed_ssh_host_title, confirm_ssh_host, first_ssh_host_key,
+    review_ssh_host_key, tunnel_trust,
 };
+pub(crate) use trust::{ServerTrust, TrustChoice, TrustOrigin};
 
 use super::{ButtonStyle, colors, metrics, scrollable};
 #[cfg(feature = "rdp-enterprise")]
@@ -16,31 +22,6 @@ use gpui::{
 };
 use rustterm::i18n::{messages as key, tr};
 use std::collections::HashMap;
-
-pub(crate) fn rdp_trust(
-    host: &str,
-    port: u16,
-    fingerprint: &str,
-    previous: Option<&str>,
-) -> (&'static str, rustterm::i18n::Message) {
-    let title = key::RDP_VERIFY_RDP_SERVER_CERTIFICATE;
-    let detail = match previous {
-        Some(previous) => rustterm::msg!(
-            key::RDP_THE_RDP_SERVER_CERTIFICATE_HAS_CHANGED_SERVER_HOST_PORT_SAVED,
-            host = host,
-            port = port,
-            previous = previous,
-            fingerprint = fingerprint
-        ),
-        None => rustterm::msg!(
-            key::RDP_SERVER_HOST_PORT_CERTIFICATE_SHA_256_FINGERPRINT_VERIFY_THIS_FINGERPRINT,
-            host = host,
-            port = port,
-            fingerprint = fingerprint
-        ),
-    };
-    (title, detail)
-}
 
 pub fn install(cx: &mut App) {
     install_with_fields(
@@ -409,11 +390,18 @@ pub(in crate::app) fn page_body(scroll: &ScrollHandle, key: &str) -> bool {
 }
 
 impl Dialog {
-    fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn copy_field(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(field) = self.fields.get(index) {
             crate::app::clipboard::write(cx, ClipboardItem::new_string(field.value.clone()));
             self.copied = Some(index);
             cx.notify();
+        }
+    }
+
+    fn choose(&mut self, index: usize, cx: &mut Context<Self>) {
+        if index < self.fields.len() {
+            self.selected = index;
+            self.copy_field(index, cx);
         } else {
             cx.emit(PromptResponse(index - self.fields.len()));
         }
@@ -442,6 +430,23 @@ impl Dialog {
         // No keystroke from a confirmation can reach a terminal beneath it.
         window.prevent_default();
         cx.stop_propagation();
+        if !event.is_held
+            && crate::app::clipboard::copy_shortcut(
+                &event.keystroke,
+                event.keystroke.modifiers == gpui::Modifiers::secondary_key(cx),
+            )
+        {
+            // With several fields, only an explicitly selected row can be copied.
+            self.copy_field(
+                if self.fields.len() == 1 {
+                    0
+                } else {
+                    self.selected
+                },
+                cx,
+            );
+            return;
+        }
         let Some(key) = super::popup::command_key(event) else {
             return;
         };
@@ -464,8 +469,14 @@ impl Dialog {
             "right" | "down" | "tab" => self.selected = (self.selected + 1) % count,
             "home" => self.selected = 0,
             "end" => self.selected = count - 1,
-            _ if page_body(&self.scroll, key) => {}
+            _ if page_body(&self.scroll, key) => return cx.notify(),
             _ => return,
+        }
+        // The copyable rows end the scrollable body. Actions stay in the footer.
+        if self.selected < self.fields.len()
+            && let Some(start) = self.scroll.children_count().checked_sub(self.fields.len())
+        {
+            self.scroll.scroll_to_item(start + self.selected);
         }
         cx.notify();
     }
@@ -554,6 +565,7 @@ impl Render for Dialog {
                             },
                             key::COMMON_COPY,
                         )
+                        .debug_selector(move || format!("prompt-copy-{index}"))
                         .when(self.selected == index, |button| {
                             button.border_1().border_color(rgb(colors().accent))
                         })
@@ -568,6 +580,8 @@ impl Render for Dialog {
             );
         }
         let mut actions = div()
+            // Disarm held buttons when the window loses focus.
+            .id(("prompt-actions", usize::from(window.is_window_active())))
             .flex()
             .gap(px(metrics::GAP))
             .p(px(metrics::SECTION))
@@ -592,6 +606,7 @@ impl Render for Dialog {
             actions = actions.child(
                 div()
                     .id(("prompt-answer", index))
+                    .debug_selector(move || format!("prompt-answer-{index}"))
                     .min_h(px(32.))
                     .min_w(px(88.))
                     .max_w_full()
@@ -613,7 +628,7 @@ impl Render for Dialog {
                     .whitespace_normal()
                     .hover(|s| s.border_color(rgb(style.focus_border(colors()))))
                     .child(action.label().clone())
-                    .on_click(cx.listener(move |_, _, window, cx| {
+                    .on_click(super::first_click(cx, move |_, window, cx| {
                         window.prevent_default();
                         cx.stop_propagation();
                         cx.emit(PromptResponse(index));
@@ -672,15 +687,6 @@ impl Focusable for Dialog {
 mod tests {
     use super::*;
     use futures_util::FutureExt;
-
-    #[test]
-    fn certificate_review_identifies_the_changed_pin() {
-        let (_, detail) = rdp_trust("desktop.test", 3389, "newpin", Some("oldpin"));
-        let text = detail.render();
-        for value in ["desktop.test", "oldpin", "newpin", "SHA-256"] {
-            assert!(text.contains(value), "{text}");
-        }
-    }
 
     #[gpui::test]
     #[cfg(feature = "rdp-enterprise")]
@@ -839,6 +845,30 @@ mod tests {
         );
         cx.simulate_keystrokes("escape");
         assert_eq!(next.now_or_never(), Some(Some(0)));
+    }
+
+    #[gpui::test]
+    fn copy_shortcut_copies_only_the_error_and_keeps_close_selected(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let cx = app.add_empty_window();
+        for key in ["ctrl-c", "ctrl-insert"] {
+            let answer = cx.update(|window, cx| {
+                window.activate_window();
+                transfer_details("Transfer failed", "private/path", Some(key), window, cx)
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes(key);
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some(key)
+            );
+            cx.simulate_keystrokes("enter");
+            assert_eq!(answer.now_or_never(), Some(Some(0)));
+        }
     }
 
     #[gpui::test]

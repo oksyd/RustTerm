@@ -9,7 +9,7 @@ pub(super) struct LinkPress {
     cancelled: bool,
 }
 
-pub(super) fn link_modifier(modifiers: Modifiers) -> bool {
+fn link_modifier(modifiers: Modifiers) -> bool {
     modifiers.control && !modifiers.alt && !modifiers.shift && !modifiers.platform
 }
 
@@ -55,21 +55,21 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         let pointer = (!dragging && link_modifier(modifiers)).then_some(position);
-        if self.link_pointer == pointer {
+        let previous = std::mem::replace(&mut self.link_pointer, pointer);
+        if previous == pointer || self.menu.is_some() {
             return;
         }
-        let previous = self.hovered_link(cx);
-        self.link_pointer = pointer;
-        if self.hovered_link(cx) != previous {
+        // Compare both positions against the current layout, even after scrolling.
+        let cell = |point| self.link_cell(point, cx);
+        let from = previous.and_then(cell);
+        let to = pointer.and_then(cell);
+        let target = |cell| self.openable_link_at_cell(cell);
+        if from != to && from.and_then(target) != to.and_then(target) {
             cx.notify();
         }
     }
 
-    pub(super) fn link_at_position(
-        &self,
-        position: Point<Pixels>,
-        cx: &gpui::App,
-    ) -> Option<TerminalLink> {
+    fn link_cell(&self, position: Point<Pixels>, cx: &gpui::App) -> Option<(usize, usize)> {
         if self.chrome_blocked(cx) || !self.visible {
             return None;
         }
@@ -79,10 +79,21 @@ impl TerminalView {
             return None;
         }
         let (column, row) = self.mouse_position(position)?;
-        self.link_at_cell(usize::from(column), usize::from(row))
+        Some((usize::from(column), usize::from(row)))
+    }
+
+    pub(super) fn link_at_position(
+        &self,
+        position: Point<Pixels>,
+        cx: &gpui::App,
+    ) -> Option<TerminalLink> {
+        let (column, row) = self.link_cell(position, cx)?;
+        self.link_at_cell(column, row)
     }
 
     pub(super) fn link_at_cell(&self, column: usize, row: usize) -> Option<TerminalLink> {
+        #[cfg(test)]
+        tests::LINK_LOOKUPS.update(|n| n + 1);
         if self.show_final_alternate {
             return None;
         }
@@ -93,7 +104,11 @@ impl TerminalView {
     }
 
     fn openable_link_at(&self, position: Point<Pixels>, cx: &gpui::App) -> Option<TerminalLink> {
-        self.link_at_position(position, cx)
+        self.openable_link_at_cell(self.link_cell(position, cx)?)
+    }
+
+    fn openable_link_at_cell(&self, (column, row): (usize, usize)) -> Option<TerminalLink> {
+        self.link_at_cell(column, row)
             .filter(|link| self.can_open_link(link))
     }
 
@@ -166,6 +181,38 @@ mod tests {
     use super::*;
     use gpui::{point, px};
 
+    thread_local! {
+        pub(super) static LINK_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[gpui::test]
+    fn link_hover_tracks_subcell_motion_without_reparsing_the_line(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        let url = "https://example.org/";
+        write!(peer, "log {url}").unwrap();
+        wait_for_terminal(&pane, cx, "URL", |view, _| {
+            !view.resize.is_pending() && view.link_at_cell(4, 0).is_some()
+        });
+        pane.update(cx, |view, cx| {
+            let origin = view.cell_origin(view.bounds.unwrap(), 0, 4);
+            let (width, height) = (view.cell_width, view.line_height);
+            let at = |x: f32| origin + point(width * x, height * 0.5);
+            let ctrl = Modifiers::control();
+            view.update_link_hover(at(0.2), ctrl, false, cx);
+            assert_eq!(view.hovered_link(cx), Some(TerminalLink::Url(url.into())));
+            LINK_LOOKUPS.set(0);
+            view.update_link_hover(at(0.8), ctrl, false, cx);
+            assert_eq!(view.link_pointer, Some(at(0.8)));
+            assert_eq!(LINK_LOOKUPS.get(), 0, "reparsed a link inside one cell");
+            view.update_link_hover(at(-0.1), ctrl, false, cx);
+            assert_eq!(view.hovered_link(cx), None);
+        });
+    }
+
     #[gpui::test]
     fn ctrl_clicking_a_url_keeps_typing_in_find(app: &mut gpui::TestAppContext) {
         use super::super::test_support::{focused_terminal, wait_for_terminal};
@@ -184,7 +231,14 @@ mod tests {
         let hit = pane.read_with(cx, |view, _| {
             view.cell_origin(view.bounds.unwrap(), 0, 8) + point(px(1.), px(1.))
         });
-        cx.simulate_click(hit, Modifiers::control());
+        let ctrl = Modifiers::control();
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_mouse_down(hit, gpui::MouseButton::Left, ctrl);
+        cx.simulate_modifiers_change(Modifiers::none());
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_mouse_up(hit, gpui::MouseButton::Left, ctrl);
+        assert!(cx.cx.opened_url().is_none());
+        cx.simulate_click(hit, ctrl);
         assert_eq!(cx.cx.opened_url().as_deref(), Some(url));
         cx.simulate_input("42");
         pane.read_with(cx, |view, cx| {
@@ -192,6 +246,60 @@ mod tests {
         });
         cx.simulate_click(hit, Modifiers::default());
         cx.update(|window, cx| assert!(pane.read(cx).focus.is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn dragging_link_text_from_find_leaves_the_selection_ready_to_copy(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use gpui::MouseButton;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("example");
+        peer.write_all(b"https://example.org/logs").unwrap();
+        wait_for_terminal(&pane, cx, "link in search results", |view, _| {
+            !view.resize.is_pending() && view.link_at_cell(8, 0).is_some()
+        });
+        let [start, host, path] = pane.read_with(cx, |view, _| {
+            let origin = view.cell_origin(view.bounds.unwrap(), 0, 8);
+            [0.2, 10.8, 15.8].map(|x| origin + point(view.cell_width * x, view.line_height * 0.5))
+        });
+        let ctrl = Modifiers::control();
+        let find = cx.debug_bounds("terminal-search-input").unwrap().center();
+        for (end, moved, modifiers, expected) in [
+            (host, true, ctrl, "example.org"),
+            (path, false, ctrl, "example.org/logs"),
+            (host, true, Modifiers::none(), "example.org"),
+        ] {
+            cx.simulate_click(find, Modifiers::none());
+            cx.simulate_modifiers_change(ctrl);
+            cx.simulate_mouse_down(start, MouseButton::Left, ctrl);
+            if modifiers != ctrl {
+                cx.simulate_modifiers_change(modifiers);
+            }
+            if moved {
+                cx.simulate_mouse_move(end, Some(MouseButton::Left), modifiers);
+            }
+            cx.simulate_mouse_up(end, MouseButton::Left, modifiers);
+            assert!(cx.cx.opened_url().is_none());
+            cx.update(|window, cx| {
+                assert!(pane.read(cx).focus.is_focused(window), "{modifiers:?}")
+            });
+            cx.simulate_keystrokes("ctrl-shift-c");
+            wait_for_terminal(&pane, cx, expected, |_, cx| {
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref()
+                    == Some(expected)
+            });
+        }
+        pane.read_with(cx, |view, cx| {
+            assert_eq!(view.search_input.read(cx).value(), "example")
+        });
     }
 
     #[gpui::test]

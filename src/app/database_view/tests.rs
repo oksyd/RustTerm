@@ -149,6 +149,40 @@ fn rejected_rerun_keeps_the_previous_grid_only_on_its_query_tab(app: &mut gpui::
 }
 
 #[gpui::test]
+fn copying_a_database_address_keeps_the_query_ready_for_typing(app: &mut gpui::TestAppContext) {
+    let (view, cx) = results_pane(app);
+    view.update_in(cx, |view, window, cx| {
+        view.config = DatabaseConfig::Sqlite(SqliteConfig {
+            path: "reports.db".into(),
+            ..Default::default()
+        });
+        view.documents[0].sql_input.update(cx, |input, cx| {
+            input.set_value("SELECT 1", cx);
+            input.select_all(cx);
+            input.focus_handle().focus(window, cx);
+        });
+        cx.notify();
+    });
+    cx.run_until_parked();
+    let copy = cx
+        .debug_bounds(i18n_key::WORKSPACE_COPY_CONNECTION_ADDRESS)
+        .unwrap();
+    cx.simulate_click(copy.center(), Default::default());
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("reports.db")
+    );
+    cx.simulate_input("SELECT 2");
+    cx.run_until_parked();
+    view.read_with(cx, |view, cx| {
+        assert_eq!(view.documents[0].sql_input.read(cx).value(), "SELECT 2");
+    });
+}
+
+#[gpui::test]
 fn grid_copy_preserves_the_selected_cell_and_leaves_text_input_alone(
     app: &mut gpui::TestAppContext,
 ) {

@@ -184,7 +184,27 @@ fn dismiss_press_does_not_carry_over_to_the_next_zmodem_batch(app: &mut gpui::Te
     cx.simulate_click(point, Default::default());
     cx.run_until_parked();
     assert!(cx.debug_bounds("zmodem-bar").is_none());
-    view.read_with(cx, |view, _| view.runs[0].close());
+
+    // The next invitation puts Cancel where the previous result's Close button was.
+    let request = view.update_in(cx, |view, window, cx| {
+        let request = invite_upload(&view.runs[0], &mut peer);
+        view.poll_transfer(window, cx);
+        request
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("zmodem-cancel").unwrap().contains(&point));
+    crate::app::second_click(cx, point);
+    let file = directory.path().join("report.txt");
+    std::fs::write(&file, b"test").unwrap();
+    view.read_with(cx, |view, _| {
+        let session = &view.runs[0];
+        session
+            .accept_zmodem(request.id, ZmodemSelection::UploadFiles(vec![file]))
+            .expect("double-clicking Close cancelled the next invitation");
+        let status = wait_for_transfer(session, |s| s.phase != ZmodemPhase::Waiting);
+        assert_eq!(status.phase, ZmodemPhase::Running);
+        session.close();
+    });
 }
 
 #[gpui::test]
@@ -220,12 +240,19 @@ fn narrow_terminal_keeps_the_transfer_above_output_and_cancel_clickable(
     );
     assert!(cancel.size.width > px(0.) && row.contains(&cancel.center()));
     assert!(cancel.right() <= px(256.));
-    cx.simulate_click(cancel.center(), Default::default());
+    let point = gpui::point(cancel.right() - px(8.), cancel.center().y);
+    cx.simulate_click(point, Default::default());
     view.update_in(cx, |view, window, cx| {
         wait_for_transfer(&view.runs[0], |s| s.phase == ZmodemPhase::Cancelled);
         view.poll_transfer(window, cx);
     });
     cx.run_until_parked();
+    assert!(cx.debug_bounds("zmodem-dismiss").unwrap().contains(&point));
+    crate::app::second_click(cx, point);
+    assert!(
+        cx.debug_bounds("zmodem-dismiss").is_some(),
+        "double-clicking Cancel also dismissed the result"
+    );
     cx.update(|window, cx| {
         assert!(
             view.read(cx).focus.is_focused(window),

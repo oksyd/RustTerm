@@ -1,4 +1,4 @@
-use super::super::tests::{fixture, options};
+use super::super::tests::fixture;
 use super::*;
 use crate::config::ssh::{AutoForwardConfig, ServiceIdentity};
 
@@ -41,20 +41,11 @@ async fn production_protection_preserves_settings_without_discovery_or_automatic
     controller.protection = crate::session::SessionProtection::Production;
     let mut manager = manager();
     manager.protection = controller.protection;
-    let mut options = options(22, Vec::new());
     let saved = manager.settings.clone();
     assert!(!manager.needs_connection());
-    assert!(!manager.control(Control::Refresh, &mut options, &controller));
-    assert!(!manager.control(
-        Control::Hint(3000, ForwardProtocol::Http),
-        &mut options,
-        &controller
-    ));
-    assert!(!manager.control(
-        Control::Configure(saved.clone(), 1),
-        &mut options,
-        &controller
-    ));
+    assert!(!manager.control(Control::Refresh, &controller));
+    assert!(!manager.control(Control::Hint(3000, ForwardProtocol::Http), &controller));
+    assert!(!manager.control(Control::Configure(saved.clone(), 1), &controller));
     manager.apply_sample(sample(vec![service(3000, true)]), &controller);
     manager.apply_sample(sample(vec![service(4000, true)]), &controller);
     assert!(manager.desired().is_empty());
@@ -95,17 +86,8 @@ async fn baseline_ownership_and_explicit_stop_survive_discovery_and_restart() {
 async fn url_hint_can_select_owned_service_in_first_snapshot_but_not_other_users() {
     let (controller, _, connection, _) = fixture(&[]);
     let mut manager = manager();
-    let mut options = options(22, Vec::new());
-    manager.control(
-        Control::Hint(3000, ForwardProtocol::Http),
-        &mut options,
-        &controller,
-    );
-    manager.control(
-        Control::Hint(4000, ForwardProtocol::Http),
-        &mut options,
-        &controller,
-    );
+    manager.control(Control::Hint(3000, ForwardProtocol::Http), &controller);
+    manager.control(Control::Hint(4000, ForwardProtocol::Http), &controller);
     manager.apply_sample(
         sample(vec![service(3000, true), service(4000, false)]),
         &controller,
@@ -308,16 +290,15 @@ async fn pending_configuration_cannot_be_overwritten_by_an_older_actor_snapshot(
     let (send, mut receive) = mpsc::channel(8);
     controller.control = send;
     let mut manager = manager();
-    let mut options = options(22, Vec::new());
     let mut first = manager.settings.clone();
     first.automatic.projects = vec!["one".into()];
     let mut second = first.clone();
     second.automatic.projects.push("two".into());
     controller.configure(first).unwrap();
     controller.configure(second.clone()).unwrap();
-    manager.control(receive.recv().await.unwrap(), &mut options, &controller);
+    manager.control(receive.recv().await.unwrap(), &controller);
     assert_eq!(controller.settings(), second);
-    manager.control(receive.recv().await.unwrap(), &mut options, &controller);
+    manager.control(receive.recv().await.unwrap(), &controller);
     assert_eq!(controller.settings(), second);
     connection.close().await;
 }

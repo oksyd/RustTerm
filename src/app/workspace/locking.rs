@@ -23,6 +23,7 @@ use std::time::Instant;
 pub(super) struct LockState {
     pub(super) locked: bool,
     password: Entity<TextInput>,
+    sidebar_input: Option<gpui::WeakFocusHandle>,
     unlock_hash: Option<String>,
     pending_initial: Option<Startup>,
     busy: bool,
@@ -64,6 +65,7 @@ impl LockState {
             locked: config.password_hash.is_some(),
             unlock_hash: config.password_hash.clone(),
             password,
+            sidebar_input: None,
             pending_initial: None,
             busy: false,
             error: None,
@@ -295,6 +297,11 @@ impl Workspace {
             return;
         };
         cx.stop_active_drag(window);
+        self.remember_pane_input(window, cx);
+        self.lock_screen.sidebar_input = window
+            .focused(cx)
+            .filter(|input| self.sidebar_focus.contains(input, window))
+            .map(|input| input.downgrade());
         self.persist_workspace(cx);
         self.lock_git_sync();
         self.lock_screen.locked = true;
@@ -450,8 +457,7 @@ impl Workspace {
                         if let Some(startup) = this.lock_screen.pending_initial.take() {
                             this.open_initial(startup, window, cx);
                         } else {
-                            this.set_active(this.primary.active, window, cx);
-                            this.restore_focus(window, cx);
+                            this.resume_workspace(window, cx);
                         }
                         this.note_activity();
                         this.schedule_idle_lock(cx);
@@ -476,6 +482,27 @@ impl Workspace {
             });
         }));
         cx.notify();
+    }
+
+    fn resume_workspace(&mut self, window: &mut Window, cx: &mut App) {
+        // The sidebar can disappear if the window was resized while locked.
+        let sidebar = self
+            .lock_screen
+            .sidebar_input
+            .take()
+            .and_then(|input| input.upgrade())
+            .filter(|_| {
+                !self.primary.immersive
+                    && self
+                        .panel_layout(window, self.utility_is_open(), cx)
+                        .sidebar_visible
+            });
+        self.sync_tab_selection(sidebar.is_none(), window, cx);
+        if let Some(input) = sidebar
+            && !self.focus_foreground(window, cx)
+        {
+            input.focus(window, cx);
+        }
     }
 
     pub(super) fn is_lock_shortcut(event: &KeyDownEvent) -> bool {
@@ -593,7 +620,18 @@ impl Workspace {
             )
             .child(action);
         let frame = crate::app::window_frame::WindowFrame::new(window);
-        div()
+        let navigation = self.navigation_keys.clone();
+        self.input_root(window, cx)
+            .capture_key_down(move |event, _, cx| {
+                // A successful unlock can replace this form before key-up.
+                // Track form controls only, never the typed password.
+                if matches!(
+                    event.keystroke.key.as_str(),
+                    "enter" | "return" | "space" | "tab"
+                ) {
+                    navigation.press(event, cx);
+                }
+            })
             .size_full()
             .flex()
             .flex_col()
@@ -604,7 +642,6 @@ impl Workspace {
             .text_color(rgb(ui::colors().text))
             .font_family(".SystemUIFont")
             .text_size(px(13.))
-            .track_focus(&self.primary.ui.root)
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -762,6 +799,104 @@ pub(super) fn resolve_lock_change(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unlock(owner: &Entity<Workspace>, cx: &mut gpui::VisualTestContext) {
+        assert!(owner.read_with(cx, |ws, _| ws.lock_screen.locked));
+        cx.simulate_input("test lock");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(!owner.read_with(cx, |ws, _| ws.lock_screen.locked));
+    }
+
+    #[gpui::test]
+    fn unlocking_keeps_typing_in_the_visible_connection_filter(app: &mut gpui::TestAppContext) {
+        let mut config = rustterm::config::AppConfig::default();
+        config.settings.sidebar_visible = true;
+        let (_dir, owner, ref mut cx) = super::super::test_support::workspace(app, config);
+        cx.simulate_resize(gpui::size(px(1320.), px(820.)));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.app_lock.password_hash = Some(app_lock::create("test lock").unwrap());
+            assert!(ws.sidebar_visible);
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("build");
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.session_filter.read(cx).value(), "build")
+        });
+        cx.simulate_keystrokes("ctrl-shift-l");
+        cx.run_until_parked();
+        unlock(&owner, cx);
+        cx.simulate_input("-2");
+        owner.read_with(cx, |ws, cx| {
+            assert_eq!(ws.session_filter.read(cx).value(), "build-2")
+        });
+        cx.simulate_keystrokes("ctrl-shift-l");
+        cx.run_until_parked();
+        cx.simulate_resize(gpui::size(px(520.), px(720.)));
+        unlock(&owner, cx);
+        cx.update(|window, cx| {
+            let ws = owner.read(cx);
+            assert!(!ws.sidebar_visible);
+            assert!(ws.session_focus(window, cx).is_focused(window));
+        });
+    }
+
+    #[gpui::test]
+    fn unlocking_preserves_search_in_a_detached_terminal(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.app_lock.password_hash = Some(app_lock::create("test lock").unwrap());
+            ws.move_dragged_tab(ws.primary.selected().unwrap().id, None, None, window, cx);
+        });
+        cx.run_until_parked();
+        let other = owner.read_with(cx, |ws, _| {
+            ws.detached.values().next().unwrap().state.handle
+        });
+        let mut other = gpui::VisualTestContext::from_window(other, cx);
+        Workspace::in_test_window(&owner, &mut other, |ws, window, cx| {
+            window.activate_window();
+            ws.panes[&ws.window_focus(window)].open_search(window, cx);
+        });
+        other.run_until_parked();
+        other.simulate_input("build");
+        other.simulate_keystrokes("ctrl-shift-l");
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+        unlock(&owner, cx);
+        other.update(|window, _| window.activate_window());
+        other.run_until_parked();
+        other.simulate_input("-2");
+        other.simulate_keystrokes("ctrl-a ctrl-c");
+        let copied = other.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("build-2"));
+    }
+
+    #[gpui::test]
+    fn unlocking_keeps_the_terminal_search_selection_instead_of_typing_in_the_shell(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.app_lock.password_hash = Some(app_lock::create("test lock").unwrap());
+            ws.panes[&ws.primary.focused()].open_search(window, cx);
+        });
+        cx.run_until_parked();
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left ctrl-shift-l");
+        cx.run_until_parked();
+        unlock(&owner, cx);
+        cx.simulate_input("42");
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("error 42"));
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]

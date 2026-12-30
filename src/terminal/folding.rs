@@ -986,10 +986,13 @@ mod tests {
         assert!(terminal.search_next(false));
         let snapshot = terminal.snapshot();
         assert_eq!(snapshot.display_offset, top);
+        assert_eq!(snapshot.current_search_row, Some(0));
         assert_eq!(
             snapshot.lines[0].cells[0].search_highlight,
             Some(SearchHighlight::Current)
         );
+        terminal.scroll_to_bottom();
+        assert_eq!(terminal.snapshot().current_search_row, None);
     }
 
     #[test]
@@ -1027,6 +1030,7 @@ mod tests {
         while !terminal.search_step(64).complete {}
         assert!(terminal.search_next(false));
         assert_eq!(lines(&terminal), before);
+        assert_eq!(terminal.snapshot().current_search_row, Some(2));
         assert_eq!(
             terminal.snapshot().lines[2].cells[0].search_highlight,
             Some(SearchHighlight::Current)

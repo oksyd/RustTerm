@@ -102,7 +102,8 @@ impl RedisView {
         {
             pane = pane.child(self.value_pages(info, cx));
         }
-        pane.into_any_element()
+        // A press on a value must not follow a replacement into the same row.
+        pane.id(self.doc.details.id).into_any_element()
     }
 
     pub(super) fn detail_inset(&self) -> f32 {
@@ -421,12 +422,7 @@ impl RedisView {
                 ["redis-preview-json", "redis-preview-raw"],
                 self.doc.preview_json,
                 cx,
-                |this, json| {
-                    this.doc.preview_json = json;
-                    this.doc
-                        .preview_scroll
-                        .scroll_to_item_strict(0, ScrollStrategy::Top);
-                },
+                |this, json| this.doc.preview_json = json,
             ));
         }
         bar = bar.when(self.json_foldable(), |d| d.child(self.json_fold_button(cx)));

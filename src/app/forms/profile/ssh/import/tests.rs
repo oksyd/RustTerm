@@ -55,6 +55,36 @@ fn read_config(view: &Entity<ProfileForm>, cx: &mut gpui::VisualTestContext, bod
 }
 
 #[gpui::test]
+fn importing_a_host_keeps_the_typed_alias_and_earlier_edits_undoable(
+    app: &mut gpui::TestAppContext,
+) {
+    let (view, cx) = form(app, true);
+    let host = view.read_with(cx, |form, _| form.fields.field(key::WORKSPACE_HOST).clone());
+    cx.update(|window, cx| {
+        window.activate_window();
+        host.read(cx).focus_handle().focus(window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("target:2222");
+    read(&view, cx, "HostName server.example");
+    apply(cx);
+    cx.update(|window, cx| {
+        assert_eq!(host.read(cx).value(), "server.example:2222");
+        host.read(cx).focus_handle().focus(window, cx);
+    });
+    for (keys, expected) in [
+        ("ctrl-z", "target:2222"),
+        ("ctrl-z", "target"),
+        ("ctrl-shift-z", "target:2222"),
+        ("ctrl-shift-z", "server.example:2222"),
+    ] {
+        cx.simulate_keystrokes(keys);
+        host.read_with(cx, |input, _| assert_eq!(input.value(), expected));
+    }
+}
+
+#[gpui::test]
 fn importing_an_inline_alias_preserves_the_explicit_port_until_a_change_is_approved(
     app: &mut gpui::TestAppContext,
 ) {

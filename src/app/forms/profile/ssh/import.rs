@@ -356,7 +356,7 @@ impl Changes {
         for (label, value) in self.fields {
             form.fields
                 .field(label)
-                .update(cx, |input, cx| input.set_value(value, cx));
+                .update(cx, |input, cx| input.replace_value(&value, cx));
         }
         if let Some(jumps) = self.jumps {
             form.imported_jumps = Some(jumps);

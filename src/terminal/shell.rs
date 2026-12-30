@@ -3,6 +3,7 @@ use alacritty_terminal::{
     index::Side,
     selection::{Selection, SelectionType},
 };
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 #[cfg(test)]
@@ -309,10 +310,13 @@ impl Terminal {
                 else {
                     return;
                 };
+                // Sample the preference once per completed command, even when
+                // the view changes its settings concurrently with a large copy.
+                let cache_output = self.cache_command_output.load(Ordering::Acquire);
                 let output = self
                     .shell
                     .output_start
-                    .filter(|_| self.cache_command_output)
+                    .filter(|_| cache_output)
                     .and_then(|start| self.shell_text(start, ShellText::Output))
                     .map(Arc::from);
                 let output_anchor = self
@@ -320,7 +324,7 @@ impl Terminal {
                     .output_start
                     .take()
                     // Selection can still use the live grid without a text cache.
-                    .filter(|_| output.is_some() || !self.cache_command_output)
+                    .filter(|_| output.is_some() || !cache_output)
                     .and_then(|start| self.command_output_anchor(start));
 
                 self.shell.next_id = self.shell.next_id.wrapping_add(1);
@@ -331,7 +335,7 @@ impl Terminal {
                     exit_status,
                     duration: duration.unwrap_or_default(),
                     output,
-                    output_cache_disabled: !self.cache_command_output,
+                    output_cache_disabled: !cache_output,
                     anchors: Arc::new(CommandAnchors {
                         command: self.shell.command_start.take(),
                         output: output_anchor,
@@ -458,7 +462,7 @@ impl Terminal {
     /// Applies to commands completing after this call; existing caches age out
     /// under the normal command history limits.
     pub fn set_command_output_cache(&mut self, enabled: bool) {
-        self.cache_command_output = enabled;
+        self.cache_command_output.store(enabled, Ordering::Release);
     }
 
     pub fn can_insert_command(&self) -> bool {

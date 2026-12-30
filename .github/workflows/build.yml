@@ -156,6 +156,9 @@ jobs:
         env:
           RUSTTERM_TEST_ZSH: zsh
         run: cargo test --locked --test pty shell_interaction
+      - name: Test protected terminals against OpenSSH in Docker
+        if: runner.os == 'Linux'
+        run: bash tests/openssh/run.sh
       - name: Check production Rust safety
         if: runner.os == 'Linux'
         run: |

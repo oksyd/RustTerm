@@ -13,6 +13,11 @@ const HEADER_HEIGHT: f32 = 32.;
 const MENU_PADDING: f32 = ui::popup::PADDING; // Four pixels of padding and the one-pixel border.
 const MENU_GAP: f32 = ui::popup::GAP;
 
+#[cfg(test)]
+thread_local! {
+    static RENDERED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl MenuItem {
     fn height(&self) -> f32 {
         if self.details.is_empty() {
@@ -67,7 +72,7 @@ impl Workspace {
                         this.dismiss_menu(window, cx);
                         window.prevent_default();
                         cx.stop_propagation();
-                        cx.notify();
+                        window.refresh();
                     }),
                 )
                 .on_mouse_up(button, |_, _, cx| cx.stop_propagation());
@@ -109,6 +114,15 @@ impl Workspace {
         Some(backdrop.into_any_element())
     }
 
+    fn menu_insets(&self, menu: Menu, searching: bool) -> Pixels {
+        let header = if searching || menu.profile(&self.config.profiles).is_some() {
+            HEADER_HEIGHT
+        } else {
+            0.
+        };
+        px(2. * MENU_PADDING + header)
+    }
+
     fn menu_size(
         &self,
         menu: Menu,
@@ -126,16 +140,9 @@ impl Workspace {
             Menu::Child(_) | Menu::Profile(_) | Menu::Group(_) => 300.,
             _ => 380.,
         };
-        let header = if searching || menu.profile(&self.config.profiles).is_some() {
-            HEADER_HEIGHT
-        } else {
-            0.
-        };
-        size(
-            px(width).min(available.width),
-            px(items.iter().map(MenuItem::height).sum::<f32>() + 2. * MENU_PADDING + header)
-                .min(available.height),
-        )
+        let height =
+            px(items.iter().map(MenuItem::height).sum::<f32>()) + self.menu_insets(menu, searching);
+        size(px(width).min(available.width), height.min(available.height))
     }
 
     fn render_menu_popup(
@@ -217,10 +224,18 @@ impl Workspace {
                     )),
             );
         }
-        let mut items = div()
-            .when(active, |list| {
-                ui::keep_selection_visible(list, scroll, state.index, cx)
-            })
+        let mut top = px(0.);
+        let edges = std::iter::once(top)
+            .chain(entries.iter().map(|item| {
+                top += px(item.height());
+                top
+            }))
+            .collect();
+        let insets = self.menu_insets(menu, active && state.searching(window, cx));
+        let height = (bounds.size.height - insets).max(px(0.));
+        let current = (active && state.matches_row(state.index)).then_some(state.index);
+        let (items, visible, after) = scroll.layout(&edges, current, height);
+        let mut items = items
             .id(if child {
                 "connection-submenu-items"
             } else {
@@ -229,9 +244,13 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .map(ui::preserve_scroll_axes)
-            .track_scroll(scroll);
-        for (index, item) in entries.iter().enumerate() {
+            .map(ui::preserve_scroll_axes);
+        #[cfg(test)]
+        RENDERED_ROWS.set(0);
+        for index in visible {
+            let item = &entries[index];
+            #[cfg(test)]
+            RENDERED_ROWS.update(|count| count + 1);
             let action = item.action;
             if let Some(row) = notice_row(menu, item, index, active && index == state.index, cx) {
                 items = items.child(row);
@@ -272,12 +291,9 @@ impl Workspace {
             let shortcut = item.binding(&self.config.settings);
             let dynamic_label = matches!(item.label, std::borrow::Cow::Owned(_));
             let caption = if dynamic_label { label } else { tr(label) }.to_owned();
-            let tab = match (menu, action) {
-                (Menu::Tabs(host), MenuAction::ActivateTab { tab: id, .. }) => {
-                    self.window_tabs(host).0.iter().find(|tab| tab.id == id)
-                }
-                _ => None,
-            };
+            let tab = item
+                .tab()
+                .and_then(|row| self.host(window).tabs.get(row.index));
             let checked = match action {
                 MenuAction::FilterType(kind) => self.connection_type == kind,
                 MenuAction::ActivateTab { tab, pane } => {
@@ -329,6 +345,10 @@ impl Workspace {
                         row.debug_selector(|| "selected-tab-menu-row".into())
                     })
                     .when(
+                        selected && matches!(action, MenuAction::ShowTransfers(_)),
+                        |row| row.debug_selector(|| "selected-transfer-menu-row".into()),
+                    )
+                    .when(
                         action == MenuAction::Session(super::PaneCommand::Zoom),
                         |row| row.debug_selector(|| "menu-zoom".into()),
                     )
@@ -367,25 +387,32 @@ impl Workspace {
                     .when(selected, |d| d.bg(rgb(ui::colors().selected)))
                     .when(enabled, |d| {
                         d.cursor_pointer()
-                            .hover(|style| style.bg(rgb(ui::colors().selected)))
-                            .on_mouse_move(cx.listener(move |this, _, window, cx| {
-                                if this.menu_in(window).map(Menu::root) == Some(menu) && !submenu {
-                                    this.return_to_parent_menu(window, cx);
-                                }
-                                if this
-                                    .menu_in(window)
-                                    .is_some_and(|open| open == menu || open.root() == menu)
-                                {
-                                    if submenu {
-                                        this.menu_action(action, window, cx);
-                                    } else if !this.ui_for(window).menu.selected(index, action)
-                                        && this.ui_for(window).menu.matches_row(index)
+                            .when(!selected, |row| {
+                                row.hover(|style| style.bg(rgb(ui::colors().hover)))
+                            })
+                            .on_mouse_move(ui::popup::select_on_hover(
+                                cx,
+                                move |this, window, cx| {
+                                    if this.menu_in(window).map(Menu::root) == Some(menu)
+                                        && !submenu
                                     {
-                                        this.ui_for_mut(window).menu.select(index, action);
-                                        cx.notify();
+                                        this.return_to_parent_menu(window, cx);
                                     }
-                                }
-                            }))
+                                    if this
+                                        .menu_in(window)
+                                        .is_some_and(|open| open == menu || open.root() == menu)
+                                    {
+                                        if submenu {
+                                            this.menu_action(action, window, cx);
+                                        } else if !this.ui_for(window).menu.selected(index, action)
+                                            && this.ui_for(window).menu.matches_row(index)
+                                        {
+                                            this.ui_for_mut(window).menu.select(index, action);
+                                            window.refresh();
+                                        }
+                                    }
+                                },
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this
                                     .menu_in(window)
@@ -452,8 +479,11 @@ impl Workspace {
                     }),
             );
         }
+        if after > px(0.) {
+            items = items.child(div().h(after));
+        }
         popup
-            .child(ui::scrollable(items, Some(scroll.clone())))
+            .child(ui::scrollable(items, Some(scroll.handle.clone())))
             .into_any_element()
     }
 }
@@ -499,12 +529,14 @@ fn notice_row(
             .pl_2()
             .pr_1()
             .when(selected, |row| row.bg(rgb(ui::colors().selected)))
-            .hover(|style| style.bg(rgb(ui::colors().selected)))
-            .on_mouse_move(cx.listener(move |ws, _, window, cx| {
+            .when(!selected, |row| {
+                row.hover(|style| style.bg(rgb(ui::colors().hover)))
+            })
+            .on_mouse_move(ui::popup::select_on_hover(cx, move |ws, window, _| {
                 let state = &mut ws.ui_for_mut(window).menu;
                 if state.open == Some(menu) && state.index != index {
                     state.select(index, action);
-                    cx.notify();
+                    window.refresh();
                 }
             }))
             .child(
@@ -544,7 +576,7 @@ fn notice_row(
                 )
                 .debug_selector(move || format!("notice-dismiss-{index}"))
                 .size(px(24.))
-                .on_click(cx.listener(move |ws, _, window, cx| {
+                .on_click(ui::first_click(cx, move |ws, window, cx| {
                     ws.dismiss_list_item(action, window, cx);
                     cx.stop_propagation();
                 })),
@@ -574,6 +606,58 @@ fn place_submenu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn overflow_builds_only_the_visible_controls_and_reveals_distant_rows(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use rustterm::config::Profile;
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        cx.simulate_resize(size(px(480.), px(240.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            for i in 0..32 {
+                let profile = Profile::ssh(format!("Node {i}"), Default::default());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        for (keys, expected) in [("", 32), ("home", 0), ("end", 32)] {
+            if !keys.is_empty() {
+                cx.simulate_keystrokes(keys);
+            }
+            cx.run_until_parked();
+            let visible = cx.debug_bounds("selected-tab-menu-row").unwrap();
+            owner.read_with(cx, |ws, _| {
+                let menu = &ws.primary.ui.menu;
+                assert_eq!(menu.index, expected);
+                assert!(ui::fully_visible(visible, menu.scroll.bounds()));
+                let count = RENDERED_ROWS.get();
+                let rows = f32::from(menu.scroll.bounds().size.height) / ROW_HEIGHT;
+                assert!(
+                    (1..=rows.ceil() as usize + 3).contains(&count),
+                    "built {count} controls for {rows} visible rows"
+                );
+            });
+        }
+        let scroll = owner.read_with(cx, |ws, _| ws.primary.ui.menu.scroll.clone());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), scroll.handle.max_offset().y / 2.)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        let index = scroll.top_item() + 1;
+        assert!((8..24).contains(&index));
+        let click = scroll.bounds_for_item(index).unwrap().center() + scroll.offset();
+        cx.simulate_click(click, Default::default());
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.active), index);
+    }
 
     #[test]
     fn popups_stay_inside_content_and_submenus_flip_left() {

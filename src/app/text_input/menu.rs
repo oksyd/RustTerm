@@ -1,5 +1,5 @@
 use super::*;
-use crate::app::clipboard::LocalPaste;
+use crate::app::clipboard::{LocalPaste, SelectionBuffer};
 use gpui::{Modifiers, ScrollHandle};
 use ui::popup;
 
@@ -99,6 +99,13 @@ impl TextInput {
     }
 
     fn perform(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
+        // A deferred paste is the newest edit, but has no history entry yet.
+        if action == Action::Undo && self.is_pasting() {
+            self.interaction = selection::Interaction::Idle;
+            self.history.boundary();
+            cx.notify();
+            return;
+        }
         if !action.enabled(self) || self.is_composing() {
             return;
         }
@@ -131,26 +138,44 @@ impl TextInput {
         if self.read_only || self.is_composing() {
             return false;
         }
-        let clipboard = crate::app::clipboard::SelectionBuffer::Clipboard;
-        if let Some(copy) = clipboard.pending_paste(cx) {
-            let task = cx.spawn_in(window, async move |this, cx| {
-                let result = copy.await;
-                crate::app::interaction::update_origin(&this, cx, |field, window, cx| {
-                    field.interaction = selection::Interaction::Idle;
-                    cx.notify();
-                    if field.accepts_text(window) {
-                        field.paste_value(result.ok().and_then(|copy| copy.current(cx)), cx);
-                    }
-                });
-            });
-            self.interaction = selection::Interaction::Pasting { _task: task };
-            cx.notify();
+        let field = cx.weak_entity();
+        if self.wait_for_paste(window, cx, move |text, _, cx| {
+            let _ = field.update(cx, |field, cx| field.paste_value(text, cx));
+        }) {
             true
         } else if self.mode == TextMode::LocalPath {
             self.paste_item(LocalPaste::read(cx), cx)
         } else {
-            self.paste_value(clipboard.read_text(cx), cx)
+            self.paste_value(SelectionBuffer::Clipboard.read_text(cx), cx)
         }
+    }
+
+    pub(in crate::app) fn wait_for_paste(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        receive: impl FnOnce(Option<String>, &mut Window, &mut App) + 'static,
+    ) -> bool {
+        let Some(copy) = SelectionBuffer::Clipboard.pending_paste(cx) else {
+            return false;
+        };
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let result = copy.await;
+            let _ = cx.update(|window, cx| {
+                // The recipient can route the paste back into this field.
+                let ready = this.update(cx, |field, cx| {
+                    field.interaction = selection::Interaction::Idle;
+                    cx.notify();
+                    field.accepts_text(window)
+                });
+                if matches!(ready, Ok(true)) {
+                    receive(result.ok().and_then(|copy| copy.current(cx)), window, cx);
+                }
+            });
+        });
+        self.interaction = selection::Interaction::Pasting { _task: task };
+        cx.notify();
+        true
     }
 
     pub(in crate::app) fn paste_item(
@@ -180,6 +205,15 @@ impl TextInput {
 
     pub(in crate::app) fn is_paste_shortcut(stroke: &gpui::Keystroke) -> bool {
         Action::shortcut(stroke) == Some(Action::Paste)
+    }
+
+    pub(in crate::app) fn repeats_clipboard_action(&self, event: &KeyDownEvent, cx: &App) -> bool {
+        // A held Shift+Delete must not turn into Delete when Shift is released.
+        let claim = matches!(
+            Action::shortcut(&event.keystroke),
+            Some(Action::Cut | Action::Copy | Action::Paste)
+        );
+        self.clipboard_keys.is_repeat(event, claim, cx)
     }
 
     pub(super) fn edit_shortcut(
@@ -375,7 +409,7 @@ impl TextInput {
                         .child(shortcut),
                 )
                 .when(enabled, |row| {
-                    row.on_mouse_move(cx.listener(move |field, _, _, cx| {
+                    row.on_mouse_move(popup::select_on_hover(cx, move |field, _, cx| {
                         if let Some(menu) = &mut field.menu
                             && menu.selected != Some(action)
                         {

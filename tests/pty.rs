@@ -61,7 +61,7 @@ fn real_shell_round_trip_and_exit_preserves_tail() {
         "printf 'READY\\n'; IFS= read -r line; printf 'reply:%s\\ntail-marker\\n' \"$line\"; exit 7",
     );
     wait_until(|| session.state() == SessionState::Connected);
-    session.send(Command::Input(b"hello\r".to_vec())).unwrap();
+    session.send(Command::Paste("hello\r".into())).unwrap();
     wait_until(|| {
         matches!(
             session.state(),
@@ -83,7 +83,7 @@ fn resize_reaches_child() {
             rows: 31,
         })
         .unwrap();
-    session.send(Command::Input(b"\r".to_vec())).unwrap();
+    session.send(Command::Paste("\r".into())).unwrap();
     wait_until(|| matches!(session.state(), SessionState::Disconnected { .. }));
     let text = fresh_text(&session);
     assert!(text.contains("31 111"), "{text}");
@@ -130,7 +130,7 @@ fn close_is_nonblocking_and_reaps_child() {
         Some(libc::ESRCH)
     );
     assert_eq!(
-        session.send(Command::Input(vec![1])),
+        session.send(Command::Text("x".into())),
         Err(SendError::Closed)
     );
 }
@@ -172,7 +172,7 @@ fn admission_rejects_oversized_input_and_invalid_dimensions() {
     let session = spawn("IFS= read -r line");
     wait_until(|| session.state() == SessionState::Connected);
     assert_eq!(
-        session.send(Command::Input(vec![0; 65537])),
+        session.send(Command::Text("x".repeat(65537))),
         Err(SendError::TooLarge)
     );
     assert_eq!(
@@ -193,7 +193,7 @@ fn cancellation_interrupts_backpressured_input() {
     wait_until(|| fresh_text(&session).contains("READY"));
     let mut accepted = 0;
     for _ in 0..100 {
-        match session.send(Command::Input(vec![b'x'; 65536])) {
+        match session.send(Command::Text("x".repeat(65536))) {
             Ok(()) => accepted += 1,
             Err(SendError::Busy) => break,
             result => panic!("unexpected admission result: {result:?}"),
@@ -337,7 +337,7 @@ printf 'done\n'
         payload
     );
     session
-        .send(Command::Input(b"first command\r".to_vec()))
+        .send(Command::Paste("first command\r".into()))
         .unwrap();
     let mixed = wait_phase(ZmodemPhase::Waiting, Some(id));
     session
@@ -356,7 +356,7 @@ printf 'done\n'
     session.dismiss_zmodem(mixed);
     assert!(session.zmodem_status().is_none());
     wait_until(|| fresh_text(&session).contains("ready-mixed"));
-    session.send(Command::Input(b"\r".to_vec())).unwrap();
+    session.send(Command::Paste("\r".into())).unwrap();
     let upload = wait_phase(ZmodemPhase::Waiting, Some(mixed));
     let source = local.path().join("upload.bin");
     std::fs::write(&source, &payload).unwrap();
@@ -370,14 +370,14 @@ printf 'done\n'
         payload
     );
     session
-        .send(Command::Input(b"after upload\r".to_vec()))
+        .send(Command::Paste("after upload\r".into()))
         .unwrap();
     let next = wait_phase(ZmodemPhase::Waiting, Some(upload));
     session.cancel_zmodem(next).unwrap();
     wait_phase(ZmodemPhase::Cancelled, Some(upload));
     wait_until(|| fresh_text(&session).contains("cancelled>"));
     session
-        .send(Command::Input(b"second command\r".to_vec()))
+        .send(Command::Paste("second command\r".into()))
         .unwrap();
     let quiet = wait_phase(ZmodemPhase::Waiting, Some(next));
     session

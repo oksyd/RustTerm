@@ -21,7 +21,7 @@ pub(super) enum ToolbarButton {
     Metrics,
     Actions,
     Minimize,
-    Exit,
+    Fullscreen,
 }
 
 impl ToolbarButton {
@@ -31,7 +31,7 @@ impl ToolbarButton {
         Self::Metrics,
         Self::Actions,
         Self::Minimize,
-        Self::Exit,
+        Self::Fullscreen,
     ];
 
     fn adjacent(
@@ -58,6 +58,8 @@ impl ToolbarButton {
 
 pub(super) struct ToolbarFocus {
     handles: [FocusHandle; ToolbarButton::ORDER.len()],
+    pub(super) windowed_actions: FocusHandle,
+    pub(super) windowed_display: FocusHandle,
     pub(super) resume_remote: Option<control::ResumeControl>,
     pub(super) escape_pressed: bool,
     activation: Option<(ToolbarButton, String)>,
@@ -67,6 +69,8 @@ impl ToolbarFocus {
     pub(super) fn new(cx: &App) -> Self {
         Self {
             handles: std::array::from_fn(|_| cx.focus_handle()),
+            windowed_actions: cx.focus_handle().tab_stop(true),
+            windowed_display: cx.focus_handle().tab_stop(true),
             resume_remote: None,
             escape_pressed: false,
             activation: None,
@@ -81,6 +85,13 @@ impl ToolbarFocus {
 
     pub(super) fn handle(&self, button: ToolbarButton) -> &FocusHandle {
         &self.handles[button as usize]
+    }
+
+    // The button moves with focus. Only the pane header uses the window's Tab order.
+    pub(super) fn fullscreen_button(&self, fullscreen: bool) -> FocusHandle {
+        self.handle(ToolbarButton::Fullscreen)
+            .clone()
+            .tab_stop(!fullscreen)
     }
 
     pub(super) fn focused(&self, window: &Window) -> Option<ToolbarButton> {
@@ -193,7 +204,13 @@ impl RdpView {
         }
     }
 
-    pub(in crate::app) fn reveal_fullscreen_bar(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::app) fn activate_from_switcher(
+        &mut self,
+        source: &gpui::Entity<Self>,
+        cx: &mut Context<Self>,
+    ) {
+        // In the same window, repeats and key-up now go to the destination.
+        self.menu_keys_down = source.update(cx, |view, _| std::mem::take(&mut view.menu_keys_down));
         self.show_fullscreen_bar(cx);
         self.hide_fullscreen_bar_later(cx);
     }
@@ -225,6 +242,11 @@ impl RdpView {
     }
 
     fn render_toolbar_metrics(&self, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let help = if self.ssh_latency.is_some() {
+            i18n_key::RDP_TOOLBAR_SSH_METRICS_HELP
+        } else {
+            i18n_key::RDP_TOOLBAR_METRICS_HELP
+        };
         let color = match self.live_metrics.latency_level() {
             cadence::LatencyLevel::Normal => ui::colors().muted,
             cadence::LatencyLevel::High => ui::colors().warning,
@@ -258,10 +280,7 @@ impl RdpView {
                 self.menu_trigger() == Some(menu::Page::ConnectionInfo),
                 |button| button.bg(rgb(ui::colors().selected)),
             )
-            .tooltip(|_, cx| {
-                cx.new(|_| ui::Tooltip(tr(i18n_key::RDP_TOOLBAR_METRICS_HELP).to_owned()))
-                    .into()
-            })
+            .tooltip(move |_, cx| cx.new(|_| ui::Tooltip(tr(help).to_owned())).into())
             .child(
                 div()
                     .min_w_0()
@@ -270,10 +289,13 @@ impl RdpView {
                     .text_color(rgb(color))
                     .child(self.live_metrics.rtt_label()),
             )
-            .when(self.live_metrics.waiting_seconds().is_none(), |row| {
-                row.child("·")
-                    .child(div().flex_shrink_0().child(self.live_metrics.fps_label()))
-            })
+            .child("·")
+            .child(
+                div()
+                    .debug_selector(|| "rdp-toolbar-fps".into())
+                    .flex_shrink_0()
+                    .child(self.live_metrics.fps_label()),
+            )
             .child(self.menu_anchor(menu::Page::ConnectionInfo, cx))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
@@ -327,7 +349,7 @@ impl RdpView {
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                     if this.pressed_buttons.is_empty() {
-                        this.track_pointer_button(RdpMouseButton::Left, true);
+                        this.track_pointer_button(RdpMouseButton::Left, true, event.modifiers);
                         this.show_fullscreen_bar(cx);
                         this.toolbar_position.grab(event.position);
                     }
@@ -398,9 +420,8 @@ impl RdpView {
         cx: &mut Context<Self>,
     ) -> bool {
         let key = stroke.key.as_str();
-        if !held {
-            self.toolbar_focus.activation = None;
-        }
+        // Overlapping activation keys cancel both presses.
+        let interrupted = !held && self.toolbar_focus.activation.take().is_some();
         if !ui::popup::accepts_modifiers(stroke) {
             return false;
         }
@@ -412,7 +433,7 @@ impl RdpView {
                 window.window_controls().minimize,
             )),
             "home" => Some(ToolbarButton::Pin),
-            "end" => Some(ToolbarButton::Exit),
+            "end" => Some(ToolbarButton::Fullscreen),
             "down" | "up" => {
                 let page = match button {
                     ToolbarButton::Session => menu::Page::Sessions,
@@ -426,7 +447,7 @@ impl RdpView {
                 None
             }
             "enter" | "space" => {
-                if !held && !self.toolbar_focus.escape_pressed {
+                if !held && !interrupted && !self.toolbar_focus.escape_pressed {
                     self.toolbar_focus.activation = Some((button, key.to_owned()));
                 }
                 None
@@ -522,7 +543,7 @@ impl RdpView {
         &self,
         visible: bool,
         feedback: Option<AnyElement>,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         if !self.fullscreen {
@@ -607,7 +628,7 @@ impl RdpView {
                     let _ = view.update(cx, |this, _| this.toolbar_position.handle_bounds = *title);
                 }
             })
-            .id(("rdp-floating-controls", index))
+            .id(ui::press_scope("rdp-floating-controls", window, cx))
             .capture_key_up(cx.listener(Self::check_toolbar_release))
             .child(self.render_toolbar_pin(cx).when(touch, touch_button))
             .child(self.render_session_title(cx).when(touch, touch_height))
@@ -655,7 +676,7 @@ impl RdpView {
                 )
                 .debug_selector(|| "rdp-exit-fullscreen".into())
                 .when(touch, touch_button)
-                .track_focus(self.toolbar_focus.handle(ToolbarButton::Exit))
+                .track_focus(&self.toolbar_focus.fullscreen_button(self.fullscreen))
                 .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                 .on_click(cx.listener(Self::fullscreen_button_clicked)),
             );
@@ -674,6 +695,9 @@ impl RdpView {
             .w(px(BAR_WIDTH))
             .occlude()
             .cursor(CursorStyle::Arrow)
+            .map(ui::popup::cancel_on_interrupt(cx, |this, _| {
+                this.toolbar_focus.activation = None;
+            }))
             .on_scroll(|_, _, cx| cx.stop_propagation())
             .hover_listener_mode(gpui::HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered, _, cx| {
@@ -746,7 +770,7 @@ impl RdpView {
                     .border_color(rgb(ui::colors().danger))
                     .text_color(rgb(ui::colors().danger))
                     .text_size(px(12.))
-                    .child(self.live_metrics.rtt_label()),
+                    .child(self.live_metrics.warning_label()),
             ),
         )
     }
@@ -903,13 +927,7 @@ impl RdpView {
     pub(super) fn cancel_toolbar_drag(&mut self) {
         if self.toolbar_position.is_pressed() {
             self.toolbar_position.release();
-            self.track_pointer_button(RdpMouseButton::Left, false);
-            if !self.physical_modifiers.modified()
-                && self.physical_buttons.is_empty()
-                && self.preedit.is_empty()
-            {
-                self.release_gesture.reset();
-            }
+            self.track_pointer_button(RdpMouseButton::Left, false, self.physical_modifiers);
         }
     }
 }
@@ -944,6 +962,29 @@ mod tests {
         cx.background_executor.advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
         assert!(cx.debug_bounds("rdp-toolbar-pin").is_none());
+    }
+
+    #[cfg(not(windows))]
+    #[gpui::test]
+    fn pending_tunnel_probe_keeps_fps_visible(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        let (_tx, rx) = watch::channel(rustterm::session::SshLatency {
+            pending_since: Some(cx.background_executor.now()),
+            last_reply: None,
+        });
+        cx.background_executor.advance_clock(Duration::from_secs(3));
+        view.update_in(cx, |view, window, cx| {
+            window.toggle_fullscreen();
+            view.ssh_latency = Some(rx);
+            view.toolbar_pinned = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let metrics = cx.debug_bounds("rdp-toolbar-metrics").unwrap();
+        let fps = cx
+            .debug_bounds("rdp-toolbar-fps")
+            .expect("FPS during a stall");
+        assert!(fps.right() <= metrics.right());
     }
 
     #[cfg(not(windows))]
@@ -1037,6 +1078,20 @@ mod tests {
             assert_eq!(view.live_metrics.rtt_label(), "SSH 523 ms");
             assert!(warning.top() >= view.toolbar_position.bounds.bottom());
         });
+        tx.send_replace(rustterm::session::SshLatency {
+            last_reply: Some((cx.background_executor.now(), Duration::from_millis(23))),
+            pending_since: None,
+        });
+        view.update_in(cx, |view, _, cx| {
+            view.toolbar_pinned = true;
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-toolbar-metrics").is_some());
+        assert_eq!(
+            view.read_with(cx, |view, _| view.live_metrics.rtt_label()),
+            "SSH 23 ms"
+        );
     }
 
     #[cfg(not(windows))]
@@ -1492,7 +1547,7 @@ mod tests {
                     if can_minimize {
                         order.push(Minimize);
                     }
-                    order.extend([Exit, Pin]);
+                    order.extend([Fullscreen, Pin]);
                     for [from, to] in order.array_windows() {
                         assert_eq!(
                             from.adjacent(false, can_switch, metrics_visible, can_minimize),

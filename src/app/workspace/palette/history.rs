@@ -6,7 +6,7 @@ pub(super) struct HistoryRecord {
     run: Uuid,
     id: u64,
     can_insert: bool,
-    has_output: bool,
+    pub(super) has_output: bool,
 }
 
 impl HistoryRecord {
@@ -177,20 +177,28 @@ impl Workspace {
     pub(super) fn history_buttons(
         &self,
         record: HistoryRecord,
-        selected: bool,
+        selected: Option<&Palette>,
         cx: &Context<Self>,
-    ) -> gpui::Div {
-        let mut buttons = div().flex().items_center().gap_1().flex_shrink_0();
-        for (action, icon, label) in [
+    ) -> gpui::Stateful<gpui::Div> {
+        // A reconnect can reuse the same command number in the same result row.
+        let mut buttons = div()
+            .id(record.run)
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0();
+        for (action, icon, label, focus) in [
             (
                 HistoryAction::CopyOutput,
                 ui::Icon::Copy,
                 i18n_key::TERMINAL_COPY_COMMAND_OUTPUT,
+                selected.map(|panel| &panel.history_copy),
             ),
             (
                 HistoryAction::Save,
                 ui::Icon::Plus,
                 i18n_key::WORKSPACE_SAVE_HISTORY_COMMAND,
+                selected.map(|panel| &panel.history_save),
             ),
         ] {
             if matches!(action, HistoryAction::CopyOutput) && !record.has_output {
@@ -198,7 +206,8 @@ impl Workspace {
             }
             buttons = buttons.child(
                 ui::icon_button((label, record.id), icon, label)
-                    .tab_stop(selected)
+                    .tab_stop(focus.is_some())
+                    .when_some(focus, |button, focus| button.track_focus(focus))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
                         this.run_history_action(record, action, window, cx);

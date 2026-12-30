@@ -5,8 +5,8 @@ use super::{
     window_frame::WindowFrame,
 };
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, MouseButton, Render,
-    ScrollHandle, Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
+    App, Context, Entity, EventEmitter, FocusHandle, KeyDownEvent, Render, ScrollHandle,
+    Subscription, Task, Window, div, prelude::*, px, rgb, rgba,
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::{
@@ -30,6 +30,7 @@ fn challenge_heading(challenge: &AuthenticationChallenge) -> (&'static str, Stri
 }
 
 pub struct AuthenticationChanged;
+
 struct Pending {
     challenge: AuthenticationChallenge,
     inputs: Vec<Entity<TextInput>>,
@@ -38,6 +39,23 @@ struct Pending {
     bindings: Option<(gpui::WindowId, Vec<Subscription>)>,
     finished: oneshot::Sender<()>,
 }
+
+impl Pending {
+    fn focused_row(&self, window: &Window, cx: &App) -> Option<usize> {
+        // The answer rows follow any server-provided name and instructions.
+        let first = self
+            .scroll
+            .children_count()
+            .checked_sub(self.inputs.len())?;
+        let input = self.inputs.get(self.last_input)?;
+        input
+            .read(cx)
+            .focus_handle()
+            .is_focused(window)
+            .then_some(first + self.last_input)
+    }
+}
+
 pub type ChallengeSender = tokio::sync::mpsc::Sender<AuthenticationChallenge>;
 
 pub struct AuthPrompt {
@@ -145,15 +163,16 @@ impl AuthPrompt {
                         return;
                     }
                     match event {
-                        InputEvent::Submit if !field.read(cx).edit_rejected() => {
-                            if let Some(next) = this
+                        InputEvent::Submit => {
+                            let Some(next) = this
                                 .pending
                                 .as_ref()
                                 .and_then(|pending| pending.inputs.get(index + 1))
-                            {
+                            else {
+                                return this.answer(window, cx);
+                            };
+                            if Self::validate_answer(field, window, cx) {
                                 next.read(cx).focus_handle().focus(window, cx);
-                            } else {
-                                this.answer(window, cx);
                             }
                         }
                         InputEvent::Rejected(error) => {
@@ -203,6 +222,19 @@ impl AuthPrompt {
             }
         }
     }
+    fn validate_answer(field: &Entity<TextInput>, window: &mut Window, cx: &mut App) -> bool {
+        if TextInput::focus_rejected(field, window, cx) {
+            return false;
+        }
+        if field.read(cx).value().len() <= 4096 {
+            return true;
+        }
+        field.update(cx, |input, cx| {
+            input.set_validation_error(i18n_key::AUTH_CHALLENGE_RESPONSE_TOO_LONG.into(), cx);
+            input.focus_handle().focus(window, cx);
+        });
+        false
+    }
     fn answer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.gate.is_blocked() || self.has_pending_input(cx) {
             return;
@@ -211,19 +243,7 @@ impl AuthPrompt {
             return;
         };
         for field in &challenge.inputs {
-            let input = field.read(cx);
-            if input.edit_rejected() {
-                input.focus_handle().focus(window, cx);
-                return;
-            }
-            if input.value().len() > 4096 {
-                field.update(cx, |input, cx| {
-                    input.set_validation_error(
-                        i18n_key::AUTH_CHALLENGE_RESPONSE_TOO_LONG.into(),
-                        cx,
-                    );
-                    input.focus_handle().focus(window, cx);
-                });
+            if !Self::validate_answer(field, window, cx) {
                 return;
             }
         }
@@ -264,6 +284,9 @@ impl Render for AuthPrompt {
         }
         let challenge = &pending.challenge;
         let mut body = div()
+            .when_some(pending.focused_row(window, cx), |body, row| {
+                ui::keep_selection_visible(body, &pending.scroll, row, cx)
+            })
             .id("authentication-fields")
             .capture_any_mouse_down(cx.listener(|this, event, window, cx| {
                 if let Some(pending) = &this.pending {
@@ -304,17 +327,7 @@ impl Render for AuthPrompt {
             } else {
                 prompt.label.clone()
             };
-            body = body.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(div().whitespace_normal().child(label))
-                    .child(input.clone()),
-            );
+            body = body.child(ui::auth_field(label, input).flex_shrink_0());
         }
         let (title, identity) = challenge_heading(challenge);
         let card = ui::dialog_surface(ui::RenderPolicy::for_window(window, cx))
@@ -327,8 +340,9 @@ impl Render for AuthPrompt {
             .child(ui::auth_heading(title, identity))
             .child(ui::scrollable(body, Some(pending.scroll.clone())))
             .child(
-                div()
-                    .flex()
+                ui::form_actions(&pending.inputs, window, cx)
+                    // Keep the answers and focus, but drop presses held across a window switch.
+                    .id(("auth-actions", usize::from(window.is_window_active())))
                     .flex_shrink_0()
                     .justify_end()
                     .gap_2()
@@ -340,7 +354,7 @@ impl Render for AuthPrompt {
                         )
                         .track_focus(&self.cancel_focus)
                         .tab_index(0)
-                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
+                        .on_click(ui::first_click(cx, |this, _, cx| this.cancel(cx))),
                     )
                     .child(
                         ui::text_button(
@@ -349,10 +363,9 @@ impl Render for AuthPrompt {
                             ui::ButtonStyle::Primary,
                         )
                         .debug_selector(|| "auth-continue".into())
-                        .map(ui::preserve_input_focus)
                         .track_focus(&self.continue_focus)
                         .tab_index(0)
-                        .on_click(cx.listener(|this, _, window, cx| this.answer(window, cx))),
+                        .on_click(ui::first_click(cx, Self::answer)),
                     ),
             );
         div()
@@ -368,7 +381,7 @@ impl Render for AuthPrompt {
             .p_4()
             .bg(rgba(0x000000aa))
             .map(|backdrop| WindowFrame::new(window).rounded(backdrop))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if this.has_pending_input(cx) {
                     return;
@@ -410,6 +423,7 @@ impl Render for AuthPrompt {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::MouseButton;
     use rustterm::session::AuthenticationPrompt;
 
     fn challenge(
@@ -541,6 +555,102 @@ mod tests {
         assert_eq!(reply.try_recv().unwrap()[0].expose(), "current");
     }
 
+    fn request_account_and_code(
+        view: &Entity<AuthPrompt>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> oneshot::Receiver<Vec<Secret>> {
+        let (challenge, reply) = challenge(
+            String::new(),
+            vec![
+                AuthenticationPrompt {
+                    label: "Account".into(),
+                    echo: true,
+                },
+                AuthenticationPrompt {
+                    label: "Code".into(),
+                    echo: false,
+                },
+            ],
+        );
+        view.read_with(cx, |view, _| view.sender().try_send(challenge).unwrap());
+        cx.run_until_parked();
+        reply
+    }
+
+    #[gpui::test]
+    fn shrinking_the_dialog_keeps_the_active_code_visible(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        let mut reply = request_account_and_code(&view, cx);
+        cx.simulate_keystrokes("d e v enter 1");
+        let scroll = view.read_with(cx, |view, _| view.pending.as_ref().unwrap().scroll.clone());
+        let code = || scroll.bounds_for_item(2).unwrap() + scroll.offset();
+        assert!(ui::fully_visible(code(), scroll.bounds()));
+        cx.simulate_resize(gpui::size(px(380.), px(300.)));
+        cx.run_until_parked();
+        assert!(
+            ui::fully_visible(code(), scroll.bounds()),
+            "the active code field was clipped after resizing"
+        );
+        cx.simulate_keystrokes("2 3 enter");
+        let answers = reply.try_recv().unwrap();
+        assert_eq!(answers[0].expose(), "dev");
+        assert_eq!(answers[1].expose(), "123");
+    }
+
+    #[gpui::test]
+    fn pressing_continue_interrupts_a_held_cancel(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        let mut reply = request_account_and_code(&view, cx);
+        cx.simulate_keystrokes("d e v enter 1 2 3 tab");
+        cx.update(|window, cx| assert!(view.read(cx).cancel_focus.is_focused(window)));
+        crate::app::interrupt_space_with_click(cx, "auth-continue");
+        let answers = reply
+            .try_recv()
+            .expect("Continue should submit the answers");
+        assert_eq!(answers[0].expose(), "dev");
+        assert_eq!(answers[1].expose(), "123");
+    }
+
+    #[gpui::test]
+    fn clicking_the_code_label_keeps_the_code_out_of_the_account(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        let mut reply = request_account_and_code(&view, cx);
+        cx.simulate_input("dev");
+        let scroll = view.read_with(cx, |view, _| view.pending.as_ref().unwrap().scroll.clone());
+        let code = scroll.bounds_for_item(2).unwrap() + scroll.offset();
+        cx.simulate_click(
+            gpui::point(code.left() + px(8.), code.top() + px(8.)),
+            Default::default(),
+        );
+        cx.simulate_keystrokes("1 2 3");
+        let button = cx.debug_bounds("auth-continue").unwrap();
+        cx.simulate_click(button.center(), Default::default());
+        let answers = reply.try_recv().unwrap();
+        assert_eq!(answers[0].expose(), "dev");
+        assert_eq!(answers[1].expose(), "123");
+    }
+
+    #[gpui::test]
+    fn enter_keeps_an_oversized_answer_focused_until_corrected(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        let mut reply = request_account_and_code(&view, cx);
+        let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+        cx.simulate_keystrokes("ctrl-v");
+        let account = "界".repeat(1365) + "a";
+        cx.update(|_, cx| copy.publish(format!("{account}b"), cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            let account = &view.read(cx).pending.as_ref().unwrap().inputs[0];
+            assert_eq!(account.read(cx).value().len(), 4097);
+            assert!(account.read(cx).focus_handle().is_focused(window));
+        });
+        cx.simulate_keystrokes("backspace enter 1 2 3 enter");
+        let answers = reply.try_recv().unwrap();
+        assert_eq!(answers[0].expose(), account);
+        assert_eq!(answers[1].expose(), "123");
+    }
+
     #[gpui::test]
     fn cancelling_a_paste_does_not_dismiss_authentication_on_escape_repeat(
         app: &mut gpui::TestAppContext,
@@ -577,6 +687,128 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_keystrokes("enter");
         assert_eq!(reply.try_recv().unwrap()[0].expose(), "dev");
+    }
+
+    #[gpui::test]
+    fn a_double_click_does_not_continue_past_a_new_notice(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        let (first, mut first_reply) = challenge("First notice".into(), vec![]);
+        let (second, mut second_reply) = challenge("Second notice".into(), vec![]);
+        let sender = view.read_with(cx, |view, _| view.sender());
+        sender.try_send(first).unwrap();
+        sender.try_send(second).unwrap();
+        cx.run_until_parked();
+        let point = cx.debug_bounds("auth-continue").unwrap().center();
+        cx.simulate_click(point, Default::default());
+        cx.run_until_parked();
+        assert!(first_reply.try_recv().unwrap().is_empty());
+        assert!(cx.debug_bounds("auth-continue").unwrap().contains(&point));
+        crate::app::second_click(cx, point);
+        assert!(matches!(
+            second_reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        cx.simulate_click(point, Default::default());
+        assert!(second_reply.try_recv().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn a_press_on_an_expired_round_cannot_acknowledge_its_replacement(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = window(app);
+        let (first, mut first_reply) = challenge("Expired notice".into(), vec![]);
+        let (second, mut reply) = challenge("Second notice".into(), vec![]);
+        let cancelled = first.cancelled.clone();
+        let sender = view.read_with(cx, |view, _| view.sender());
+        sender.try_send(first).unwrap();
+        sender.try_send(second).unwrap();
+        cx.run_until_parked();
+        let point = cx.debug_bounds("auth-continue").unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+        cancelled.cancel();
+        cx.run_until_parked();
+        assert!(matches!(
+            first_reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Closed)
+        ));
+        assert!(cx.debug_bounds("auth-continue").unwrap().contains(&point));
+        cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+        assert!(matches!(
+            reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        cx.simulate_click(point, Default::default());
+        assert!(reply.try_recv().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn returning_to_a_challenge_requires_a_new_press(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        let (notice, mut reply) = challenge("Read this notice.".into(), vec![]);
+        view.read_with(cx, |view, _| view.sender().try_send(notice).unwrap());
+        cx.run_until_parked();
+        let release = || gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        };
+        let switch_windows = |cx: &mut gpui::VisualTestContext| {
+            cx.deactivate_window();
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+        };
+        let point = cx.debug_bounds("auth-continue").unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+        switch_windows(cx);
+        cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+        assert!(matches!(
+            reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        cx.simulate_keystrokes("enter");
+        switch_windows(cx);
+        cx.simulate_event(release());
+        assert!(matches!(
+            reply.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(release());
+        assert!(reply.try_recv().unwrap().is_empty());
+    }
+
+    #[gpui::test]
+    fn holding_enter_after_a_code_does_not_skip_the_next_notice(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        let (code, mut first) = challenge(
+            String::new(),
+            vec![AuthenticationPrompt {
+                label: "Code".into(),
+                echo: false,
+            }],
+        );
+        let (notice, mut second) = challenge("Read this notice.".into(), vec![]);
+        let sender = view.read_with(cx, |view, _| view.sender());
+        sender.try_send(code).unwrap();
+        cx.run_until_parked();
+        cx.simulate_keystrokes("1 2 3 enter");
+        assert_eq!(first.try_recv().unwrap()[0].expose(), "123");
+        sender.try_send(notice).unwrap();
+        cx.run_until_parked();
+
+        let release = || gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        };
+        crate::app::repeat_key(cx, "enter");
+        cx.simulate_event(release());
+        assert!(
+            matches!(second.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
+            "held Enter acknowledged a new notice"
+        );
+
+        cx.simulate_keystrokes("enter");
+        crate::app::repeat_key(cx, "enter");
+        cx.simulate_event(release());
+        assert!(second.try_recv().unwrap().is_empty());
     }
 
     #[gpui::test]
@@ -622,39 +854,104 @@ mod tests {
     }
 
     #[gpui::test]
-    fn clicking_the_account_during_a_code_paste_keeps_both_answers(app: &mut gpui::TestAppContext) {
+    fn clicking_outside_the_field_keeps_a_pending_code_replacement(app: &mut gpui::TestAppContext) {
         let (view, cx) = window(app);
-        let (challenge, mut reply) = challenge(
-            String::new(),
-            vec![
-                AuthenticationPrompt {
-                    label: "Account".into(),
-                    echo: true,
-                },
-                AuthenticationPrompt {
-                    label: "Code".into(),
-                    echo: false,
-                },
-            ],
-        );
-        view.read_with(cx, |view, _| view.sender().try_send(challenge).unwrap());
-        cx.run_until_parked();
-        cx.simulate_keystrokes("d e v enter");
+        let mut reply = request_account_and_code(&view, cx);
+        cx.simulate_keystrokes("d e v enter 1 2 3");
         let scroll = view.read_with(cx, |view, _| view.pending.as_ref().unwrap().scroll.clone());
         let field = scroll.bounds_for_item(1).unwrap();
         let account = gpui::point(field.center().x, field.bottom() - px(12.)) + scroll.offset();
+        let button = cx.debug_bounds("auth-continue").unwrap();
         let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
-        cx.simulate_keystrokes("ctrl-v");
-        cx.simulate_click(account, Default::default());
-        cx.update(|_, cx| copy.publish("123".into(), cx));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        for (position, mouse) in [
+            (account, MouseButton::Left),
+            (gpui::point(px(8.), px(8.)), MouseButton::Right),
+            (button.center(), MouseButton::Right),
+            (account, MouseButton::Middle),
+        ] {
+            cx.simulate_mouse_down(position, mouse, Default::default());
+            cx.simulate_mouse_up(position, mouse, Default::default());
+            assert!(
+                view.read_with(cx, |view, cx| view.has_pending_input(cx)),
+                "{mouse:?}"
+            );
+        }
+        cx.update(|_, cx| copy.publish("456".into(), cx));
         cx.run_until_parked();
         cx.simulate_click(account, Default::default());
         cx.update(|window, cx| {
             let account = &view.read(cx).pending.as_ref().unwrap().inputs[0];
             assert!(account.read(cx).focus_handle().is_focused(window));
         });
-        let button = cx.debug_bounds("auth-continue").unwrap();
         cx.simulate_click(button.center(), Default::default());
+        let answers = reply.try_recv().unwrap();
+        assert_eq!(answers[0].expose(), "dev");
+        assert_eq!(answers[1].expose(), "456");
+    }
+
+    #[gpui::test]
+    fn enter_reveals_a_rejected_code_after_reading_instructions(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        cx.simulate_resize(gpui::size(px(380.), px(360.)));
+        let (challenge, mut reply) = challenge(
+            "Server instructions.\n".repeat(32),
+            vec![AuthenticationPrompt {
+                label: "Code".into(),
+                echo: false,
+            }],
+        );
+        view.read_with(cx, |view, _| view.sender().try_send(challenge).unwrap());
+        cx.run_until_parked();
+        cx.simulate_input("old");
+        crate::app::text_input::paste_oversized_text(cx);
+        let scroll = view.read_with(cx, |v, _| v.pending.as_ref().unwrap().scroll.clone());
+        let error =
+            |cx: &mut gpui::VisualTestContext| cx.debug_bounds("input-validation-error").unwrap();
+        cx.simulate_keystrokes("pageup pageup");
+        cx.run_until_parked();
+        assert!(error(cx).top() >= scroll.bounds().bottom());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(
+            ui::fully_visible(error(cx), scroll.bounds()),
+            "Enter left the rejection out of view"
+        );
+        cx.simulate_keystrokes("ctrl-a 1 2 3 enter");
+        assert_eq!(reply.try_recv().unwrap()[0].expose(), "123");
+    }
+
+    #[gpui::test]
+    fn typing_after_reading_instructions_reveals_the_active_answer(app: &mut gpui::TestAppContext) {
+        let (view, cx) = window(app);
+        cx.simulate_resize(gpui::size(px(380.), px(360.)));
+        let (challenge, mut reply) = challenge(
+            "Server-provided instructions.\n".repeat(32),
+            vec![
+                AuthenticationPrompt {
+                    label: "Account".into(),
+                    echo: true,
+                },
+                AuthenticationPrompt {
+                    label: "One-time code".into(),
+                    echo: false,
+                },
+            ],
+        );
+        view.read_with(cx, |view, _| view.sender().try_send(challenge).unwrap());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("d e v enter pageup pageup");
+        cx.run_until_parked();
+        let scroll = view.read_with(cx, |v, _| v.pending.as_ref().unwrap().scroll.clone());
+        let code = || scroll.bounds_for_item(3).unwrap() + scroll.offset();
+        assert!(code().top() >= scroll.bounds().bottom());
+        cx.simulate_keystrokes("1 2 3");
+        cx.run_until_parked();
+        assert!(
+            ui::fully_visible(code(), scroll.bounds()),
+            "the code was typed into a field scrolled out of view"
+        );
+        cx.simulate_keystrokes("enter");
         let answers = reply.try_recv().unwrap();
         assert_eq!(answers[0].expose(), "dev");
         assert_eq!(answers[1].expose(), "123");

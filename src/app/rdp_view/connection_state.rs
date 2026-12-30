@@ -81,7 +81,7 @@ impl RdpView {
                 )
                 .debug_selector(|| "rdp-wait-refresh".into())
                 .tab_index(0)
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_click(ui::first_click(cx, |this, window, cx| {
                     if this.can_act_on_delayed_frame(window) {
                         this.request_desktop_refresh(cx);
                     }
@@ -96,7 +96,7 @@ impl RdpView {
             )
             .debug_selector(|| "rdp-wait-disconnect".into())
             .tab_index(0)
-            .on_click(cx.listener(|this, _, window, cx| {
+            .on_click(ui::first_click(cx, |this, window, cx| {
                 if this.can_act_on_delayed_frame(window) {
                     this.request_disconnect(window, cx);
                 }
@@ -131,7 +131,9 @@ impl RdpView {
                         i18n_key::SETTINGS_SHORTCUT_RECONNECT,
                     )))
                     .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| this.request_reconnect(cx))),
+                    .on_click(ui::first_click(cx, |this, _, cx| {
+                        this.request_reconnect(cx)
+                    })),
             );
         }
         if self
@@ -147,9 +149,9 @@ impl RdpView {
                 )
                 .debug_selector(|| "review-connection-settings".into())
                 .tab_index(0)
-                .on_click(
-                    cx.listener(|this, _, _, cx| cx.emit(PaneEvent::ReviewConnection(this.index))),
-                ),
+                .on_click(ui::first_click(cx, |this, _, cx| {
+                    cx.emit(PaneEvent::ReviewConnection(this.index))
+                })),
             );
         }
         match &self.retry {
@@ -162,7 +164,7 @@ impl RdpView {
                     )
                     .debug_selector(|| "dismiss-reconnect-notice".into())
                     .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(ui::first_click(cx, |this, _, cx| {
                         cx.emit(PaneEvent::DismissReconnect(this.index))
                     })),
                 )
@@ -176,9 +178,9 @@ impl RdpView {
                 )
                 .debug_selector(|| "retry-stop".into())
                 .tab_index(0)
-                .on_click(
-                    cx.listener(|this, _, _, cx| cx.emit(PaneEvent::StopReconnect(this.index))),
-                ),
+                .on_click(ui::first_click(cx, |this, _, cx| {
+                    cx.emit(PaneEvent::StopReconnect(this.index))
+                })),
             ),
             None => row,
         }
@@ -326,7 +328,7 @@ impl RdpView {
                     )
                     .debug_selector(|| "rdp-cancel-connection".into())
                     .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(ui::first_click(cx, |this, _, cx| {
                         if this.can_cancel_handshake() {
                             this.disconnect_if_running(cx);
                         }
@@ -621,13 +623,31 @@ mod tests {
         let cancel = cx
             .debug_bounds("rdp-cancel-connection")
             .expect("cancel handshake");
+        crate::app::second_click(cx, cancel.center());
+        assert!(
+            cx.debug_bounds("rdp-cancel-connection").is_some(),
+            "the second click on Reconnect cancelled the handshake"
+        );
         cx.simulate_click(cancel.center(), Default::default());
         cx.run_until_parked();
         view.read_with(cx, |v, _| {
             assert!(v.sender.is_none() && v.state == State::Disconnected);
             assert!(!v.closed);
         });
-        assert!(cx.debug_bounds("rdp-reconnect").is_some());
+        let reconnect = cx.debug_bounds("rdp-reconnect").unwrap();
+        assert!(reconnect.contains(&cancel.center()));
+        let mut events = cx.cx.events(&view);
+        let mut reconnect_requested = || {
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, PaneEvent::Reconnect(_)))
+        };
+        crate::app::second_click(cx, cancel.center());
+        assert!(
+            !reconnect_requested(),
+            "double-clicking Cancel started another connection"
+        );
+        cx.simulate_click(reconnect.center(), Default::default());
+        assert!(reconnect_requested());
     }
 
     #[gpui::test]

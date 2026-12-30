@@ -2,7 +2,7 @@ use super::Workspace;
 use crate::app::{
     pane::{Pane, SessionTool},
     resource_monitor::{MetricsView, MonitorInterest, ResourceMonitor},
-    resource_view::{ResourceEvent, ResourceView},
+    resource_view::ResourceView,
 };
 use gpui::{App, AppContext, Context, Entity, Subscription, Window};
 use rustterm::{config::Uuid, session::ResourceClient};
@@ -15,7 +15,6 @@ struct Monitor {
     summary: Entity<MetricsView>,
     view: Option<Entity<ResourceView>>,
     _summary_subscription: Subscription,
-    view_subscription: Option<Subscription>,
 }
 #[derive(Default)]
 pub(super) struct Resources {
@@ -103,33 +102,8 @@ impl Workspace {
                 summary,
                 view: None,
                 _summary_subscription: subscription,
-                view_subscription: None,
             },
         );
-    }
-    fn create_resource_view(&mut self, pane: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(monitor) = self.resources.monitors.get(&pane) else {
-            return;
-        };
-        let view = cx.new(|cx| {
-            ResourceView::new(monitor.model.clone(), self.host_state(window).clone(), cx)
-        });
-        let subscription = Self::subscribe_hosted(
-            move |ws| ws.pane_window(pane),
-            &view,
-            cx,
-            move |this, entity, event, window, cx| {
-                if this.resource_view(pane) != Some(entity) {
-                    return;
-                }
-                if matches!(event, ResourceEvent::Close) && pane == this.window_focus(window) {
-                    this.close_utility_panel(window, cx);
-                }
-            },
-        );
-        let monitor = self.resources.monitors.get_mut(&pane).unwrap();
-        monitor.view = Some(view);
-        monitor.view_subscription = Some(subscription);
     }
     pub(super) fn sync_resources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut panes: Vec<_> = self.resources.monitors.keys().copied().collect();
@@ -169,10 +143,10 @@ impl Workspace {
             {
                 self.create_resource_monitor(pane, session, client, window, cx);
             }
-            if selected && wanted && self.resource_view(pane).is_none() {
-                self.create_resource_view(pane, window, cx);
-            }
-            if let Some(monitor) = self.resources.monitors.get(&pane) {
+            if let Some(monitor) = self.resources.monitors.get_mut(&pane) {
+                if selected && wanted && monitor.view.is_none() {
+                    monitor.view = Some(cx.new(|cx| ResourceView::new(monitor.model.clone(), cx)));
+                }
                 monitor.interest.set(wanted, selected);
             }
             if restore

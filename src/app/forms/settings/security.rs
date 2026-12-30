@@ -116,7 +116,17 @@ impl SettingsForm {
                     || !self.lock.confirm.read(cx).value().is_empty()))
     }
 
-    pub(super) fn refresh_lock_inputs(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn leave_lock_timeout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_lock_inputs(cx);
+        // Tab can land on the password field just as restoring the timeout hides it.
+        if self.lock.current.read(cx).focus_handle().is_focused(window)
+            && !self.current_lock_password_visible(cx)
+        {
+            window.focus_next(cx);
+        }
+    }
+
+    fn refresh_lock_inputs(&mut self, cx: &mut Context<Self>) {
         if !self.current_lock_password_required(cx)
             && !self.lock.current.read(cx).value().is_empty()
         {
@@ -436,6 +446,30 @@ mod tests {
             let change = form.lock_change(cx).unwrap().unwrap();
             assert_eq!(change.idle_minutes, 100);
             assert_eq!(change.current.expose(), "example-password");
+        });
+    }
+
+    #[gpui::test]
+    fn tab_after_restoring_the_timeout_reaches_the_next_visible_setting(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = editing_idle_timeout(app);
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            assert!(!form.current_lock_password_visible(cx));
+        });
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            assert!(form.lock.current.read(cx).value().is_empty());
+            assert_ne!(
+                form.values.confirm_multiline_paste,
+                form.initial.confirm_multiline_paste
+            );
         });
     }
 

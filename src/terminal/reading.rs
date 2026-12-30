@@ -71,6 +71,48 @@ impl SelectionPoint {
     }
 }
 
+/// Pointer position in fractional cells from the viewport's top-left corner.
+/// A queued drag must use the grid and partial row *after* preceding scrolls.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SelectionPointer {
+    pub column: f32,
+    pub row: f32,
+}
+
+impl SelectionPointer {
+    fn row_index(self, fraction: f32) -> u16 {
+        (self.row + fraction) as u16
+    }
+
+    fn boundary(self, last: usize, width: impl Fn(usize) -> u8) -> (usize, SelectionSide) {
+        let column = (self.column as usize).min(last);
+        let cell = width(column);
+        if cell == 0 && column > 0 {
+            // The trailing half of a wide glyph or padding before a wrapped glyph.
+            let end = if width(column - 1) == 2 {
+                column
+            } else {
+                column - 1
+            };
+            return (end, SelectionSide::Right);
+        }
+        let span = usize::from(cell.max(1));
+        if self.column >= column as f32 + span as f32 / 2. {
+            ((column + span - 1).min(last), SelectionSide::Right)
+        } else {
+            (column, SelectionSide::Left)
+        }
+    }
+
+    pub fn hit(self, snapshot: &super::Snapshot) -> Option<SelectionPoint> {
+        let row = usize::from(self.row_index(snapshot.scroll_fraction))
+            .min(snapshot.lines.len().checked_sub(1)?);
+        let cells = &snapshot.lines[row].cells;
+        let (column, side) = self.boundary(cells.len().checked_sub(1)?, |i| cells[i].width);
+        Some(SelectionPoint::new(column as u16, row as u16, side))
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SearchScope {
     #[default]
@@ -1212,9 +1254,17 @@ impl Terminal {
 
     pub fn update_selection_at(&mut self, position: SelectionPoint) {
         let point = self.viewport_point(position.column, position.row);
-        if !self.update_character_selection(point, position.side.side()) {
-            self.update_selection(position.column, position.row);
-        }
+        self.update_selection_to(point, position.side.side());
+    }
+
+    pub fn drag_selection(&mut self, pointer: SelectionPointer) {
+        let row = pointer.row_index(self.scroll_fraction as f32);
+        let line = self.viewport_point(0, row).line;
+        let cells = &self.term.grid()[line];
+        let (column, side) = pointer.boundary(self.term.last_column().0, |i| {
+            super::content::cell_width(cells[Column(i)].flags)
+        });
+        self.update_selection_to(Point::new(line, Column(column)), side.side());
     }
 
     fn extend_selection_at(&mut self, position: SelectionPoint) -> bool {
@@ -1336,7 +1386,11 @@ impl Terminal {
     }
     pub fn update_selection(&mut self, column: u16, row: u16) {
         let point = self.viewport_point(column, row);
-        if self.update_character_selection(point, Side::Right) {
+        self.update_selection_to(point, Side::Right);
+    }
+
+    fn update_selection_to(&mut self, point: Point, side: Side) {
+        if self.update_character_selection(point, side) {
             return;
         }
         if self.selection_anchor.is_none() {

@@ -43,7 +43,7 @@ impl TerminalView {
         } else {
             CopySource::Selection
         };
-        if self.flush_motion(cx) && self.send_input(command, false, cx) {
+        if self.flush_motion(cx) && self.send_input(command, cx) {
             self.selection_drag = None;
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             self.copy_to(SelectionBuffer::Primary, source, cx);
@@ -164,11 +164,18 @@ impl TerminalView {
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     pub(super) fn paste_primary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.paste_from(SelectionBuffer::Primary, window, cx);
+        // PRIMARY still contains the previous selection until the left button is released.
+        if self.selection_drag.is_none() {
+            self.paste_from(SelectionBuffer::Primary, window, cx);
+        }
+    }
+
+    fn accepts_paste(&self, window: &Window, cx: &gpui::App) -> bool {
+        self.accepts_text_input(window) && !self.input_composing(cx)
     }
 
     fn paste_from(&mut self, buffer: SelectionBuffer, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.accepts_text_input(window) {
+        if !self.accepts_paste(window, cx) {
             return;
         }
         self.pending_paste.take();
@@ -181,8 +188,7 @@ impl TerminalView {
                     if view.window_state.handle == window.window_handle()
                         && view.generation == generation
                         && view.window_state.prompts.lock_epoch() == epoch
-                        && view.accepts_text_input(window)
-                        && !view.input_composing(cx)
+                        && view.accepts_paste(window, cx)
                         && let Some(text) = selection.current(cx)
                     {
                         view.paste_selection(buffer, text, window, cx);
@@ -204,26 +210,32 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) {
         if text.is_empty() && !matches!(buffer, SelectionBuffer::Clipboard) {
-            self.notices
-                .report(i18n_key::TERMINAL_PRIMARY_PASTE_UNAVAILABLE.into());
-            cx.emit(PaneEvent::Activity);
-            cx.notify();
+            self.paste_notice(i18n_key::TERMINAL_PRIMARY_PASTE_UNAVAILABLE, cx);
             return;
         }
         self.paste_text(text, window, cx);
     }
 
+    fn paste_notice(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.notices.report(message.into());
+        cx.emit(PaneEvent::Activity);
+        cx.notify();
+    }
+
     pub(super) fn paste_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_paste.take();
         if text.len() > MAX_INPUT_BYTES {
-            self.notices
-                .report(i18n_key::TERMINAL_PASTE_NOT_SENT_A_SINGLE_PASTE_IS_LIMITED_TO_64.into());
-            cx.emit(PaneEvent::Activity);
-            cx.notify();
+            self.paste_notice(
+                i18n_key::TERMINAL_PASTE_NOT_SENT_A_SINGLE_PASTE_IS_LIMITED_TO_64,
+                cx,
+            );
             return;
         }
         let (text, filtered) = clean_paste(text);
         if text.is_empty() {
+            if filtered {
+                self.paste_notice(i18n_key::TERMINAL_CONTROL_CHARACTERS_WERE_REMOVED, cx);
+            }
             return;
         }
         if !filtered
@@ -258,18 +270,33 @@ impl TerminalView {
             }
             if let Some(preview) = &mut this.paste_preview {
                 preview.send_error = None;
-                preview.confirm_pressed = false;
+                preview.interrupt_actions();
             }
         });
-        let observer = cx.observe(&input, |_, _, cx| cx.notify());
+        // The editor consumes wheel events that move the text. Its other
+        // notifications (including a caret blink) must not cancel confirmation.
+        let mut offset = input.read(cx).scroll_offset();
+        let observer = cx.observe(&input, move |this, input, cx| {
+            let next = input.read(cx).scroll_offset();
+            if next != offset
+                && let Some(preview) = &mut this.paste_preview
+            {
+                offset = next;
+                preview.interrupt_actions();
+            }
+            cx.notify();
+        });
         let blur = cx.on_blur(&input.read(cx).focus_handle(), window, |this, _, _| {
             if let Some(preview) = &mut this.paste_preview {
+                // Tab can already have moved focus to a button in this review.
+                // Only the editor's Ctrl+Enter belongs to the previous focus.
                 preview.confirm_pressed = false;
             }
         });
         input.read(cx).focus_handle().focus(window, cx);
         self.paste_preview = Some(super::paste_preview::PastePreview {
             input,
+            trim_focus: cx.focus_handle(),
             cancel_focus: cx.focus_handle().tab_stop(true),
             confirm_focus: cx.focus_handle().tab_stop(true),
             scroll,
@@ -279,6 +306,7 @@ impl TerminalView {
             filtered,
             send_error: None,
             confirm_pressed: false,
+            actions_revision: 0,
             _input_subscriptions: [subscription, observer, blur],
         });
         cx.notify();
@@ -300,6 +328,98 @@ mod tests {
     use super::*;
     #[cfg(target_os = "linux")]
     use crate::app::clipboard;
+
+    #[cfg(target_os = "linux")]
+    fn middle_click(cx: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+        use gpui::{Modifiers, MouseButton};
+        cx.simulate_mouse_down(position, MouseButton::Middle, Modifiers::none());
+        cx.simulate_mouse_up(position, MouseButton::Middle, Modifiers::none());
+    }
+
+    #[gpui::test]
+    fn a_fully_filtered_paste_reports_why_nothing_reached_the_terminal(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            for (text, warn) in [("", false), ("\x1b\x7f", true), ("safe", false)] {
+                cx.update(|_, cx| {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text.into()))
+                });
+                cx.simulate_keystrokes("ctrl-shift-v");
+                cx.run_until_parked();
+                assert_eq!(
+                    cx.debug_bounds("terminal-dismiss-notice").is_some(),
+                    warn,
+                    "{text:?}"
+                );
+                if warn {
+                    pane.read_with(cx, |view, _| {
+                        assert!(view.feedback_text().unwrap().contains(rustterm::i18n::tr(
+                            i18n_key::TERMINAL_CONTROL_CHARACTERS_WERE_REMOVED,
+                        )));
+                    });
+                }
+            }
+        });
+        assert_eq!(sent, b"safe");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn middle_click_cannot_paste_ahead_of_an_unfinished_ime_commit(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::capture_terminal_input;
+        use gpui::EntityInputHandler;
+
+        let sent = capture_terminal_input(app, |pane, cx, _| {
+            let position = pane.update_in(cx, |view, window, cx| {
+                cx.write_to_primary(gpui::ClipboardItem::new_string("after".into()));
+                view.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+                view.bounds.unwrap().center()
+            });
+            middle_click(cx, position);
+            pane.update_in(cx, |view, window, cx| {
+                assert!(view.composing());
+                view.replace_text_in_range(None, "你", window, cx);
+            });
+            middle_click(cx, position);
+        });
+        assert_eq!(sent, "你after".as_bytes());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn middle_click_during_a_drag_cannot_paste_the_previous_selection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{capture_terminal_input, wait_for_terminal};
+        use gpui::{Modifiers, MouseButton};
+        use std::io::Write;
+
+        let sent = capture_terminal_input(app, |pane, cx, mut peer| {
+            cx.update(|_, cx| cx.write_to_primary(gpui::ClipboardItem::new_string("old".into())));
+            wait_for_terminal(pane, cx, "initial size", |view, _| {
+                !view.resize.is_pending()
+            });
+            peer.write_all(b"\x1b[H\x1b[2Jfresh").unwrap();
+            wait_for_terminal(pane, cx, "selectable text", |view, _| {
+                view.snapshot.as_ref().unwrap().lines[0].cells[4].text == "h"
+            });
+            let [start, end] = pane.read_with(cx, |view, _| {
+                let origin = view.cell_origin(view.bounds.unwrap(), 0, 0);
+                [0.2, 4.8]
+                    .map(|x| origin + gpui::point(view.cell_width * x, view.line_height * 0.5))
+            });
+            cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+            cx.simulate_mouse_move(end, MouseButton::Left, Modifiers::none());
+            middle_click(cx, end);
+            cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::none());
+            wait_for_terminal(pane, cx, "new primary selection", |_, cx| {
+                SelectionBuffer::Primary.read_text(cx).as_deref() == Some("fresh")
+            });
+            middle_click(cx, end);
+        });
+        assert_eq!(sent, b"fresh");
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]

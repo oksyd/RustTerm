@@ -10,6 +10,11 @@ use gpui::{AnyElement, Context, Entity, IntoElement, Window, div, prelude::*, px
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
 
+#[cfg(test)]
+thread_local! {
+    static CHROME_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Only the mounted tool belongs to the window. A pane keeps its choice even
 /// when there is no room to mount the tool beside the session.
 pub(super) struct SessionDock {
@@ -79,10 +84,17 @@ impl Workspace {
             return;
         }
         let dock = self.window_dock_mut(window);
-        dock.bound = mounted;
+        let previous = std::mem::replace(&mut dock.bound, mounted);
         // Cross-window activation can run after the tab selection was applied.
         if std::mem::take(&mut dock.overlay) {
             self.sync_visibility(cx);
+        }
+        // A hidden pane will no longer render. Stop following its directory
+        // on unmount unless the files panel moved with it to another window.
+        if let Some((id, SessionTool::Files)) = previous
+            && let Some(files) = self.panes.files(id)
+        {
+            self.sync_file_directory(id, files, cx);
         }
         if matches!(mounted, Some((_, SessionTool::Ports))) {
             self.sync_port_panel(Some(window.window_handle().window_id()), cx);
@@ -152,28 +164,28 @@ impl Workspace {
         layout: Option<&super::layout::SplitLayout>,
         cx: &mut Context<Self>,
     ) {
-        let (tabs, active) = self.window_tabs(window.window_handle().window_id());
-        let dock = self.window_dock(window);
-        for (index, tab) in tabs.iter().enumerate() {
-            for id in tab.layout.pane_ids() {
-                let Some(pane) = self.panes.get(&id) else {
-                    continue;
-                };
-                pane.set_split_chrome(tab.layout.is_split(), cx);
-                if let Pane::Terminal(terminal) = pane {
-                    let actions = (index == active
-                        && external_header.is_none_or(|visible| id == visible))
-                    .then(|| self.split_actions(layout, id, None, cx));
-                    terminal.update(cx, |view, cx| {
-                        if let Some(actions) = actions {
-                            view.set_layout_actions(actions, cx);
-                        }
-                        view.set_active_tool(dock.tool_for(id), cx);
-                        view.set_header_external(external_header == Some(id), cx);
-                    });
-                    if let Some(files) = self.panes.files(id) {
-                        self.sync_file_directory(id, files, cx);
-                    }
+        let host = self.host(window);
+        let Some(tab) = host.selected() else { return };
+        for id in tab
+            .layout
+            .pane_ids()
+            .filter(|id| external_header.is_none_or(|single| single == *id))
+        {
+            let Some(pane) = self.panes.get(&id) else {
+                continue;
+            };
+            #[cfg(test)]
+            CHROME_VISITS.update(|count| count + 1);
+            pane.set_split_chrome(tab.layout.is_split(), cx);
+            if let Pane::Terminal(terminal) = pane {
+                let actions = self.split_actions(layout, id, None, cx);
+                terminal.update(cx, |view, cx| {
+                    view.set_layout_actions(actions, cx);
+                    view.set_active_tool(host.dock.tool_for(id), cx);
+                    view.set_header_external(external_header.is_some(), cx);
+                });
+                if let Some(files) = self.panes.files(id) {
+                    self.sync_file_directory(id, files, cx);
                 }
             }
         }
@@ -183,7 +195,7 @@ impl Workspace {
         &self,
         id: usize,
         files: &Entity<FileTransferView>,
-        cx: &mut Context<Self>,
+        cx: &mut gpui::App,
     ) {
         let directory = match self.panes.get(&id) {
             Some(Pane::Terminal(terminal))
@@ -420,7 +432,9 @@ impl Workspace {
                 .debug_selector(|| "session-utility".into())
                 .track_focus(&dock.focus)
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    if event.keystroke.key == "escape" && !this.input_composing(window, cx) {
+                    if ui::popup::command_key(event) == Some("escape")
+                        && !this.input_composing(window, cx)
+                    {
                         this.close_utility_panel(window, cx);
                         cx.stop_propagation();
                     }
@@ -469,5 +483,103 @@ impl Workspace {
                 .child(div().flex_1().min_h_0().child(content))
                 .into_any_element(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::workspace::test_support;
+    use rustterm::config::{AppConfig, Profile};
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn resources_return_focus_to_the_terminal_only_on_plain_escape(app: &mut gpui::TestAppContext) {
+        let (dir, owner, ref mut cx) = test_support::workspace(app, AppConfig::default());
+        let (_server, _files) = test_support::open_files(&owner, dir.path(), cx);
+        let resources = owner.update_in(cx, |ws, window, cx| {
+            ws.open_session_tool(SessionTool::Resources, window, cx);
+            ws.active_resources(window).unwrap()
+        });
+        cx.run_until_parked();
+        for (key, is_held) in [("shift-escape", false), ("escape", true)] {
+            cx.simulate_event(gpui::KeyDownEvent {
+                keystroke: gpui::Keystroke::parse(key).unwrap(),
+                is_held,
+                prefer_character_input: false,
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("session-utility").is_some(), "{key}");
+            assert!(cx.update(|window, cx| resources.read(cx).owns_focus(window, cx)));
+        }
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("session-utility").is_none());
+        assert!(
+            cx.update(|window, cx| owner.read(cx).session_focus(window, cx).is_focused(window))
+        );
+    }
+
+    #[gpui::test]
+    fn pane_chrome_tracks_only_the_presented_split(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = test_support::workspace(app, AppConfig::default());
+        cx.simulate_resize(gpui::size(px(1800.), px(800.)));
+        owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            for split in [false, false, true] {
+                let target =
+                    split.then(|| (ws.primary.focused(), crate::app::layout::Axis::Horizontal));
+                let slot = ws.reserve_pane(None, target);
+                let profile = Profile::ssh("Build", Default::default());
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+            }
+        });
+        cx.run_until_parked();
+        let split = owner.read_with(cx, |ws, _| ws.primary.active);
+        for (tab, zoom, expected) in [
+            (split, false, 2),
+            (split, true, 1),
+            (0, false, 1),
+            (split, true, 2),
+        ] {
+            owner.update_in(cx, |ws, window, cx| {
+                ws.set_active(tab, window, cx);
+                if zoom {
+                    ws.toggle_zoom(window, cx);
+                }
+            });
+            cx.run_until_parked();
+            let before = owner.read_with(cx, |ws, _| ws.primary.ui.renders);
+            CHROME_VISITS.set(0);
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| {
+                assert_eq!(ws.primary.visible_ids().count(), expected);
+                let frames = ws.primary.ui.renders - before;
+                assert!(frames > 0);
+                assert_eq!(CHROME_VISITS.get(), frames * expected);
+            });
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn switching_tabs_stops_then_resumes_file_follow(app: &mut gpui::TestAppContext) {
+        let mut config = AppConfig::default();
+        config.settings.sftp_follow_directory = true;
+        let (dir, owner, ref mut cx) = test_support::workspace(app, config);
+        let (_server, files) = test_support::open_files(&owner, dir.path(), cx);
+        let ssh = owner.read_with(cx, |ws, _| ws.primary.active);
+        for (tab, expected) in [
+            (ssh, Some("/srv/build")),
+            (0, None),
+            (ssh, Some("/srv/build")),
+        ] {
+            owner.update_in(cx, |ws, window, cx| ws.set_active(tab, window, cx));
+            cx.run_until_parked();
+            files.read_with(cx, |view, _| {
+                assert_eq!(view.followed_directory(), expected)
+            });
+        }
     }
 }

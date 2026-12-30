@@ -8,10 +8,12 @@ use futures_util::{StreamExt, stream::FuturesOrdered};
 
 mod conflicts;
 mod local_path;
+mod order;
 mod pipeline;
 mod workflows;
 pub use conflicts::{SftpConflict, SftpConflictKind, SftpConflictPolicy, SftpDecision};
 pub use local_path::local_transfer_path;
+pub use order::{FileColumn, FileKey, FileSort};
 
 use russh::{Channel, ChannelMsg, client};
 use russh_sftp::{
@@ -286,7 +288,7 @@ struct ClientInner {
 pub struct SftpClient(Arc<ClientInner>);
 
 enum Request {
-    List(String),
+    List(String, FileSort),
     Canonicalize(String),
     IsDirectory(String),
     Mkdir(String),
@@ -347,8 +349,17 @@ impl SftpClient {
     }
 
     pub async fn list_dir(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
+        self.list_dir_sorted(path, FileSort::default()).await
+    }
+
+    /// Apply the requested order once on the session worker, after closing the handle.
+    pub async fn list_dir_sorted(
+        &self,
+        path: &str,
+        sort: FileSort,
+    ) -> Result<Vec<SftpEntry>, SftpError> {
         validate_path(path)?;
-        match self.request(Request::List(path.into())).await? {
+        match self.request(Request::List(path.into(), sort)).await? {
             Response::Entries(entries) => Ok(entries),
             _ => Err(SftpError::Remote(
                 "unexpected response to list request".into(),
@@ -672,6 +683,14 @@ impl Drop for Connection {
 }
 
 async fn list_directory(raw: &RawSftpSession, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
+    list_directory_sorted(raw, path, FileSort::default()).await
+}
+
+async fn list_directory_sorted(
+    raw: &RawSftpSession,
+    path: &str,
+    sort: FileSort,
+) -> Result<Vec<SftpEntry>, SftpError> {
     let handle = raw.opendir(path).await.map_err(lookup_error)?.handle;
     let result = read_directory(raw, &handle, path).await;
     // Release the handle on validation and READDIR errors too. A failed CLOSE
@@ -679,9 +698,7 @@ async fn list_directory(raw: &RawSftpSession, path: &str) -> Result<Vec<SftpEntr
     let closed = raw.close(handle).await;
     let mut entries = result?;
     closed?;
-    entries.sort_unstable_by(|a, b| {
-        (!a.is_dir, FileNameKey(&a.name)).cmp(&(!b.is_dir, FileNameKey(&b.name)))
-    });
+    sort.sort_entries(&mut entries);
     Ok(entries)
 }
 
@@ -758,7 +775,9 @@ async fn execute_request(raw: &RawSftpSession, request: Request) -> Result<Respo
             validate_path(&path)?;
             Ok(Response::Path(path))
         }
-        Request::List(path) => list_directory(raw, &path).await.map(Response::Entries),
+        Request::List(path, sort) => list_directory_sorted(raw, &path, sort)
+            .await
+            .map(Response::Entries),
         Request::IsDirectory(path) => {
             Ok(Response::IsDirectory(raw.stat(path).await?.attrs.is_dir()))
         }
@@ -1442,11 +1461,12 @@ mod tests {
         let client = RawSftpSession::new(client_stream);
         tokio::time::timeout(Duration::from_secs(2), async {
             client.init().await.unwrap();
-            let Response::Entries(entries) =
-                execute_request(&client, Request::List("/home/test".into()))
-                    .await
-                    .unwrap()
-            else {
+            let Response::Entries(entries) = execute_request(
+                &client,
+                Request::List("/home/test".into(), FileSort::default()),
+            )
+            .await
+            .unwrap() else {
                 panic!("expected a directory listing");
             };
             assert_eq!(
@@ -1504,11 +1524,12 @@ mod tests {
         let client = RawSftpSession::new(client_stream);
         tokio::time::timeout(Duration::from_secs(2), async {
             client.init().await.unwrap();
-            let Response::Entries(entries) =
-                execute_request(&client, Request::List("/home/test".into()))
-                    .await
-                    .unwrap()
-            else {
+            let Response::Entries(entries) = execute_request(
+                &client,
+                Request::List("/home/test".into(), FileSort::default()),
+            )
+            .await
+            .unwrap() else {
                 panic!("expected a directory listing");
             };
             for name in ["dir-link", "file-link", "dangling"] {
@@ -2681,7 +2702,7 @@ mod tests {
                 .any(|p| p.contains(".rustterm-upload-") || p.ends_with("/cancelled"))
         );
         session
-            .send(Command::Input(b"shell-still-works".to_vec()))
+            .send(Command::Text("shell-still-works".into()))
             .unwrap();
         wait_for(|| remote.shell_input.lock().unwrap().as_slice() == b"shell-still-works").await;
         assert_eq!(remote.authentications.load(Ordering::Acquire), 1);

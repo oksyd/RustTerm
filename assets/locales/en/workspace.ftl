@@ -1,6 +1,6 @@
 workspace-1-connection-open = 1 connection open
 
-workspace-a-changed-host-key-blocks-authentication-verify-the-server-change = If a host key changes, open the connection to review its saved and current fingerprints before signing in.
+workspace-trust-guidance = If a host key changes, verify the new fingerprint with your administrator before removing the old record.
 
 workspace-a-tab-can-contain-up-to-16-panes-open-a = A tab can contain up to 16 panes. Open a new tab to add more.
 
@@ -69,6 +69,7 @@ workspace-close-unprotected =
 workspace-close-all-targets = Close all
 workspace-disconnect-named-session = Disconnect “{ $name }”?
 workspace-close-named-session = Close “{ $name }”?
+workspace-close-review = The session or its pending work changed. Review before closing.
 workspace-close-running-sessions =
     { $count ->
         [one] One session is still running.
@@ -218,8 +219,6 @@ workspace-end-running-sessions-and-quit =
 
 workspace-enter-a-command-name-and-command-text = Enter a command name and command text
 
-workspace-enter-a-password-no-authentication-request-has-been-sent = Enter a password. No authentication request has been sent.
-
 workspace-enter-fullscreen = Enter fullscreen
 
 workspace-environment-variables-json-object = Environment variables (JSON object)
@@ -279,8 +278,6 @@ workspace-history-per-pane-mib = History per pane (MiB)
 workspace-host = Host
 
 workspace-increase-decrease-reset-font-size = Increase / decrease / reset font size
-
-workspace-invalid-public-key = Invalid public key
 
 workspace-invalid-saved-command = Invalid saved command
 
@@ -448,7 +445,7 @@ workspace-reconnect-after-network-interruptions = Reconnect after network interr
 
 workspace-remove-trust = Remove trust
 
-workspace-remove-trusted-keys-for-host-port = Remove trusted keys for { $host }:{ $port }?
+workspace-remove-trusted-keys = Remove all trusted keys for { $endpoint }?
 
 workspace-restore-all-panes-ctrl-shift-enter = Restore all panes · Ctrl+Shift+Enter
 
@@ -528,6 +525,16 @@ workspace-split-horizontally = Split horizontally
 workspace-split-horizontally-vertically = Split horizontally / vertically
 
 workspace-split-vertically = Split vertically
+
+workspace-trust-filter = Search hosts, ports, algorithms or fingerprints…
+
+workspace-trust-empty = No trusted SSH hosts yet
+
+workspace-trust-no-results = No matching hosts
+
+workspace-copy-fingerprint = Copy fingerprint
+
+workspace-fingerprint-copied = Fingerprint copied
 
 workspace-ssh-host-trust = SSH host trust
 

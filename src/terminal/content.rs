@@ -6,6 +6,16 @@ use alacritty_terminal::{
     term::cell::Flags,
 };
 
+pub(super) fn cell_width(flags: Flags) -> u8 {
+    if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+        0
+    } else if flags.contains(Flags::WIDE_CHAR) {
+        2
+    } else {
+        1
+    }
+}
+
 impl Terminal {
     pub(super) fn row_wraps(&self, line: Line) -> bool {
         self.term.grid()[line][self.term.last_column()]

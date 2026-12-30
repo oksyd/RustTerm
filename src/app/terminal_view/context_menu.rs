@@ -358,7 +358,7 @@ impl TerminalView {
                 }
             }
             Action::Find => self.open_search(window, cx),
-            Action::Bottom => self.send(Command::ScrollToBottom, cx),
+            Action::Bottom => self.scroll_viewport(Command::ScrollToBottom, cx),
         }
     }
 
@@ -389,15 +389,10 @@ impl TerminalView {
             self.context_actions().count() as f32 * ui::metrics::ROW + 2. * ui::popup::PADDING,
         );
         let position = ui::popup::fit(position, gpui::size(px(width), px(height)), bounds).origin;
-        let rendering = self.window_state.rendering(cx);
-        let mut popup = ui::popup::surface(rendering, ("terminal-context-menu", self.index))
+        let mut popup = self
+            .menu_surface("terminal-context-menu", cx)
             .w(px(width))
-            .max_h(px(height))
-            .overflow_y_scroll()
-            .map(ui::preserve_scroll_axes)
-            .track_scroll(&self.menu_scroll)
-            .track_focus(&self.menu_focus)
-            .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
+            .max_h(px(height));
         for (index, (action, label, shortcut)) in self.context_actions().enumerate() {
             let shortcut = if matches!(action, Action::Find) {
                 self.settings
@@ -418,7 +413,7 @@ impl TerminalView {
                     row.tooltip(ui::hint(tr(self.context_disabled_reason(action))))
                 })
                 .when(enabled, |d| {
-                    d.on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    d.on_mouse_move(ui::popup::select_on_hover(cx, move |this, _, cx| {
                         if this.context_menu_index != index
                             && let Some(menu) = &mut this.menu
                             && !menu.cancelling()
@@ -515,6 +510,37 @@ mod tests {
     }
 
     #[gpui::test]
+    fn switching_windows_with_an_output_menu_restores_the_original_input(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, _peer) = super::super::test_support::focused_terminal(app, &dir);
+        cx.simulate_keystrokes("ctrl-shift-f");
+        cx.simulate_input("error X");
+        cx.simulate_keystrokes("shift-left");
+        let hit = pane.read_with(cx, |view, _| view.bounds.unwrap().center());
+        right_click(cx, hit);
+        assert!(pane.read_with(cx, |view, _| view.menu.is_some()));
+        crate::app::switch_windows(cx);
+        cx.simulate_input("42");
+        cx.update(|window, cx| {
+            let view = pane.read(cx);
+            assert!(view.menu.is_none());
+            assert_eq!(view.search_input.read(cx).value(), "error 42");
+            assert!(!view.focus.is_focused(window));
+        });
+
+        cx.simulate_keystrokes("escape shift-f10");
+        assert!(pane.read_with(cx, |view, _| view.menu.is_some()));
+        crate::app::switch_windows(cx);
+        cx.update(|window, cx| {
+            let view = pane.read(cx);
+            assert!(view.menu.is_none());
+            assert!(view.focus.is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     fn link_menu_copy_returns_to_the_search_instead_of_typing_in_the_shell(
         app: &mut gpui::TestAppContext,
     ) {
@@ -571,6 +597,9 @@ mod tests {
         wait_for_terminal(&pane, cx, "history", |view, _| {
             view.snapshot.as_ref().is_some_and(|s| s.display_offset > 0)
         });
+        // Tab from the query to Match case before using the output menu.
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
         let hit = pane.read_with(cx, |view, _| view.bounds.unwrap().center());
         right_click(cx, hit);
         let bottom = cx
@@ -586,6 +615,52 @@ mod tests {
         pane.read_with(cx, |view, cx| {
             assert!(view.menu.is_none());
             assert_eq!(view.search_input.read(cx).value(), "error 42");
+        });
+    }
+
+    #[gpui::test]
+    fn pressing_disabled_copy_output_does_not_copy_late_output(app: &mut gpui::TestAppContext) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pane, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        peer.write_all(b"\x1b]133;A\x07$ \x1b]133;B\x07build\r\n\x1b]133;C\x07")
+            .unwrap();
+        wait_for_terminal(&pane, cx, "running command", |view, _| {
+            view.snapshot
+                .as_ref()
+                .is_some_and(|s| !s.command_blocks.is_empty())
+        });
+        let hit = pane.read_with(cx, |view, _| {
+            view.cell_origin(view.bounds.unwrap(), 0, 0) + gpui::point(px(1.), px(1.))
+        });
+        right_click(cx, hit);
+        let copy = cx
+            .debug_bounds("terminal-context-terminal-copy-command-output")
+            .unwrap()
+            .center();
+        assert!(!pane.read_with(cx, |view, _| {
+            view.context_action_enabled(Action::CopyOutput)
+        }));
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string("prior".into())));
+        cx.simulate_mouse_down(copy, gpui::MouseButton::Left, Default::default());
+        peer.write_all(b"done\r\n\x1b]133;D;0\x07").unwrap();
+        wait_for_terminal(&pane, cx, "copy available", |view, _| {
+            view.context_action_enabled(Action::CopyOutput)
+        });
+        cx.simulate_mouse_up(copy, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        pane.read_with(cx, |view, cx| {
+            assert!(view.menu.is_some(), "mouse up activated a disabled copy");
+            assert_eq!(
+                cx.read_from_clipboard().and_then(|i| i.text()).as_deref(),
+                Some("prior")
+            );
+        });
+        cx.simulate_click(copy, Default::default());
+        wait_for_terminal(&pane, cx, "explicit copy", |_, cx| {
+            cx.read_from_clipboard().and_then(|i| i.text()).as_deref() == Some("done\n")
         });
     }
 
@@ -824,7 +899,7 @@ mod tests {
         cx.run_until_parked();
         pane.update_in(cx, |view, window, cx| {
             view.snapshot = Some(std::sync::Arc::new(grid.snapshot()));
-            assert_eq!(view.search_command(), Some(build.marker.id));
+            assert_eq!(view.search_command(cx), Some(build.marker.id));
             view.open_keyboard_context_menu(window, cx);
             assert_eq!(view.selected_menu_block().unwrap().details.command, "build");
             assert!(view.context_action_enabled(Action::CopyCommand));
@@ -844,14 +919,14 @@ mod tests {
             grid.begin_selection(3, 4, SelectionKind::Word);
             view.snapshot = Some(std::sync::Arc::new(grid.snapshot()));
             assert_eq!(
-                view.search_command(),
+                view.search_command(cx),
                 Some(snapshot.command_blocks[2].marker.id)
             );
             grid.clear_selection();
             grid.scroll_to_bottom();
             view.snapshot = Some(std::sync::Arc::new(grid.snapshot()));
             assert_eq!(
-                view.search_command(),
+                view.search_command(cx),
                 Some(snapshot.command_blocks[2].marker.id)
             );
             view.close(cx);

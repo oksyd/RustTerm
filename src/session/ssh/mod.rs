@@ -31,6 +31,7 @@ pub use forwarding::{
 
 use super::{
     ActorCommand, AuthenticationChallenge, FailureKind, SessionState, actor,
+    protection::ShellStartup,
     state::Shared,
     transport::{
         IO_TIMEOUT, OUTPUT_CAPACITY, Output, Transport, WRITE_CAPACITY, WRITE_STALL_TIMEOUT,
@@ -189,7 +190,6 @@ async fn connect(
 ) -> SshResult<Transport> {
     let timeout = Duration::from_secs(options.timeout_secs.clamp(1, 600));
     let protection = super::SessionProtection::from(options.production_protection);
-    let shell_integration = options.shell_integration && protection.allows_enhancements();
     for rule in &mut options.forwards {
         rule.bind_host = normalize_host(&rule.bind_host)
             .map_err(|error| (FailureKind::Protocol, error.to_string()))?;
@@ -203,7 +203,8 @@ async fn connect(
         Ui::Terminal(shared.clone()),
         shared.io_stop.child_token(),
     )
-    .await?;
+    .await?
+    .handle;
     crate::connection_progress::Step::Shell.begin();
     let mut startup_output = Vec::new();
     let mut channel = stage(
@@ -239,30 +240,33 @@ async fn connect(
         &mut startup_output,
     )
     .await?;
-    let refusal = if shell_integration {
-        stage(
-            channel.exec(true, crate::terminal::integration::remote_command()),
-            timeout,
-            FailureKind::Protocol,
-            &shared,
-        )
-        .await?;
-        (
-            FailureKind::ShellIntegrationRefused,
-            i18n_key::CONNECTIONS_SSH_SHELL_INTEGRATION_REFUSED,
-        )
-    } else {
-        stage(
-            channel.request_shell(true),
-            timeout,
-            FailureKind::Protocol,
-            &shared,
-        )
-        .await?;
-        (
-            FailureKind::Protocol,
-            i18n_key::CONNECTIONS_THE_SERVER_REFUSED_TO_START_A_SHELL,
-        )
+    let refusal = match protection.shell_startup(options.shell_integration) {
+        ShellStartup::Integrated => {
+            stage(
+                channel.exec(true, crate::terminal::integration::remote_command()),
+                timeout,
+                FailureKind::Protocol,
+                &shared,
+            )
+            .await?;
+            (
+                FailureKind::ShellIntegrationRefused,
+                i18n_key::CONNECTIONS_SSH_SHELL_INTEGRATION_REFUSED,
+            )
+        }
+        ShellStartup::Plain => {
+            stage(
+                channel.request_shell(true),
+                timeout,
+                FailureKind::Protocol,
+                &shared,
+            )
+            .await?;
+            (
+                FailureKind::Protocol,
+                i18n_key::CONNECTIONS_THE_SERVER_REFUSED_TO_START_A_SHELL,
+            )
+        }
     };
     expect_success(&mut channel, timeout, &shared, refusal, &mut startup_output).await?;
     let (mut reader, writer) = channel.split();
@@ -382,10 +386,13 @@ async fn connect(
     let (sftp, sftp_open) = crate::session::sftp::SftpClient::new(shared.io_stop.clone());
     *shared.sftp.lock().unwrap_or_else(|e| e.into_inner()) = Some(sftp);
     let (resources, resource_requests) =
-        crate::session::ResourceClient::new(shared.io_stop.clone());
-    *shared.resources.lock().unwrap_or_else(|e| e.into_inner()) = Some(resources);
+        crate::session::ResourceClient::new(protection, shared.io_stop.clone()).unzip();
+    *shared.resources.lock().unwrap_or_else(|e| e.into_inner()) = resources;
     let (forwarding, forwarding_task) = match options.forwarding_registry.take() {
-        Some((registry, id)) => (registry.acquire(id, options).await, None),
+        Some((registry, id)) => (
+            registry.acquire(id, options, shared.io_stop.clone()).await,
+            None,
+        ),
         None => {
             let (controller, task) = forwarding::start(options, shared.io_stop.clone());
             (controller, Some(task))
@@ -402,7 +409,6 @@ async fn connect(
             &handle,
             sftp_open,
             resource_requests,
-            protection,
             &monitor_shared.io_stop,
         )
         .await;

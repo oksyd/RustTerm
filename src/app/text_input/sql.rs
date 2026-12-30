@@ -139,6 +139,22 @@ fn lex_edit(
             break;
         }
     }
+    // The look-ahead can reach into the next line. Retain that suffix if
+    // both token boundaries and colors still match after the byte shift.
+    while tail > first
+        && let Some(last) = changed.last()
+    {
+        let old = &tokens[tail - 1];
+        if last.range.start < new_end
+            || text.len() - last.range.start != old_len - old.range.start
+            || last.kind != old.kind
+            || last.complete != old.complete
+        {
+            break;
+        }
+        changed.pop();
+        tail -= 1;
+    }
     (first..tail, changed)
 }
 
@@ -156,9 +172,11 @@ impl Editor {
         self.completion = None;
     }
 
-    pub fn edit(&mut self, text: &str, range: Range<usize>, cursor: Option<usize>) {
+    /// Return the end of the new text whose syntax coloring may have changed.
+    pub fn edit(&mut self, text: &str, range: Range<usize>, cursor: Option<usize>) -> usize {
         let old_len = self.tokens.last().map_or(0, |last| last.range.end);
         let (range, changed) = lex_edit(&self.tokens, text, self.catalog.engine, old_len, range);
+        let recolor_end = changed.last().map_or(0, |token| token.range.end);
         if text.len() != old_len {
             for token in &mut self.tokens[range.end..] {
                 token.range.start = text.len() - (old_len - token.range.start);
@@ -171,6 +189,7 @@ impl Editor {
         {
             self.complete(text, cursor);
         }
+        recolor_end
     }
 
     fn tokens_for_line(&self, line: &Range<usize>) -> &[Token] {

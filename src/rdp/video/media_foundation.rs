@@ -1,4 +1,4 @@
-use super::{Damage, FrameLayout};
+use super::{Damage, DxgiOutput, FrameLayout};
 use libloading::os::windows::Library;
 use rustrdp::{Avc420Output, Limits};
 use std::{ffi::c_void, mem::ManuallyDrop, ptr};
@@ -92,7 +92,7 @@ pub(super) struct Decoder {
     transform: IMFTransform,
     _manager: IMFDXGIDeviceManager,
     limits: Limits,
-    layout: Option<FrameLayout>,
+    output: Option<DxgiOutput>,
     pts: i64,
     staging: Vec<u8>,
 }
@@ -140,7 +140,7 @@ impl Decoder {
                 transform,
                 _manager: manager,
                 limits,
-                layout: None,
+                output: None,
                 pts: 0,
                 staging: Vec::new(),
             };
@@ -167,7 +167,7 @@ impl Decoder {
                 self.transform.SetOutputType(0, &media, 0)?;
                 // The provisional type can omit MF_MT_FRAME_SIZE. Read the
                 // current type when the MFT actually delivers a picture.
-                self.layout = None;
+                self.output = None;
                 return Ok(());
             }
             Err(E_FAIL.into())
@@ -228,9 +228,9 @@ impl Decoder {
         }
     }
 
-    fn current_layout(&mut self) -> Result<FrameLayout> {
-        if let Some(layout) = self.layout {
-            return Ok(layout);
+    fn current_output(&mut self) -> Result<&mut DxgiOutput> {
+        if let Some(ref mut output) = self.output {
+            return Ok(output);
         }
         let media = unsafe { self.transform.GetOutputCurrentType(0)? };
         let size = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE)? };
@@ -239,8 +239,7 @@ impl Decoder {
         self.limits.frame_bytes(width, height).map_err(|_| E_FAIL)?;
         let aperture = display_aperture(&media)?.unwrap_or([0, 0, width, height]);
         let layout = FrameLayout::new((width, height), aperture).ok_or(E_FAIL)?;
-        self.layout = Some(layout);
-        Ok(layout)
+        Ok(self.output.insert(DxgiOutput::new(layout)))
     }
 
     fn readback(
@@ -254,12 +253,14 @@ impl Decoder {
             // Keep DXGI access and the lifetime of its mapping on the MTA.
             let _: IMFDXGIBuffer = buffer.cast()?;
             let image: IMF2DBuffer = buffer.cast()?;
-            let layout = self.current_layout()?;
+            let output = self.current_output()?;
+            let layout = output.frame;
             if image.GetContiguousLength()? as usize != layout.bytes() {
                 return Err(E_FAIL.into());
             }
-            if let Ok(image) = image.cast::<IMF2DBuffer2>()
-                && let Some(picture) = read_mapped(&image, layout, pixels, regions)?
+            if let Some(mapping) = output.mapping()
+                && let Ok(image) = image.cast::<IMF2DBuffer2>()
+                && let Some(picture) = read_mapped(&image, mapping, pixels, regions)?
             {
                 return Ok(picture);
             }
@@ -275,7 +276,7 @@ impl Decoder {
 
 fn read_mapped(
     image: &IMF2DBuffer2,
-    layout: FrameLayout,
+    output: &mut DxgiOutput,
     pixels: &mut Vec<u8>,
     regions: Option<&[Damage]>,
 ) -> Result<Option<Avc420Output>> {
@@ -296,9 +297,8 @@ fn read_mapped(
         }
         // NV12 has the same pitch for Y and UV. Validate the complete mapping
         // before borrowing individual rows, never the uninitialized padding.
-        let result = layout
-            .with_pitch(pitch, bytes)
-            .filter(|_| row == base)
+        let result = output
+            .validate_mapping(pitch, bytes, row == base)
             .and_then(|mapped| mapped.read_mapping(row, bytes as usize, regions, pixels));
         image.Unlock2D()?;
         Ok(result)

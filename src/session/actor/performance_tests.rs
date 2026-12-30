@@ -48,7 +48,7 @@ async fn terminal_load_latency() {
         for _ in 0..100 {
             for (session, writes) in &mut sessions {
                 let start = Instant::now();
-                session.send(Command::Input(vec![b'x'])).unwrap();
+                session.send(Command::Text("x".into())).unwrap();
                 let write = tokio::time::timeout(Duration::from_secs(5), writes.recv())
                     .await
                     .unwrap()

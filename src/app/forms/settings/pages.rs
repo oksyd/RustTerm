@@ -612,16 +612,23 @@ impl SettingsForm {
             .child(div().whitespace_nowrap().child("$ ls --color"))
             .child(sample_line("src/", ansi[4], "Cargo.toml"))
             .child(
-                div().flex().child(
-                    div()
-                        .id("terminal-preview-link")
-                        .tab_index(0)
-                        .tab_stop(true)
-                        .cursor_pointer()
-                        .underline()
-                        .text_color(rgb(theme.url))
-                        .child(PROJECT_URL)
-                        .on_click(|_, _, cx| cx.open_url(PROJECT_URL)),
+                self.focus_row(
+                    "terminal-preview",
+                    div().flex().child(
+                        div()
+                            .id("terminal-preview-link")
+                            .debug_selector(|| "terminal-preview-link".into())
+                            .tab_index(0)
+                            .tab_stop(true)
+                            .cursor_pointer()
+                            .underline()
+                            .border_1()
+                            .border_color(gpui::transparent_black())
+                            .focus(|style| style.border_color(rgb(theme.url)))
+                            .text_color(rgb(theme.url))
+                            .child(PROJECT_URL)
+                            .on_click(|_, _, cx| cx.open_url(PROJECT_URL)),
+                    ),
                 ),
             )
             .child(sample_line(

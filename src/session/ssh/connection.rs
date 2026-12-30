@@ -2,20 +2,24 @@
 //! direct-tcpip transports. This module never starts a shell or allocates a PTY.
 use crate::network::{
     NetworkRoute, Prepared, TunnelConnector,
-    tunnel::{SshResult, TunnelInfo},
+    tunnel::{DirectTcpStream, SshResult, TunnelInfo, UploadWindow},
 };
 use crate::session::state::LifecycleEvent;
 
 use crate::connection_progress::{Progress, Step};
 use crate::i18n::messages as i18n_key;
 
-use super::{SshAuth, SshOptions, broker, forwarding::ForwardController, wire::Traffic};
+use super::{
+    SshAuth, SshOptions, broker,
+    forwarding::ForwardController,
+    wire::{SshStream, Traffic},
+};
 use crate::config::{HostKey, HostKeyStatus, KnownHosts};
 #[cfg(test)]
 use crate::session::SessionState;
 use crate::session::{
     AuthenticationChallenge, AuthenticationPrompt, AuthenticationService, FailureKind,
-    HostKeyFingerprint, state::Shared,
+    HostKeyFingerprint, SessionProtection, state::Shared,
 };
 use anyhow::Result;
 use russh::{
@@ -28,7 +32,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -114,15 +117,42 @@ impl Verification {
 }
 pub(super) struct HostVerifier {
     progress: Progress,
+    protection: SessionProtection,
     is_jump: bool,
     host: String,
     port: u16,
     path: PathBuf,
     verification: Arc<Verification>,
-    _parents: Vec<client::Handle<HostVerifier>>,
+    _parents: Vec<Authenticated>,
     forwarding: Option<ForwardController>,
 }
+
+enum PinDecision {
+    Accept,
+    Review(Vec<HostKey>),
+    Reject(FailureKind, &'static str),
+}
+
 impl HostVerifier {
+    fn pin_decision(&self, status: HostKeyStatus) -> PinDecision {
+        let forwarding = matches!(&self.verification.ui, Ui::Forwarding { .. });
+        match status {
+            HostKeyStatus::Trusted => PinDecision::Accept,
+            HostKeyStatus::Changed { .. } if self.protection.is_production() || forwarding => {
+                PinDecision::Reject(
+                    FailureKind::HostKeyMismatch,
+                    i18n_key::CONNECTIONS_THE_KEY_FOR_HOST_PORT_HAS_CHANGED_ALGORITHM_FINGERPRINT_AUTHENTICATION,
+                )
+            }
+            HostKeyStatus::Unknown if forwarding => PinDecision::Reject(
+                FailureKind::HostKeyRejected,
+                i18n_key::CONNECTIONS_THE_FORWARDING_CONNECTION_DOES_NOT_TRUST_HOST_PORT_ALGORITHM_FINGERPRINT,
+            ),
+            HostKeyStatus::Changed { trusted } => PinDecision::Review(trusted),
+            HostKeyStatus::Unknown => PinDecision::Review(Vec::new()),
+        }
+    }
+
     async fn verify_pin(&self, presented: &HostKey, fingerprint: String) -> Result<bool> {
         let state = &self.verification;
         let port = self.port;
@@ -136,19 +166,23 @@ impl HostVerifier {
             if state.stop.is_cancelled() {
                 return Ok(false);
             }
-            let trusted = match status {
-                HostKeyStatus::Trusted => return Ok(true),
-                HostKeyStatus::Changed { trusted } => trusted,
-                HostKeyStatus::Unknown => Vec::new(),
+            let trusted = match self.pin_decision(status) {
+                PinDecision::Accept => return Ok(true),
+                PinDecision::Review(trusted) => trusted,
+                PinDecision::Reject(kind, message) => {
+                    state.fail(
+                        kind,
+                        crate::trf!(
+                            message,
+                            host = self.host,
+                            port = port,
+                            algorithm = presented.algorithm,
+                            fingerprint = fingerprint
+                        ),
+                    );
+                    return Ok(false);
+                }
             };
-            if matches!(&state.ui, Ui::Forwarding { .. }) {
-                self.reject_unverified_forward(
-                    &presented.algorithm,
-                    &fingerprint,
-                    !trusted.is_empty(),
-                );
-                return Ok(false);
-            }
             let previous = trusted
                 .iter()
                 .map(|key| {
@@ -186,21 +220,6 @@ impl HostVerifier {
             }
             // The record changed during review. Only a new decision can replace it.
         }
-    }
-
-    fn reject_unverified_forward(&self, algorithm: &str, fingerprint: &str, changed: bool) {
-        let (kind, message) = if changed {
-            (FailureKind::HostKeyMismatch, crate::trf!(
-                i18n_key::CONNECTIONS_THE_KEY_FOR_HOST_PORT_HAS_CHANGED_ALGORITHM_FINGERPRINT_AUTHENTICATION,
-                host = self.host, port = self.port, algorithm = algorithm, fingerprint = fingerprint
-            ))
-        } else {
-            (FailureKind::HostKeyRejected, crate::trf!(
-                i18n_key::CONNECTIONS_THE_FORWARDING_CONNECTION_DOES_NOT_TRUST_HOST_PORT_ALGORITHM_FINGERPRINT,
-                host = self.host, port = self.port, algorithm = algorithm, fingerprint = fingerprint
-            ))
-        };
-        self.verification.fail(kind, message);
     }
 
     async fn confirm(
@@ -393,11 +412,42 @@ pub(super) async fn stage<T, E: std::fmt::Display>(
     result
 }
 
+pub(super) struct Authenticated {
+    pub(super) handle: client::Handle<HostVerifier>,
+    upload: Option<Arc<UploadWindow>>,
+}
+
+async fn via_jump(
+    parent: Option<&Authenticated>,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    stop: &CancellationToken,
+) -> SshResult<Option<Box<dyn SshStream>>> {
+    let Some(parent) = parent else {
+        return Ok(None);
+    };
+    let channel = stage(
+        parent
+            .handle
+            .channel_open_direct_tcpip(host, u32::from(port), "127.0.0.1", 0),
+        timeout,
+        FailureKind::Network,
+        stop,
+    )
+    .await?;
+    Ok(Some(Box::new(DirectTcpStream::new(
+        channel.into_stream(),
+        parent.upload.clone(),
+        None,
+    ))))
+}
+
 pub(super) async fn connect_authenticated(
     mut options: SshOptions,
     ui: Ui,
     stop: CancellationToken,
-) -> SshResult<client::Handle<HostVerifier>> {
+) -> SshResult<Authenticated> {
     let guard = stop.clone().drop_guard();
     Step::Ssh.begin();
     if options.jump_hosts.len() > 8 {
@@ -421,22 +471,11 @@ pub(super) async fn connect_authenticated(
         .validate()
         .map_err(|error| (FailureKind::Protocol, error.to_string()))?;
     let timeout = Duration::from_secs(options.timeout_secs.clamp(1, 600));
-    let mut parents: Vec<client::Handle<HostVerifier>> = Vec::new();
+    let mut parents: Vec<Authenticated> = Vec::new();
     for (index, hop) in options.jump_hosts.iter().enumerate() {
         let step = Step::Jump(index + 1);
         step.begin();
-        let stream = if let Some(parent) = parents.last() {
-            let channel = stage(
-                parent.channel_open_direct_tcpip(&hop.host, u32::from(hop.port), "127.0.0.1", 0),
-                timeout,
-                FailureKind::Network,
-                &stop,
-            )
-            .await?;
-            Some(Box::new(channel.into_stream()) as Box<dyn SshStream>)
-        } else {
-            None
-        };
+        let stream = via_jump(parents.last(), &hop.host, hop.port, timeout, &stop).await?;
         let auth = if hop.unbound_identity {
             SshAuth::UnboundPrivateKey
         } else if let Some(id) = hop.managed_key {
@@ -466,7 +505,7 @@ pub(super) async fn connect_authenticated(
             keepalive_secs: options.keepalive_secs,
             keepalive_max: options.keepalive_max,
             shell_integration: false,
-            production_protection: false,
+            production_protection: options.production_protection,
             jump_hosts: Vec::new(),
             forwards: Vec::new(),
             auto_forward: Default::default(),
@@ -488,23 +527,7 @@ pub(super) async fn connect_authenticated(
         step.passed();
     }
     Step::Ssh.begin();
-    let stream = if let Some(parent) = parents.last() {
-        let channel = stage(
-            parent.channel_open_direct_tcpip(
-                &options.host,
-                u32::from(options.port),
-                "127.0.0.1",
-                0,
-            ),
-            timeout,
-            FailureKind::Network,
-            &stop,
-        )
-        .await?;
-        Some(Box::new(channel.into_stream()) as Box<dyn SshStream>)
-    } else {
-        None
-    };
+    let stream = via_jump(parents.last(), &options.host, options.port, timeout, &stop).await?;
     // Only the final host owns the remote listeners. Jump hosts cannot route
     // unsolicited forwarded channels through the target's listener registry.
     let forwarding = match &ui {
@@ -516,18 +539,15 @@ pub(super) async fn connect_authenticated(
     Ok(handle)
 }
 
-trait SshStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> SshStream for T {}
-
 async fn connect_one(
     mut options: SshOptions,
     ui: Ui,
     stop: CancellationToken,
     stream: Option<Box<dyn SshStream>>,
-    parents: Vec<client::Handle<HostVerifier>>,
+    parents: Vec<Authenticated>,
     forwarding: Option<ForwardController>,
     is_jump: bool,
-) -> SshResult<client::Handle<HostVerifier>> {
+) -> SshResult<Authenticated> {
     let guard = stop.clone().drop_guard();
     let timeout = Duration::from_secs(options.timeout_secs.clamp(1, 600));
     let stream: Box<dyn SshStream> = if let Some(stream) = stream {
@@ -584,6 +604,7 @@ async fn connect_one(
     });
     let verifier = HostVerifier {
         progress: Progress::current(),
+        protection: options.production_protection.into(),
         is_jump,
         host: options.host.clone(),
         port: options.port,
@@ -592,7 +613,9 @@ async fn connect_one(
         _parents: parents,
         forwarding,
     };
-    let connection = client::connect_stream(config, traffic.stream(stream, stop.clone()), verifier);
+    let wire = traffic.transport(stream, stop.clone());
+    let upload = wire.upload();
+    let connection = client::connect_stream(config, wire, verifier);
     let mut handle = tokio::select! {
         biased;
         _ = stop.cancelled() => return Err((FailureKind::Network, crate::i18n::tr(i18n_key::CONNECTIONS_CONNECTION_CANCELLED).into())),
@@ -704,7 +727,7 @@ async fn connect_one(
         Step::SshAuthentication.passed();
     }
     guard.disarm();
-    Ok(handle)
+    Ok(Authenticated { handle, upload })
 }
 
 pub(crate) async fn connect_tunnel(
@@ -738,8 +761,9 @@ pub(in crate::session) async fn connect_tunnel_ui(
         Ui::Terminal(shared) => (shared.io_stop.clone(), Arc::default()),
         Ui::Forwarding { closed, .. } => (closed.clone(), Arc::default()),
     };
-    let mut handle = connect_authenticated(options, ui, stop.clone()).await?;
-    let (connection, receiver) = TunnelConnector::channel(stop.clone(), info);
+    let Authenticated { mut handle, upload } =
+        connect_authenticated(options, ui, stop.clone()).await?;
+    let (connection, receiver) = TunnelConnector::channel(stop.clone(), info, upload);
     tokio::spawn(async move {
         let _guard = stop.clone().drop_guard();
         broker::run_tunnel(&handle, receiver, &closed, timeout, latency).await;
@@ -1164,6 +1188,7 @@ mod tests {
     fn terminal_verifier(shared: &Arc<Shared>) -> HostVerifier {
         HostVerifier {
             progress: Progress::current(),
+            protection: SessionProtection::Standard,
             is_jump: false,
             host: "example.test".into(),
             port: 22,

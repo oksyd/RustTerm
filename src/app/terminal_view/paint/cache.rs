@@ -1,5 +1,6 @@
 use super::*;
 use gpui::{Point, ShapedLine};
+use rustterm::terminal::{Snapshot, VisualLine};
 use std::{collections::HashMap, ops::Range};
 
 #[derive(Clone, PartialEq)]
@@ -17,11 +18,23 @@ pub(super) struct RowStyle {
 
 const CACHE_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(test)]
-thread_local! { static WEIGHED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+thread_local! {
+    static WEIGHED_CELLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static INDEXED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREPARED_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+type BlockCursor = Option<(usize, Range<usize>)>;
+
+fn cursor_on_row(cursor: &BlockCursor, row: usize) -> Range<usize> {
+    cursor
+        .as_ref()
+        .filter(|(index, _)| *index == row)
+        .map_or(0..0, |(_, range)| range.clone())
+}
 
 struct Cached<T> {
     row: usize,
-    cursor: Range<usize>,
     charge: usize,
     value: Option<T>,
 }
@@ -55,8 +68,9 @@ fn row_weight(cells: &[Cell], cursor: &Range<usize>) -> usize {
 }
 
 pub(in crate::app::terminal_view) struct RowCache<T> {
-    previous: Option<Arc<rustterm::terminal::Snapshot>>,
+    previous: Option<Arc<Snapshot>>,
     style: Option<RowStyle>,
+    cursor: BlockCursor,
     rows: Vec<Cached<T>>,
 }
 
@@ -65,77 +79,109 @@ impl<T> Default for RowCache<T> {
         Self {
             previous: None,
             style: None,
+            cursor: None,
             rows: Vec::new(),
         }
     }
 }
 
 impl<T> RowCache<T> {
-    pub(super) fn prepare(
-        &mut self,
-        snapshot: Arc<rustterm::terminal::Snapshot>,
-        style: RowStyle,
-        rows: usize,
-        cursor: Option<(usize, Range<usize>)>,
-        mut build: impl FnMut(&[Cell], Range<usize>) -> T,
-    ) {
-        let mut old: HashMap<_, _> = if self.style.as_ref() == Some(&style) {
+    // Typing and selection normally leave rows in the same order. Only pay for
+    // an index when scrolling or folding moves lines to other positions.
+    fn moved_rows(&mut self, lines: &[VisualLine]) -> Option<HashMap<u64, Cached<T>>> {
+        let previous = self.previous.as_ref()?;
+        if previous
+            .lines
+            .iter()
+            .zip(lines)
+            .take(self.rows.len())
+            .all(|(a, b)| a.id == b.id)
+        {
+            return None;
+        }
+        #[cfg(test)]
+        INDEXED_ROWS.update(|n| n + self.rows.len());
+        Some(
             self.rows
                 .drain(..)
                 .filter_map(|entry| {
-                    let id = self.previous.as_ref()?.lines.get(entry.row)?.id;
+                    let id = previous.lines[entry.row].id;
                     (id != 0).then_some((id, entry))
                 })
-                .collect()
-        } else {
+                .collect(),
+        )
+    }
+
+    pub(super) fn prepare(
+        &mut self,
+        snapshot: Arc<Snapshot>,
+        style: RowStyle,
+        rows: usize,
+        cursor: BlockCursor,
+        mut build: impl FnMut(&[Cell], Range<usize>) -> T,
+    ) {
+        let lines = &snapshot.lines[..rows.min(snapshot.lines.len())];
+        if self.style.as_ref() != Some(&style) {
             self.rows.clear();
-            HashMap::new()
-        };
-        let mut remaining = CACHE_BYTES;
-        for (row, line) in snapshot.lines.iter().take(rows).enumerate() {
-            let cursor = cursor
+        } else if self.rows.len() == lines.len()
+            && self.cursor == cursor
+            && self
+                .previous
                 .as_ref()
-                .filter(|(index, _)| *index == row)
-                .map_or(0..0, |(_, range)| range.clone());
+                .is_some_and(|old| Arc::ptr_eq(old, &snapshot))
+        {
+            return;
+        }
+        let mut moved = self.moved_rows(lines);
+        self.rows.truncate(lines.len());
+        let mut remaining = CACHE_BYTES;
+        for (row, line) in lines.iter().enumerate() {
+            #[cfg(test)]
+            PREPARED_ROWS.update(|n| n + 1);
+            let span = cursor_on_row(&cursor, row);
             let cells = &line.cells[..line.cells.len().min(style.columns)];
-            let cached = old.remove(&line.id).filter(|entry| {
-                self.previous
-                    .as_ref()
-                    .and_then(|old| old.lines.get(entry.row))
-                    .is_some_and(|old| {
-                        Arc::ptr_eq(&old.cells, &line.cells)
-                            || old.cells[..old.cells.len().min(style.columns)] == *cells
+            let mut shifted = moved.as_mut().and_then(|index| index.remove(&line.id));
+            let cached = self.rows.get_mut(row).or(shifted.as_mut()).filter(|entry| {
+                cursor_on_row(&self.cursor, entry.row) == span
+                    && self.previous.as_ref().is_some_and(|previous| {
+                        let old = &previous.lines[entry.row].cells;
+                        Arc::ptr_eq(old, &line.cells)
+                            || old[..old.len().min(style.columns)] == *cells
                     })
-                    && entry.cursor == cursor
             });
             let charge = cached
                 .as_ref()
-                .map_or_else(|| row_weight(cells, &cursor), |entry| entry.charge);
+                .map_or_else(|| row_weight(cells, &span), |entry| entry.charge);
             let value = if charge <= remaining {
                 remaining -= charge;
                 Some(
                     cached
-                        .and_then(|entry| entry.value)
-                        .unwrap_or_else(|| build(cells, cursor.clone())),
+                        .and_then(|entry| entry.value.take())
+                        .unwrap_or_else(|| build(cells, span)),
                 )
             } else {
                 None
             };
-            self.rows.push(Cached {
-                row,
-                cursor,
-                charge,
-                value,
-            });
+            let entry = Cached { row, charge, value };
+            if let Some(slot) = self.rows.get_mut(row) {
+                *slot = entry;
+            } else {
+                self.rows.push(entry);
+            }
         }
+        self.cursor = cursor;
         self.style = Some(style);
         self.previous = Some(snapshot);
     }
 
     pub(super) fn rows(&self) -> impl Iterator<Item = (usize, Range<usize>, Option<&T>)> {
-        self.rows
-            .iter()
-            .map(|entry| (entry.row, entry.cursor.clone(), entry.value.as_ref()))
+        self.rows.iter().map(|entry| {
+            (
+                entry.row,
+                cursor_on_row(&self.cursor, entry.row),
+                entry.value.as_ref(),
+            )
+        })
     }
 
     pub(in crate::app::terminal_view) fn clear(&mut self) {
@@ -322,6 +368,34 @@ mod tests {
             search_highlights: true,
             active: true,
         }
+    }
+
+    #[test]
+    fn stable_terminal_repaints_skip_preparation_and_typing_skips_row_indexing() {
+        let mut terminal = Terminal::new(16, 3, 32);
+        terminal.feed(b"first\r\nsecond\r\nlast");
+        let snapshot = Arc::new(terminal.snapshot());
+        let mut cache = RowCache::default();
+        let mut paint = |snapshot: Arc<Snapshot>, cursor| {
+            INDEXED_ROWS.set(0);
+            PREPARED_ROWS.set(0);
+            cache.prepare(snapshot.clone(), style(16), 3, cursor, |cells, cursor| {
+                (cells.to_vec(), cursor)
+            });
+            for (row, cursor, cached) in cache.rows() {
+                let (cells, span) = cached.unwrap();
+                assert_eq!(cells, snapshot.lines[row].cells.as_ref());
+                assert_eq!(span, &cursor);
+            }
+            (INDEXED_ROWS.get(), PREPARED_ROWS.get())
+        };
+        assert_eq!(paint(snapshot.clone(), None), (0, 3));
+        assert_eq!(paint(snapshot.clone(), None), (0, 0));
+        assert_eq!(paint(snapshot, Some((2, 1..2))).0, 0);
+        terminal.feed(b"!");
+        assert_eq!(paint(Arc::new(terminal.snapshot()), None).0, 0);
+        terminal.feed(b"\r\nnext");
+        paint(Arc::new(terminal.snapshot()), None);
     }
 
     #[test]

@@ -24,8 +24,7 @@ const MAX_RESOURCE_OPENS: usize = 2;
 pub(super) async fn run_shell<H: client::Handler>(
     handle: &client::Handle<H>,
     mut sftp: mpsc::Receiver<OpenRequest>,
-    mut resources: mpsc::Receiver<resources::Request>,
-    protection: crate::session::SessionProtection,
+    mut resources: Option<mpsc::Receiver<resources::Request>>,
     stop: &CancellationToken,
 ) {
     let mut sftp_pending = FuturesUnordered::new();
@@ -46,13 +45,11 @@ pub(super) async fn run_shell<H: client::Handler>(
                     sftp_pending.push(open_sftp(handle, request));
                 }
             },
-            Some(request) = resources.recv() => {
+            Some(request) = async { resources.as_mut()?.recv().await } => {
                 if request.cancel.is_cancelled() || request.reply.is_closed() {
                     continue;
                 }
-                if !protection.allows_enhancements() {
-                    let _ = request.reply.send(Err(ResourceError::Protected));
-                } else if resource_pending.len() == MAX_RESOURCE_OPENS {
+                if resource_pending.len() == MAX_RESOURCE_OPENS {
                     let _ = request.reply.send(Err(ResourceError::Busy));
                 } else {
                     resource_pending.push(resources::collect(handle, request));
@@ -65,6 +62,7 @@ pub(super) async fn run_shell<H: client::Handler>(
 pub(super) async fn run_forwarding<H: client::Handler>(
     handle: &client::Handle<H>,
     mut forwards: mpsc::Receiver<ForwardRequest>,
+    mut probes: Option<mpsc::Receiver<crate::session::exec::Request>>,
     closed: &CancellationToken,
     timeout: Duration,
 ) {
@@ -81,15 +79,11 @@ pub(super) async fn run_forwarding<H: client::Handler>(
             Some(endpoint) = remote_pending.next(), if !remote_pending.is_empty() => {
                 remote_endpoints.remove(&endpoint);
             },
+            // Each probe already owns a channel permit through stream closure.
+            Some(request) = async { probes.as_mut()?.recv().await } => {
+                exec_pending.push(crate::session::exec::open(handle, request));
+            },
             Some(request) = forwards.recv() => match request {
-                ForwardRequest::Exec(request) => {
-                    if request.cancel.is_cancelled() || request.reply.is_closed() { continue; }
-                    if exec_pending.len() >= crate::session::exec::MAX_CHANNELS {
-                        let _ = request.reply.send(Err(crate::session::exec::Error::Busy));
-                    } else {
-                        exec_pending.push(crate::session::exec::open(handle, request));
-                    }
-                }
                 ForwardRequest::Open(request) => {
                     if request.reply.is_closed() {
                         continue;

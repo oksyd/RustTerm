@@ -544,6 +544,40 @@ async fn tunnel_rejection_changed_key_and_cancel_never_authenticate() {
 }
 
 #[tokio::test]
+async fn production_tunnel_rejects_a_conflicting_key_saved_during_first_use_review() {
+    let fixture = Fixture::new(None, false).await;
+    let directory = private_directory();
+    let path = directory.path().join("hosts.toml");
+    let (trust, mut prompts) = mpsc::channel(1);
+    let mut ssh = fixture.ssh(&path, SshAuth::Password("ssh-secret".into()));
+    ssh.production_protection = true;
+    let connect = tokio::spawn(RedisClient::connect_via_ssh(
+        fixture.redis(),
+        None,
+        ssh,
+        trust,
+    ));
+    let first = challenge(&mut prompts).await;
+    assert!(first.previous.is_empty());
+    assert_eq!(fixture.events.authentications.load(Ordering::SeqCst), 0);
+    let other = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+    fixture.trust(&path, &other);
+    let original = std::fs::read(&path).unwrap();
+    first.reply.send(true).unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(3), prompts.recv())
+        .await
+        .unwrap();
+    assert!(next.is_none(), "must not offer to replace the saved key");
+    assert!(matches!(
+        connect.await.unwrap(),
+        Err(RedisError::SshHostKeyChanged)
+    ));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert_eq!(fixture.events.authentications.load(Ordering::SeqCst), 0);
+    assert!(fixture.events.destinations.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn tunnel_reviews_the_current_record_again_if_trust_was_removed_during_review() {
     let fixture = Fixture::new(None, false).await;
     let directory = private_directory();

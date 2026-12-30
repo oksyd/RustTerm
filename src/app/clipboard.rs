@@ -93,11 +93,6 @@ impl SelectionBuffer {
         Some(receive)
     }
 
-    pub(super) fn copy_pending(self, cx: &App) -> bool {
-        self.latest(cx)
-            .is_some_and(|ticket| ticket.strong_count() > 0)
-    }
-
     pub(super) fn read_text(self, cx: &App) -> Option<String> {
         let item = match self {
             #[cfg(windows)]

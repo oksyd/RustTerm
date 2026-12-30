@@ -440,6 +440,53 @@ fn test_window<V: gpui::Render + 'static>(
 }
 
 #[cfg(test)]
+fn switch_windows(cx: &mut gpui::VisualTestContext) {
+    cx.deactivate_window();
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+}
+
+#[cfg(test)]
+fn interrupt_click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    let point = cx.debug_bounds(selector).unwrap().center();
+    cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+    switch_windows(cx);
+    cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+}
+
+#[cfg(test)]
+fn interrupt_space_with_click(cx: &mut gpui::VisualTestContext, selector: &'static str) {
+    cx.simulate_keystrokes("space");
+    let point = cx.debug_bounds(selector).expect(selector).center();
+    cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("space").unwrap(),
+    });
+    cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+}
+
+#[cfg(test)]
+fn second_click(cx: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+    cx.simulate_event(gpui::MouseDownEvent {
+        position,
+        button: gpui::MouseButton::Left,
+        modifiers: Default::default(),
+        click_count: 2,
+        first_mouse: false,
+    });
+    cx.simulate_event(gpui::MouseUpEvent {
+        position,
+        button: gpui::MouseButton::Left,
+        modifiers: Default::default(),
+        click_count: 2,
+    });
+    cx.run_until_parked();
+}
+
+#[cfg(test)]
 fn repeat_key(cx: &mut gpui::VisualTestContext, key: &'static str) {
     cx.simulate_event(gpui::KeyDownEvent {
         keystroke: gpui::Keystroke::parse(key).unwrap(),

@@ -1,13 +1,20 @@
 //! Search within a live list without changing the order of its rows.
 use super::{ChildMenu, Menu, MenuAction, MenuItem, Workspace, ui};
-use crate::app::route_labels::{ConnectionRank, DestinationRank, connection_query, matches_terms};
+use crate::app::route_labels::{ConnectionQuery, ConnectionRank, matches_terms};
 use crate::app::text_input::TextInput;
 use crate::app::workspace::{
-    connection_labels::matches_connection, session_names::SessionNames, targets::PaneProfiles,
+    connection_labels::{SessionMatch, matches_connection, session_query},
+    tab_windows::Sessions,
+    targets::PaneProfiles,
     window_ui::MenuState,
 };
 use gpui::{App, Context, KeyDownEvent, Window};
 use rustterm::config::Profile;
+
+#[cfg(test)]
+thread_local! {
+    static MATCH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 impl Menu {
     pub(super) fn searchable(self) -> bool {
@@ -29,43 +36,67 @@ struct SearchPreview {
     offset: gpui::Point<gpui::Pixels>,
     query: String,
     matches: Vec<usize>,
+    tabs: Option<(u64, Vec<MenuItem>)>,
 }
 
 impl MenuItem {
-    fn opened_session<'a>(&self, profiles: &'a PaneProfiles) -> Option<(usize, &'a Profile)> {
+    fn opened_session<'a>(
+        &self,
+        profiles: &'a PaneProfiles,
+    ) -> Option<(usize, std::borrow::Cow<'a, Profile>)> {
         let MenuAction::ActivateTab { pane, .. } = self.action else {
             return None;
         };
-        Some((pane, profiles.get(&pane)?))
+        Some((pane, self.tab()?.database.display(profiles.get(&pane)?)))
     }
 
-    fn matches_query(&self, profiles: &PaneProfiles, query: &str) -> bool {
-        if let Some((_, profile)) = self.opened_session(profiles) {
-            matches_connection(query, profile, &self.label, &self.details.join(" "))
-        } else {
-            matches_terms(&self.search_label().to_lowercase(), query)
-        }
+    fn directory(&self) -> Option<&str> {
+        self.details
+            .get(self.tab()?.directory_line?)
+            .map(String::as_str)
     }
 
-    fn rank(
+    fn match_rank(
         &self,
-        profiles: &PaneProfiles,
-        names: &SessionNames,
-        query: &str,
-    ) -> (bool, DestinationRank) {
+        sessions: &Sessions<'_>,
+        search: &ConnectionQuery,
+    ) -> Option<SessionMatch> {
+        #[cfg(test)]
+        MATCH_VISITS.update(|count| count + 1);
+        if let MenuAction::ReopenClosedTab(id) = self.action {
+            return sessions
+                .recovery
+                .closed_match(id, search, &self.search_label());
+        }
         // A session can have an alias or a number distinct from the saved profile name.
-        let name = ConnectionRank::name(&self.label, query);
-        let Some((pane, profile)) = self.opened_session(profiles) else {
-            return (true, name.with_group(None, query));
+        let directory = self.directory();
+        let query = &session_query(&search.text, directory);
+        let Some((pane, profile)) = self.opened_session(sessions.profiles) else {
+            return matches_terms(&self.search_label().to_lowercase(), query).then(|| {
+                (
+                    true,
+                    ConnectionRank::name(&self.label, query)
+                        .with_group(None, query)
+                        .with_directory(directory, search),
+                )
+            });
         };
+        if !matches_connection(query, &profile, &self.label, &self.details.join(" ")) {
+            return None;
+        }
+        let name = ConnectionRank::name(&self.label, query);
         let rank = name
             .with_session_details(self.details.iter().map(String::as_str), query)
-            .with_connection(&profile.connection, query);
-        let group = self.group_line.and_then(|i| self.details.get(i));
-        (
-            !names.matches_number(pane, query),
-            rank.with_group(group.map(String::as_str), query),
-        )
+            .with_connection(&profile.connection, search);
+        let group = self
+            .tab()
+            .and_then(|tab| tab.group_line)
+            .and_then(|i| self.details.get(i));
+        Some((
+            !sessions.names.matches_number(pane, query),
+            rank.with_group(group.map(String::as_str), query)
+                .with_directory(directory, search),
+        ))
     }
 
     fn search_label(&self) -> String {
@@ -79,50 +110,68 @@ impl MenuItem {
 }
 
 impl SearchPreview {
-    fn search(
+    // Reveal the best match on edits and preserve manual scrolling on refresh.
+    fn update_matches(
         &mut self,
         menu: Menu,
         items: &[MenuItem],
-        profiles: &PaneProfiles,
-        names: &SessionNames,
+        sessions: &Sessions<'_>,
         query: &str,
         current: usize,
-    ) -> usize {
+    ) -> Option<usize> {
         // Filenames search literally. Even a single term can be a complete tab name or group path.
         if matches!(menu, Menu::Transfers(_)) {
             self.matches =
                 ui::speed_search::matching_names(items.iter().map(MenuItem::search_label), query);
-        } else {
-            let query = if matches!(menu, Menu::Tabs(_)) {
-                connection_query(query)
-            } else {
-                query.trim().to_lowercase()
-            };
-            self.matches.clear();
-            self.matches.extend(
-                items
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(i, item)| item.matches_query(profiles, &query).then_some(i)),
-            );
-            // Rank only on edits. Repainting must respect the user's arrow-key choice.
             if self.query != query {
-                self.query = query;
-                // A partial query can briefly be another tab's exact name.
-                // Resolve ties from the opening tab, not that intermediate preview.
-                let origin = items
-                    .iter()
-                    .position(|item| item.action == self.origin)
-                    .unwrap_or(current);
-                return self
-                    .matches
-                    .iter()
-                    .copied()
-                    .min_by_key(|&i| (items[i].rank(profiles, names, &self.query), i < origin))
-                    .unwrap_or(current);
+                query.clone_into(&mut self.query);
+                return ui::speed_search::preferred_match(
+                    &self.matches,
+                    Some(current),
+                    query,
+                    |i| match &items[i].context {
+                        super::RowContext::File(name) => Some(name),
+                        _ => None,
+                    },
+                );
             }
+            return None;
         }
-        ui::speed_search::nearest_match(&self.matches, Some(current)).unwrap_or(current)
+        let search = ConnectionQuery::new(query);
+        let query = search.key();
+        // Rows carry the live order, aliases and directories. The profile
+        // revision covers searchable account fields omitted from a label.
+        let revision = sessions.profiles.revision();
+        let unchanged = self
+            .tabs
+            .as_ref()
+            .is_some_and(|(last, rows)| *last == revision && rows == items);
+        if !unchanged {
+            self.tabs = Some((revision, items.to_vec()));
+        } else if self.query == query {
+            return None;
+        }
+        // Resolve ties from the opening tab, not an intermediate preview.
+        let origin = items
+            .iter()
+            .position(|item| item.action == self.origin)
+            .unwrap_or(current);
+        self.matches.clear();
+        let best = items
+            .iter()
+            .enumerate()
+            .filter_map(|(index, item)| {
+                let rank = item.match_rank(sessions, &search)?;
+                self.matches.push(index);
+                Some((rank, index < origin, index))
+            })
+            .min();
+        // A refresh must respect the user's manual selection.
+        if self.query == query {
+            return None;
+        }
+        query.clone_into(&mut self.query);
+        best.map(|(_, _, index)| index)
     }
 }
 
@@ -131,7 +180,8 @@ impl MenuSearch {
         if self.input.read(cx).value().is_empty() && !self.input.read(cx).edit_rejected() {
             return false;
         }
-        self.input.update(cx, |input, cx| input.clear(cx));
+        self.input
+            .update(cx, |input, cx| input.replace_value("", cx));
         true
     }
 
@@ -158,8 +208,7 @@ impl MenuState {
         &mut self,
         menu: Menu,
         items: &[MenuItem],
-        profiles: &PaneProfiles,
-        names: &SessionNames,
+        sessions: &Sessions<'_>,
         cx: &App,
     ) -> Option<usize> {
         let action = self.tracked?;
@@ -183,8 +232,16 @@ impl MenuState {
             offset: scroll.offset(),
             query: String::new(),
             matches: Vec::new(),
+            tabs: None,
         });
-        Some(preview.search(menu, items, profiles, names, query, current))
+        if let Some(index) = preview.update_matches(menu, items, sessions, query, current) {
+            // Refining a search can keep the same row after the user scrolled past it.
+            scroll.scroll_to_item(index);
+            return Some(index);
+        }
+        // A live refresh can remove the current row from the matches. Keep it
+        // as the navigation anchor without accepting a different row on Enter.
+        Some(current)
     }
 
     pub(in crate::app::workspace) fn has_pending_input(&self, cx: &App) -> bool {
@@ -202,8 +259,11 @@ impl MenuState {
     pub(super) fn focus_popup(&mut self, window: &mut Window, cx: &mut Context<Workspace>) {
         self.search = None;
         if self.open.is_some_and(Menu::searchable) {
-            let input = ui::speed_search::input(cx);
-            cx.observe(&input, |_, _, cx| cx.notify()).detach();
+            let input = if matches!(self.open, Some(Menu::Transfers(_))) {
+                ui::speed_search::file_input(cx, rustterm::i18n::messages::SFTP_INVALID_INPUT)
+            } else {
+                ui::speed_search::input(cx)
+            };
             input.read(cx).focus_handle().focus(window, cx);
             self.search = Some(MenuSearch {
                 input,
@@ -227,6 +287,67 @@ impl MenuState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn overflow_navigation_reuses_matches_until_a_tab_changes(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        let first = owner.update_in(cx, |ws, window, cx| {
+            // A shell reporting a new directory must invalidate the matches.
+            // Keep all three rows stable while navigating with the keyboard.
+            ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+            let [_, first] = ["Build", "Target Canary"].map(|name| {
+                let slot = ws.reserve_pane(None, None);
+                let profile = Profile::ssh(name, Default::default());
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                slot.id
+            });
+            first
+        });
+        let origin = open_tab_list(&owner, cx);
+        cx.simulate_input("target");
+        cx.run_until_parked();
+        MATCH_VISITS.set(0);
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert!(matches!(ws.primary.ui.menu.tracked, Some(MenuAction::ActivateTab { pane, .. }) if pane == first));
+            assert_eq!(ws.primary.ui.menu.match_indices(), Some([1, 2].as_slice()));
+            assert_eq!(MATCH_VISITS.get(), 0, "repeated an unchanged tab search");
+        });
+        owner.update(cx, |ws, cx| {
+            ws.session_names.set_alias(origin, "Target Canary");
+            cx.notify();
+        });
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("target canary");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.ui.menu.match_indices(), Some([1, 2].as_slice()));
+            assert!(matches!(ws.primary.ui.menu.tracked, Some(MenuAction::ActivateTab { pane, .. }) if pane == origin));
+        });
+        owner.update(cx, |ws, cx| {
+            ws.session_names.set_alias(origin, "Logs");
+            cx.notify();
+        });
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.ui.menu.match_indices(), Some([1].as_slice()));
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(
+                ws.primary.focused(),
+                origin,
+                "refresh silently selected another session"
+            );
+            assert!(ws.primary.ui.menu.open.is_some());
+        });
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| assert_eq!(ws.primary.focused(), first));
+    }
 
     fn open_tab_list(owner: &gpui::Entity<Workspace>, cx: &mut gpui::VisualTestContext) -> usize {
         cx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(440.)));
@@ -380,6 +501,31 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), target);
+    }
+
+    #[gpui::test]
+    fn overflow_search_keeps_a_trailing_slash_literal_in_group_names(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            for name in ["/team", "/team/api"] {
+                let group = rustterm::config::Group::new(name);
+                let mut profile = Profile::ssh("Dev", Default::default());
+                profile.group = Some(group.id);
+                ws.config.groups.push(group);
+                ws.config.profiles.push(profile.clone());
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+            }
+        });
+        open_tab_list(&owner, cx);
+        cx.simulate_input("/team/");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.ui.menu.match_indices().unwrap().len(), 1);
+        });
     }
 
     #[gpui::test]
@@ -572,6 +718,119 @@ mod tests {
             assert_ne!(ws.primary.focused(), origin);
             assert!(ws.primary.ui.menu.open.is_none());
         });
+    }
+
+    #[gpui::test]
+    fn overflow_unmatched_enter_and_escape_keep_the_browsed_position(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        owner.update_in(cx, |ws, window, cx| {
+            for n in 0..24 {
+                let slot = ws.reserve_pane(None, None);
+                ws.add_session(
+                    Profile::ssh(format!("Node {n}"), Default::default()),
+                    Err(anyhow::anyhow!("offline")),
+                    slot,
+                    window,
+                    cx,
+                );
+            }
+        });
+        let origin = open_tab_list(&owner, cx);
+        cx.simulate_keystrokes("end");
+        cx.run_until_parked();
+        let scroll = owner.read_with(cx, |ws, _| ws.primary.ui.menu.scroll.clone());
+        let browse = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position: scroll.bounds().center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(
+                    gpui::px(0.),
+                    scroll.handle.max_offset().y / 2.,
+                )),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            scroll.offset()
+        };
+        let bottom = scroll.offset();
+        let before = browse(cx);
+        assert_ne!(before, bottom);
+        cx.simulate_input("z");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.ui.menu.match_indices(), Some(&[][..]))
+        });
+        assert_eq!(
+            scroll.offset(),
+            before,
+            "an unmatched search moved the list"
+        );
+        let during = browse(cx);
+        assert_ne!(before, during);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(scroll.offset(), during, "Enter jumped to an unmatched tab");
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert_eq!(scroll.offset(), before);
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.focused(), origin);
+            assert!(ws.primary.ui.menu.open.is_some());
+        });
+    }
+
+    #[gpui::test]
+    fn undoing_a_cleared_tab_search_restores_the_match_before_switching(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        let local = owner.read_with(cx, |ws, _| ws.primary.focused());
+        let origin = open_tab_list(&owner, cx);
+        cx.simulate_input("Local");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(owner.read_with(cx, |ws, _| ws.primary.ui.menu.match_indices().is_none()));
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            let menu = &ws.primary.ui.menu;
+            assert_eq!(
+                menu.search.as_ref().unwrap().input.read(cx).value(),
+                "Local"
+            );
+            assert_eq!(ws.primary.focused(), origin);
+        });
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), local);
+    }
+
+    #[gpui::test]
+    fn overflow_cancelled_click_preserves_the_keyboard_selection(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) =
+            crate::app::workspace::test_support::workspace(app, Default::default());
+        let local = owner.read_with(cx, |ws, _| ws.primary.focused());
+        let origin = open_tab_list(&owner, cx);
+        cx.simulate_keystrokes("home");
+        cx.run_until_parked();
+        let selected = cx.debug_bounds("selected-tab-menu-row").unwrap().center();
+        let other = owner.read_with(cx, |ws, _| {
+            let scroll = &ws.primary.ui.menu.scroll;
+            scroll.bounds_for_item(1).unwrap().center() + scroll.offset()
+        });
+        let button = gpui::MouseButton::Left;
+        cx.simulate_mouse_down(selected, button, Default::default());
+        cx.simulate_mouse_move(other, Some(button), Default::default());
+        cx.simulate_mouse_up(other, button, Default::default());
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), origin);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), local);
     }
 
     #[gpui::test]

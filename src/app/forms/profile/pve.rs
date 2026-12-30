@@ -126,7 +126,7 @@ impl ProfileForm {
                 (AuthMode::ApiToken, key::PVE_AUTH_API_TOKEN),
             ]
             .map(|(mode, label)| {
-                Self::mode_button(label, self.pve_auth == mode, cx, move |this, _, cx| {
+                self.mode_button(label, self.pve_auth == mode, cx, move |this, _, cx| {
                     this.set_pve_auth(mode, cx)
                 })
             }),

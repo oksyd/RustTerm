@@ -111,6 +111,7 @@ impl Workspace {
                 self.primary.active = selected;
                 self.primary.collapsed_tab_groups =
                     saved.collapsed_ssh_tab_groups.into_iter().collect();
+                self.primary.regroup(&self.pane_profiles, false);
             } else if !tabs.is_empty() {
                 saved.active = selected;
                 self.recovery.opening.push_back(PendingWindow {
@@ -188,6 +189,7 @@ impl Workspace {
                 });
                 if let Err(error) = result {
                     ws.primary.tabs.append(&mut tabs);
+                    ws.primary.regroup(&ws.pane_profiles, false);
                     ws.primary
                         .history
                         .sync_open(ws.primary.tabs.iter().map(|tab| tab.id));

@@ -153,7 +153,9 @@ connections-enable-application-lock = Enable application lock
 
 connections-enter-a-replacement-password-or-choose-remove-to-stop-saving = Enter a replacement password, or choose Remove to stop saving the credential.
 
-connections-enter-a-replacement-to-save-testing-with-an-empty-field = Enter a replacement to save. Testing with an empty field uses an empty password.
+connections-replace-credential-help = Saving this connection replaces the stored credential.
+connections-test-credential-required = Enter a value for “{ $field }” to test this connection.
+connections-test-credential-removed = Undo credential removal before testing this connection.
 
 connections-enter-an-idle-timeout-from-1-to-1440-minutes = Enter an idle timeout from 1 to 1440 minutes.
 
@@ -272,8 +274,6 @@ connections-jump-hosts-use-ssh-agent-identities-unless-imported-with-a = Jump ho
 connections-l-127-0-0-1-8080-host-80-r-127 = L 127.0.0.1:8080 host:80; R 127.0.0.1:9000 localhost:3000; D 127.0.0.1:1080
 
 connections-label-is-empty-too-long-or-contains-control-characters = { $label } is empty, too long, or contains control characters
-
-connections-leave-blank-to-enter-a-password-when-connecting-testing-with = Leave blank to enter a password when connecting. Testing with an empty field uses an empty password.
 
 connections-listening = Listening
 
@@ -421,24 +421,20 @@ connections-ssh-configuration-must-be-a-regular-file = SSH configuration must be
 
 connections-ssh-environment-variable-is-unavailable-name = SSH environment variable is unavailable: { $name }
 
+connections-ssh-fingerprint-sha256 = SHA-256 fingerprint · { $algorithm }
+
 connections-ssh-fingerprint-confirmation =
     SSH host: { $host }:{ $port }
-    Algorithm: { $algorithm }
-    SHA-256 fingerprint: { $fingerprint }
 
     Verify this fingerprint through a trusted channel before saving.
 
 connections-ssh-fingerprint-database-tunnel =
     SSH host: { $host }:{ $port }
-    Algorithm: { $algorithm }
-    SHA-256 fingerprint: { $fingerprint }
 
     This SSH connection will carry database traffic to { $target }:{ $target_port }. Verify the fingerprint through a trusted channel before saving.
 
 connections-ssh-fingerprint-redis-tunnel =
     SSH host: { $host }:{ $port }
-    Algorithm: { $algorithm }
-    SHA-256 fingerprint: { $fingerprint }
 
     This SSH connection will carry Redis traffic to { $target }:{ $target_port }. Verify the fingerprint through a trusted channel before saving.
 
@@ -544,7 +540,7 @@ connections-the-hostname-did-not-resolve-to-an-address = The hostname did not re
 
 connections-the-hostname-is-empty-too-long-or-contains-whitespace-or = The hostname is empty, too long, or contains whitespace or control characters
 
-connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authentication = The SSH key for { $host }:{ $port } has changed ({ $algorithm } { $fingerprint }). Reconnect the terminal to review the fingerprints before forwarding.
+connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authentication = Authentication blocked. The SSH key for { $host }:{ $port } changed ({ $algorithm } { $fingerprint }). Verify the new fingerprint independently before removing the old key in Connections → Manage trusted hosts.
 
 connections-the-local-file-shrank-during-upload = The local file shrank during upload
 
@@ -574,7 +570,7 @@ connections-the-remote-shell-was-terminated-by-a-signal = The remote shell was t
 
 connections-the-same-host-has-duplicate-records-for-one-key-algorithm = The same host has duplicate records for one key algorithm
 
-connections-the-saved-credential-is-no-longer-available-choose-replace-and = The saved credential is no longer available. Choose Replace and enter a password before testing.
+connections-the-saved-credential-is-no-longer-available-choose-replace-and = The saved credential is unavailable. Choose Replace to enter a new one.
 
 connections-the-saved-credential-will-be-removed-when-you-save-this = The saved credential will be removed when you save this connection.
 
@@ -721,7 +717,7 @@ connections-custom-ca = Custom CA certificate
 connections-ssh-options-summary = { $jumps } jump hosts · { $forwards } forwards · Timeout: { $seconds } s
 connections-startup-options = Startup options
 connections-startup-summary = { $arguments } arguments · { $variables } environment variables
-connections-credential-help = Saved in the system credential store on save. Leave blank to enter later; tests use an empty secret.
+connections-credential-help = Credentials are saved in the system credential store. Leave blank to enter them when connecting.
 connections-display-tab = Display
 connections-advanced-tab = Advanced
 connections-launch-options = Optional launch parameters
@@ -732,8 +728,6 @@ connections-invalid-ssh-route = The SSH tunnel must reference an existing SSH co
 
 connections-ssh-fingerprint-tunnel =
     SSH host: { $host }:{ $port }
-    Algorithm: { $algorithm }
-    SHA-256 fingerprint: { $fingerprint }
 
     This SSH connection will carry traffic to { $target }:{ $target_port }. Verify the fingerprint through a trusted channel before saving.
 
@@ -744,7 +738,7 @@ connections-ssh-route-in-use = This SSH connection is used by other connections.
 
 connections-ssh-production-protection = SSH production protection
 
-connections-production-description = Disables client shell injection, resource sampling and automatic service discovery. Requires multi-line paste review. Existing sessions must reconnect.
+connections-production-description = Uses a plain shell. Disables monitoring, service discovery and command output caching. Requires multi-line paste review and blocks changed host keys. Reconnect to apply.
 
 connections-production-blocked = This action is disabled by SSH production protection.
 

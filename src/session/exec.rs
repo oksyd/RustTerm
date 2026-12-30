@@ -1,4 +1,5 @@
 //! Bounded non-PTY channels for service discovery on the SSH forwarding transport.
+use super::SessionProtection;
 use crate::i18n::{messages as key, tr};
 use russh::{Channel, ChannelMsg, client};
 use std::{
@@ -14,7 +15,23 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-pub(crate) const MAX_CHANNELS: usize = 6;
+const MAX_CHANNELS: usize = 6;
+
+pub(super) enum Probe {
+    Listeners,
+    Docker,
+}
+impl Probe {
+    fn command(self) -> String {
+        match self {
+            Self::Listeners => {
+                let script = include_str!("ssh/forwarding/listeners.sh");
+                format!("sh -c '{}'", script.replace('\'', "'\\''"))
+            }
+            Self::Docker => "DOCKER_CONTEXT= DOCKER_HOST= DOCKER_TLS= DOCKER_TLS_VERIFY= DOCKER_CERT_PATH= DOCKER_API_VERSION= docker --host 'unix:///var/run/docker.sock' system dial-stdio".into(),
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub(super) enum Error {
@@ -32,31 +49,37 @@ pub(super) enum Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-pub(crate) struct Request {
-    command: String,
-    pub(crate) cancel: CancellationToken,
-    pub(crate) reply: oneshot::Sender<Result<ExecStream>>,
+pub(super) struct Request {
+    probe: Probe,
+    cancel: CancellationToken,
+    reply: oneshot::Sender<Result<ExecStream>>,
     permit: OwnedSemaphorePermit,
 }
 #[derive(Clone)]
-pub(crate) struct ExecClient {
+pub(super) struct ExecClient {
     requests: mpsc::Sender<Request>,
     stop: CancellationToken,
     permits: Arc<Semaphore>,
 }
 impl ExecClient {
-    pub(super) fn new(stop: CancellationToken) -> (Self, mpsc::Receiver<Request>) {
+    pub(super) fn new(
+        protection: SessionProtection,
+        stop: CancellationToken,
+    ) -> Option<(Self, mpsc::Receiver<Request>)> {
+        if !protection.allows_enhancements() {
+            return None;
+        }
         let (requests, receive) = mpsc::channel(MAX_CHANNELS);
-        (
+        Some((
             Self {
                 requests,
                 stop,
                 permits: Arc::new(Semaphore::new(MAX_CHANNELS)),
             },
             receive,
-        )
+        ))
     }
-    pub(crate) async fn open(&self, command: String) -> Result<ExecStream> {
+    pub(super) async fn open(&self, probe: Probe) -> Result<ExecStream> {
         let permit = self
             .permits
             .clone()
@@ -67,7 +90,7 @@ impl ExecClient {
         let (reply, receive) = oneshot::channel();
         self.requests
             .try_send(Request {
-                command,
+                probe,
                 cancel,
                 reply,
                 permit,
@@ -93,6 +116,9 @@ impl Drop for Opened {
     }
 }
 pub(super) async fn open<H: client::Handler>(handle: &client::Handle<H>, request: Request) {
+    if request.cancel.is_cancelled() || request.reply.is_closed() {
+        return;
+    }
     // Keep an unconfirmed open borrowed until the reply, even after caller timeout.
     let result = async {
         let mut opened = Opened(Some(
@@ -106,7 +132,7 @@ pub(super) async fn open<H: client::Handler>(handle: &client::Handle<H>, request
         }
         let channel = opened.0.as_mut().expect("opened channel");
         channel
-            .exec(true, request.command.as_bytes())
+            .exec(true, request.probe.command().as_bytes())
             .await
             .map_err(|e| Error::Transport(e.to_string()))?;
         let mut stderr = Vec::new();

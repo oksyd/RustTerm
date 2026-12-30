@@ -1,4 +1,4 @@
-use super::{Workspace, menus::Menu};
+use super::{Workspace, layout::DividerDrag, menus::Menu};
 use crate::app::layout::{DockPanel, PaneNode, WorkspaceLayout};
 use crate::app::pane::Pane;
 use crate::app::ui;
@@ -34,9 +34,14 @@ impl Workspace {
         cx: &gpui::App,
     ) -> WorkspaceLayout {
         let content = WindowFrame::new(window).content_size(window.viewport_size());
+        let ui = self.ui_for(window);
+        let mut panels = ui.panels;
+        if let Some(drag) = ui.dragging {
+            drag.apply_panel(&mut panels);
+        }
         WorkspaceLayout::new(
             content.width.into(),
-            &self.ui_for(window).panels,
+            &panels,
             window.window_handle() == self.primary.state.handle && self.sidebar_overlay_requested,
             self.preferred_content_width(window, cx),
             tools,
@@ -106,10 +111,19 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let state = self.ui_for_mut(window);
+        #[cfg(test)]
+        {
+            state.renders += 1;
+        }
         let lost_focus =
             state.compact && !layout.compact && state.switcher.contains_focused(window, cx);
         state.area = layout.area;
         state.split_bounds.clear();
+        // A release belongs only to the divider still visible in this layout.
+        state.dragging.take_if(|drag| match drag {
+            DividerDrag::Panel { panel, .. } => layout.dock.map(|(dock, _)| dock) != Some(*panel),
+            DividerDrag::Split { .. } => layout.single.is_some(),
+        });
         if state.compact != layout.compact {
             state.compact = layout.compact;
             state.dragging = None;
@@ -127,7 +141,7 @@ impl Workspace {
             cx,
         );
         if lost_focus {
-            self.restore_focus(window, cx);
+            self.activate_pane(window, cx);
         }
         let header = layout.single.and_then(|id| match self.panes.get(&id)? {
             Pane::Terminal(view) => Some(view.update(cx, |view, cx| view.external_header(cx))),
@@ -147,6 +161,7 @@ impl Workspace {
             )).size_full().into_any_element()
                 });
         let detached = window.window_handle() != self.primary.state.handle;
+        let previewing = self.host(window).history.preview().is_some();
         let weak = cx.weak_entity();
         let terminal = div()
             .relative()
@@ -163,7 +178,11 @@ impl Workspace {
                                 (f32::from(bounds.size.width), f32::from(bounds.size.height));
                         });
                     },
-                    |_, _, _, _| {},
+                    move |bounds, _, window, _| {
+                        if previewing {
+                            super::tab_history::capture_preview_gestures(bounds, window);
+                        }
+                    },
                 )
                 .absolute()
                 .size_full(),
@@ -200,10 +219,6 @@ impl gpui::Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if !window.is_window_active() || self.lock_screen.locked || self.modal_saving {
             self.settings_position.grab = None;
-        }
-        if !window.is_window_active() {
-            self.primary.history.cancel();
-            self.dismiss_menu(window, cx);
         }
         let frame = WindowFrame::new(window);
         let rendering = ui::RenderPolicy::for_window(window, cx);
@@ -277,7 +292,7 @@ impl gpui::Render for Workspace {
                         cx.listener(|this, _, window, cx| {
                             this.leave_library(window, cx);
                             cx.stop_propagation();
-                            cx.notify();
+                            window.refresh();
                         }),
                     )
                     .child(
@@ -371,6 +386,29 @@ impl gpui::Render for Workspace {
 }
 
 impl Workspace {
+    pub(super) fn input_root(&self, window: &Window, cx: &gpui::App) -> gpui::Div {
+        let host = self.host(window);
+        let navigation = self.navigation_keys.clone();
+        let shortcuts = host.state.shortcuts.clone();
+        // A native prompt may receive key-up. A switch between session
+        // windows, however, must keep the navigation press alive.
+        if cx.compositor_name() == "X11" {
+            if !window.is_window_active() || !host.ui.root.contains_focused(window, cx) {
+                shortcuts.clear();
+            }
+            if cx.active_window().is_none() {
+                navigation.clear();
+            }
+        }
+        div()
+            .track_focus(&host.ui.root)
+            .capture_key_up(move |event, _, _| {
+                let key = &event.keystroke.key;
+                navigation.release(key);
+                shortcuts.release(key);
+            })
+    }
+
     pub(super) fn session_root(
         &self,
         window: &Window,
@@ -385,8 +423,7 @@ impl Workspace {
             || panes.peek().is_none()
             || panes
                 .any(|id| !matches!(self.panes.get(&id), Some(Pane::Terminal(_) | Pane::Rdp(_))));
-        div()
-            .track_focus(&self.ui_for(window).root)
+        self.input_root(window, cx)
             .on_modifiers_changed(cx.listener(
                 |this, event: &gpui::ModifiersChangedEvent, window, cx| {
                     if !event.modifiers.control {
@@ -395,35 +432,11 @@ impl Workspace {
                 },
             ))
             .capture_key_down(ui::root_key_listener(cx, Self::workspace_shortcuts))
-            .map(|root| {
-                let navigation = self.navigation_keys.clone();
-                let shortcuts =
-                    (cx.compositor_name() == "X11").then(|| host.state.shortcuts.clone());
-                // A native prompt may receive key-up. A switch between session
-                // windows, however, must keep the navigation press alive.
-                if let Some(keys) = &shortcuts {
-                    if !window.is_window_active() || !host.ui.root.contains_focused(window, cx) {
-                        keys.clear();
-                    }
-                    if cx.active_window().is_none() {
-                        navigation.clear();
-                    }
-                }
-                root.capture_key_up(move |event, _, _| {
-                    let key = &event.keystroke.key;
-                    if matches!(key.as_str(), "enter" | "escape") {
-                        navigation.release(key);
-                    }
-                    if let Some(keys) = &shortcuts {
-                        keys.release(key);
-                    }
-                })
-            })
             .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
                 if this.lock_screen.locked {
                     cx.stop_propagation();
                 } else {
-                    this.cancel_tab_switch(window, cx);
+                    this.cancel_tab_switch(window);
                     this.remember_pane_input(window, cx);
                 }
             }))
@@ -528,6 +541,12 @@ impl Workspace {
     }
 
     pub(super) fn sync_session_panels(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !window.is_window_active() {
+            let host = self.host_mut(window);
+            host.history.cancel();
+            host.ui.dragging = None;
+            self.dismiss_menu(window, cx);
+        }
         self.present_pane(window, cx);
         self.sync_dock_tool(window, cx);
         self.sync_resources(window, cx);

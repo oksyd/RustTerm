@@ -2,33 +2,40 @@ use super::*;
 use crate::app::forms::validation_details;
 
 impl SettingsForm {
+    pub(super) fn field_text<'a>(&self, key: &'static str, cx: &'a App) -> &'a str {
+        self.fields.field(key).read(cx).value()
+    }
+
+    pub(super) fn font_metrics(&self, cx: &App) -> anyhow::Result<(f32, f32)> {
+        let number = |key| parse_value(key, self.field_text(key, cx));
+        Ok((
+            number(i18n_key::WORKSPACE_FONT_SIZE)?,
+            number(i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER)?,
+        ))
+    }
+
+    pub(super) fn history_limits(&self, cx: &App) -> anyhow::Result<(usize, usize, usize)> {
+        let lines = i18n_key::WORKSPACE_HISTORY_LINE_LIMIT;
+        let bytes = |key| parse_mib(key, self.field_text(key, cx));
+        Ok((
+            parse_value(lines, self.field_text(lines, cx))?,
+            bytes(i18n_key::WORKSPACE_HISTORY_PER_PANE_MIB)?,
+            bytes(i18n_key::WORKSPACE_GLOBAL_HISTORY_MIB)?,
+        ))
+    }
+
     pub fn settings(&self, cx: &App) -> anyhow::Result<Settings> {
-        let get = |key| self.fields.get(key, cx);
         let mut settings = self.values.clone();
-        settings.font_family = get(i18n_key::WORKSPACE_MONOSPACE_FONT);
-        settings.font_size = parse_value(
-            i18n_key::WORKSPACE_FONT_SIZE,
-            &get(i18n_key::WORKSPACE_FONT_SIZE),
-        )?;
-        settings.line_height = parse_value(
-            i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER,
-            &get(i18n_key::WORKSPACE_LINE_HEIGHT_MULTIPLIER),
-        )?;
+        settings.font_family = self.fields.get(i18n_key::WORKSPACE_MONOSPACE_FONT, cx);
+        (settings.font_size, settings.line_height) = self.font_metrics(cx)?;
         settings.theme = self.draft_theme(cx)?;
-        settings.word_delimiters = get(i18n_key::SETTINGS_WORD_DELIMITERS);
-        settings.history_lines = parse_value(
-            i18n_key::WORKSPACE_HISTORY_LINE_LIMIT,
-            &get(i18n_key::WORKSPACE_HISTORY_LINE_LIMIT),
-        )?;
-        settings.history_bytes = parse_mib(
-            i18n_key::WORKSPACE_HISTORY_PER_PANE_MIB,
-            &get(i18n_key::WORKSPACE_HISTORY_PER_PANE_MIB),
-        )?;
-        settings.global_history_bytes = parse_mib(
-            i18n_key::WORKSPACE_GLOBAL_HISTORY_MIB,
-            &get(i18n_key::WORKSPACE_GLOBAL_HISTORY_MIB),
-        )?;
-        settings.update_proxy = get(i18n_key::UPDATES_PROXY).trim().to_owned();
+        settings.word_delimiters = self.fields.get(i18n_key::SETTINGS_WORD_DELIMITERS, cx);
+        (
+            settings.history_lines,
+            settings.history_bytes,
+            settings.global_history_bytes,
+        ) = self.history_limits(cx)?;
+        settings.update_proxy = self.proxy_text(cx).to_owned();
         settings.validate()?;
         Ok(settings)
     }
@@ -45,6 +52,22 @@ impl SettingsForm {
         self.reveal_field(field, message, window, cx)
     }
 
+    pub(super) fn reveal_error_section(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.select_section(section, window, cx);
+        if self.section != section {
+            return false;
+        }
+        if section == SettingsSection::Updates {
+            self.expand_update_proxy(window, cx);
+        }
+        true
+    }
+
     pub(crate) fn reveal_field(
         &mut self,
         field: &'static str,
@@ -55,8 +78,7 @@ impl SettingsForm {
         let (section, input) = match field {
             i18n_key::UPDATES_PROXY => {
                 // The proxy editor already displays its own live validation.
-                self.select_section(SettingsSection::Updates, window, cx);
-                return self.section == SettingsSection::Updates;
+                return self.reveal_error_section(SettingsSection::Updates, window, cx);
             }
             i18n_key::SETTINGS_CURRENT_LOCK_PASSWORD => {
                 (SettingsSection::Security, &self.lock.current)
@@ -81,8 +103,7 @@ impl SettingsForm {
             _ => return false,
         };
         let input = input.clone();
-        self.select_section(section, window, cx);
-        if self.section != section || !self.inputs(cx).contains(&input) {
+        if !self.reveal_error_section(section, window, cx) || !self.inputs(cx).contains(&input) {
             return false;
         }
         input.update(cx, |field, cx| field.set_validation_error(message, cx));

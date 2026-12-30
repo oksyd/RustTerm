@@ -1,7 +1,7 @@
 //! Transfer plans belong to the pane, not to a particular SSH transport.
 //! Pass the live client only when dispatching work.
 use super::*;
-use crate::app::transfer::Activity;
+use crate::app::transfer::{Activity, TransferFile};
 
 impl TransferRow {
     fn activity(&self, count: usize, failed: usize) -> Activity {
@@ -67,7 +67,7 @@ impl TransferRow {
 impl FileTransferView {
     pub(in crate::app) fn transfer_jobs(
         &self,
-    ) -> impl Iterator<Item = (Activity, [String; 2])> + '_ {
+    ) -> impl Iterator<Item = (Activity, TransferFile)> + '_ {
         self.queue
             .rows
             .iter()
@@ -77,7 +77,11 @@ impl FileTransferView {
                     1,
                     usize::from(matches!(row.progress.state, SftpTransferState::Failed(_))),
                 );
-                (activity, row.path_labels())
+                let file = TransferFile {
+                    name: escaped_name(&row.name).into_owned(),
+                    paths: row.path_labels(),
+                };
+                (activity, file)
             })
     }
 
@@ -566,6 +570,52 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn batch_retry_does_not_pick_up_a_failure_between_press_and_release(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            ui::prompt::install(cx);
+            view.queue.enqueue(
+                ["a", "b", "c", "d"].map(upload).into(),
+                SftpConflictPolicy::Rename,
+            );
+            view.queue.poll(None);
+            view.queue.enqueue(
+                ["later", "pending"].map(upload).into(),
+                SftpConflictPolicy::Overwrite,
+            );
+            view.reveal_transfer(0, cx);
+        });
+        cx.run_until_parked();
+        let point = cx.debug_bounds("retry-failed-transfers").unwrap().center();
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        files.update_in(cx, |view, _, cx| {
+            view.queue.rows[4].progress.state = SftpTransferState::Failed("late failure".into());
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("retry-failed-transfers")
+                .unwrap()
+                .contains(&point)
+        );
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        files.read_with(cx, |view, _| {
+            assert!(!view.prompts.is_busy(), "a new overwrite entered the retry");
+            assert_eq!(view.queue.failed_jobs().count(), 5);
+        });
+        cx.simulate_click(point, Default::default());
+        cx.run_until_parked();
+        assert!(files.read_with(cx, |view, _| view.prompts.is_busy()));
+        cx.simulate_keystrokes("escape");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn batch_retry_never_restarts_cancelled_or_completed_jobs_and_requires_overwrite_consent(
         app: &mut gpui::TestAppContext,
     ) {
@@ -675,10 +725,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
-    fn a_single_overwrite_restart_requires_consent(app: &mut gpui::TestAppContext) {
+    fn transfer_details_and_overwrite_consent_wait_for_address_paste(
+        app: &mut gpui::TestAppContext,
+    ) {
         use crate::app::workspace::test_support;
         let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        super::super::interaction_tests::select_report(&files, cx);
         files.update_in(cx, |view, _, cx| {
             ui::prompt::install(cx);
             view.queue
@@ -687,12 +740,27 @@ mod tests {
             view.reveal_transfer(0, cx);
         });
         cx.run_until_parked();
-        let action = cx.debug_bounds("restart-transfer-0").unwrap();
-        cx.simulate_click(action.center(), Default::default());
-        cx.run_until_parked();
-        assert!(files.read_with(cx, |view, _| view.prompts.is_busy()));
-        cx.simulate_keystrokes("escape");
-        cx.run_until_parked();
+        for (button, path) in [
+            ("transfer-error-0", "/other"),
+            ("restart-transfer-0", "/data"),
+        ] {
+            let copy =
+                cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+            cx.simulate_keystrokes("ctrl-l ctrl-v");
+            let point = cx.debug_bounds(button).unwrap().center();
+            cx.simulate_click(point, Default::default());
+            cx.update(|_, cx| copy.publish(path.into(), cx));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            super::super::navigation::finish_listing(&files, cx);
+            files.read_with(cx, |view, _| assert_eq!(view.directory, path, "{button}"));
+
+            cx.simulate_click(point, Default::default());
+            cx.run_until_parked();
+            assert!(files.read_with(cx, |view, _| view.prompts.is_busy()));
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        }
         files.read_with(cx, |view, _| {
             assert!(!view.prompts.is_busy());
             assert_eq!(view.queue.failed_jobs().count(), 1);
@@ -885,6 +953,83 @@ mod tests {
         cx.simulate_keystrokes("enter");
         cx.run_until_parked();
         assert!(cx.debug_bounds("revealed-file-transfer-1").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn transfer_search_never_turns_two_pasted_names_into_one_job(app: &mut gpui::TestAppContext) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            assert!(view.queue.enqueue(
+                vec![upload("draft"), upload("daily report.txt")],
+                SftpConflictPolicy::Rename,
+            ));
+            view.queue.poll(None);
+            cx.emit(FileTransferEvent::Updated);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let badge = cx.debug_bounds("background-transfers").unwrap().center();
+        cx.simulate_click(badge, Default::default());
+        cx.simulate_input("draft");
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                "daily\r\nreport.txt".into(),
+            ))
+        });
+        cx.simulate_keystrokes("ctrl-a ctrl-v enter");
+        cx.run_until_parked();
+        assert!(files.read_with(cx, |view, _| view.revealed_transfer.is_none()));
+        assert!(cx.debug_bounds("input-validation-error").is_some());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("daily report.txt");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("revealed-file-transfer-1").is_some());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn transfer_menu_prefers_the_complete_filename_and_keeps_other_jobs_reachable(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        files.update_in(cx, |view, _, cx| {
+            assert!(view.queue.enqueue(
+                vec![upload("backup-report.txt"), upload("report.txt")],
+                SftpConflictPolicy::Rename,
+            ));
+            view.queue.poll(None);
+            cx.emit(FileTransferEvent::Updated);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        for (key, expected) in [
+            ("enter", "revealed-file-transfer-1"),
+            ("down enter", "revealed-file-transfer-0"),
+            ("click", "revealed-file-transfer-1"),
+        ] {
+            let badge = cx.debug_bounds("background-transfers").unwrap().center();
+            cx.simulate_click(badge, Default::default());
+            cx.run_until_parked();
+            cx.simulate_input("report.txt");
+            cx.run_until_parked();
+            if key == "click" {
+                let row = cx.debug_bounds("selected-transfer-menu-row").unwrap();
+                cx.simulate_click(row.center(), Default::default());
+            } else {
+                cx.simulate_keystrokes(key);
+            }
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds(expected).is_some(),
+                "{key} did not reveal {expected}"
+            );
+        }
     }
 
     #[cfg(target_os = "linux")]

@@ -266,8 +266,8 @@ impl TransferAction {
         };
         icon_button((name, id), icon, label)
             .debug_selector(move || format!("{name}-{id}"))
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.activate_transfer_action(self, id, window, cx)
+            .on_click(ui::first_click(cx, move |view, window, cx| {
+                view.activate_transfer_action(self, id, window, cx);
             }))
     }
 }
@@ -482,9 +482,8 @@ impl FileTransferView {
         text_button(id, label, style)
             .debug_selector(move || id.to_owned())
             .tab_index(0)
-            .on_click(cx.listener(move |view, _, _, cx| {
+            .on_click(ui::first_click(cx, move |view, _, cx| {
                 if !view.queue_actions_allowed()
-                    || !view.client.is_connected()
                     || !view
                         .pending_conflict()
                         .is_some_and(|(_, current)| *current == pending)
@@ -587,14 +586,18 @@ impl FileTransferView {
         );
     }
 
-    fn request_cancel_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.queue_actions_allowed() || self.has_pending_input(cx) {
+    fn request_cancel_all(
+        &mut self,
+        targets: &[usize],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.queue_actions_allowed()
+            || !self.queue.cancellable_ids().eq(targets.iter().copied())
+        {
             return;
         }
-        let ids = self.queue.cancellable_ids().collect::<BTreeSet<_>>();
-        if ids.len() < 2 {
-            return;
-        }
+        let ids = targets.iter().copied().collect::<BTreeSet<_>>();
         let detail = rustterm::trf!(i18n_key::SFTP_CANCEL_BATCH_CONFIRMATION, count = ids.len());
         self.confirm_queue_action(
             i18n_key::TERMINAL_CANCEL_ALL_UNFINISHED_TRANSFERS,
@@ -629,7 +632,7 @@ impl FileTransferView {
         cx: &mut Context<Self>,
         apply: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
     ) {
-        let Some(permit) = self.prompts.acquire() else {
+        let Some(permit) = self.queue_prompt_permit(cx) else {
             return;
         };
         let generation = self.generation;
@@ -777,29 +780,40 @@ impl FileTransferView {
             return header;
         }
         match self.transfer_page {
-            TransferPage::Queue if self.queue.cancellable_ids().nth(1).is_some() => header.child(
-                text_button(
-                    "cancel-all-transfers",
-                    i18n_key::SFTP_CANCEL_ALL,
-                    ButtonStyle::Neutral,
+            TransferPage::Queue => {
+                let ids: Vec<_> = self.queue.cancellable_ids().collect();
+                if ids.len() < 2 {
+                    return header;
+                }
+                header.child(
+                    text_button(
+                        ("cancel-all-transfers", gpui::hash(&ids)),
+                        i18n_key::SFTP_CANCEL_ALL,
+                        ButtonStyle::Neutral,
+                    )
+                    .debug_selector(|| "cancel-all-transfers".into())
+                    .flex_shrink_0()
+                    .min_h(px(ui::metrics::CONTROL_COMPACT))
+                    .px_1()
+                    .py_0()
+                    .text_size(px(11.))
+                    .tooltip(ui::hint(tr(
+                        i18n_key::TERMINAL_CANCEL_ALL_UNFINISHED_TRANSFERS,
+                    )))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.request_cancel_all(&ids, window, cx)
+                    })),
                 )
-                .debug_selector(|| "cancel-all-transfers".into())
-                .flex_shrink_0()
-                .min_h(px(ui::metrics::CONTROL_COMPACT))
-                .px_1()
-                .py_0()
-                .text_size(px(11.))
-                .tooltip(ui::hint(tr(
-                    i18n_key::TERMINAL_CANCEL_ALL_UNFINISHED_TRANSFERS,
-                )))
-                .on_click(cx.listener(|view, _, window, cx| view.request_cancel_all(window, cx))),
-            ),
-            TransferPage::Failed
-                if self.client.is_connected() && self.queue.failed_jobs().nth(1).is_some() =>
-            {
+            }
+            TransferPage::Failed if self.client.is_connected() => {
+                let ids: Vec<_> = self.queue.failed_jobs().map(|row| row.id).collect();
+                if ids.len() < 2 {
+                    return header;
+                }
+                // A failure arriving mid-click changes the batch and needs a fresh press.
                 header.child(
                     icon_button(
-                        "retry-failed-transfers",
+                        ("retry-failed-transfers", gpui::hash(&ids)),
                         Icon::Refresh,
                         i18n_key::SFTP_RETRY_FAILED,
                     )
@@ -813,9 +827,8 @@ impl FileTransferView {
                             .text_size(px(11.))
                             .child(tr(i18n_key::SFTP_RETRY_FAILED))
                     })
-                    .on_click(cx.listener(|view, _, window, cx| {
-                        let ids = view.queue.failed_jobs().map(|row| row.id).collect();
-                        view.retry_transfer(Retry::Failures(ids), window, cx);
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.retry_transfer(Retry::Failures(ids.clone()), window, cx);
                     })),
                 )
             }
@@ -823,7 +836,7 @@ impl FileTransferView {
                 let folder = self.batch_label().and_then(|_| {
                     batch_download_folder(
                         self.latest_batch()
-                            .filter_map(|row| row.download_location.as_ref()),
+                            .filter_map(TransferRow::download_location),
                     )
                 });
                 header.when_some(folder.as_ref(), |header, location| {
@@ -1027,7 +1040,7 @@ impl FileTransferView {
                     .child(status)
                     .into_any_element()
             })
-            .when_some(row.download_location.as_ref(), |d, location| {
+            .when_some(row.download_location(), |d, location| {
                 d.child(Self::reveal_download_button(
                     ("show-download", id),
                     location,

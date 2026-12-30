@@ -295,6 +295,9 @@ impl server::Handler for Handler {
         if data == b"exit-only" {
             session.data(channel, b"TAIL-ONLY\r\n".to_vec())?;
             session.exit_status_request(channel, 7)?;
+        } else if data == b"\r" {
+            // Echo Enter as a new line, as a PTY in cooked mode would.
+            session.data(channel, b"\r\n".to_vec())?;
         } else if data == b"finish" {
             session.data(channel, b"TAIL\r\n".to_vec())?;
             session.eof(channel)?;
@@ -476,11 +479,14 @@ async fn production_protection_uses_plain_shell_despite_saved_enhancements() {
     settings.automatic.enabled = true;
     controller.configure(settings.clone()).unwrap();
     assert_eq!(controller.settings(), settings);
-    session
-        .send(Command::Input(b"user input".to_vec()))
-        .unwrap();
+    session.send(Command::Text("user input".into())).unwrap();
     until(|| server.handler.received.lock().unwrap().as_slice() == b"user input").await;
-    session.paste_confirmed("first\nsecond".into()).unwrap();
+    session
+        .send(Command::ReviewedPaste {
+            run: session.id(),
+            text: "first\nsecond".into(),
+        })
+        .unwrap();
     until(|| server.handler.received.lock().unwrap().as_slice() == b"user inputfirst\rsecond")
         .await;
     assert!(server.handler.exec_commands.lock().unwrap().is_empty());
@@ -502,9 +508,7 @@ async fn shell_integration_starts_with_exec_without_injecting_terminal_input() {
         [rustterm::terminal::integration::remote_command()]
     );
     assert!(server.handler.received.lock().unwrap().is_empty());
-    session
-        .send(Command::Input(b"user input".to_vec()))
-        .unwrap();
+    session.send(Command::Text("user input".into())).unwrap();
     until(|| server.handler.received.lock().unwrap().as_slice() == b"user input").await;
     session.close();
 }
@@ -615,14 +619,83 @@ async fn first_host_requires_confirmation_before_password_and_preserves_exit_tai
             rows: 31,
         })
         .unwrap();
-    session.send(Command::Input(b"hello\r\n".to_vec())).unwrap();
-    session.send(Command::Input(b"finish".to_vec())).unwrap();
+    session.send(Command::Text("hello".into())).unwrap();
+    session
+        .send(Command::Key {
+            key: "enter".into(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+        })
+        .unwrap();
+    session.send(Command::Text("finish".into())).unwrap();
     until(|| session.state() == SessionState::Disconnected { exit_code: Some(7) }).await;
+    assert_eq!(
+        server.handler.received.lock().unwrap().as_slice(),
+        b"hello\rfinish"
+    );
     let text = text(&session).await;
     assert!(text.contains("SIZE 111 31"), "{text}");
     assert!(text.contains("hello"), "{text}");
     assert!(text.contains("TAIL"), "{text}");
     assert!(session.is_read_only());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn production_blocks_changed_keys_and_new_algorithms_before_authentication() {
+    use russh::keys::ssh_key::EcdsaCurve;
+
+    let target = Fixture::new(None).await;
+    let jump = Fixture::new(None).await;
+    let directory = private_directory();
+    let path = directory.path().join("hosts.toml");
+    for (host, algorithm) in [
+        (&target, Algorithm::Ed25519),
+        (
+            &jump,
+            Algorithm::Ecdsa {
+                curve: EcdsaCurve::NistP256,
+            },
+        ),
+    ] {
+        let old = PrivateKey::random(&mut rand::rng(), algorithm).unwrap();
+        KnownHosts::trust_and_save(
+            &path,
+            "127.0.0.1",
+            host.port,
+            old.algorithm().as_ref(),
+            &old.public_key().to_openssh().unwrap(),
+        )
+        .unwrap();
+        let original = std::fs::read(&path).unwrap();
+        let mut options = target.options(&path, SshAuth::Password("secret".into()));
+        options.production_protection = true;
+        if host.port == jump.port {
+            options.jump_hosts.push(rustterm::config::SshJumpHost {
+                host: "127.0.0.1".into(),
+                port: jump.port,
+                username: "alice".into(),
+                identity_file: None,
+                managed_key: None,
+                unbound_identity: true,
+                agent_socket: None,
+            });
+        }
+        let session = Session::spawn_ssh(options, 80, 24, 100).unwrap();
+        until(|| !matches!(session.state(), SessionState::Connecting)).await;
+        let SessionState::Failed {
+            kind: FailureKind::HostKeyMismatch,
+            message,
+        } = session.state()
+        else {
+            panic!("expected host key mismatch, got {:?}", session.state());
+        };
+        assert!(message.contains(&host.port.to_string()));
+        assert!(message.contains("SHA256:"));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(target.handler.authentications.load(Ordering::SeqCst), 0);
+        assert_eq!(jump.handler.authentications.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -812,11 +885,7 @@ async fn encrypted_private_key_authenticates_and_explicit_disconnect_freezes() {
         matches!(session.state(), SessionState::Disconnected { .. }) && session.is_read_only()
     })
     .await;
-    assert!(
-        session
-            .send(Command::Input(b"never-sent".to_vec()))
-            .is_err()
-    );
+    assert!(session.send(Command::Text("never-sent".into())).is_err());
     assert!(text(&session).await.contains("READY"));
 }
 
@@ -925,7 +994,7 @@ async fn incomplete_exit_status_is_bounded_and_preserves_tail() {
     )
     .unwrap();
     until(|| session.state() == SessionState::Connected).await;
-    session.send(Command::Input(b"exit-only".to_vec())).unwrap();
+    session.send(Command::Text("exit-only".into())).unwrap();
     until(|| {
         matches!(
             session.state(),
@@ -952,10 +1021,10 @@ async fn simultaneous_input_backpressure_and_output_preserve_window_adjustments(
         options.keepalive_secs = 0;
         let session = Session::spawn_ssh(options, 80, 24, 100).unwrap();
         until(|| session.state() == SessionState::Connected).await;
-        session.send(Command::Input(vec![b'x'])).unwrap();
+        session.send(Command::Text("x".into())).unwrap();
         backpressure.first_input.notified().await;
         for _ in 1..BACKPRESSURE_INPUTS {
-            session.send(Command::Input(vec![b'x'])).unwrap();
+            session.send(Command::Text("x".into())).unwrap();
         }
         // Two bytes use the peer window; the next write waits while 16 writes
         // fill the transport queue. The resize receipt proves all preceding
@@ -1232,7 +1301,7 @@ async fn terminal_url_verifies_listener_and_manual_stop_is_persistent() {
         assert!(controller.statuses().is_empty());
         *server.handler.port_snapshot.lock().unwrap() = Some(snapshot(Some(port)));
         // The mock shell echoes this startup URL into the terminal output actor.
-        session.send(Command::Input(format!("http://localhost:{port}/\r\n").into_bytes())).unwrap();
+        session.send(Command::Paste(format!("http://localhost:{port}/\r\n"))).unwrap();
         until(|| controller.statuses().iter().any(|s| s.state == ForwardState::Running)).await;
         let status = controller.statuses().remove(0);
         assert_ne!(status.local_address.unwrap().port(), port, "occupied preferred port falls back");

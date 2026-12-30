@@ -62,7 +62,7 @@ impl ProfileForm {
             (RedisTopology::Sentinel, i18n_key::REDIS_SENTINEL),
         ]
         .map(|(topology, label)| {
-            Self::mode_button(
+            self.mode_button(
                 label,
                 self.redis_topology == topology,
                 cx,

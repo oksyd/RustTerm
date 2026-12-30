@@ -199,7 +199,7 @@ impl SettingsForm {
             |button| button.map(ui::preserve_input_focus),
         )
         .when(enabled, |button| {
-            button.on_click(cx.listener(move |this, _, window, cx| match action {
+            button.on_click(ui::first_click(cx, move |this, window, cx| match action {
                 Action::Check | Action::Install => {
                     let Ok(proxy) = this.update_proxy(cx) else {
                         this.expand_update_proxy(window, cx);
@@ -221,12 +221,16 @@ impl SettingsForm {
         })
     }
 
+    pub(super) fn proxy_text<'a>(&self, cx: &'a App) -> &'a str {
+        self.field_text(i18n_key::UPDATES_PROXY, cx).trim()
+    }
+
     pub(super) fn update_proxy<'a>(&self, cx: &'a App) -> Result<&'a str, Message> {
         let field = self.fields.field(i18n_key::UPDATES_PROXY).read(cx);
         if let Some(reason) = field.submission_blocker() {
             return Err(reason.into());
         }
-        let proxy = field.value().trim();
+        let proxy = self.proxy_text(cx);
         update::validate_proxy(proxy).map_err(|_| Message::new(i18n_key::UPDATES_INVALID_PROXY))?;
         Ok(proxy)
     }
@@ -663,6 +667,10 @@ mod tests {
         let track = cx.debug_bounds("update-track").unwrap();
         let fill = cx.debug_bounds("update-progress").unwrap();
         assert!((fill.size.width - track.size.width / 4.).abs() <= px(1.));
+        let shared = check.intersect(&cancel);
+        assert!(!shared.is_empty());
+        crate::app::second_click(cx, shared.center());
+        assert!(cx.debug_bounds("cancel-update").is_some());
         click(cx, "cancel-update");
         cx.update(|_, cx| {
             assert!(Action::current(updates.read(cx)).is_none());
@@ -670,6 +678,34 @@ mod tests {
                 updates.read(cx).message().render(),
                 tr(i18n_key::UPDATES_CANCELLING)
             );
+        });
+    }
+
+    #[gpui::test]
+    fn an_invalid_proxy_only_takes_focus_when_validation_requests_it(app: &mut TestAppContext) {
+        let (form, cx) = updates_page(app);
+        cx.simulate_resize(size(px(900.), px(520.)));
+        cx.run_until_parked();
+        click(cx, "update-proxy-toggle");
+        cx.simulate_input("http://proxy.example/path");
+        click(cx, "update-proxy-toggle");
+        click(cx, SettingsSection::General.label());
+        cx.simulate_keystrokes("up up");
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.section, SettingsSection::Sync);
+        });
+
+        form.update_in(cx, |form, window, cx| {
+            let error = form.settings(cx).unwrap_err();
+            assert!(form.reveal_validation_error(&error, window, cx));
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let form = form.read(cx);
+            assert_eq!(form.section, SettingsSection::Updates);
+            let field = form.inputs(cx)[0].read(cx);
+            assert!(field.focus_handle().is_focused(window));
+            assert_eq!(field.value(), "http://proxy.example/path");
         });
     }
 

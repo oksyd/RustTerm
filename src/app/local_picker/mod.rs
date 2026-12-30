@@ -6,7 +6,7 @@ mod render;
 
 use super::{
     clipboard::LocalPaste,
-    text_input::{InputEvent, TextInput},
+    text_input::{InputEvent, TextInput, can_edit_inline_literal},
     ui,
 };
 use gpui::NavigationDirection::{Back, Forward};
@@ -85,6 +85,21 @@ struct PickerHistory {
 
 impl Global for PickerHistory {}
 
+impl PickerHistory {
+    fn folder(&mut self, purpose: &Purpose) -> &mut Option<PathBuf> {
+        match purpose {
+            Purpose::OpenRdp | Purpose::SaveRdp(_) => &mut self.rdp,
+            Purpose::ShareReadOnlyFolder => &mut self.share,
+            Purpose::UploadFiles | Purpose::UploadItems(_) | Purpose::CopyToRemoteClipboard => {
+                &mut self.upload
+            }
+            Purpose::DownloadDirectory | Purpose::DownloadItems(_) | Purpose::SaveFile(_) => {
+                &mut self.download
+            }
+        }
+    }
+}
+
 pub(super) fn capacity_error(required: usize, available: usize) -> Option<rustterm::i18n::Message> {
     (required > available).then(|| {
         rustterm::i18n::Message::with_args(
@@ -124,22 +139,16 @@ pub(super) fn pick_with_capacity(
         }
     };
     let title = rustterm::trf!(key, connection = connection);
-    let history = cx.default_global::<PickerHistory>();
-    let last = if matches!(purpose, Purpose::OpenRdp | Purpose::SaveRdp(_)) {
-        &history.rdp
-    } else if matches!(purpose, Purpose::ShareReadOnlyFolder) {
-        &history.share
-    } else if purpose.mode().selects_sources() {
-        &history.upload
-    } else {
-        &history.download
-    }
-    .clone();
+    let last = cx
+        .default_global::<PickerHistory>()
+        .folder(&purpose)
+        .clone();
     let output = Rc::new(RefCell::new(None));
     let view = cx.new(|cx| {
         let mut picker = Picker::new(purpose, title, output.clone(), last, window, cx);
         if let Some(available) = capacity {
-            cx.observe(&available, |picker, _, cx| {
+            cx.observe_in(&available, window, |picker, _, window, cx| {
+                picker.restore_list_if_accept_disabled(window, cx);
                 picker.clear_hint(cx);
                 cx.notify();
             })
@@ -180,6 +189,12 @@ enum Control {
     Accept,
 }
 
+#[derive(Clone, Copy)]
+struct PathEdit {
+    origin: Control,
+    modified: bool,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ListingState {
     Idle,
@@ -212,11 +227,11 @@ struct Picker {
     focus: FocusHandle,
     control: Control,
     query: Entity<TextInput>,
-    matches: Vec<usize>,
+    matches: ui::speed_search::FileMatches,
     awaiting_first_match: bool,
     path_input: Entity<TextInput>,
     filename: Option<Entity<TextInput>>,
-    editing: bool,
+    path_edit: Option<PathEdit>,
     directory: Option<Arc<Directory>>,
     history: FolderHistory,
     crumbs: Vec<(String, PathBuf)>,
@@ -257,17 +272,24 @@ impl Picker {
                 input
             })
         };
-        let query = ui::speed_search::input(cx);
+        let query = ui::speed_search::file_input(cx, key::PICKER_INVALID_PATH);
         cx.subscribe(&query, |this: &mut Self, _, event, cx| {
+            // IME commits can reach the search field without a key-down event.
+            this.first_click = None;
             if matches!(event, InputEvent::Changed) {
                 this.awaiting_first_match = true;
                 this.update_matches(cx);
+                if this.query.read(cx).value().is_empty() {
+                    this.restore_import_selection();
+                }
             }
         })
         .detach();
         cx.observe(&query, |_, _, cx| cx.notify()).detach();
-        cx.on_blur(&query.read(cx).focus_handle(), window, |this, _, cx| {
-            this.clear_search(cx)
+        ui::speed_search::on_leave(&query, window, cx, |this, cx| {
+            if !this.editing_path() {
+                this.clear_search(cx);
+            }
         })
         .detach();
         let path_input = input(key::PICKER_EDIT_PATH, None, cx);
@@ -285,7 +307,7 @@ impl Picker {
                     if this.path_changed(cx) {
                         this.submit_path(Control::Name, window, cx);
                     } else {
-                        this.stop_editing_path();
+                        this.finish_path_edit(Control::Name, cx);
                     }
                     cx.notify();
                 },
@@ -298,6 +320,9 @@ impl Picker {
                 if path {
                     this.error = None;
                     if matches!(event, InputEvent::Changed) {
+                        if let Some(edit) = &mut this.path_edit {
+                            edit.modified = true;
+                        }
                         // A corrected address can be submitted before the old lookup finishes.
                         this.cancel_path_lookup();
                     }
@@ -327,11 +352,11 @@ impl Picker {
             focus: cx.focus_handle(),
             control: Control::List,
             query,
-            matches: Vec::new(),
+            matches: Default::default(),
             awaiting_first_match: false,
             path_input,
             filename,
-            editing: false,
+            path_edit: None,
             directory: None,
             history: FolderHistory::default(),
             crumbs: Vec::new(),
@@ -382,8 +407,14 @@ impl Picker {
         let viewport = ui::RowViewport::read(&self.scroll.0.borrow().base_handle, ROW_HEIGHT);
         let sort = self.sort;
         let history = self.history.candidates(&visit);
-        let explicit_folder =
-            self.purpose.mode().needs_destination() && matches!(visit, Visit::Input { .. });
+        // Choosing a location explicitly can replace a checked child even
+        // when the displayed folder is unchanged.
+        let explicit_folder = self.purpose.mode().needs_destination()
+            && match visit {
+                Visit::Browse => true,
+                Visit::Input { .. } => self.path_changed(cx),
+                Visit::Refresh | Visit::History(_) => false,
+            };
         let task = cx.background_executor().spawn(async move {
             let mut dir = read.await?;
             let mut cursor = dir.initial_cursor(previous.as_deref());
@@ -421,7 +452,7 @@ impl Picker {
                         },
                         _,
                     ) => this.entered_path(cx) != Some(submitted.as_str()),
-                    (_, Ok((dir, ..))) if this.editing => this
+                    (_, Ok((dir, ..))) if this.editing_path() => this
                         .directory
                         .as_ref()
                         .is_some_and(|old| old.path != dir.path),
@@ -432,8 +463,9 @@ impl Picker {
                     return;
                 }
                 match result {
-                    Ok((dir, refreshed, (cursor, offset))) => {
+                    Ok((mut dir, refreshed, (cursor, offset))) => {
                         if !refreshed {
+                            dir.follow_cursor(cursor);
                             this.crumbs = model::breadcrumbs(&dir.path);
                             this.crumb_scroll
                                 .scroll_to_item(this.crumbs.len().saturating_sub(1));
@@ -450,14 +482,7 @@ impl Picker {
                                 )
                                 && !field.read(cx).has_pending_input()
                             {
-                                field.update(cx, |f, cx| {
-                                    f.set_filename(
-                                        Some(name),
-                                        false,
-                                        key::SFTP_INVALID_LOCAL_NAME,
-                                        cx,
-                                    )
-                                });
+                                Self::choose_save_name(field, Some(name), cx);
                                 if *next == Control::List {
                                     *next = Control::Name;
                                 }
@@ -506,7 +531,9 @@ impl Picker {
                         }
                     }
                 }
+                this.matches.clear();
                 this.update_matches(cx);
+                this.restore_list_if_accept_disabled(window, cx);
                 cx.notify();
             });
         })
@@ -514,7 +541,18 @@ impl Picker {
         cx.notify();
     }
 
-    fn navigate(&mut self, path: PathBuf, window: &Window, cx: &mut Context<Self>) {
+    fn focus_for_navigation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Changing the destination doesn't end an edit of the save name.
+        let next = if self.control == Control::Name {
+            Control::Name
+        } else {
+            Control::List
+        };
+        self.focus_control(next, window, cx);
+    }
+
+    fn navigate(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_for_navigation(window, cx);
         let mode = self.purpose.mode();
         self.load(
             async move { Directory::browse(&path, mode) },
@@ -531,7 +569,14 @@ impl Picker {
             // Keep the snapshot for restoring checks on retry. Once a refresh
             // starts, its paths are not actionable until a listing succeeds.
             self.needs_refresh = true;
-            self.navigate(dir.path.clone(), window, cx);
+            let path = dir.path.clone();
+            let mode = self.purpose.mode();
+            self.load(
+                async move { Directory::reopen(&path, mode) },
+                Visit::Refresh,
+                window,
+                cx,
+            );
         }
     }
 
@@ -549,7 +594,12 @@ impl Picker {
         self.generation = self.generation.wrapping_add(1);
         self.sort.select(column);
         self.cursor = dir.sort(self.sort, self.cursor);
-        if self.query.read(cx).focus_handle().is_focused(window) {
+        self.matches.clear();
+        if self.query.read(cx).focus_handle().is_focused(window)
+            || self
+                .path_edit
+                .is_some_and(|edit| edit.origin == Control::List)
+        {
             self.update_matches(cx);
         } else if !matches!(self.control, Control::Path | Control::Name) {
             self.focus_control(Control::List, window, cx);
@@ -569,21 +619,28 @@ impl Picker {
         );
     }
 
+    fn editing_path(&self) -> bool {
+        self.path_edit.is_some()
+    }
+
     fn edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.menu = None;
-        self.control = Control::Path;
         let current = self
             .directory
             .as_ref()
             .map(|dir| dir.path.as_path())
             .unwrap_or(Path::new(""));
         self.path_input.update(cx, |input, cx| {
-            if !self.editing {
+            if !self.editing_path() {
                 input.set_exact_line(current.to_str(), key::PICKER_INVALID_PATH, cx);
             }
             input.select_all(cx);
         });
-        self.editing = true;
+        self.path_edit.get_or_insert(PathEdit {
+            origin: self.control,
+            modified: false,
+        });
+        self.control = Control::Path;
         self.path_input.read(cx).focus_handle().focus(window, cx);
         cx.notify();
     }
@@ -596,13 +653,16 @@ impl Picker {
     }
 
     fn path_changed(&self, cx: &App) -> bool {
-        // Leaving a typed address must still submit it, even if "." points here.
-        self.editing
-            && self
-                .directory
-                .as_ref()
-                .zip(self.entered_path(cx))
-                .is_none_or(|(dir, text)| dir.path.as_os_str() != text)
+        // Pasting the displayed path explicitly chooses that folder, even
+        // when its spelling is unchanged and a child was previously checked.
+        self.path_edit.is_some_and(|edit| {
+            edit.modified
+                || self
+                    .directory
+                    .as_ref()
+                    .zip(self.entered_path(cx))
+                    .is_none_or(|(dir, text)| dir.path.as_os_str() != text)
+        })
     }
 
     // A changed address still has the old listing underneath it. Resolve the
@@ -628,11 +688,19 @@ impl Picker {
             self.path_input.read(cx).focus_handle().focus(window, cx);
             return;
         };
-        // A refresh keeps the original address and must never fall back to
-        // treating a vanished directory as a new filename in Save As.
+        // A folder in the current listing can disappear before submission.
+        // Require a fresh listing instead of using its name as a new save file.
+        let mode = self.purpose.mode();
         let (target, refresh) = match &self.directory {
             Some(dir) => match model::resolve_path(&dir.path, &path) {
                 Ok(target) if target == dir.path => (Some(Ok(dir.path.clone())), true),
+                Ok(target)
+                    if mode == PickerMode::SaveFile
+                        && let Some(folder) =
+                            dir.entry_at(&target).filter(|entry| entry.is_dir) =>
+                {
+                    (Some(Ok(folder.path.clone())), true)
+                }
                 target => (Some(target), false),
             },
             None => (None, false),
@@ -642,14 +710,13 @@ impl Picker {
             next,
             refresh,
         };
-        let mode = self.purpose.mode();
         self.load(
             async move {
                 let target = target.unwrap_or_else(|| {
                     model::resolve_path(&model::initial_directory(mode), &path)
                 })?;
                 if refresh {
-                    Directory::browse(&target, mode)
+                    Directory::reopen(&target, mode)
                 } else {
                     Directory::open(&target, mode)
                 }
@@ -667,20 +734,33 @@ impl Picker {
         }
     }
 
-    fn stop_editing_path(&mut self) {
+    fn finish_path_edit(&mut self, next: Control, cx: &mut Context<Self>) {
         self.cancel_path_lookup();
-        self.editing = false;
+        let from_list = self
+            .path_edit
+            .take()
+            .is_some_and(|edit| edit.origin == Control::List);
+        if from_list && !self.query.read(cx).value().is_empty() {
+            self.restore_import_selection();
+        }
+        if from_list || next == Control::List {
+            self.clear_search(cx);
+        }
     }
 
     fn focus_control(&mut self, control: Control, window: &mut Window, cx: &mut Context<Self>) {
-        self.stop_editing_path();
+        if control == Control::Path {
+            self.edit_path(window, cx);
+            return;
+        }
+        self.finish_path_edit(control, cx);
+        self.restore_focus(control, window, cx);
+    }
+
+    fn restore_focus(&mut self, control: Control, window: &mut Window, cx: &mut Context<Self>) {
         self.control = control;
         match control {
-            Control::List => {
-                self.clear_search(cx);
-                self.query.read(cx).focus_handle().focus(window, cx);
-            }
-            Control::Path => self.edit_path(window, cx),
+            Control::List => self.query.read(cx).focus_handle().focus(window, cx),
             Control::Name => {
                 if let Some(field) = &self.filename {
                     field.read(cx).focus_handle().focus(window, cx);
@@ -728,10 +808,20 @@ impl Picker {
 
     fn activate_place(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(place) = self.menu.as_ref().and_then(|menu| menu.entries.get(index)) {
-            let path = place.path.clone();
-            self.focus_control(Control::List, window, cx);
-            self.navigate(path, window, cx);
+            self.navigate(place.path.clone(), window, cx);
         }
+    }
+
+    fn choose_save_name(field: &Entity<TextInput>, name: Option<&str>, cx: &mut Context<Self>) {
+        field.update(cx, |input, cx| {
+            // Picking a name edits the draft, so Undo can recover what the user typed.
+            if let Some(name) = name.filter(|name| can_edit_inline_literal(name)) {
+                input.replace_value(name, cx);
+                input.select_filename_stem(false, cx);
+            } else {
+                input.set_exact_line(None, key::SFTP_INVALID_LOCAL_NAME, cx);
+            }
+        });
     }
 
     fn choose(
@@ -752,36 +842,33 @@ impl Picker {
         };
         if action == RowAction::Open && entry.is_dir {
             let path = entry.path.clone();
-            self.focus_control(Control::List, window, cx);
             self.navigate(path, window, cx);
             return;
         }
-        if action == RowAction::Open && self.purpose.mode() == PickerMode::RdpFile {
-            dir.select(index);
-            self.accept(cx);
-            return;
-        }
-        if action == RowAction::Open
+        let mut focus = Control::List;
+        if self.purpose.mode() == PickerMode::RdpFile {
+            dir.follow_cursor(Some(index));
+            if action == RowAction::Open {
+                self.accept(cx);
+                return;
+            }
+        } else if action == RowAction::Open
             && self.purpose.mode() != PickerMode::SaveFile
             && dir.is_selected(index)
         {
-            if dir.selected_count() == 1 {
+            if dir.selected_count() == 1 && self.query.read(cx).value().is_empty() {
                 self.accept(cx);
             } else if self.can_accept(cx) {
-                // Confirm the entire batch explicitly, never via an individual row.
+                // Confirm a search hit or a batch separately from starting the transfer.
                 self.focus_control(Control::Accept, window, cx);
                 cx.notify();
             }
             return;
-        }
-        let mut focus = Control::List;
-        if let Some(field) = &self.filename
+        } else if let Some(field) = &self.filename
             && !entry.is_dir
         {
             let name = entry.path.file_name().and_then(|name| name.to_str());
-            field.update(cx, |input, cx| {
-                input.set_filename(name, false, key::SFTP_INVALID_LOCAL_NAME, cx)
-            });
+            Self::choose_save_name(field, name, cx);
             dir.select(index);
             if action == RowAction::Open {
                 focus = Control::Name;
@@ -797,8 +884,8 @@ impl Picker {
         cx.notify();
     }
 
-    // Source pickers have no local destination. Defer collecting their potentially
-    // large selections until confirmation.
+    // Resolve single-file actions for both the list and the confirmation button.
+    // Defer collecting potentially large upload batches until confirmation.
     fn local_target(&self, cx: &App) -> LocalTarget {
         if self.listing_state != ListingState::Idle {
             return Err(key::TERMINAL_LOADING_FILES);
@@ -806,9 +893,26 @@ impl Picker {
         if self.needs_refresh {
             return Err(key::TERMINAL_COULD_NOT_READ_THIS_DIRECTORY_CHANGE_THE_PATH_AND_TRY);
         }
-        let Some(dir) = self.directory.as_ref().filter(|_| !self.editing) else {
+        let Some(dir) = self.directory.as_ref().filter(|_| !self.editing_path()) else {
             return Err(key::PICKER_CONFIRM_PATH_FIRST);
         };
+        if let Some(reason) = self.query.read(cx).submission_blocker() {
+            return Err(reason);
+        }
+        if self.purpose.mode() == PickerMode::RdpFile {
+            // Search temporarily targets the same file as Enter. Escape
+            // leaves the original check intact.
+            let file = if self.query.read(cx).value().is_empty() {
+                dir.single_target()
+            } else {
+                self.matching_cursor()
+                    .and_then(|i| dir.row(i))
+                    .filter(|entry| !entry.is_dir)
+                    .map(|entry| entry.path.as_path())
+            }
+            .ok_or(key::COMMON_SELECT_AT_LEAST_ONE_ITEM)?;
+            return Ok(Some(file.to_owned()));
+        }
         if self.purpose.mode().needs_destination() {
             let folder = dir
                 .destination_folder()
@@ -844,6 +948,12 @@ impl Picker {
         self.local_target(cx).is_ok() && self.capacity_error(cx).is_none()
     }
 
+    fn restore_list_if_accept_disabled(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.control == Control::Accept && !self.can_accept(cx) {
+            self.restore_focus(Control::List, window, cx);
+        }
+    }
+
     fn accept(&mut self, cx: &mut Context<Self>) {
         let (Ok(target), None) = (self.local_target(cx), self.capacity_error(cx)) else {
             return;
@@ -855,31 +965,34 @@ impl Picker {
         if paths.is_empty() {
             return;
         }
-        let history = cx.default_global::<PickerHistory>();
-        if matches!(self.purpose, Purpose::OpenRdp | Purpose::SaveRdp(_)) {
-            history.rdp = Some(dir.path.clone());
-        } else if matches!(self.purpose, Purpose::ShareReadOnlyFolder) {
-            history.share = Some(dir.path.clone());
-        } else if self.purpose.mode().selects_sources() {
-            history.upload = Some(dir.path.clone());
+        let last = cx.default_global::<PickerHistory>().folder(&self.purpose);
+        *last = if self.purpose.mode() == PickerMode::Directory {
+            paths.first().cloned()
         } else {
-            history.download = if self.purpose.mode() == PickerMode::Directory {
-                paths.first().cloned()
-            } else {
-                Some(dir.path.clone())
-            };
-        }
+            Some(dir.path.clone())
+        };
         *self.output.borrow_mut() = Some(paths);
         cx.emit(PromptResponse(1));
     }
 
     fn tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let can_accept = self.can_accept(cx);
+        // Tab moves to the footer and blurs the search. Keep exactly the
+        // selection shown by Open, including an empty result. Esc still cancels.
+        if !reverse
+            && self.purpose.mode() == PickerMode::RdpFile
+            && ui::speed_search::active(&self.query, window, cx)
+            && let Some(dir) = self.directory.as_mut().map(Arc::make_mut)
+        {
+            self.cursor = self.cursor.filter(|_| can_accept);
+            dir.follow_cursor(self.cursor);
+        }
         let mut controls = vec![Control::Places, Control::Path, Control::List];
         if self.filename.is_some() {
             controls.push(Control::Name);
         }
         controls.push(Control::Cancel);
-        if self.can_accept(cx) {
+        if can_accept {
             controls.push(Control::Accept);
         }
         let current = if self
@@ -912,27 +1025,39 @@ impl Picker {
         self.query.update(cx, |input, cx| input.clear(cx));
     }
 
+    fn restore_import_selection(&mut self) {
+        if self.purpose.mode() == PickerMode::RdpFile {
+            self.cursor = self.directory.as_deref().and_then(Directory::import_cursor);
+            self.reveal_cursor();
+        }
+    }
+
     fn update_matches(&mut self, cx: &App) {
-        self.matches.clear();
         let query = self.query.read(cx).value();
         // A query typed during navigation belongs to the incoming listing.
         if self.listing_ready()
             && !query.is_empty()
             && let Some(dir) = &self.directory
         {
-            let names = (0..dir.len())
-                .filter_map(|i| dir.row(i))
-                .map(|entry| ui::escaped_name(&entry.name));
-            self.matches = ui::speed_search::matching_names(names, query);
+            let name = |i| dir.row(i).map(|entry| entry.name.as_str());
+            self.matches.update(query, dir.len(), name);
             // Once a query has matched, refresh restores the cursor by file
             // identity. Losing that file must not select another search hit.
             if self.awaiting_first_match
-                && let Some(row) = ui::speed_search::nearest_match(&self.matches, self.cursor)
+                && let Some(row) =
+                    ui::speed_search::preferred_match(self.matches.rows(), self.cursor, query, name)
             {
                 self.awaiting_first_match = false;
                 self.reveal_match(Some(row));
             }
+        } else {
+            self.matches.clear();
         }
+    }
+
+    fn matching_cursor(&self) -> Option<usize> {
+        self.cursor
+            .filter(|i| self.matches.rows().binary_search(i).is_ok())
     }
 
     fn reveal_match(&mut self, index: Option<usize>) {
@@ -956,7 +1081,7 @@ impl Picker {
 
     fn set_all(&mut self, checked: bool, window: &mut Window, cx: &mut Context<Self>) {
         if !self.listing_ready()
-            || self.editing
+            || self.editing_path()
             || ui::speed_search::active(&self.query, window, cx)
         {
             return;
@@ -981,7 +1106,44 @@ impl Picker {
             || self.filename_pending(cx)
     }
 
+    fn paste_in_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let picker = cx.weak_entity();
+        let waiting = self.query.update(cx, |query, cx| {
+            query.wait_for_paste(window, cx, move |text, window, cx| {
+                let _ = picker.update(cx, |this, cx| {
+                    this.paste_list_item(text.map(LocalPaste::Text), window, cx);
+                });
+            })
+        });
+        if !waiting {
+            self.paste_list_item(LocalPaste::read(cx), window, cx);
+        }
+    }
+
+    fn paste_list_item(
+        &mut self,
+        item: Option<LocalPaste>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Only a plain filename belongs in search. Directory markers, drive
+        // prefixes and invalid file offers belong to the address field.
+        let field = match &item {
+            Some(LocalPaste::Text(text))
+                if text != "~" && Path::new(text).file_name() == Some(text.as_ref()) =>
+            {
+                &self.query
+            }
+            _ => {
+                self.edit_path(window, cx);
+                &self.path_input
+            }
+        };
+        field.update(cx, |input, cx| input.paste_item(item, cx));
+    }
+
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.first_click = None;
         if self.has_pending_input(cx) {
             return;
         }
@@ -993,19 +1155,33 @@ impl Picker {
         let plain = ui::popup::command_key(event).is_some();
         let command =
             !k.modifiers.alt && !k.modifiers.shift && (k.modifiers.control || k.modifiers.platform);
+        if self.menu.is_none()
+            && self.query.read(cx).focus_handle().is_focused(window)
+            && ui::speed_search::handle_rejected_key(&self.query, event, window, cx)
+        {
+            return;
+        }
         let searching = ui::speed_search::active(&self.query, window, cx);
+        let navigate = matches!(self.control, Control::List | Control::Name)
+            && k.modifiers == gpui::Modifiers::alt();
         match k.key.as_str() {
             "enter" | "return" | "escape" if !plain => {}
             "space"
                 if !plain
-                    && (self.menu.is_some() || (!self.editing && name.is_none() && !searching)) => {
-            }
+                    && (self.menu.is_some()
+                        || (!self.editing_path() && name.is_none() && !searching)) => {}
             "l" if command => self.edit_path(window, cx),
             "escape" if self.menu.is_some() => self.menu = None,
-            "escape" if searching => self.clear_search(cx),
-            "escape" if self.editing => {
+            "escape" if searching => {
+                self.clear_search(cx);
+                self.restore_import_selection();
+            }
+            "escape" if let Some(edit) = self.path_edit => {
                 self.error = None;
-                self.focus_control(Control::List, window, cx);
+                self.cancel_path_lookup();
+                self.path_edit = None;
+                self.restore_focus(edit.origin, window, cx);
+                self.restore_list_if_accept_disabled(window, cx);
             }
             "escape" => cx.emit(PromptResponse(0)),
             _ if self.menu.is_some() => {
@@ -1023,7 +1199,6 @@ impl Picker {
                     }
                 }
             }
-            _ if searching && ui::speed_search::blocks_activation(&self.query, event, cx) => {}
             "tab" if plain => self.tab(k.modifiers.shift, window, cx),
             "f5" if !k.modifiers.modified() => {
                 if !event.is_held {
@@ -1031,41 +1206,45 @@ impl Picker {
                 }
             }
             "enter" | "return" if name.is_some() => self.accept(cx),
-            "enter" | "return" if self.editing => self.submit_path(Control::List, window, cx),
-            _ if self.editing || name.is_some() => return,
-            "left" | "right"
-                if self.control == Control::List && k.modifiers == gpui::Modifiers::alt() =>
-            {
+            "enter" | "return" if self.editing_path() => {
+                self.submit_path(Control::List, window, cx)
+            }
+            _ if self.editing_path() => return,
+            "left" | "right" if navigate => {
                 if !event.is_held {
                     self.travel(if k.key == "left" { Back } else { Forward }, window, cx);
                 }
             }
-            "up" if self.control == Control::List && k.modifiers == gpui::Modifiers::alt() => {
+            "up" if navigate => {
                 if !event.is_held
                     && self.listing_state == ListingState::Idle
                     && let Some(parent) = self.directory.as_ref().and_then(|dir| dir.path.parent())
                 {
-                    let parent = parent.to_owned();
-                    self.clear_search(cx);
-                    self.navigate(parent, window, cx);
+                    self.navigate(parent.to_owned(), window, cx);
                 }
             }
+            _ if name.is_some() => return,
             key if plain && searching && ui::speed_search::navigation_key(key) => {
                 if ui::can_move_selection(event, self.cursor) {
                     self.reveal_match(ui::speed_search::destination(
                         key,
-                        &self.matches,
+                        self.matches.rows(),
                         self.cursor,
                         ui::page_rows(&self.scroll, ROW_HEIGHT),
                     ));
                 }
             }
             "enter" | "return" if searching => {
-                if let Some(i) = self
-                    .cursor
-                    .filter(|i| self.matches.binary_search(i).is_ok())
-                {
+                if let Some(i) = self.matching_cursor() {
                     self.choose_with_keyboard(i, RowAction::Open, window, cx);
+                }
+            }
+            _ if TextInput::is_paste_shortcut(k) => {
+                if !self.query.read(cx).repeats_clipboard_action(event, cx) {
+                    // A paste from a footer button must leave that button before
+                    // Enter can submit the previous selection, even for a delayed copy.
+                    self.restore_focus(Control::List, window, cx);
+                    self.paste_in_list(window, cx);
                 }
             }
             _ if searching => return,
@@ -1088,30 +1267,6 @@ impl Picker {
             {
                 if !event.is_held {
                     self.set_all(true, window, cx);
-                }
-            }
-            "v" if command => {
-                self.edit_path(window, cx);
-                self.path_input
-                    .update(cx, |input, cx| input.paste(window, cx));
-            }
-            _ if self.control == Control::List && TextInput::is_paste_shortcut(k) => {
-                // A pending terminal copy belongs to the search field. Do not
-                // consult the previous system clipboard while waiting for it.
-                if crate::app::clipboard::SelectionBuffer::Clipboard.copy_pending(cx) {
-                    return;
-                }
-                if !event.is_held
-                    && let Some(item) = LocalPaste::read(cx)
-                {
-                    let field = match item {
-                        LocalPaste::File(_) => {
-                            self.edit_path(window, cx);
-                            &self.path_input
-                        }
-                        LocalPaste::Text(_) => &self.query,
-                    };
-                    field.update(cx, |input, cx| input.paste_item(Some(item), cx));
                 }
             }
             "enter" | "return" | "space" => match self.control {
@@ -1159,9 +1314,12 @@ impl Picker {
         }
         if extend {
             Arc::make_mut(dir).select_range(cursor.unwrap_or(0), index, additive);
+        } else {
+            Arc::make_mut(dir).follow_cursor(Some(index));
         }
         self.cursor = Some(index);
-        self.scroll.scroll_to_item(index, ScrollStrategy::Center);
+        self.scroll
+            .scroll_to_item(index, ui::navigation_scroll(&key.key));
         true
     }
 }

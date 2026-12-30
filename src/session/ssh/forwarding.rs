@@ -97,7 +97,6 @@ enum Control {
     RuleEnabled(Uuid, bool),
     RuleRetry(Uuid),
     Refresh,
-    Credentials(Box<SshOptions>),
     Hint(u16, crate::config::ssh::ForwardProtocol),
 }
 struct SettingsStore {
@@ -126,7 +125,6 @@ struct RemoteRoute {
 }
 pub(super) enum ForwardRequest {
     Open(TcpRequest),
-    Exec(crate::session::exec::Request),
     Remote {
         rule: PortForward,
         enabled: bool,
@@ -487,37 +485,26 @@ struct ForwardConnection {
     closed: CancellationToken,
     requests: mpsc::Sender<ForwardRequest>,
     task: JoinHandle<()>,
-    exec: crate::session::exec::ExecClient,
+    exec: Option<crate::session::exec::ExecClient>,
 }
 
 impl ForwardConnection {
     fn new(
         mut handle: client::Handle<HostVerifier>,
+        protection: crate::session::SessionProtection,
         stop: CancellationToken,
         closed: CancellationToken,
         timeout: Duration,
     ) -> Self {
         let (requests, receiver) = mpsc::channel(64);
-        let (exec, mut exec_requests) = crate::session::exec::ExecClient::new(stop.clone());
-        let exec_forward = requests.clone();
+        let (exec, probes) =
+            crate::session::exec::ExecClient::new(protection, stop.clone()).unzip();
         let task_stop = stop.clone();
         let task_closed = closed.clone();
         let task = tokio::spawn(async move {
-            let dispatch = async {
-                while let Some(request) = exec_requests.recv().await {
-                    if exec_forward
-                        .send(ForwardRequest::Exec(request))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            };
             tokio::select! {
                 _ = task_stop.cancelled() => {},
-                _ = broker::run_forwarding(&handle, receiver, &task_closed, timeout) => {},
-                _ = dispatch => {},
+                _ = broker::run_forwarding(&handle, receiver, probes, &task_closed, timeout) => {},
             }
             task_stop.cancel();
             task_closed.cancel();
@@ -551,7 +538,8 @@ pub(super) fn start(
     options: SshOptions,
     stop: CancellationToken,
 ) -> (ForwardController, JoinHandle<()>) {
-    managed::start(options, stop)
+    let (controller, task, _) = managed::start(options, stop, None);
+    (controller, task)
 }
 
 fn set_state(controller: &ForwardController, index: usize, state: ForwardState) {
@@ -948,7 +936,7 @@ mod tests {
         let stop = CancellationToken::new();
         let waiting = stop.clone();
         let connection = ForwardConnection {
-            exec: crate::session::exec::ExecClient::new(stop.clone()).0,
+            exec: None,
             stop,
             closed: CancellationToken::new(),
             requests,

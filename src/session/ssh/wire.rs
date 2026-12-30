@@ -1,9 +1,12 @@
 //! SSH socket policy shared by the final server and each jump host.
+mod uplink;
 use super::WRITE_STALL_TIMEOUT;
+use crate::network::tunnel::UploadWindow;
 use russh::client;
 use std::{
     io,
     pin::Pin,
+    sync::Arc,
     task::{Context as TaskContext, Poll},
     time::Duration,
 };
@@ -28,7 +31,37 @@ const DESKTOP_WINDOW: u32 = 256 * 1024;
 const READ_AHEAD_LIMIT: usize = 2 * DESKTOP_WINDOW as usize;
 const READ_CHUNK: usize = 16 * 1024;
 
+pub(super) trait SshStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> SshStream for T {}
+
 impl Traffic {
+    pub(super) fn transport(
+        self,
+        stream: Box<dyn SshStream>,
+        token: CancellationToken,
+    ) -> WireStream {
+        let mut wire = WireStream {
+            stream,
+            cancelled: Box::pin(token.clone().cancelled_owned()),
+            token,
+            desktop: None,
+        };
+        if matches!(self, Self::Desktop) {
+            let upload = Arc::new(UploadWindow::new());
+            wire.stream = Box::new(uplink::DesktopSocket::new(
+                wire.stream,
+                wire.token.clone(),
+                upload.clone(),
+            ));
+            wire.desktop = Some(DesktopIo {
+                ahead: BytesMut::new(),
+                shutdown_deadline: None,
+                upload,
+            });
+        }
+        wire
+    }
+
     pub(super) fn client_config(self, keepalive_secs: u64, keepalive_max: usize) -> client::Config {
         let mut config = client::Config::default();
         if matches!(self, Self::Desktop) {
@@ -40,44 +73,25 @@ impl Traffic {
         config.nodelay = true;
         config
     }
-
-    pub(super) fn stream<S>(self, stream: S, token: CancellationToken) -> WireStream<S> {
-        WireStream {
-            stream,
-            cancelled: Box::pin(token.clone().cancelled_owned()),
-            token,
-            desktop: matches!(self, Self::Desktop).then(DesktopIo::default),
-        }
-    }
 }
 
 /// Cancellation is part of the underlying socket's readiness, so dropping a
 /// stalled handshake/auth operation cannot leave russh's task holding the TCP
 /// connection indefinitely.
-pub(super) struct WireStream<S> {
-    stream: S,
+pub(super) struct WireStream {
+    stream: Box<dyn SshStream>,
     cancelled: Pin<Box<dyn Future<Output = ()> + Send>>,
     token: CancellationToken,
     desktop: Option<DesktopIo>,
 }
 
-#[derive(Default)]
 struct DesktopIo {
+    upload: Arc<UploadWindow>,
     ahead: BytesMut,
-    stalled: Option<Pin<Box<tokio::time::Sleep>>>,
+    shutdown_deadline: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl DesktopIo {
-    // russh awaits the socket writer outside its keepalive loop. Only an
-    // outstanding write needs a deadline, never a quiet desktop or slow RTT.
-    fn timed_out(&mut self, cx: &mut TaskContext<'_>) -> bool {
-        self.stalled
-            .get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_STALL_TIMEOUT)))
-            .as_mut()
-            .poll(cx)
-            .is_ready()
-    }
-
     // russh reads the length and body separately. Take whatever is ready in
     // one read, without waiting for a complete packet or filling the chunk.
     fn poll_fill<S: AsyncRead + Unpin>(
@@ -117,7 +131,11 @@ impl DesktopIo {
     }
 }
 
-impl<S: AsyncRead + Unpin> WireStream<S> {
+impl WireStream {
+    pub(super) fn upload(&self) -> Option<Arc<UploadWindow>> {
+        self.desktop.as_ref().map(|io| io.upload.clone())
+    }
+
     fn check_cancelled(&mut self, cx: &mut TaskContext<'_>) -> io::Result<()> {
         if self.token.is_cancelled() || self.cancelled.as_mut().poll(cx).is_ready() {
             return Err(io::ErrorKind::ConnectionAborted.into());
@@ -128,29 +146,27 @@ impl<S: AsyncRead + Unpin> WireStream<S> {
     fn poll_output<T>(
         &mut self,
         cx: &mut TaskContext<'_>,
-        operation: impl FnOnce(Pin<&mut S>, &mut TaskContext<'_>) -> Poll<io::Result<T>>,
+        operation: impl FnOnce(
+            Pin<&mut Box<dyn SshStream>>,
+            &mut TaskContext<'_>,
+        ) -> Poll<io::Result<T>>,
     ) -> Poll<io::Result<T>> {
         self.check_cancelled(cx)?;
         let result = operation(Pin::new(&mut self.stream), cx);
-        if let Some(desktop) = &mut self.desktop {
-            if result.is_ready() {
-                desktop.stalled = None;
-            } else if desktop.timed_out(cx) {
-                return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
-            } else if desktop.ahead.len() < READ_AHEAD_LIMIT {
-                // russh finishes writing before it reads again. Drain a chunk
-                // so a peer blocked on its own write can resume reading us.
-                if let Poll::Ready(n) = desktop.poll_fill(&mut self.stream, cx)?
-                    && n > 0
-                {
-                    cx.waker().wake_by_ref();
-                }
-            }
+        // Only the uplink writer can measure socket progress while its queue
+        // is full. Keep draining the peer so it can resume reading from us.
+        if result.is_pending()
+            && let Some(desktop) = &mut self.desktop
+            && desktop.ahead.len() < READ_AHEAD_LIMIT
+            && let Poll::Ready(n) = desktop.poll_fill(&mut self.stream, cx)?
+            && n > 0
+        {
+            cx.waker().wake_by_ref();
         }
         result
     }
 }
-impl<S: AsyncRead + Unpin> AsyncRead for WireStream<S> {
+impl AsyncRead for WireStream {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -164,7 +180,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for WireStream<S> {
         }
     }
 }
-impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WireStream<S> {
+impl AsyncWrite for WireStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -183,18 +199,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WireStream<S> {
         };
         // russh shuts down after the session ends and before delivering its
         // disconnect reason. A second error here would skip that notification.
-        if cancelled
-            || desktop
-                .stalled
-                .as_ref()
-                .is_some_and(|timer| timer.is_elapsed())
-        {
+        if cancelled || Pin::new(&mut this.stream).poll_shutdown(cx).is_ready() {
             return Poll::Ready(Ok(()));
         }
-        if Pin::new(&mut this.stream).poll_shutdown(cx).is_pending() && !desktop.timed_out(cx) {
-            return Poll::Pending;
-        }
-        Poll::Ready(Ok(()))
+        desktop
+            .shutdown_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(WRITE_STALL_TIMEOUT)))
+            .as_mut()
+            .poll(cx)
+            .map(Ok)
     }
 }
 
@@ -207,71 +220,66 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn desktop_inbound_activity_cannot_extend_a_stalled_flush() {
         let (local, mut peer) = duplex(1);
-        let mut wire = Traffic::Desktop.stream(BufWriter::new(local), CancellationToken::new());
+        let mut wire =
+            Traffic::Desktop.transport(Box::new(BufWriter::new(local)), CancellationToken::new());
         wire.write_all(b"ab").await.unwrap();
-        let mut flush = std::pin::pin!(wire.flush());
-        assert!((&mut flush).now_or_never().is_none());
+        wire.flush().await.unwrap();
+        tokio::task::yield_now().await;
         tokio::time::advance(WRITE_STALL_TIMEOUT / 2).await;
         peer.write_u8(1).await.unwrap();
-        assert!((&mut flush).now_or_never().is_none());
-        let error = tokio::time::timeout(WRITE_STALL_TIMEOUT / 2 + Duration::from_millis(5), flush)
-            .await
-            .expect("unread SSH output must not block the session forever")
-            .unwrap_err();
+        assert_eq!(wire.read_u8().await.unwrap(), 1);
+        let error = tokio::time::timeout(
+            WRITE_STALL_TIMEOUT / 2 + Duration::from_millis(5),
+            wire.read_u8(),
+        )
+        .await
+        .expect("unread SSH output must not block the session forever")
+        .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
         // russh shuts down before it delivers the disconnect reason.
         wire.shutdown().now_or_never().unwrap().unwrap();
     }
 
     #[tokio::test(start_paused = true)]
-    async fn only_stalled_desktop_writes_time_out_and_progress_renews_the_deadline() {
-        for traffic in [Traffic::Desktop, Traffic::Standard] {
-            let (local, mut peer) = duplex(1);
-            let mut wire = traffic.stream(local, CancellationToken::new());
-            wire.write_u8(1).await.unwrap();
-            assert!(wire.write_u8(2).now_or_never().is_none());
-            tokio::time::advance(WRITE_STALL_TIMEOUT / 2).await;
-            assert_eq!(peer.read_u8().await.unwrap(), 1);
-            wire.write_u8(2).await.unwrap();
-            assert!(wire.write_u8(3).now_or_never().is_none());
-            tokio::time::advance(WRITE_STALL_TIMEOUT * 3 / 4).await;
-            assert!(wire.write_u8(3).now_or_never().is_none());
-            tokio::time::advance(WRITE_STALL_TIMEOUT / 2).await;
-            let result = wire.write_u8(3).now_or_never();
-            match traffic {
-                Traffic::Desktop => assert_eq!(
-                    result
-                        .expect("stalled write must finish")
-                        .unwrap_err()
-                        .kind(),
-                    io::ErrorKind::TimedOut
-                ),
-                Traffic::Standard => assert!(result.is_none()),
-            }
-        }
+    async fn stalled_desktop_writes_time_out_from_the_last_socket_progress() {
+        let (local, mut peer) = duplex(1);
+        let mut wire = Traffic::Desktop.transport(Box::new(local), CancellationToken::new());
+        wire.write_all(&[1, 2, 3]).await.unwrap();
+        tokio::task::yield_now().await;
+        tokio::time::advance(WRITE_STALL_TIMEOUT / 2).await;
+        assert_eq!(peer.read_u8().await.unwrap(), 1);
+        tokio::task::yield_now().await;
+        tokio::time::advance(WRITE_STALL_TIMEOUT * 3 / 4).await;
+        assert!(wire.read_u8().now_or_never().is_none());
+        let error = tokio::time::timeout(WRITE_STALL_TIMEOUT / 2, wire.read_u8())
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(peer.read_u8().await.unwrap(), 2);
     }
 
-    #[tokio::test]
-    async fn pending_flush_drains_only_desktop_input_and_preserves_both_directions() {
-        for traffic in [Traffic::Desktop, Traffic::Standard] {
-            let (local, mut peer) = duplex(1);
-            let mut wire = traffic.stream(BufWriter::new(local), CancellationToken::new());
-            wire.write_all(b"ab").await.unwrap();
-            peer.write_u8(1).await.unwrap();
-            assert!(wire.flush().now_or_never().is_none());
-            let next = peer.write_u8(2).now_or_never();
-            match traffic {
-                Traffic::Desktop => next.unwrap().unwrap(),
-                Traffic::Standard => assert!(next.is_none()),
-            }
-            assert_eq!(peer.read_u8().await.unwrap(), b'a');
-            wire.flush().await.unwrap();
-            assert_eq!(peer.read_u8().await.unwrap(), b'b');
-            assert_eq!(wire.read_u8().await.unwrap(), 1);
-            if matches!(traffic, Traffic::Desktop) {
-                assert_eq!(wire.read_u8().await.unwrap(), 2);
-            }
-        }
+    #[tokio::test(start_paused = true)]
+    async fn ordinary_ssh_waits_for_flush_without_prefetch_or_a_desktop_deadline() {
+        let (local, mut peer) = duplex(1);
+        let mut wire =
+            Traffic::Standard.transport(Box::new(BufWriter::new(local)), CancellationToken::new());
+        wire.write_all(b"ab").await.unwrap();
+        peer.write_u8(1).await.unwrap();
+        assert!(wire.flush().now_or_never().is_none());
+        tokio::time::advance(WRITE_STALL_TIMEOUT * 2).await;
+        assert!(wire.flush().now_or_never().is_none());
+        assert!(peer.write_u8(2).now_or_never().is_none());
+        assert_eq!(peer.read_u8().await.unwrap(), b'a');
+        wire.flush().await.unwrap();
+        assert_eq!(peer.read_u8().await.unwrap(), b'b');
+        assert_eq!(wire.read_u8().await.unwrap(), 1);
+    }
+
+    async fn fill_uplink(wire: &mut WireStream) {
+        let data = vec![2; READ_CHUNK];
+        wire.write_all(&data).await.unwrap();
+        wire.write_all(&data).await.unwrap();
     }
 
     #[tokio::test]
@@ -279,9 +287,10 @@ mod tests {
         let capacity = READ_AHEAD_LIMIT + 1;
         let (local, mut peer) = duplex(capacity);
         let stop = CancellationToken::new();
-        let mut wire = Traffic::Desktop.stream(local, stop.clone());
+        let mut wire = Traffic::Desktop.transport(Box::new(local), stop.clone());
         let bytes = vec![42; capacity];
         wire.write_all(&bytes).await.unwrap();
+        fill_uplink(&mut wire).await;
         peer.write_all(&bytes).await.unwrap();
         for _ in 0..64 {
             assert!(wire.write_u8(1).now_or_never().is_none());
@@ -297,5 +306,61 @@ mod tests {
             wire.read_u8().await.unwrap_err().kind(),
             io::ErrorKind::ConnectionAborted
         );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn slow_socket_progress_keeps_a_full_uplink_alive() {
+        let (local, mut peer) = duplex(1);
+        let stop = CancellationToken::new();
+        let mut wire = Traffic::Desktop.transport(Box::new(local), stop.clone());
+        wire.write_u8(1).await.unwrap();
+        fill_uplink(&mut wire).await;
+        let mut next = std::pin::pin!(wire.write_u8(3));
+        assert!((&mut next).now_or_never().is_none());
+        for expected in [1, 2, 2] {
+            tokio::time::advance(WRITE_STALL_TIMEOUT / 2).await;
+            assert_eq!(peer.read_u8().await.unwrap(), expected);
+            tokio::task::yield_now().await;
+            assert!(
+                (&mut next).now_or_never().is_none(),
+                "live socket timed out"
+            );
+        }
+        stop.cancel();
+        assert_eq!(
+            next.await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionAborted
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_sends_in_order_through_a_stalled_flush_and_drains_on_shutdown() {
+        let (local, mut peer) = duplex(1);
+        let mut wire =
+            Traffic::Desktop.transport(Box::new(BufWriter::new(local)), CancellationToken::new());
+        wire.write_all(b"ab").await.unwrap();
+        tokio::time::timeout(Duration::from_millis(500), wire.flush())
+            .await
+            .expect("the SSH receiver must be able to resume")
+            .unwrap();
+        peer.write_u8(7).await.unwrap();
+        assert_eq!(wire.read_u8().await.unwrap(), 7);
+        wire.write_all(b"cd").await.unwrap();
+        let mut received = Vec::new();
+        tokio::try_join!(wire.shutdown(), peer.read_to_end(&mut received)).unwrap();
+        assert_eq!(received, b"abcd");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn desktop_backpressure_is_bounded_and_keeps_partial_writes_in_order() {
+        let (local, mut peer) = duplex(3);
+        let mut wire = Traffic::Desktop.transport(Box::new(local), CancellationToken::new());
+        let bytes: Vec<_> = (0..READ_CHUNK * 4).map(|i| (i % 251) as u8).collect();
+        let mut transmit = std::pin::pin!(wire.write_all(&bytes));
+        assert!((&mut transmit).now_or_never().is_none());
+        tokio::task::yield_now().await;
+        assert!((&mut transmit).now_or_never().is_none());
+        let mut received = vec![0; bytes.len()];
+        tokio::try_join!(transmit, peer.read_exact(&mut received)).unwrap();
+        assert!(received == bytes);
     }
 }

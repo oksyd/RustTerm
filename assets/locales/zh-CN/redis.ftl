@@ -350,7 +350,7 @@ redis-the-redis-key-has-a-different-type-refresh-it-before = Redis 键类型已�
 
 redis-the-redis-request-or-response-exceeds-the-size-limit-a = Redis 请求或响应超过大小限制。已提交的写入可能完成；请查询确认后再重试。
 
-redis-the-redis-ssh-host-key-changed-authentication-was-blocked = Redis SSH 主机密钥已变化，认证已阻止
+redis-the-redis-ssh-host-key-changed-authentication-was-blocked = Redis SSH 主机密钥已变更，已阻止认证。请通过独立渠道核实变更后，再在「连接 → 主机信任管理」中更新记录。
 
 redis-the-redis-ssh-host-key-was-rejected = Redis SSH 主机密钥已被拒绝
 

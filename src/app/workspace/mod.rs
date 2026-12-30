@@ -37,24 +37,25 @@ mod targets;
 #[cfg(test)]
 pub(super) mod test_support;
 mod transfers;
+mod trust;
 mod utilities;
+mod viewport;
 mod window_ui;
 
 use crate::app::forms::{ProfileForm, SettingsForm};
 use crate::app::interaction::{ShortcutKeys, WindowState};
-use crate::app::layout::{Axis, DockPanel, PaneNode};
+use crate::app::layout::{Axis, PaneNode};
 use crate::app::pane::{Pane, SessionTool};
 use crate::app::text_input::{InputEvent, TextInput};
 use crate::app::{ExitUpdate, Startup};
 use gpui::prelude::*;
-use gpui::{Context, Entity, FocusHandle, Pixels, Subscription, Window};
+use gpui::{Context, Entity, FocusHandle, Subscription, Window};
 use menus::Menu;
-use rustterm::config::{AppConfig, ConfigLock, CredentialRef, KnownHosts, Profile, Uuid};
+use rustterm::config::{AppConfig, ConfigLock, CredentialRef, Profile, Uuid};
 use rustterm::i18n::messages as i18n_key;
 #[cfg(test)]
 use rustterm::i18n::tr;
 use rustterm::i18n::{Message, set_language};
-use rustterm::session::Session;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -119,8 +120,7 @@ enum Modal {
         remember: bool,
         tunnel: Option<Box<TunnelAuth>>,
     },
-    Trust(KnownHosts),
-    Loading,
+    Trust(trust::TrustDialog),
     Help,
 }
 
@@ -130,15 +130,6 @@ struct TunnelAuth {
     remember: bool,
 }
 
-#[derive(Clone, Copy)]
-enum DragTarget {
-    Split(usize),
-    Panel {
-        panel: DockPanel,
-        start_x: Pixels,
-        start_width: f32,
-    },
-}
 #[derive(Clone, Copy)]
 enum LeaveAction {
     CloseModal,
@@ -187,14 +178,14 @@ pub struct Workspace {
     _filter_subscription: Subscription,
     settings_position: dialogs::SettingsPosition,
     connection_type: Option<crate::app::connection_kind::ConnectionKind>,
-    connection_query: String,
+    connection_query: crate::app::route_labels::ConnectionQuery,
     resources: resources::Resources,
     ports: ports::Ports,
     library_selection: Option<sidebar::LibraryItem>,
     library_filter_origin: Option<sidebar::LibraryPosition>,
     library_search: sidebar::LibrarySearch,
     sidebar_focus: FocusHandle,
-    sidebar_scroll: sidebar::LibraryScroll,
+    sidebar_scroll: viewport::RowScroll,
     library_drag: Option<gpui::WeakEntity<sidebar::LibraryDragPreview>>,
     sidebar_visible: bool,
     sidebar_overlay_requested: bool,
@@ -221,10 +212,9 @@ impl Workspace {
         crate::app::ui::RenderPolicy::install(window, cx);
         crate::app::window_frame::WindowFrame::new(window).configure(window);
         set_language(config.settings.language);
-        Session::set_global_history_budget(config.settings.global_history_bytes);
+        crate::app::terminal_view::configure_history(&config.settings);
         let bounds = cx.observe_window_bounds(window, |this, window, cx| {
             this.record_window_bounds(window, cx);
-            cx.notify();
         });
         let persisted_credentials = config.credential_references().collect();
         let session_filter = cx.new(|cx| {
@@ -237,9 +227,10 @@ impl Workspace {
             cx.subscribe(&session_filter, |this, field, event, cx| match event {
                 InputEvent::Changed => this.apply_connection_filter(this.connection_type, cx),
                 InputEvent::Rejected(message) => {
-                    this.library_selection = None;
+                    if let Some(item) = this.library_selection.take() {
+                        this.library_cache.rejected_selection = Some(item);
+                    }
                     field.update(cx, |input, cx| input.show_rejection(message, cx));
-                    cx.notify();
                 }
                 InputEvent::Submit => {}
             });
@@ -324,14 +315,14 @@ impl Workspace {
             _filter_subscription: filter_subscription,
             settings_position: Default::default(),
             connection_type: None,
-            connection_query: String::new(),
+            connection_query: Default::default(),
             resources: resources::Resources::default(),
             ports: ports::Ports::default(),
             library_selection: None,
             library_filter_origin: None,
             library_search: sidebar::LibrarySearch::new(window, cx),
             sidebar_focus: cx.focus_handle(),
-            sidebar_scroll: sidebar::LibraryScroll::default(),
+            sidebar_scroll: viewport::RowScroll::default(),
             library_drag: None,
             sidebar_visible: false,
             sidebar_overlay_requested: false,

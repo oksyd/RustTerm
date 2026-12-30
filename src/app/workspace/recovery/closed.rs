@@ -1,9 +1,12 @@
 //! Keep only restorable positions in memory. A closed tab owns no live sessions.
 use super::*;
 use crate::app::connection_kind::ConnectionKind;
-use crate::app::route_labels::RouteLabels;
+use crate::app::route_labels::{ConnectionQuery, ConnectionRank, RouteLabels, matches_terms};
 use crate::app::workspace::{
+    chrome::TabDetails,
+    connection_labels::{SessionAddress, SessionMatch, session_query},
     panes::{ProfileOpen, profile_for_launch},
+    session_names::matches_session_number,
     targets::TargetChange,
 };
 
@@ -15,11 +18,97 @@ pub(super) struct ClosedTab {
     kind: ConnectionKind,
     // History follows the focused pane. The saved tab keeps its own title.
     display_title: String,
-    details: Vec<String>,
+    targets: Vec<ClosedTarget>,
     neighbours: TabNeighbours,
     tab: SavedTab,
     panes: Vec<PanePosition>,
     skipped: SkippedPanes,
+}
+
+// Keep the displayed destination at close time. An edited profile may now
+// point at another host and must not influence which tab Enter will reopen.
+struct ClosedTarget {
+    address: SessionAddress,
+    name: Option<String>,
+    details: TabDetails,
+}
+
+impl ClosedTarget {
+    fn lines(&self) -> impl Iterator<Item = &str> {
+        self.name
+            .iter()
+            .chain(&self.details.lines)
+            .map(String::as_str)
+    }
+}
+
+impl ClosedTab {
+    fn pane_count(&self) -> usize {
+        self.panes.len() + self.skipped.missing + self.skipped.changed
+    }
+
+    fn details(&self) -> Vec<String> {
+        let lines = self.targets.iter().flat_map(ClosedTarget::lines);
+        if self.pane_count() == 1 {
+            return lines.map(str::to_owned).collect();
+        }
+        let mut lines: Vec<_> = lines.collect();
+        // A partial split's saved title may name a removed pane.
+        if self.skipped.missing == 0
+            && self.skipped.changed == 0
+            && self.tab.title != self.display_title
+            && !lines.contains(&self.tab.title.as_str())
+        {
+            lines.push(&self.tab.title);
+        }
+        // Truncate the split row as a whole instead of squeezing each field.
+        if lines.is_empty() {
+            Vec::new()
+        } else {
+            vec![lines.join(" · ")]
+        }
+    }
+}
+
+impl Recovery {
+    pub(in crate::app::workspace) fn closed_match(
+        &self,
+        id: usize,
+        search: &ConnectionQuery,
+        label: &str,
+    ) -> Option<SessionMatch> {
+        let tab = self.closed.iter().find(|tab| tab.id == id)?;
+        let text = label.to_lowercase();
+        let destination = tab
+            .targets
+            .iter()
+            .filter_map(|target| {
+                let detail = |line: usize| target.details.lines.get(line).map(String::as_str);
+                let directory = target.details.directory_line.and_then(detail);
+                let query = &session_query(&search.text, directory);
+                let matches = target
+                    .address
+                    .matches_uri(query)
+                    .unwrap_or_else(|| matches_terms(&text, query));
+                matches.then(|| {
+                    let rank = ConnectionRank::name(&tab.display_title, query)
+                        .with_session_details(target.lines(), query);
+                    target
+                        .address
+                        .rank(rank, search)
+                        .with_group(target.details.group_line.and_then(detail), query)
+                        .with_directory(directory, search)
+                })
+            })
+            .min()?;
+        // A reopened split contains all its saved panes, including aliased SSH sessions.
+        let numbered = tab
+            .panes
+            .iter()
+            .filter_map(|pane| pane.ssh_session)
+            .any(|session| matches_session_number(session.number, &search.text));
+        Some((!numbered, destination))
+    }
 }
 
 // Adjacent tabs can close together and reopen in any order. Prefer the
@@ -89,7 +178,7 @@ impl Workspace {
         // Reopening targets a whole tab. Both search surfaces must find it
         // through any restorable pane without indexing a removed target.
         let mut skipped = SkippedPanes::default();
-        let mut details = Vec::new();
+        let mut targets = Vec::with_capacity(panes.len());
         for pane in tab.layout.pane_ids() {
             if !positions.contains_key(&pane) {
                 // Count stale panes for confirmation and reject ephemeral consoles.
@@ -99,34 +188,26 @@ impl Workspace {
                 }
                 continue;
             }
-            if split
-                && let Some(name) = self.pane_display_name(pane)
-                && name != display_title
-            {
-                details.push(name);
-            }
-            details.extend(self.tab_details(pane, Some(groups), routes, cx).lines);
-        }
-        if split {
-            // A partial split's saved title may name a removed pane.
-            if skipped.missing == 0
-                && skipped.changed == 0
-                && tab.title != display_title
-                && !details.contains(&tab.title)
-            {
-                details.push(tab.title.clone());
-            }
-            if details.len() > 1 {
-                // Truncate the row as a whole instead of squeezing each field.
-                details = vec![details.join(" · ")];
-            }
+            let name = if split {
+                self.pane_display_name(pane)
+                    .filter(|name| *name != display_title)
+            } else {
+                None
+            };
+            let details = self.tab_details(pane, Some(groups), routes, cx);
+            let displayed = details.database.display(self.pane_profiles.get(&pane)?);
+            targets.push(ClosedTarget {
+                address: SessionAddress::new(&displayed.connection),
+                name,
+                details,
+            });
         }
         Some(ClosedTab {
             id: tab.id,
             window,
             kind: ConnectionKind::of(&profile.connection),
             display_title,
-            details,
+            targets,
             neighbours: TabNeighbours::capture(order, tab.id)?,
             tab: saved,
             panes,
@@ -191,12 +272,12 @@ impl Workspace {
                 || closed
                     .iter()
                     .any(|other| other.id != entry.id && other.display_title == *title);
+            let count = entry.pane_count();
             let mut details = if detailed {
-                entry.details.clone()
+                entry.details()
             } else {
                 Vec::new()
             };
-            let count = entry.panes.len() + entry.skipped.missing + entry.skipped.changed;
             let context = if count > 1 {
                 Some(rustterm::trf!(
                     i18n_key::WORKSPACE_CLOSED_SPLIT,
@@ -392,12 +473,11 @@ impl Workspace {
         for closed in &mut self.recovery.closed {
             closed.neighbours.replace(entry.id, tab.id);
         }
-        let host = self.host_mut(window);
         let position = entry
             .neighbours
-            .insertion_index(host.tabs.iter().map(|t| t.id));
+            .insertion_index(self.host(window).tabs.iter().map(|t| t.id));
         let focus = tab.focused;
-        host.insert_preserving_selection(tab, position);
+        self.insert_hosted_tab(tab, position, window);
         self.focus_pane(focus, window, cx);
         self.enqueue_restore(ids, cx);
         self.mark_workspace_dirty(cx);

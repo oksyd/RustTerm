@@ -108,7 +108,7 @@ impl Workspace {
 
     pub(super) fn render_modal(
         &self,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let modal = self.modal_in(window)?;
@@ -235,61 +235,11 @@ impl Workspace {
                     (!auto_connect).then(|| tr(i18n_key::COMMON_CONNECT)),
                 )
             }
-            Modal::Loading => (
-                tr(i18n_key::WORKSPACE_LOADING_HOST_TRUST),
-                div().child(tr(i18n_key::COMMON_LOADING)).into_any_element(),
+            Modal::Trust(trust) => (
+                tr(i18n_key::WORKSPACE_SSH_HOST_TRUST),
+                trust.render(cx).into_any_element(),
                 None,
             ),
-            Modal::Trust(hosts) => {
-                let mut content=div().flex().flex_col().gap_3().child(tr(i18n_key::WORKSPACE_A_CHANGED_HOST_KEY_BLOCKS_AUTHENTICATION_VERIFY_THE_SERVER_CHANGE));
-                for (index, record) in hosts.entries().iter().enumerate() {
-                    let host = record.host.clone();
-                    let port = record.port;
-                    let keys = record
-                        .keys
-                        .iter()
-                        .map(|key| {
-                            format!(
-                                "{} {}",
-                                key.algorithm,
-                                key.fingerprint()
-                                    .unwrap_or_else(
-                                        |_| tr(i18n_key::WORKSPACE_INVALID_PUBLIC_KEY).into()
-                                    )
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let expected_keys = record.keys.clone();
-                    content = content.child(
-                        div()
-                            .p_2()
-                            .bg(rgb(ui::colors().raised))
-                            .child(format!("{}:{}\n{}", record.host, port, keys))
-                            .child(
-                                div()
-                                    .id(("forget-host", index))
-                                    .cursor_pointer()
-                                    .text_color(rgb(ui::colors().danger))
-                                    .child(tr(i18n_key::WORKSPACE_DELETE_THIS_TRUST_RECORD))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.forget_host(
-                                            host.clone(),
-                                            port,
-                                            expected_keys.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            ),
-                    );
-                }
-                (
-                    tr(i18n_key::WORKSPACE_SSH_HOST_TRUST),
-                    content.into_any_element(),
-                    None,
-                )
-            }
         };
         let settings = matches!(modal, Modal::Settings(_));
         let settings_offset =
@@ -320,7 +270,8 @@ impl Workspace {
             })
         });
         let save_enabled = self.modal_submit_enabled(window, cx);
-        let body = if preferences {
+        let trust = matches!(modal, Modal::Trust(_));
+        let body = if preferences || trust {
             div()
                 .size_full()
                 .min_w_0()
@@ -424,6 +375,7 @@ impl Workspace {
             } else {
                 700.
             }))
+            .when(trust, |card| card.h(px(520.)).overflow_hidden())
             .when(preferences, |card| {
                 card.h(px(PREFERENCES_HEIGHT)).overflow_hidden()
             })
@@ -511,12 +463,10 @@ impl Workspace {
             );
         }
         card = card.child(
-            div()
+            ui::form_actions(&self.ui_for(window).dialog.inputs(cx), window, cx)
                 .flex_shrink_0()
-                .flex()
                 .justify_end()
                 .gap_3()
-                .map(ui::preserve_input_focus)
                 .when(preferences, |footer| {
                     footer
                         .items_center()
@@ -599,6 +549,12 @@ impl Workspace {
                     )
                 }),
         );
+        let card = card.id(if auth {
+            // Credential actions require the whole press within one activation.
+            ("connection-auth", usize::from(window.is_window_active())).into()
+        } else {
+            ui::press_scope("modal-card", window, cx)
+        });
         Some(
             div()
                 .absolute()

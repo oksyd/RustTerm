@@ -62,6 +62,7 @@ rdp-prevent-idle-help = 空闲 30 秒后轻移远端鼠标并立即归位，防�
 
 rdp-connection-information = 连接信息
 rdp-toolbar-metrics-help = 网络往返延迟和桌面帧率 · 单击查看连接信息
+rdp-toolbar-ssh-metrics-help = 到 SSH 跳板机的往返延迟 · ≥ 表示仍在等待响应 · 单击查看详情
 
 rdp-shortcuts-control = 单击远程桌面接管键盘
 rdp-shortcuts-bar = 全屏连接栏
@@ -328,11 +329,7 @@ rdp-sent-file-count = { $files } 个文件 · 已发送 { $size }
 
 rdp-server-certificates-are-verified-an-untrusted-certificate-requires-your = 连接时会验证服务器证书，未信任的证书需要您明确批准。
 
-rdp-server-host-port-certificate-sha-256-fingerprint-verify-this-fingerprint =
-    服务器：{ $host }:{ $port }
-    证书 SHA-256：{ $fingerprint }
-
-    请先与管理员核对证书指纹，再继续连接。尚未发送您的凭据。
+rdp-certificate-verify-first = 请先与管理员核对 { $endpoint } 的证书指纹。尚未发送登录凭据。
 
 rdp-share-at-most-16-local-directories = 最多共享 16 个本机目录。
 
@@ -386,13 +383,9 @@ rdp-the-rdp-message-queue-is-full-reconnect-to-continue = RDP 消息队列已满
 
 rdp-the-rdp-operation-timed-out = RDP 操作超时
 
-rdp-the-rdp-server-certificate-has-changed-server-host-port-saved =
-    RDP 服务器证书已变更。
-    服务器：{ $host }:{ $port }
-    已保存的 SHA-256：{ $previous }
-    当前 SHA-256：{ $fingerprint }
+rdp-certificate-changed = RDP 服务器证书已更改
 
-    请先与管理员核对新指纹，再继续连接。尚未发送您的凭据。
+rdp-certificate-verify-change = { $endpoint } 提供的证书与已保存的证书不同。请先与管理员核对新指纹。尚未发送登录凭据。
 
 rdp-the-rdp-server-returned-an-error = RDP 服务器返回错误
 
@@ -888,10 +881,6 @@ rdp-portable-missing = 部分设备已断开，重新连接后可共享。
 rdp-portable-empty = 未找到可用设备。请解锁设备并开启文件或照片传输。
 
 rdp-portable-invalid = 请选择 1 至 16 台便携设备，或关闭共享。
-
-    请先向管理员核实公钥指纹。
-
-    请先向管理员核实新的公钥指纹。
 
 rdp-fewer-displays = 减少一台虚拟屏幕
 

@@ -19,6 +19,7 @@ pub(crate) mod speed_search;
 mod theme;
 #[cfg(all(test, target_os = "linux"))]
 mod visual_tests;
+pub(super) use components::auth_field;
 pub use components::{
     auth_heading, checkbox, dialog_surface, dock_footer, dock_section, dock_toolbar, empty_state,
     feedback, form_row, panel_header, setting_row, toggle_row, toggle_row_enabled,
@@ -27,7 +28,9 @@ pub use preferences::{disclosure, preferences_item, preferences_layout, preferen
 #[cfg(target_os = "linux")]
 pub(crate) use rendering::presentation_interval;
 pub(crate) use rendering::{RenderPolicy, frame_interval, power_saving};
-pub use theme::{Colors, colors, file_icon_theme, is_light_theme, set_file_icon_theme, set_theme};
+pub use theme::{
+    Colors, colors, current_theme, file_icon_theme, is_light_theme, set_file_icon_theme, set_theme,
+};
 
 pub use scroll_area::scrollable;
 pub use scrollbar::{
@@ -43,6 +46,25 @@ use rustterm::config::{Connection, SqlEngine};
 use rustterm::i18n::tr;
 use std::{borrow::Cow, time::Duration};
 
+/// Discard GPUI's pending presses on blur. Keep the same IDs on activation
+/// so a click that brings the window forward still reaches its target.
+pub(super) fn press_scope(id: &'static str, window: &mut Window, cx: &mut App) -> ElementId {
+    struct Scope {
+        revision: usize,
+        _activation: gpui::Subscription,
+    }
+    let scope = window.use_keyed_state(id, cx, |window, cx| Scope {
+        revision: 0,
+        _activation: cx.observe_window_activation(window, |scope: &mut Scope, window, cx| {
+            if !window.is_window_active() {
+                scope.revision = scope.revision.wrapping_add(1);
+                cx.notify();
+            }
+        }),
+    });
+    (id, scope.read(cx).revision).into()
+}
+
 /// GPUI still calls the first capture listener after a keystroke interceptor
 /// consumes an event. Keep the same boundary on windows and native prompts.
 pub(super) fn root_key_listener<T: 'static>(
@@ -57,6 +79,30 @@ pub(super) fn root_key_listener<T: 'static>(
     }
 }
 
+/// Use when an action can put a different target under the same pointer.
+/// Keyboard activation and the first click or tap count as one.
+pub(super) fn first_click<T: 'static>(
+    cx: &Context<T>,
+    action: impl Fn(&mut T, &mut Window, &mut Context<T>) + 'static,
+) -> impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static {
+    cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
+        if event.click_count() == 1 {
+            action(view, window, cx);
+        }
+    })
+}
+
+/// GPUI arms a click even on keyboard auto-repeat. Only the control that
+/// received the initial press may activate on release.
+pub(super) fn ignore_activation_repeats<E: InteractiveElement>(element: E) -> E {
+    element.capture_key_down(|event, window, cx| {
+        if event.is_held && matches!(event.keystroke.key.as_str(), "enter" | "return" | "space") {
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    })
+}
+
 /// Keep native wheel axes distinct instead of GPUI's single-axis fallback.
 pub fn preserve_scroll_axes<E: Styled>(mut element: E) -> E {
     element.style().restrict_scroll_to_axis = Some(true);
@@ -64,13 +110,24 @@ pub fn preserve_scroll_axes<E: Styled>(mut element: E) -> E {
     element
 }
 
-/// Let the click handler check the active edit before blur can cancel its paste.
+/// GPUI focuses controls on any mouse button. Keep the edit alive until the
+/// control decides what to do, including when a right click has no action.
 pub(super) fn preserve_input_focus<E: InteractiveElement>(element: E) -> E {
-    element.capture_any_mouse_down(|event, window, _| {
-        if event.button == MouseButton::Left {
-            window.prevent_default();
-        }
-    })
+    element.capture_any_mouse_down(|_, window, _| window.prevent_default())
+}
+
+/// A mouse click must leave the current field available for "Keep editing".
+/// When a button owns focus, allow the press to cancel its activation key.
+pub(super) fn form_actions<'a>(
+    fields: impl IntoIterator<Item = &'a gpui::Entity<super::text_input::TextInput>>,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let keep_input_focus = fields.into_iter().any(|field| {
+        let input = field.read(cx);
+        input.has_pending_input() || input.focus_handle().is_focused(window)
+    });
+    div().flex().when(keep_input_focus, preserve_input_focus)
 }
 
 // GPUI resolves font family names literally; CSS's generic "monospace" is not
@@ -474,6 +531,7 @@ fn icon_button_control(
         .size(px(metrics::CONTROL))
         .tab_index(0)
         .tab_stop(enabled)
+        .when(enabled, ignore_activation_repeats)
         .flex_shrink_0()
         .flex()
         .items_center()
@@ -609,6 +667,7 @@ pub(super) fn text_button_control(
         .id(id)
         .tab_index(0)
         .tab_stop(enabled)
+        .when(enabled, ignore_activation_repeats)
         .min_h(px(metrics::CONTROL))
         .flex()
         .items_center()
@@ -669,11 +728,23 @@ pub fn connection_address(
                 .text_color(rgb(colors().text))
                 .child(address),
         )
-        .child(CopyText {
-            text: copy_address,
-            label: i18n_key::WORKSPACE_COPY_CONNECTION_ADDRESS,
-            copied_label: i18n_key::COMMON_ADDRESS_COPIED,
-        })
+        .child(copy_address_button(copy_address))
+}
+
+pub(super) fn copy_address_button(text: String) -> impl IntoElement {
+    CopyText {
+        text,
+        label: i18n_key::WORKSPACE_COPY_CONNECTION_ADDRESS,
+        copied_label: i18n_key::COMMON_ADDRESS_COPIED,
+    }
+}
+
+pub(super) fn copy_fingerprint_button(text: String) -> impl IntoElement {
+    CopyText {
+        text,
+        label: i18n_key::WORKSPACE_COPY_FINGERPRINT,
+        copied_label: i18n_key::WORKSPACE_FINGERPRINT_COPIED,
+    }
 }
 
 pub fn copy_error_button(text: String) -> impl IntoElement {
@@ -728,15 +799,17 @@ impl RenderOnce for CopyText {
 
 impl gpui::Render for CopyTextState {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = self.content.label;
         icon_button(
-            self.content.label,
+            label,
             if self.copied { Icon::Check } else { Icon::Copy },
             if self.copied {
                 self.content.copied_label
             } else {
-                self.content.label
+                label
             },
         )
+        .debug_selector(move || label.into())
         .tab_index(0)
         .size(px(24.))
         .when(self.copied, |button| button.bg(rgb(colors().selected)))
@@ -860,6 +933,57 @@ fn protection_badge(label: &'static str) -> Div {
 mod tests {
     use super::*;
 
+    #[gpui::test]
+    fn shared_controls_require_a_new_press_after_focus_changes(app: &mut gpui::TestAppContext) {
+        struct Controls {
+            focus: [gpui::FocusHandle; 4],
+            clicks: usize,
+        }
+        impl Render for Controls {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let controls = [
+                    icon_button("copy", Icon::Copy, i18n_key::COMMON_COPY),
+                    text_button("save", i18n_key::COMMON_SAVE, ButtonStyle::Primary),
+                    checkbox("remember", i18n_key::COMMON_SAVE, false),
+                    toggle_row("switch", "Switch", None::<Div>, false),
+                ];
+                div().children(
+                    controls
+                        .into_iter()
+                        .zip(&self.focus)
+                        .map(|(control, focus)| {
+                            control
+                                .track_focus(focus)
+                                .on_click(cx.listener(|this, _, _, _| this.clicks += 1))
+                        }),
+                )
+            }
+        }
+        let (view, cx) = app.add_window_view(|_, cx| Controls {
+            focus: std::array::from_fn(|_| cx.focus_handle()),
+            clicks: 0,
+        });
+        let controls = view.read_with(cx, |view, _| view.focus.clone());
+        for (index, focus) in controls.iter().enumerate() {
+            cx.update(|window, cx| focus.focus(window, cx));
+            cx.run_until_parked();
+            let key = if index % 2 == 0 { "enter" } else { "space" };
+            for fresh in [false, true] {
+                if fresh {
+                    cx.simulate_keystrokes(key);
+                }
+                crate::app::repeat_key(cx, key);
+                cx.simulate_event(gpui::KeyUpEvent {
+                    keystroke: gpui::Keystroke::parse(key).unwrap(),
+                });
+                assert_eq!(
+                    view.read_with(cx, |v, _| v.clicks),
+                    index + usize::from(fresh)
+                );
+            }
+        }
+    }
+
     #[test]
     fn primary_focus_is_visible_on_every_theme_including_hover() {
         for theme in rustterm::config::AppTheme::ALL {
@@ -922,8 +1046,10 @@ pub(super) fn reveal_bounds(
     cx: &mut App,
 ) {
     let viewport = scroll.bounds();
-    let top = viewport.top() + px(6.);
-    let bottom = viewport.bottom() - px(6.);
+    // Asking for more space than fits alternates between the two edges on every edit.
+    let margin = ((viewport.size.height - bounds.size.height) * 0.5).clamp(px(0.), px(6.));
+    let top = viewport.top() + margin;
+    let bottom = viewport.bottom() - margin;
     let delta = if bounds.top() < top || (prefer_top && bounds.size.height > bottom - top) {
         top - bounds.top()
     } else if bounds.bottom() > bottom {
@@ -932,7 +1058,7 @@ pub(super) fn reveal_bounds(
         px(0.)
     };
     let mut offset = scroll.offset();
-    offset.y = (offset.y + delta).clamp(-scroll.max_offset().y, px(0.));
+    offset.y = (offset.y + window.pixel_snap(delta)).clamp(-scroll.max_offset().y, px(0.));
     if offset != scroll.offset() {
         let scroll = scroll.clone();
         // Apply the measured offset after layout, even in an idle dialog.
@@ -956,6 +1082,12 @@ pub(super) fn fully_visible(
         && item.right() <= viewport.right()
 }
 
+pub(super) fn row_fully_visible(scroll: &gpui::ScrollHandle, row: usize) -> bool {
+    scroll
+        .bounds_for_item(row)
+        .is_some_and(|item| fully_visible(item + scroll.offset(), scroll.bounds()))
+}
+
 // A persistent list follows a visible selection across resizes, but leaves
 // the viewport alone if the user has scrolled away from that selection.
 pub(super) fn keep_selection_visible<T: 'static>(
@@ -964,10 +1096,7 @@ pub(super) fn keep_selection_visible<T: 'static>(
     row: usize,
     cx: &Context<T>,
 ) -> gpui::Div {
-    if scroll
-        .bounds_for_item(row)
-        .is_some_and(|item| fully_visible(item + scroll.offset(), scroll.bounds()))
-    {
+    if row_fully_visible(scroll, row) {
         reveal_on_resize(list, scroll, row, cx)
     } else {
         list
@@ -1134,6 +1263,14 @@ pub(super) fn opposite_selection_edge(
 /// invalidated, choosing a replacement requires a fresh press.
 pub(super) fn can_move_selection(event: &gpui::KeyDownEvent, current: Option<usize>) -> bool {
     !event.is_held || current.is_some()
+}
+
+/// Move by the minimum distance for a single step. Keep context around a page jump.
+pub(super) fn navigation_scroll(key: &str) -> gpui::ScrollStrategy {
+    match key {
+        "up" | "down" => gpui::ScrollStrategy::Nearest,
+        _ => gpui::ScrollStrategy::Center,
+    }
 }
 
 /// Destination in a list of selectable rows. Section headings are excluded by the caller.

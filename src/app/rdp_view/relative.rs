@@ -20,6 +20,8 @@ pub(super) struct RelativeInput {
 }
 
 enum Capture {
+    #[cfg(all(test, target_os = "linux"))]
+    Test(Vec<RelativeMouse>),
     #[cfg(target_os = "linux")]
     Wayland(wayland::Lock),
     #[cfg(target_os = "linux")]
@@ -51,6 +53,8 @@ impl Capture {
 
     fn poll(&mut self) -> Option<Vec<RelativeMouse>> {
         match self {
+            #[cfg(all(test, target_os = "linux"))]
+            Self::Test(events) => Some(std::mem::take(events)),
             #[cfg(target_os = "linux")]
             Self::Wayland(lock) => lock.poll(),
             #[cfg(target_os = "linux")]
@@ -141,12 +145,9 @@ impl RdpView {
                 // Windows continue using the normal GPUI button/wheel path.
                 match event {
                     RelativeMouse::Button { button, pressed } => {
-                        self.track_pointer_button(button, pressed);
-                        if pressed {
-                            self.interrupt_release_gesture();
-                        }
+                        self.track_pointer_button(button, pressed, self.physical_modifiers);
                     }
-                    RelativeMouse::Wheel { .. } => self.interrupt_release_gesture(),
+                    RelativeMouse::Wheel { .. } => self.track_wheel(self.physical_modifiers),
                     _ => {}
                 }
                 if !self.send(RdpCommand::RelativeMouse(event), cx) {
@@ -192,6 +193,51 @@ impl Motion {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn x11_relative_click_and_scroll_leave_the_next_ctrl_alt_ready(app: &mut gpui::TestAppContext) {
+        let (view, cx, _session) = super::super::test_support::connected_desktop(app);
+        let left = |pressed| RelativeMouse::Button {
+            button: RdpMouseButton::Left,
+            pressed,
+        };
+        let wheel = RelativeMouse::Wheel {
+            horizontal: false,
+            delta: 120,
+        };
+        let input = |cx: &mut gpui::VisualTestContext, events| {
+            view.update(&mut cx.cx, |view, cx| {
+                view.relative.capture = Some(Capture::Test(events));
+                assert!(view.drain_relative(cx));
+            });
+        };
+        let ctrl = Modifiers::control();
+        let both = ctrl | Modifiers::alt();
+        for events in [vec![wheel], vec![left(true), left(false)]] {
+            view.update(&mut cx.cx, |view, _| {
+                view.control = control::KeyboardControl::LocalShortcuts;
+                view.relative.enabled = true;
+            });
+            // Dragging across Ctrl+Alt, or scrolling during it, cancels that chord.
+            let (before, during) = events.split_at(events.len() - 1);
+            input(cx, before.to_vec());
+            cx.simulate_modifiers_change(ctrl);
+            cx.simulate_modifiers_change(both);
+            input(cx, during.to_vec());
+            cx.simulate_modifiers_change(Modifiers::none());
+            view.read_with(cx, |view, _| assert!(view.captures_keyboard()));
+
+            input(cx, events);
+            for modifiers in [ctrl, both, Modifiers::none()] {
+                cx.simulate_modifiers_change(modifiers);
+            }
+            view.read_with(cx, |view, _| {
+                assert!(!view.captures_keyboard());
+                assert!(!view.relative.captured());
+            });
+        }
+    }
 
     #[test]
     fn relative_mouse_preserves_fractional_samples_sign_and_large_displacements() {

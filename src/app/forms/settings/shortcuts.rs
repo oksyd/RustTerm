@@ -23,8 +23,10 @@ pub(super) struct ShortcutEditor {
     edit: Edit,
     pub(super) filter: Entity<TextInput>,
     _filter_changes: Subscription,
+    _activation: Subscription,
     buttons: [FocusHandle; ShortcutAction::ALL.len()],
     cancel_conflict: FocusHandle,
+    // Consumed on render, even if updating the binding also clears the filter.
     reveal: Option<ShortcutAction>,
     notice: Option<String>,
 }
@@ -39,7 +41,7 @@ impl ShortcutEditor {
         self.filter.read(cx).value().trim().to_lowercase()
     }
 
-    pub(super) fn new(cx: &mut Context<SettingsForm>) -> Self {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<SettingsForm>) -> Self {
         let filter = cx.new(|cx| TextInput::new(key::SETTINGS_SHORTCUT_SEARCH, false, cx));
         let changes = cx.subscribe(&filter, |this, _, event, cx| {
             if matches!(event, InputEvent::Changed | InputEvent::Rejected(_)) {
@@ -51,6 +53,14 @@ impl ShortcutEditor {
         Self {
             filter,
             _filter_changes: changes,
+            _activation: cx.observe_window_activation(window, |form, window, cx| {
+                if !window.is_window_active()
+                    && matches!(form.shortcut_editor.edit, Edit::Recording(_))
+                {
+                    form.shortcut_editor.cancel();
+                    cx.notify();
+                }
+            }),
             edit: Edit::Idle,
             buttons: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             cancel_conflict: cx.focus_handle().tab_stop(true),
@@ -60,7 +70,6 @@ impl ShortcutEditor {
     }
     pub(super) fn cancel(&mut self) {
         self.edit = Edit::Idle;
-        self.reveal = None;
         self.notice = None;
     }
 
@@ -128,7 +137,9 @@ impl SettingsForm {
             action.label(),
             binding_label(&self.values.shortcuts, action),
         ) {
-            self.clear_shortcut_filter(cx);
+            self.shortcut_editor
+                .filter
+                .update(cx, |input, cx| input.replace_value("", cx));
         }
     }
 
@@ -209,22 +220,12 @@ impl SettingsForm {
         true
     }
 
-    fn clear_shortcut_filter(&mut self, cx: &mut Context<Self>) {
-        self.shortcut_editor
-            .filter
-            .update(cx, |input, cx| input.clear(cx));
-        self.shortcut_editor.cancel();
-        self.scroll_handle().set_offset(Default::default());
-        cx.notify();
-    }
-
     fn reset_shortcut_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.clear_shortcut_filter(cx);
-        self.shortcut_editor
-            .filter
-            .read(cx)
-            .focus_handle()
-            .focus(window, cx);
+        self.shortcut_editor.filter.update(cx, |input, cx| {
+            if !input.has_pending_input() {
+                input.choose_value("", window, cx);
+            }
+        });
     }
 
     pub(super) fn shortcut_filter(&self, cx: &Context<Self>) -> Div {
@@ -247,6 +248,7 @@ impl SettingsForm {
                         key::WORKSPACE_CLEAR_FILTER,
                     )
                     .debug_selector(|| "shortcut-clear-filter".into())
+                    .map(ui::preserve_input_focus)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.reset_shortcut_search(window, cx)),
                     ),
@@ -605,6 +607,34 @@ mod tests {
     }
 
     #[gpui::test]
+    fn switching_windows_stops_recording_without_losing_the_shortcut_filter(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ref mut cx) = shortcut_dialog(app);
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_input("ctrl shift p");
+        click(cx, "shortcut-record-Palette");
+        crate::app::switch_windows(cx);
+        assert!(cx.debug_bounds("shortcut-record-QuickOpen").is_none());
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_input("ctrl shift b");
+        assert!(cx.debug_bounds("shortcut-record-Sidebar").is_some());
+        assert!(cx.debug_bounds("shortcut-record-Palette").is_none());
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("ctrl shift p");
+        assert!(cx.debug_bounds("shortcut-record-Palette").is_some());
+    }
+
+    #[gpui::test]
+    fn a_shortcut_button_press_cannot_survive_a_window_switch(app: &mut gpui::TestAppContext) {
+        let (_dir, ref mut cx) = shortcut_dialog(app);
+        crate::app::interrupt_click(cx, "shortcut-clear-Sidebar");
+        assert!(cx.debug_bounds("settings-save").is_none());
+        click(cx, "shortcut-clear-Sidebar");
+        assert!(cx.debug_bounds("settings-save").is_some());
+    }
+
+    #[gpui::test]
     fn shortcut_keyboard_tab_leaves_recording_and_returns_to_typing(
         app: &mut gpui::TestAppContext,
     ) {
@@ -619,6 +649,77 @@ mod tests {
         cx.simulate_input("ctrl shift p");
         assert!(cx.debug_bounds("shortcut-record-Palette").is_some());
         assert!(cx.debug_bounds("shortcut-record-QuickOpen").is_none());
+    }
+
+    #[gpui::test]
+    fn shortcut_clear_preserves_composition(app: &mut gpui::TestAppContext) {
+        use gpui::EntityInputHandler;
+        let (form, cx) = shortcut_page(app);
+        let filter = form.read_with(cx, |form, _| form.shortcut_editor.filter.clone());
+        cx.simulate_input("ctrl shift ");
+        filter.update_in(cx, |input, window, cx| {
+            input.replace_and_mark_text_in_range(None, "p", None, window, cx)
+        });
+        cx.run_until_parked();
+        click(cx, "shortcut-clear-filter");
+        cx.update(|window, cx| {
+            let input = filter.read(cx);
+            assert!(input.focus_handle().is_focused(window));
+            assert!(input.is_composing());
+        });
+        filter.update_in(cx, |input, window, cx| {
+            input.replace_text_in_range(None, "p", window, cx)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("shortcut-record-Palette").is_some());
+        assert!(cx.debug_bounds("shortcut-record-Sidebar").is_none());
+    }
+
+    #[gpui::test]
+    fn recording_a_filtered_binding_keeps_the_new_key_above_the_footer(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ref mut cx) = shortcut_dialog(app);
+        cx.simulate_resize(gpui::size(px(1050.), px(425.)));
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_input("ctrl shift b");
+        click(cx, "shortcut-record-Sidebar");
+        cx.simulate_keystrokes("ctrl-shift-o");
+        cx.run_until_parked();
+        let binding = cx.debug_bounds("shortcut-record-Sidebar").unwrap();
+        assert!(binding.bottom() < cx.debug_bounds("settings-save").unwrap().top());
+    }
+
+    #[gpui::test]
+    fn undo_restores_the_search_cleared_by_a_binding_change(app: &mut gpui::TestAppContext) {
+        let (_dir, ref mut cx) = shortcut_dialog(app);
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_input("ctrl shift");
+        click(cx, "shortcut-clear-Sidebar");
+        assert!(cx.debug_bounds("shortcut-Ctrl+R").is_some());
+        cx.simulate_keystrokes("ctrl-f ctrl-z");
+        assert!(cx.debug_bounds("shortcut-Ctrl+R").is_none());
+        assert!(cx.debug_bounds("shortcut-record-QuickOpen").is_some());
+        assert!(cx.debug_bounds("shortcut-record-Sidebar").is_none());
+        assert!(cx.debug_bounds("settings-save").is_some());
+    }
+
+    #[gpui::test]
+    fn shortcut_clear_can_be_undone(app: &mut gpui::TestAppContext) {
+        let (_dir, ref mut cx) = shortcut_dialog(app);
+        cx.simulate_keystrokes("ctrl-f");
+        cx.simulate_input("ctrl shift p");
+        for mouse in [true, false] {
+            if mouse {
+                click(cx, "shortcut-clear-filter");
+            } else {
+                cx.simulate_keystrokes("escape");
+            }
+            assert!(cx.debug_bounds("shortcut-record-Sidebar").is_some());
+            cx.simulate_keystrokes("ctrl-z");
+            assert!(cx.debug_bounds("shortcut-record-Palette").is_some());
+            assert!(cx.debug_bounds("shortcut-record-Sidebar").is_none());
+        }
     }
 
     #[gpui::test]

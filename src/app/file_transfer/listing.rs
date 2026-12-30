@@ -1,8 +1,8 @@
 use super::*;
-use rustterm::session::{FileNameKey, sftp_filename_parts as filename_parts};
+use rustterm::session::sftp_filename_parts as filename_parts;
 use ui::{
-    file_sort::{Column, FileKey, FileSort, modified_time},
-    speed_search::{self, nearest_match},
+    file_sort::{self, Column, modified_time},
+    speed_search,
 };
 
 struct SearchPreview {
@@ -18,8 +18,7 @@ pub(super) enum SearchChange {
 
 pub(super) struct FileSearch {
     pub(super) query: Entity<TextInput>,
-    pub(super) matches: Vec<usize>,
-    matched_query: String,
+    pub(super) matches: speed_search::FileMatches,
     preview: Option<SearchPreview>,
     origin: Option<navigation::ScrollPosition>,
     _subscriptions: Vec<Subscription>,
@@ -27,22 +26,25 @@ pub(super) struct FileSearch {
 
 impl FileSearch {
     pub(super) fn new(window: &mut Window, cx: &mut Context<FileTransferView>) -> Self {
-        let query = speed_search::input(cx);
+        let query = speed_search::file_input(cx, i18n_key::SFTP_INVALID_INPUT);
         let subscriptions = vec![
             cx.subscribe(&query, |this, _, event, cx| {
+                this.first_click = None;
                 if matches!(event, InputEvent::Changed) {
                     this.sync_file_search(SearchChange::Query, cx);
                 }
             }),
             cx.observe(&query, |_, _, cx| cx.notify()),
-            cx.on_blur(&query.read(cx).focus_handle(), window, |this, _, cx| {
-                this.cancel_file_search(cx)
+            speed_search::on_leave(&query, window, cx, |view, cx| {
+                // The panel menu borrows focus without choosing a file.
+                if !view.panel_menu_open() {
+                    view.cancel_file_search(cx);
+                }
             }),
         ];
         Self {
             query,
-            matches: Vec::new(),
-            matched_query: String::new(),
+            matches: Default::default(),
             preview: None,
             origin: None,
             _subscriptions: subscriptions,
@@ -53,48 +55,19 @@ impl FileSearch {
         self.preview.as_ref()?.row
     }
 
+    pub(super) fn is_previewing(&self) -> bool {
+        // The original selection is suspended even if the query has no matches.
+        self.origin.is_some()
+    }
+
     fn update_matches(&mut self, files: &[SftpEntry], query: &str, change: &SearchChange) {
-        let needle = speed_search::folded(query);
-        // Sorting and refreshed listings both invalidate every stored index.
-        let narrow = matches!(change, SearchChange::Query)
-            && !self.matched_query.is_empty()
-            && needle.contains(&self.matched_query);
-        filter_files(files, &needle, narrow, &mut self.matches);
-        self.matched_query = needle;
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    static SEARCH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-fn filter_files(files: &[SftpEntry], needle: &str, narrow: bool, rows: &mut Vec<usize>) {
-    let matches = |&index: &usize| {
-        #[cfg(test)]
-        SEARCH_VISITS.update(|count| count + 1);
-        speed_search::folded(&escaped_name(&files[index].name)).contains(needle)
-    };
-    if narrow {
-        rows.retain(matches);
-    } else {
-        rows.clear();
-        if !needle.is_empty() {
-            rows.extend((0..files.len()).filter(matches));
+        if !matches!(change, SearchChange::Query) {
+            self.matches.clear();
         }
+        self.matches.update(query, files.len(), |i| {
+            files.get(i).map(|entry| entry.name.as_str())
+        });
     }
-}
-
-pub(super) fn sort_entries(entries: &mut [SftpEntry], sort: FileSort) {
-    fn key(file: &SftpEntry) -> FileKey<FileNameKey<'_>, u64> {
-        FileKey {
-            name: FileNameKey(&file.name),
-            is_dir: file.is_dir,
-            size: file.size,
-            modified: file.modified,
-        }
-    }
-    entries.sort_unstable_by(|a, b| sort.compare(key(a), key(b)));
 }
 
 pub(super) fn wide_listing(width: f32) -> bool {
@@ -112,7 +85,6 @@ impl FileTransferView {
         self.search.origin = None;
         self.search.preview = None;
         self.search.matches.clear();
-        self.search.matched_query.clear();
         // Even an empty field can have a pending paste or undo history.
         self.search.query.update(cx, |input, cx| input.clear(cx));
     }
@@ -133,24 +105,32 @@ impl FileTransferView {
             if self.search.origin.is_none() {
                 self.search.origin = Some(self.scroll_position());
             }
-            if let Some(preview) = &mut self.search.preview {
-                preview.row = self
-                    .search
-                    .matches
-                    .iter()
-                    .copied()
-                    .find(|&i| preview.entry.matches(&self.entries[i]));
-            }
-            // A refresh may find the first match but must not replace a vanished
-            // target. Only editing the query or navigating may choose another.
-            match self.search.current() {
-                Some(index) if !matches!(change, SearchChange::ScrolledPastPreview) => {
+            // Only a listing change can move the preview to another row.
+            // If its entry vanished, wait for an edit or explicit navigation.
+            if let Some(preview) = &mut self.search.preview
+                && !matches!(change, SearchChange::Query)
+            {
+                preview.row = preview.row.and_then(|_| {
+                    self.search
+                        .matches
+                        .rows()
+                        .iter()
+                        .copied()
+                        .find(|&i| preview.entry.matches(&self.entries[i]))
+                });
+                if let Some(index) = preview.row
+                    && !matches!(change, SearchChange::ScrolledPastPreview)
+                {
                     self.scroll.scroll_to_item(index, ScrollStrategy::Center);
                 }
-                None if self.search.preview.is_none() || matches!(change, SearchChange::Query) => {
-                    self.preview_match(nearest_match(&self.search.matches, self.cursor));
-                }
-                _ => {}
+            } else {
+                let index = speed_search::preferred_match(
+                    self.search.matches.rows(),
+                    self.search.current().or(self.cursor),
+                    query,
+                    |i| self.entries.get(i).map(|entry| entry.name.as_str()),
+                );
+                self.preview_match(index);
             }
         }
         cx.notify();
@@ -167,20 +147,19 @@ impl FileTransferView {
     }
 
     fn sort_files(&mut self, column: Column, cx: &mut Context<Self>) {
-        if self.loading || self.mutating || self.prompt_pending || self.prompts.is_blocked() {
+        if self.loading() || self.mutating || self.prompt_pending || self.prompts.is_blocked() {
             return;
         }
         self.generation = self.generation.wrapping_add(1);
         let position = self.listing_position();
         self.sort.select(column);
-        sort_entries(&mut self.entries, self.sort);
+        self.sort.sort_entries(&mut self.entries);
         self.restore_position(position);
         self.sync_file_search(SearchChange::Listing, cx);
     }
 
     fn column_header(&self, column: Column, cx: &Context<Self>) -> AnyElement {
-        self.sort
-            .header(column)
+        file_sort::header(self.sort, column)
             .w_full()
             .on_click(cx.listener(move |this, _, _, cx| this.sort_files(column, cx)))
             .into_any_element()
@@ -206,7 +185,8 @@ impl FileTransferView {
 
     pub(super) fn render_row(&self, index: usize, cx: &mut Context<Self>) -> AnyElement {
         let entry = &self.entries[index];
-        let selected = self.selected.contains(&index);
+        let preview = self.search.current() == Some(index);
+        let selected = preview || (!self.search.is_previewing() && self.selected.contains(&index));
         let generation = self.generation;
         let name = escaped_name(&entry.name).into_owned();
         let modified = entry.modified;
@@ -256,11 +236,10 @@ impl FileTransferView {
             })
             .into()
         })
-        .when(self.loading, |d| d.opacity(0.5))
+        .when(self.loading(), |d| d.opacity(0.5))
         .when(selected, |d| d.bg(rgb(ui::colors().selected)))
-        .when(self.search.current() == Some(index), |row| {
+        .when(preview, |row| {
             row.debug_selector(|| "sftp-search-preview".into())
-                .when(!selected, |row| row.bg(rgb(ui::colors().hover)))
                 .relative()
                 .child(
                     div()
@@ -367,11 +346,14 @@ fn file_list_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use file_sort::FileSort;
 
     fn matching_files(files: &[SftpEntry], query: &str) -> Vec<usize> {
-        let mut rows = Vec::new();
-        filter_files(files, &speed_search::folded(query), false, &mut rows);
-        rows
+        let mut matches = speed_search::FileMatches::default();
+        matches.update(query, files.len(), |i| {
+            files.get(i).map(|e| e.name.as_str())
+        });
+        matches.rows().to_vec()
     }
 
     fn entry(name: &str, is_dir: bool, size: u64, modified: Option<u64>) -> SftpEntry {
@@ -404,19 +386,19 @@ mod tests {
         cx.run_until_parked();
         cx.simulate_input("log-");
         cx.run_until_parked();
-        files.read_with(cx, |view, _| assert_eq!(view.search.matches, [2, 3]));
-        SEARCH_VISITS.set(0);
+        files.read_with(cx, |view, _| assert_eq!(view.search.matches.rows(), [2, 3]));
+        speed_search::SEARCH_VISITS.set(0);
         cx.simulate_input("2");
         cx.run_until_parked();
-        files.read_with(cx, |view, _| assert_eq!(view.search.matches, [3]));
-        assert_eq!(SEARCH_VISITS.get(), 2);
+        files.read_with(cx, |view, _| assert_eq!(view.search.matches.rows(), [3]));
+        assert_eq!(speed_search::SEARCH_VISITS.get(), 2);
         cx.simulate_keystrokes("backspace");
         cx.run_until_parked();
         files.update_in(cx, |view, _, cx| {
-            assert_eq!(view.search.matches, [2, 3]);
+            assert_eq!(view.search.matches.rows(), [2, 3]);
             view.entries = vec![entry("LOG-2", false, 1, None)];
             view.sync_file_search(SearchChange::ScrolledPastPreview, cx);
-            assert_eq!(view.search.matches, [0]);
+            assert_eq!(view.search.matches.rows(), [0]);
         });
     }
 
@@ -575,6 +557,41 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn sftp_footer_tracks_the_actionable_search_hit_and_restores_the_batch(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        navigation::finish_listing(&files, cx);
+        files.update_in(cx, |view, window, cx| {
+            view.entries = vec![
+                entry("alpha", false, 1, None),
+                entry("beta", false, 1, None),
+                entry("log", false, 1, Some(1_700_000_000)),
+            ];
+            view.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home shift-down");
+        assert!(cx.debug_bounds("sftp-selected-count-2").is_some());
+        cx.simulate_input("log");
+        assert!(cx.debug_bounds("sftp-search-preview").is_some());
+        assert!(cx.debug_bounds("sftp-selected-count-1").is_some());
+        assert!(cx.debug_bounds("sftp-selection-modified").is_some());
+        cx.simulate_input("x");
+        assert!(cx.debug_bounds("sftp-selected-count-0").is_some());
+        assert!(cx.debug_bounds("sftp-selection-modified").is_none());
+        cx.simulate_keystrokes("escape ctrl-c");
+        assert!(cx.debug_bounds("sftp-selected-count-2").is_some());
+        assert!(cx.debug_bounds("sftp-selection-modified").is_none());
+        let paths = cx.update(|_, cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(paths.as_deref(), Some("/data/alpha\n/data/beta"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn file_search_preview_respects_mouse_ranges_menu_targets_and_rehosting(
         app: &mut gpui::TestAppContext,
     ) {
@@ -627,6 +644,38 @@ mod tests {
         files.read_with(cx, |view, _| {
             assert!(view.menu.is_some());
             assert_eq!(view.selected, BTreeSet::from([0]));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn sftp_upload_refresh_keeps_sort_changes_made_during_the_read(app: &mut gpui::TestAppContext) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+        navigation::finish_listing(&files, cx);
+        let client = files.read_with(cx, |view, _| view.client.clone());
+        for folder in ["item-2", "item-10"] {
+            server
+                .block_on(client.mkdir(&format!("/srv/build/{folder}")))
+                .unwrap();
+        }
+        files.update_in(cx, |view, _, cx| {
+            view.queue.uploaded_paths.insert("/srv/build/item-2".into());
+            view.refresh_completed_uploads(cx);
+            assert!(view.listing_task.is_some());
+            view.sort_files(Column::Name, cx);
+        });
+        navigation::finish_listing(&files, cx);
+        files.read_with(cx, |view, _| {
+            assert_eq!(
+                view.entries
+                    .iter()
+                    .filter(|entry| entry.is_dir)
+                    .map(|e| &*e.name)
+                    .collect::<Vec<_>>(),
+                ["item-10", "item-2"]
+            );
         });
     }
 
@@ -692,11 +741,15 @@ mod tests {
             entry("旧-nginx.conf", false, 0, None),
             entry("报告", false, 0, None),
         ];
-        let hits = matching_files(&files, "NGINX");
-        assert_eq!(hits, [0, 2]);
-        assert_eq!(nearest_match(&hits, Some(1)), Some(2));
-        assert_eq!(nearest_match(&hits, Some(2)), Some(2));
-        assert_eq!(nearest_match(&hits, Some(3)), Some(0));
+        let preferred = |query, cursor| {
+            let hits = matching_files(&files, query);
+            assert_eq!(hits, [0, 2]);
+            speed_search::preferred_match(&hits, Some(cursor), query, |i| Some(&files[i].name))
+        };
+        assert_eq!(preferred("NG", 1), Some(2));
+        assert_eq!(preferred("NG", 2), Some(2));
+        assert_eq!(preferred("NG", 3), Some(0));
+        assert_eq!(preferred("NGINX", 1), Some(0));
         assert_eq!(matching_files(&files, "报告"), [3]);
         assert!(matching_files(&files, "/data").is_empty());
         assert!(matching_files(&files, "").is_empty());
@@ -726,7 +779,7 @@ mod tests {
             (Column::Size, ["z", "log-1.txt", "Log-2.txt", "log-10.txt"]),
         ] {
             sort.select(column);
-            sort_entries(&mut files, sort);
+            sort.sort_entries(&mut files);
             assert_eq!(files.each_ref().map(|entry| entry.name.as_str()), names);
         }
     }
@@ -749,7 +802,7 @@ mod tests {
             (Column::Name, ["logs", "c", "b", "a"]),
         ] {
             sort.select(column);
-            sort_entries(&mut files, sort);
+            sort.sort_entries(&mut files);
             assert_eq!(files.each_ref().map(|entry| entry.name.as_str()), names);
         }
     }

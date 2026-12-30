@@ -259,7 +259,8 @@ impl SettingsForm {
                             this.sync.password.read(cx).focus_handle().focus(window, cx);
                         }
                         cx.notify();
-                    })),
+                    }))
+                    .map(|toggle| self.focus_row("sync-restore", toggle)),
                 )
                 .when(sync.restore, |page| {
                     page.child(div().child(sync.remote_secret.clone()))
@@ -319,7 +320,7 @@ impl SettingsForm {
                 }
                 cx.notify();
             }));
-        let page = column().child(toggle);
+        let page = column().child(self.focus_row("sync-recovery-toggle", toggle));
         let page = match self.sync.recovery {
             Recovery::Closed => return page,
             Recovery::Verify => page

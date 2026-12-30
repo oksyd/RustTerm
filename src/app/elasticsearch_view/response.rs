@@ -21,6 +21,7 @@ pub(super) enum Content {
     Ready {
         json: Arc<String>,
         view: Box<Document>,
+        offset: gpui::Point<gpui::Pixels>,
     },
 }
 
@@ -34,6 +35,7 @@ impl Source {
         Ok(Content::Ready {
             json,
             view: Box::new(view),
+            offset: Default::default(),
         })
     }
 }
@@ -104,6 +106,7 @@ fn excerpt(text: impl fmt::Display) -> SharedString {
 }
 
 pub(super) struct PreparedResponse {
+    pub id: uuid::Uuid,
     pub status: u16,
     pub milliseconds: u128,
     pub content: Content,
@@ -135,6 +138,7 @@ impl PreparedResponse {
         };
         let hits = records.map(|rows| rows.drain(..).map(Hit::new).collect());
         Ok(Self {
+            id: uuid::Uuid::new_v4(),
             status: response.status,
             milliseconds: response.elapsed.as_millis(),
             content,

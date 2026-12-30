@@ -49,6 +49,7 @@ impl RdpView {
     }
 
     pub(super) fn sync_live_metrics(&mut self, toolbar_metrics: bool, cx: &mut Context<Self>) {
+        let revealed = toolbar_metrics && !self.metrics_on_bar;
         self.metrics_on_bar = toolbar_metrics;
         let reading = toolbar_metrics
             || self.ssh_latency.is_some()
@@ -60,9 +61,13 @@ impl RdpView {
         {
             self.metrics_task = None;
             self.live_metrics = Default::default();
-        } else if self.metrics_task.is_none() {
-            let executor = cx.background_executor().clone();
+            return;
+        }
+        if revealed || self.metrics_task.is_none() {
             self.sample_live_metrics(cx);
+        }
+        if self.metrics_task.is_none() {
+            let executor = cx.background_executor().clone();
             self.metrics_task = Some(cx.spawn(async move |view, cx| {
                 loop {
                     executor.timer(Duration::from_secs(1)).await;

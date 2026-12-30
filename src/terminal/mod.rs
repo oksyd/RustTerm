@@ -10,7 +10,7 @@ use alacritty_terminal::{
     term::{Config, Osc52, SEMANTIC_ESCAPE_CHARS, TermMode, cell::Flags},
     vte::ansi::{Color, NamedColor, Processor, Rgb, Timeout},
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, atomic::AtomicBool};
 use unicode_width::UnicodeWidthChar;
 mod folding;
 mod links;
@@ -148,6 +148,8 @@ pub struct Snapshot {
     pub search: SearchStatus,
     /// Match indices intersecting this viewport. An empty range is the insertion point.
     pub search_viewport: std::ops::Range<usize>,
+    /// First visible row highlighted for the current match, including wrapped text.
+    pub current_search_row: Option<usize>,
     pub search_markers: SearchMarkers,
     pub has_selection: bool,
     pub has_content: bool,
@@ -373,7 +375,7 @@ pub struct Terminal {
     next_query_id: u64,
     highlight_enabled: bool,
     selection_highlight_enabled: bool,
-    cache_command_output: bool,
+    pub(crate) cache_command_output: Arc<AtomicBool>,
     highlight_cache: Mutex<highlight::HighlightCache>,
     snapshot_cache: Mutex<snapshot::Cache>,
     final_alternate: Option<Arc<Snapshot>>,
@@ -429,7 +431,7 @@ impl Terminal {
             next_query_id: 0,
             highlight_enabled: true,
             selection_highlight_enabled: true,
-            cache_command_output: true,
+            cache_command_output: Arc::new(AtomicBool::new(true)),
             highlight_cache: Mutex::new(Default::default()),
             snapshot_cache: Mutex::new(Default::default()),
             final_alternate: None,
@@ -943,6 +945,15 @@ impl Terminal {
     pub fn encode_key(&self, key: &str, ctrl: bool, alt: bool, shift: bool) -> Vec<u8> {
         input::key(key, ctrl, alt, shift, self.modes().application_cursor)
     }
+    pub(crate) fn encode_meta_text(&self, text: &str) -> Vec<u8> {
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let mut bytes = Vec::with_capacity(text.len() + 1);
+        bytes.push(0x1b);
+        bytes.extend_from_slice(text.as_bytes());
+        bytes
+    }
     pub fn encode_paste(&self, text: &str) -> Vec<u8> {
         input::paste(text, self.modes().bracketed_paste)
     }
@@ -988,7 +999,7 @@ pub use theme::{AnsiPalette, Theme};
 mod reading;
 pub use reading::{
     MAX_QUERY_BYTES as MAX_SEARCH_QUERY_BYTES, SearchMatch, SearchScope, SearchStatus, SearchSteps,
-    SelectionKind, SelectionPoint, SelectionSide,
+    SelectionKind, SelectionPoint, SelectionPointer, SelectionSide,
 };
 mod highlight;
 mod input;

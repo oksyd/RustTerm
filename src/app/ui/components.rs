@@ -1,4 +1,5 @@
 use super::{Icon, colors, icon, metrics};
+use crate::app::text_input::TextInput;
 use gpui::{Div, IntoElement, div, prelude::*, px, rgb};
 
 /// Every tool owns its actions; shared chrome owns spacing, hierarchy and contrast.
@@ -68,6 +69,28 @@ pub fn dock_footer() -> Div {
         .border_color(rgb(colors().border))
         .text_size(px(metrics::CAPTION))
         .text_color(rgb(colors().muted))
+}
+
+pub(in crate::app) fn auth_field(label: impl IntoElement, input: &gpui::Entity<TextInput>) -> Div {
+    let target = input.clone();
+    div()
+        .debug_selector(|| "connection-auth-field".into())
+        .flex()
+        .flex_col()
+        .gap_1()
+        .w_full()
+        .min_w_0()
+        .child(
+            div()
+                .whitespace_normal()
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(label)
+                .on_mouse_down(gpui::MouseButton::Left, move |_, window, cx| {
+                    window.prevent_default();
+                    target.read(cx).focus_handle().focus(window, cx);
+                }),
+        )
+        .child(input.clone())
 }
 
 /// Keep the connection identity visible while a long authentication form scrolls.
@@ -271,6 +294,7 @@ pub fn toggle_row_enabled(
         .when(enabled, |row| {
             row.cursor_pointer()
                 .tab_index(0)
+                .map(super::ignore_activation_repeats)
                 .hover(|style| style.bg(rgb(colors().hover)))
                 .focus(|style| style.border_color(rgb(colors().accent)))
         })
@@ -282,6 +306,7 @@ pub fn checkbox(id: &'static str, label: &'static str, checked: bool) -> gpui::S
         .id(id)
         .debug_selector(|| id.to_owned())
         .tab_index(0)
+        .map(super::ignore_activation_repeats)
         .flex()
         .items_center()
         .gap_2()

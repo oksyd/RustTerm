@@ -32,7 +32,7 @@ enum MenuAction {
 
 impl RedisView {
     fn connection_address(&self) -> String {
-        crate::app::route_labels::redis_uri(&self.config)
+        crate::app::route_labels::redis_uri(&self.config, self.database)
     }
 
     fn connection_detail(&self) -> String {
@@ -302,7 +302,7 @@ impl RedisView {
                 .when(danger && enabled, |row| {
                     row.text_color(rgb(ui::colors().danger))
                 })
-                .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                .on_mouse_move(ui::popup::select_on_hover(cx, move |this, _, cx| {
                     if enabled && this.menu_index != index {
                         this.menu_index = index;
                         cx.notify();
@@ -680,6 +680,9 @@ mod tests {
             view.config.host = "::1".into();
             view.config.port = 6380;
             view.config.tls = true;
+            view.config.database = 2;
+            view.config.username = Some("private-account".into());
+            view.commit_database(11, cx);
             cx.notify();
         });
         cx.run_until_parked();
@@ -692,7 +695,7 @@ mod tests {
             cx.read_from_clipboard()
                 .and_then(|item| item.text())
                 .as_deref(),
-            Some("rediss://[::1]:6380")
+            Some("rediss://[::1]:6380/11")
         );
     }
 

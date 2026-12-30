@@ -1,6 +1,6 @@
 workspace-1-connection-open = 已打开 1 个连接
 
-workspace-a-changed-host-key-blocks-authentication-verify-the-server-change = 主机密钥变更时，可在连接中核对已保存的指纹和本次收到的指纹，确认后再登录。
+workspace-trust-guidance = 主机密钥变更时，请先向管理员核实新指纹，再移除旧记录。
 
 workspace-a-tab-can-contain-up-to-16-panes-open-a = 单标签最多 16 个分屏；请新建标签。
 
@@ -57,6 +57,7 @@ workspace-close-unprotected = 仅关闭其余 { $count } 个标签
 workspace-close-all-targets = 全部关闭
 workspace-disconnect-named-session = 断开「{ $name }」？
 workspace-close-named-session = 关闭「{ $name }」？
+workspace-close-review = 会话或未完成的任务已变化，请重新确认。
 workspace-close-running-sessions = 其中 { $count } 个会话仍在运行。
 workspace-close-uploads = 尚未完成的上传将取消。
 workspace-close-downloads = 尚未完成的下载将取消。
@@ -194,8 +195,6 @@ workspace-end-running-sessions-and-quit = 结束 { $running } 个会话并退出
 
 workspace-enter-a-command-name-and-command-text = 请输入命令名称和内容
 
-workspace-enter-a-password-no-authentication-request-has-been-sent = 请输入密码；没有发送认证请求。
-
 workspace-enter-fullscreen = 进入全屏
 
 workspace-environment-variables-json-object = 环境变量（JSON 对象）
@@ -255,8 +254,6 @@ workspace-history-per-pane-mib = 单分屏历史 MiB
 workspace-host = 主机
 
 workspace-increase-decrease-reset-font-size = 放大 / 缩小 / 重置字号
-
-workspace-invalid-public-key = 无效公钥
 
 workspace-invalid-saved-command = 常用命令无效
 
@@ -392,7 +389,7 @@ workspace-reconnect-after-network-interruptions = 网络中断后自动重新连
 
 workspace-remove-trust = 移除信任
 
-workspace-remove-trusted-keys-for-host-port = 移除 { $host }:{ $port } 的已信任密钥？
+workspace-remove-trusted-keys = 移除 { $endpoint } 的所有已信任密钥？
 
 workspace-restore-all-panes-ctrl-shift-enter = 还原全部分屏 · Ctrl+Shift+Enter
 
@@ -472,6 +469,16 @@ workspace-split-horizontally = 左右分屏
 workspace-split-horizontally-vertically = 左右 / 上下分屏
 
 workspace-split-vertically = 上下分屏
+
+workspace-trust-filter = 搜索主机、端口、算法或指纹…
+
+workspace-trust-empty = 暂无已信任的 SSH 主机
+
+workspace-trust-no-results = 未找到匹配的主机
+
+workspace-copy-fingerprint = 复制指纹
+
+workspace-fingerprint-copied = 已复制指纹
 
 workspace-ssh-host-trust = SSH 主机信任
 

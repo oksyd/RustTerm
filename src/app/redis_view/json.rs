@@ -22,7 +22,11 @@ impl JsonView for RedisView {
             .filter(|_| self.doc.preview_json)
     }
     fn preview_scroll(&self) -> UniformListScrollHandle {
-        self.doc.preview_scroll.clone()
+        if self.preview_document().is_some() {
+            self.doc.json_scroll.clone()
+        } else {
+            self.doc.raw_scroll.clone()
+        }
     }
     fn raw_lines(&self) -> (&[SharedString], usize) {
         let raw = &self.doc.details.raw;

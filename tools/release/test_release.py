@@ -126,7 +126,7 @@ class ReleaseTests(unittest.TestCase):
             'README.md', 'LICENSE', 'build.rs', 'src/main.rs',
             'src/update/installer/install.py', 'src/terminal/integration/remote.bash',
             'src/terminal/integration/remote.zsh', 'src/terminal/integration/remote.fish',
-            'src/session/resources/collect.sh', 'tests/pty.rs',
+            'src/session/resources/collect.sh', 'tests/pty.rs', 'tests/openssh/run.sh',
             'tests/fixtures/elasticsearch/ca.pem', 'assets/windows.rc',
             'assets/brand/rustterm.ico', 'assets/icons/terminal.svg',
             'assets/locales/languages.json', 'assets/locales/en/common.ftl',
@@ -136,7 +136,7 @@ class ReleaseTests(unittest.TestCase):
             '.private/build.rs', '.private/Cargo.lock',
             'src/update/installer/__pycache__/install.cpython-314.pyc',
             'src/update/installer/install.py.bak', 'src/diagnostics.log',
-            'tests/__pycache__/helper.pyc',
+            'tests/__pycache__/helper.pyc', 'tests/openssh/local.sh',
         }
         for relative in public | private:
             path = source / relative

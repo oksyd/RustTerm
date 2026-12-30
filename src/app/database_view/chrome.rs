@@ -139,7 +139,7 @@ impl DatabaseView {
                 )
                 .when_some(unavailable, |row, reason| row.tooltip(ui::hint(tr(reason))))
                 .when(enabled, |row| {
-                    row.on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    row.on_mouse_move(ui::popup::select_on_hover(cx, move |this, _, cx| {
                         if this.menu_index != index {
                             this.menu_index = index;
                             cx.notify();

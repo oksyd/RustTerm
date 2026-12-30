@@ -2485,6 +2485,71 @@ async fn desktop_refresh_changes_retime_frames_without_suppressing_output() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn silent_desktop_reports_input_and_delayed_writes_in_their_own_intervals() {
+    // Leave the write incomplete until after the input has been reported.
+    let (socket, peer) = tokio::io::duplex(1);
+    let mut ready = ready(crate::rdp::input_worker::test_session(), socket);
+    ready.config.timeout_secs = 30;
+    let (sender, mut commands) = commands::channel(8, 4096);
+    let (events, mut received) = mpsc::channel(8);
+    let (_presenter, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames: watch::channel(None).0,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let mut worker = Worker::start(ready, &mut commands, frontend).await.unwrap();
+    while received.try_recv().is_ok() {}
+    let interval = Duration::from_secs(5);
+    tokio::time::advance(interval).await;
+    worker.report_performance().await.unwrap();
+    assert!(received.try_recv().is_err(), "idle desktop sent an update");
+
+    sender
+        .try_send(
+            QueuedCommand::new(RdpCommand::Pointer { x: 10, y: 20 }, None),
+            None,
+        )
+        .unwrap();
+    worker.input_worker.activity.changed().await.unwrap();
+    // A busy frontend must not consume the samples or shorten the interval.
+    let busy = events.try_reserve_many(events.max_capacity()).unwrap();
+    tokio::time::advance(interval).await;
+    worker.report_performance().await.unwrap();
+    drop(busy);
+    tokio::time::advance(interval).await;
+    worker.report_performance().await.unwrap();
+    let Ok(RdpEvent::Performance(input)) = received.try_recv() else {
+        panic!("input on a silent desktop was not reported");
+    };
+    assert_eq!(input.interval, interval * 2);
+    assert_eq!(input.packets, 0);
+    assert_eq!(input.command_latency.samples, 1);
+    assert_eq!(input.writer_latency.samples, 0);
+
+    Framed::new(peer).read_pdu().await.unwrap();
+    tokio::time::advance(interval).await;
+    worker.report_performance().await.unwrap();
+    let Ok(RdpEvent::Performance(write)) = received.try_recv() else {
+        panic!("completed write on a silent desktop was not reported");
+    };
+    assert_eq!(write.interval, interval);
+    assert_eq!(write.packets, 0);
+    assert_eq!(write.command_latency.samples, 0);
+    assert_eq!(write.writer_latency.samples, 1);
+    tokio::time::advance(interval).await;
+    worker.report_performance().await.unwrap();
+    assert!(
+        received.try_recv().is_err(),
+        "idle desktop repeated a sample"
+    );
+    worker.input_worker.finish(&mut commands).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desktop_input_reaches_the_wire_without_waking_the_graphics_worker() {
     use futures_util::FutureExt;

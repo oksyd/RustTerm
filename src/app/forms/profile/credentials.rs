@@ -1,4 +1,4 @@
-use super::super::{column, field_error, hint, row};
+use super::super::{FocusRow, column, field_error, hint, row};
 use super::{ConnectionKind, ProfileForm, SshAuthentication};
 use crate::app::{
     text_input::TextInput,
@@ -28,6 +28,7 @@ enum Mode {
 pub(super) struct CredentialEditor {
     pub(super) input: Entity<TextInput>,
     mode: Mode,
+    change_focus: gpui::FocusHandle,
     cleared_on_lock: bool,
 }
 
@@ -42,6 +43,7 @@ impl CredentialEditor {
                 )
             }),
             mode: Mode::Keep,
+            change_focus: cx.focus_handle().tab_stop(true),
             cleared_on_lock: false,
         }
     }
@@ -50,6 +52,24 @@ impl CredentialEditor {
         self.input.update(cx, |input, cx| input.clear(cx));
         self.mode = Mode::Keep;
         self.cleared_on_lock = false;
+    }
+
+    fn submitted_value<'a>(&'a self, cx: &'a App) -> anyhow::Result<&'a str> {
+        let value = self.input.read(cx).value();
+        if !value.is_empty() {
+            return Ok(value);
+        }
+        let reason = if self.cleared_on_lock {
+            i18n_key::CONNECTIONS_THE_PASSWORD_WAS_CLEARED_WHEN_RUSTTERM_LOCKED_RE_ENTER_IT
+        } else if self.mode == Mode::Replace {
+            i18n_key::CONNECTIONS_ENTER_A_REPLACEMENT_PASSWORD_OR_CHOOSE_REMOVE_TO_STOP_SAVING
+        } else {
+            return Ok(value);
+        };
+        Err(field_error(
+            i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE,
+            reason,
+        ))
     }
 }
 
@@ -134,21 +154,9 @@ impl ProfileForm {
         if !self.supports_credential(cx) {
             return Ok(CredentialChange::Keep);
         }
-        let value = self.credentials.input.read(cx).value();
-        if self.credentials.cleared_on_lock && value.is_empty() {
-            return Err(field_error(
-                i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE,
-                Message::new(
-                    i18n_key::CONNECTIONS_THE_PASSWORD_WAS_CLEARED_WHEN_RUSTTERM_LOCKED_RE_ENTER_IT,
-                ),
-            ));
-        }
+        let value = self.credentials.submitted_value(cx)?;
         match self.credentials.mode {
             Mode::Remove => Ok(CredentialChange::Remove),
-            Mode::Replace if value.is_empty() => Err(field_error(
-                i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE,
-                Message::new(i18n_key::CONNECTIONS_ENTER_A_REPLACEMENT_PASSWORD_OR_CHOOSE_REMOVE_TO_STOP_SAVING),
-            )),
             _ if !value.is_empty() => Ok(CredentialChange::Store(Secret::new(value.to_owned()))),
             _ => Ok(CredentialChange::Keep),
         }
@@ -163,15 +171,7 @@ impl ProfileForm {
         if !self.supports_credential(cx) {
             return Ok((None, None));
         }
-        let value = self.credentials.input.read(cx).value();
-        if self.credentials.cleared_on_lock && value.is_empty() {
-            return Err(field_error(
-                i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE,
-                Message::new(
-                    i18n_key::CONNECTIONS_THE_PASSWORD_WAS_CLEARED_WHEN_RUSTTERM_LOCKED_RE_ENTER_IT,
-                ),
-            ));
-        }
+        let value = self.credentials.submitted_value(cx)?;
         if self.credentials.mode == Mode::Keep && value.is_empty() {
             if let Some(reference) = profile.connection.credential_ref() {
                 return Ok((Some(reference), None));
@@ -187,6 +187,9 @@ impl ProfileForm {
 
     pub fn clear_sensitive(&mut self, cx: &mut Context<Self>) {
         self.picker.close();
+        for field in self.managed.inputs() {
+            field.update(cx, |input, cx| input.clear(cx));
+        }
         #[cfg(feature = "rdp-enterprise")]
         {
             self.rdp_view.gateway_password_cleared |=
@@ -207,22 +210,80 @@ impl ProfileForm {
         cx.notify();
     }
 
+    fn credential_label(&self) -> &'static str {
+        match self.kind {
+            ConnectionKind::Rdp if self.rdp.card_logon() => i18n_key::RDP_CARD_PIN,
+            ConnectionKind::Rdp if !self.rdp.uses_nla() => i18n_key::RDP_GATEWAY_PASSWORD,
+            ConnectionKind::Pve if self.pve_auth == super::pve::AuthMode::ApiToken => {
+                i18n_key::PVE_TOKEN_SECRET
+            }
+            ConnectionKind::Elasticsearch
+                if self.es_auth == rustterm::config::ElasticsearchAuth::ApiKey =>
+            {
+                i18n_key::ES_ENCODED_API_KEY
+            }
+            ConnectionKind::Ssh if self.ssh_auth == SshAuthentication::PrivateKey => {
+                i18n_key::CONNECTIONS_PRIVATE_KEY_PASSPHRASE
+            }
+            _ => i18n_key::WORKSPACE_PASSWORD,
+        }
+    }
+
+    pub(in crate::app) fn missing_test_credential(&self) -> anyhow::Error {
+        if self.credentials.mode == Mode::Remove {
+            return anyhow::anyhow!(tr(i18n_key::CONNECTIONS_TEST_CREDENTIAL_REMOVED));
+        }
+        field_error(
+            i18n_key::CONNECTIONS_PASSWORD_OR_PRIVATE_KEY_PASSPHRASE,
+            rustterm::msg!(
+                i18n_key::CONNECTIONS_TEST_CREDENTIAL_REQUIRED,
+                field = Message::new(self.credential_label())
+            ),
+        )
+    }
+
+    fn credential_action(&self, next: Mode, cx: &Context<Self>) -> FocusRow {
+        let (id, label) = match next {
+            Mode::Replace => ("replace-profile-credential", i18n_key::CONNECTIONS_REPLACE),
+            Mode::Remove => ("remove-profile-credential", i18n_key::CONNECTIONS_REMOVE),
+            Mode::Keep => (
+                "discard-profile-credential",
+                i18n_key::CONNECTIONS_DISCARD_PASSWORD_CHANGE,
+            ),
+        };
+        // Replace and Discard occupy the same tab stop in mutually exclusive modes.
+        let button = ui::text_button(id, label, ButtonStyle::Neutral)
+            .debug_selector(move || id.into())
+            .when(next != Mode::Remove, |button| {
+                button.track_focus(&self.credentials.change_focus)
+            });
+        let button = Self::navigation_button(button, cx, move |this, window, cx| {
+            if next != Mode::Replace {
+                this.credentials.reset(cx);
+            }
+            this.credentials.mode = next;
+            if this.credential_input_visible(cx) {
+                this.credentials
+                    .input
+                    .read(cx)
+                    .focus_handle()
+                    .focus(window, cx);
+            } else {
+                this.credentials.change_focus.focus(window, cx);
+            }
+            cx.notify();
+        });
+        FocusRow::new(id, button, self.scroll_handle())
+    }
+
     pub(super) fn credential_editor(&self, cx: &mut Context<Self>) -> AnyElement {
         if !self.supports_credential(cx) {
             return div().into_any_element();
         }
+        let label = self.credential_label();
         if self.kind == ConnectionKind::Rdp && (self.rdp.public_mode() || self.rdp.card_logon()) {
             return column()
-                .child(row(
-                    if self.rdp.card_logon() {
-                        i18n_key::RDP_CARD_PIN
-                    } else if !self.rdp.uses_nla() {
-                        i18n_key::RDP_GATEWAY_PASSWORD
-                    } else {
-                        i18n_key::WORKSPACE_PASSWORD
-                    },
-                    self.credentials.input.clone(),
-                ))
+                .child(row(label, self.credentials.input.clone()))
                 .child(hint(if self.rdp.card_logon() {
                     i18n_key::RDP_CARD_PIN_HELP
                 } else {
@@ -231,22 +292,6 @@ impl ProfileForm {
                 .into_any_element();
         }
         let saved = self.saved_credential(cx).is_some();
-        let label = if self.kind == ConnectionKind::Rdp && !self.rdp.uses_nla() {
-            i18n_key::RDP_GATEWAY_PASSWORD
-        } else if self.kind == ConnectionKind::Pve
-            && self.pve_auth == super::pve::AuthMode::ApiToken
-        {
-            i18n_key::PVE_TOKEN_SECRET
-        } else if self.kind == ConnectionKind::Elasticsearch
-            && self.es_auth == rustterm::config::ElasticsearchAuth::ApiKey
-        {
-            i18n_key::ES_ENCODED_API_KEY
-        } else if self.kind == ConnectionKind::Ssh && self.ssh_auth == SshAuthentication::PrivateKey
-        {
-            i18n_key::CONNECTIONS_PRIVATE_KEY_PASSPHRASE
-        } else {
-            i18n_key::WORKSPACE_PASSWORD
-        };
         self.credentials
             .input
             .update(cx, |input, cx| input.set_placeholder(label, cx));
@@ -269,44 +314,8 @@ impl ProfileForm {
                         .items_center()
                         .gap_2()
                         .child(hint(i18n_key::CONNECTIONS_SAVED_CREDENTIAL_WILL_BE_KEPT))
-                        .child(
-                            ui::text_button(
-                                "replace-profile-credential",
-                                i18n_key::CONNECTIONS_REPLACE,
-                                ButtonStyle::Neutral,
-                            )
-                            .tab_index(0)
-                            .on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    if this.native_pending || this.prompts.is_blocked() {
-                                        return;
-                                    }
-                                    this.credentials.mode = Mode::Replace;
-                                    this.credentials
-                                        .input
-                                        .read(cx)
-                                        .focus_handle()
-                                        .focus(window, cx);
-                                    cx.notify();
-                                },
-                            )),
-                        )
-                        .child(
-                            ui::text_button(
-                                "remove-profile-credential",
-                                i18n_key::CONNECTIONS_REMOVE,
-                                ButtonStyle::Neutral,
-                            )
-                            .tab_index(0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.native_pending || this.prompts.is_blocked() {
-                                    return;
-                                }
-                                this.credentials.reset(cx);
-                                this.credentials.mode = Mode::Remove;
-                                cx.notify();
-                            })),
-                        ),
+                        .child(self.credential_action(Mode::Replace, cx))
+                        .child(self.credential_action(Mode::Remove, cx)),
                 );
             }
             Mode::Remove => {
@@ -315,13 +324,13 @@ impl ProfileForm {
                 ));
             }
             _ => {
-                body = body
-                    .child(self.credentials.input.clone())
-                    .child(hint(if self.credentials.mode == Mode::Replace {
-                        i18n_key::CONNECTIONS_ENTER_A_REPLACEMENT_TO_SAVE_TESTING_WITH_AN_EMPTY_FIELD
+                body = body.child(self.credentials.input.clone()).child(hint(
+                    if self.credentials.mode == Mode::Replace {
+                        i18n_key::CONNECTIONS_REPLACE_CREDENTIAL_HELP
                     } else {
                         i18n_key::CONNECTIONS_CREDENTIAL_HELP
-                    }));
+                    },
+                ));
             }
         }
         if self.credentials.cleared_on_lock && self.credentials.input.read(cx).value().is_empty() {
@@ -330,23 +339,7 @@ impl ProfileForm {
             )));
         }
         if self.credentials.mode != Mode::Keep || self.credentials.cleared_on_lock {
-            body = body.child(
-                div().child(
-                    ui::text_button(
-                        "discard-profile-credential",
-                        i18n_key::CONNECTIONS_DISCARD_PASSWORD_CHANGE,
-                        ButtonStyle::Neutral,
-                    )
-                    .tab_index(0)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.native_pending || this.prompts.is_blocked() {
-                            return;
-                        }
-                        this.credentials.reset(cx);
-                        cx.notify();
-                    })),
-                ),
-            );
+            body = body.child(self.credential_action(Mode::Keep, cx));
         }
         row(label, body).into_any_element()
     }

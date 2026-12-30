@@ -61,7 +61,7 @@ mod profile_picker {
                 form.rdp_view.page = super::super::rdp::RdpPage::Advanced;
                 form.tunnel_focus.focus(window, cx);
             } else {
-                form.scroll_handle().unwrap().scroll_to_bottom();
+                form.scroll_handle().scroll_to_bottom();
                 form.group_focus.focus(window, cx);
             }
             cx.notify();
@@ -122,6 +122,36 @@ mod profile_picker {
     }
 
     #[gpui::test]
+    fn cancelling_a_filter_paste_keeps_the_group_or_ssh_route_search_open(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for routes in [false, true] {
+            let (view, cx, expected) = picker(app, routes);
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input("south office");
+            let copy =
+                cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+            cx.simulate_keystrokes("ctrl-a ctrl-v escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("profile-picker").is_some());
+            crate::app::repeat_key(cx, "escape");
+            assert!(
+                cx.debug_bounds("profile-picker").is_some(),
+                "holding Escape also dismissed the chooser"
+            );
+            cx.update(|_, cx| copy.publish("north office".into(), cx));
+            cx.run_until_parked();
+            cx.simulate_keystrokes("enter");
+            view.read_with(cx, |form, _| {
+                assert_eq!(
+                    if routes { form.ssh_profile } else { form.group },
+                    Some(expected)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn profile_chooser_rejected_paste_requires_reselecting_the_group_or_tunnel(
         app: &mut gpui::TestAppContext,
     ) {
@@ -148,6 +178,28 @@ mod profile_picker {
     }
 
     #[gpui::test]
+    fn pasting_the_same_filter_after_a_rejected_paste_restores_its_match(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for routes in [false, true] {
+            let (view, cx, expected) = picker(app, routes);
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input("south office");
+            crate::app::text_input::paste_oversized_text(cx);
+            cx.update(|_, cx| {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string("south office".into()));
+            });
+            cx.simulate_keystrokes("ctrl-a ctrl-v enter");
+            view.read_with(cx, |form, _| {
+                assert_eq!(
+                    if routes { form.ssh_profile } else { form.group },
+                    Some(expected)
+                );
+            });
+        }
+    }
+
+    #[gpui::test]
     fn profile_chooser_prefers_the_exact_group_path_for_groups_and_ssh_routes(
         app: &mut gpui::TestAppContext,
     ) {
@@ -156,6 +208,8 @@ mod profile_picker {
                 "production / office",
                 "production office",
                 "production/office",
+                "production/ office",
+                "production /office",
             ] {
                 let (view, cx, expected) =
                     picker_for(app, routes, ["Preproduction", "Production", "West", "East"]);
@@ -170,6 +224,28 @@ mod profile_picker {
                     );
                 });
             }
+        }
+    }
+
+    #[gpui::test]
+    fn profile_chooser_keeps_a_manual_choice_when_only_spacing_changes(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for routes in [false, true] {
+            let (view, cx, selected) =
+                picker_for(app, routes, ["Production", "Preproduction", "West", "East"]);
+            cx.simulate_keystrokes("enter");
+            cx.simulate_input("production office");
+            cx.simulate_keystrokes("down");
+            cx.simulate_input(" ");
+            cx.simulate_keystrokes("enter");
+            view.read_with(cx, |form, _| {
+                assert_eq!(
+                    if routes { form.ssh_profile } else { form.group },
+                    Some(selected),
+                    "a space replaced Preproduction with Production, routes={routes}"
+                );
+            });
         }
     }
 
@@ -287,6 +363,8 @@ mod profile_picker {
             ("192.0.2.1", 1),
             ("ssh://user@[2001:db8::42]", 2),
             ("ssh://user@192.0.2.10:22", 0),
+            ("User@192.0.2.10:22", 3),
+            ("user@192.0.2.10", 0),
             ("ssh://User@192.0.2.10", 3),
             ("[2001:db8::42]:22", 2),
         ] {
@@ -389,6 +467,20 @@ mod profile_picker {
     }
 
     #[gpui::test]
+    fn group_arrows_scroll_one_row_at_the_edge(app: &mut gpui::TestAppContext) {
+        let (view, cx, _) = picker(app, false);
+        cx.simulate_keystrokes("enter home");
+        let first = cx.debug_bounds("profile-option-0").unwrap();
+        cx.simulate_keystrokes("down down down down down down");
+        let second = cx
+            .debug_bounds("profile-option-1")
+            .expect("lost the adjacent group");
+        assert!(second.top() >= first.top());
+        cx.simulate_keystrokes("enter");
+        view.read_with(cx, |form, _| assert_eq!(form.group, Some(form.groups[5].0)));
+    }
+
+    #[gpui::test]
     fn shrinking_a_profile_keeps_the_chosen_group_or_tunnel_ready_for_enter(
         app: &mut gpui::TestAppContext,
     ) {
@@ -480,7 +572,7 @@ mod profile_picker {
         app: &mut gpui::TestAppContext,
     ) {
         let (view, cx, group) = picker(app, false);
-        let scroll = view.read_with(cx, |v, _| v.scroll_handle().unwrap());
+        let scroll = view.read_with(cx, |v, _| v.scroll_handle());
         let offset = scroll.offset();
         let origin = cx.debug_bounds("profile-group").unwrap();
         cx.simulate_keystrokes("enter");
@@ -623,7 +715,7 @@ mod profile_picker {
             cx.simulate_resize(size(px(850.), px(248.)));
             let (scroll, neighbor) = view.read_with(cx, |form, cx| {
                 (
-                    form.scroll_handle().unwrap(),
+                    form.scroll_handle(),
                     form.fields.field(label).read(cx).focus_handle(),
                 )
             });
@@ -828,13 +920,24 @@ fn shared_proxy_edit_drops_the_old_credential_when_disabling_authentication(
         let (gateway, secret) = form.gateway_for_test(&[], cx).unwrap();
         assert_eq!(gateway, config.vpn_gateways[0].gateway);
         assert!(secret.is_none());
-        form.vpn_password
-            .update(cx, |input, cx| input.set_value("replacement", cx));
-        assert!(form.vpn_edit_dirty(cx));
+        form.vpn_password.read(cx).focus_handle().focus(window, cx);
     });
     cx.run_until_parked();
-    let button = cx.debug_bounds("proxy-HTTP CONNECT").unwrap();
+    let button = cx.debug_bounds(ProxyProtocol::Http.name()).unwrap();
     assert!(button.right() <= px(520.));
+    let copy = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.request(cx));
+    cx.simulate_keystrokes("ctrl-v");
+    assert!(view.read_with(cx, |form, cx| form.vpn_password.read(cx).is_pasting()));
+    cx.simulate_click(button.center(), Default::default());
+    cx.update(|_, cx| copy.publish("replacement".into(), cx));
+    cx.run_until_parked();
+    view.update_in(cx, |form, window, cx| {
+        let (gateway, secret) = form.gateway_for_test(&[], cx).unwrap();
+        assert_eq!(gateway, config.vpn_gateways[0].gateway);
+        assert_eq!(secret.unwrap().expose(), "replacement");
+        assert!(form.vpn_password.read(cx).focus_handle().is_focused(window));
+        assert!(form.vpn_edit_dirty(cx));
+    });
     cx.simulate_click(button.center(), Default::default());
     cx.run_until_parked();
     view.update_in(cx, |form, window, cx| {
@@ -1198,6 +1301,43 @@ fn database_forms_reveal_rejected_edits_in_display_order(app: &mut gpui::TestApp
 }
 
 #[gpui::test]
+fn returning_to_a_saved_remote_app_keeps_the_connection_unchanged(app: &mut gpui::TestAppContext) {
+    use rustterm::config::{Connection, RdpConfig, RdpRemoteApp};
+    let settings = RdpConfig {
+        host: "desktop.example".into(),
+        username: "operator".into(),
+        remote_app: Some(RdpRemoteApp {
+            program: "||editor".into(),
+            arguments: "notes.txt".into(),
+            working_directory: r"C:\Docs".into(),
+        }),
+        ..Default::default()
+    };
+    let original = Profile::rdp("Editor", settings.clone());
+    let (form, cx) = profile_form(app, original.clone().into());
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_resize(size(px(960.), px(900.)));
+    cx.run_until_parked();
+    for (button, desktop) in [("rdp-session-mode-0", true), ("rdp-session-mode-1", false)] {
+        let position = cx.debug_bounds(button).unwrap().center();
+        cx.simulate_click(position, Default::default());
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            let draft = form.profile(std::slice::from_ref(&original), cx).unwrap();
+            let Connection::Rdp(config) = draft.connection else {
+                panic!("expected an RDP profile")
+            };
+            assert_eq!(config.remote_app.is_none(), desktop);
+            if !desktop {
+                assert_eq!(*config, settings);
+            }
+            assert_eq!(form.is_dirty(cx), desktop, "{button}");
+            assert_eq!(form.has_desktop_edits(cx), desktop, "{button}");
+        });
+    }
+}
+
+#[gpui::test]
 fn collapsing_rdp_startup_options_keeps_the_pending_path_paste(app: &mut gpui::TestAppContext) {
     let (form, cx) = profile_form(app, ConnectionKind::Rdp.into());
     cx.simulate_resize(size(px(960.), px(800.)));
@@ -1309,6 +1449,202 @@ fn switching_connection_modes_keeps_an_in_progress_paste_in_its_field(
                 "{kind:?} kept focus on a hidden field"
             );
         });
+    }
+}
+
+fn tab_from_field(
+    form: &Entity<ProfileForm>,
+    cx: &mut gpui::VisualTestContext,
+    field: &'static str,
+    steps: usize,
+) -> gpui::ScrollHandle {
+    let scroll = form.update_in(cx, |form, window, cx| {
+        window.activate_window();
+        let scroll = form.scroll_handle();
+        form.fields.field(field).update(cx, |input, cx| {
+            input.set_scroll_container(scroll.clone());
+            input.focus_handle().focus(window, cx);
+        });
+        scroll
+    });
+    cx.run_until_parked();
+    for _ in 0..steps {
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+    }
+    scroll
+}
+
+fn activate_visible_control(
+    cx: &mut gpui::VisualTestContext,
+    scroll: &gpui::ScrollHandle,
+    selector: &'static str,
+) {
+    let bounds = cx.debug_bounds(selector).unwrap();
+    assert!(
+        crate::app::ui::fully_visible(bounds, scroll.bounds()),
+        "{selector} at {bounds:?} outside {:?}",
+        scroll.bounds()
+    );
+    cx.simulate_keystrokes("space");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("space").unwrap(),
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn tab_reveals_authentication_choices_in_short_windows(app: &mut gpui::TestAppContext) {
+    use i18n_key::*;
+
+    for (kind, before, choice, expected) in [
+        (
+            ConnectionKind::Ssh,
+            WORKSPACE_USERNAME,
+            COMMON_PRIVATE_KEY,
+            CONNECTIONS_PRIVATE_KEY_PATH,
+        ),
+        (
+            ConnectionKind::Pve,
+            PVE_ENDPOINT,
+            PVE_AUTH_API_TOKEN,
+            PVE_TOKEN_ID,
+        ),
+        (
+            ConnectionKind::Elasticsearch,
+            ES_ENDPOINT,
+            ES_AUTH_BASIC,
+            WORKSPACE_USERNAME,
+        ),
+    ] {
+        let (form, cx) = profile_form(app, kind.into());
+        cx.simulate_resize(size(px(850.), px(200.)));
+        let scroll = tab_from_field(&form, cx, before, 2);
+        activate_visible_control(cx, &scroll, choice);
+        form.read_with(cx, |form, cx| {
+            assert!(
+                form.inputs(cx).contains(form.fields.field(expected)),
+                "{choice}"
+            );
+        });
+    }
+}
+
+fn mysql_with_saved_password() -> Profile {
+    use rustterm::config::{CredentialRef, SqlConfig};
+    Profile::mysql(
+        "example",
+        SqlConfig {
+            credential: Some(CredentialRef::new()),
+            ..SqlConfig::mysql()
+        },
+    )
+}
+
+#[gpui::test]
+fn testing_a_password_replacement_requires_the_same_input_as_saving(
+    app: &mut gpui::TestAppContext,
+) {
+    let saved = [mysql_with_saved_password()];
+    let (form, cx) = profile_form(app, saved[0].clone().into());
+    let scroll = tab_from_field(&form, cx, i18n_key::DATABASE_DATABASE_USERNAME, 1);
+    activate_visible_control(cx, &scroll, "replace-profile-credential");
+    form.update_in(cx, |form, window, cx| {
+        let Err(save) = form.credential_change(cx) else {
+            panic!("saved without a replacement");
+        };
+        let Err(test) = form.secret_for_test(&saved, cx) else {
+            panic!("tested without a replacement");
+        };
+        assert_eq!(test.to_string(), save.to_string());
+        assert!(form.reveal_validation_error(&test, window, cx));
+        assert!(
+            form.credentials
+                .input
+                .read(cx)
+                .focus_handle()
+                .is_focused(window)
+        );
+    });
+    cx.simulate_input("replacement");
+    form.read_with(cx, |form, cx| {
+        let (reference, secret) = form.secret_for_test(&saved, cx).unwrap();
+        assert!(reference.is_none());
+        assert_eq!(secret.unwrap().expose(), "replacement");
+    });
+}
+
+#[gpui::test]
+fn testing_without_a_saved_database_password_requires_explicit_removal(
+    app: &mut gpui::TestAppContext,
+) {
+    let saved = [mysql_with_saved_password()];
+    let (form, cx) = profile_form(app, saved[0].clone().into());
+    let scroll = tab_from_field(&form, cx, i18n_key::DATABASE_DATABASE_USERNAME, 2);
+    activate_visible_control(cx, &scroll, "remove-profile-credential");
+    form.read_with(cx, |form, cx| {
+        let (reference, secret) = form.secret_for_test(&saved, cx).unwrap();
+        assert!(reference.is_none());
+        assert!(secret.unwrap().expose().is_empty());
+    });
+    activate_visible_control(cx, &scroll, "discard-profile-credential");
+    form.read_with(cx, |form, cx| {
+        let (reference, secret) = form.secret_for_test(&saved, cx).unwrap();
+        assert_eq!(reference, saved[0].connection.credential_ref());
+        assert!(secret.is_none());
+    });
+}
+
+#[gpui::test]
+fn tab_reveals_saved_password_actions_in_short_windows(app: &mut gpui::TestAppContext) {
+    let (form, cx) = profile_form(app, mysql_with_saved_password().into());
+    cx.simulate_resize(size(px(850.), px(225.)));
+    let scroll = form.update_in(cx, |form, window, cx| {
+        window.activate_window();
+        let scroll = form.scroll_handle();
+        for input in form.inputs(cx).iter().chain([&form.credentials.input]) {
+            input.update(cx, |input, _| input.set_scroll_container(scroll.clone()));
+        }
+        form.fields
+            .field(i18n_key::DATABASE_DATABASE_USERNAME)
+            .read(cx)
+            .focus_handle()
+            .focus(window, cx);
+        scroll
+    });
+    cx.run_until_parked();
+    for (action, advance, dirty) in [
+        ("replace-profile-credential", true, true),
+        ("discard-profile-credential", true, false),
+        ("remove-profile-credential", true, true),
+        ("discard-profile-credential", false, false),
+        ("replace-profile-credential", false, true),
+    ] {
+        if advance {
+            cx.update(|window, cx| window.focus_next(cx));
+        }
+        cx.run_until_parked();
+        activate_visible_control(cx, &scroll, action);
+        form.read_with(cx, |form, cx| {
+            assert_eq!(form.is_dirty(cx), dirty, "{action}");
+        });
+    }
+}
+
+#[gpui::test]
+fn tab_reveals_the_database_tls_switch_in_short_windows(app: &mut gpui::TestAppContext) {
+    use ConnectionKind::*;
+    for kind in [Mysql, Postgres, ClickHouse, Redis] {
+        let (form, cx) = profile_form(app, kind.into());
+        cx.simulate_resize(size(px(850.), px(260.)));
+        let database = if kind == Redis {
+            i18n_key::REDIS_DATABASE_INDEX
+        } else {
+            i18n_key::DATABASE_DATABASE_NAME
+        };
+        let scroll = tab_from_field(&form, cx, database, 1);
+        activate_visible_control(cx, &scroll, "database-tls");
+        assert!(form.read_with(cx, |form, _| form.database_tls), "{kind:?}");
     }
 }
 
@@ -1615,6 +1951,97 @@ fn imported_control_characters_are_not_rewritten_by_an_unrelated_edit() {
     assert_eq!(preserve_text("replacement", original), "replacement");
     let path = PathBuf::from("directory\r\nname");
     assert_eq!(preserved_path("directory name", Some(&path)), path);
+}
+
+fn startup_form(
+    app: &mut gpui::TestAppContext,
+) -> (Entity<ProfileForm>, &mut gpui::VisualTestContext) {
+    let local = rustterm::config::LocalConfig {
+        args: vec!["old".into()],
+        env: [("MODE".into(), "test".into())].into(),
+        ..Default::default()
+    };
+    let (form, cx) = profile_form(app, Profile::local("Build", local).into());
+    cx.simulate_resize(size(px(960.), px(800.)));
+    form.update_in(cx, |form, window, cx| {
+        window.activate_window();
+        form.select_page(true, window, cx);
+    });
+    cx.run_until_parked();
+    (form, cx)
+}
+
+#[gpui::test]
+fn double_clicking_remove_keeps_the_following_local_startup_row(app: &mut gpui::TestAppContext) {
+    for (remove, add) in [
+        (
+            i18n_key::CONNECTIONS_REMOVE_ARGUMENT,
+            i18n_key::CONNECTIONS_ADD_ARGUMENT,
+        ),
+        (
+            i18n_key::CONNECTIONS_REMOVE_ENVIRONMENT_VARIABLE,
+            i18n_key::CONNECTIONS_ADD_VARIABLE,
+        ),
+    ] {
+        let (form, cx) = startup_form(app);
+        let first = cx.debug_bounds(remove).unwrap().center();
+        let plus = cx.debug_bounds(add).unwrap().center();
+        cx.simulate_click(plus, Default::default());
+        cx.run_until_parked();
+        cx.simulate_input("SECOND");
+        cx.simulate_click(first, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(remove).unwrap().contains(&first));
+        crate::app::second_click(cx, first);
+        cx.simulate_input("2");
+        form.read_with(cx, |form, cx| {
+            let config = form.local_config(cx).unwrap();
+            assert_eq!(config.args.len(), 1);
+            assert_eq!(config.env.len(), 1);
+            if remove == i18n_key::CONNECTIONS_REMOVE_ARGUMENT {
+                assert_eq!(config.args[0], "SECOND2");
+            } else {
+                assert!(config.env.contains_key("SECOND2"));
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn changing_local_startup_rows_waits_for_a_pending_paste(app: &mut gpui::TestAppContext) {
+    for (button, rows) in [
+        (i18n_key::CONNECTIONS_ADD_ARGUMENT, (2, 1)),
+        (i18n_key::CONNECTIONS_ADD_VARIABLE, (1, 2)),
+        (i18n_key::CONNECTIONS_REMOVE_ARGUMENT, (0, 1)),
+        (i18n_key::CONNECTIONS_REMOVE_ENVIRONMENT_VARIABLE, (1, 0)),
+    ] {
+        let (form, cx) = startup_form(app);
+        let argument = form.read_with(cx, |form, _| form.arguments[0].value.clone());
+        let copy = cx.update(|window, cx| {
+            argument.read(cx).focus_handle().focus(window, cx);
+            crate::app::clipboard::SelectionBuffer::Clipboard.request(cx)
+        });
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        assert!(argument.read_with(cx, |input, _| input.is_pasting()));
+        let target = cx.debug_bounds(button).unwrap().center();
+        cx.simulate_click(target, Default::default());
+        cx.update(|_, cx| copy.publish("--verbose".into(), cx));
+        cx.run_until_parked();
+        form.read_with(cx, |form, cx| {
+            let local = form.local_config(cx).unwrap();
+            assert_eq!(local.args, ["--verbose"], "{button}");
+            assert_eq!(local.env["MODE"], "test");
+        });
+        cx.simulate_click(target, Default::default());
+        cx.run_until_parked();
+        form.read_with(cx, |form, _| {
+            assert_eq!(
+                (form.arguments.len(), form.environment.len()),
+                rows,
+                "{button}"
+            );
+        });
+    }
 }
 
 #[gpui::test]

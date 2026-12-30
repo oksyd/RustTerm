@@ -1,4 +1,4 @@
-use super::super::{column, hint, parse_value};
+use super::super::{FocusRow, column, hint, parse_value};
 use super::{ConnectionKind, ProfileForm};
 use crate::app::ui;
 use gpui::{AnyElement, App, Context, prelude::*};
@@ -73,9 +73,10 @@ impl ProfileForm {
             .into_any_element()
     }
 
-    pub(super) fn tls_picker(&self, cx: &mut Context<Self>) -> AnyElement {
-        ui::toggle_row(
-            "database-tls",
+    pub(super) fn tls_picker(&self, cx: &mut Context<Self>) -> FocusRow {
+        let id = "database-tls";
+        let toggle = ui::toggle_row(
+            id,
             tr(i18n_key::REDIS_USE_TLS),
             Option::<&str>::None,
             self.database_tls,
@@ -98,8 +99,8 @@ impl ProfileForm {
                     });
             }
             cx.notify();
-        }))
-        .into_any_element()
+        }));
+        FocusRow::new(id, toggle, self.scroll_handle())
     }
 }
 

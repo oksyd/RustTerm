@@ -146,7 +146,7 @@ impl Workspace {
         menu.index = 0;
         menu.scroll.scroll_to_item(0);
         menu.focus.focus(window, cx);
-        cx.notify();
+        window.refresh();
     }
 
     fn alias_target(&self, target: Target, tabs: &[Tab]) -> Option<usize> {

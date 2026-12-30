@@ -734,6 +734,16 @@ impl Render for ProfileForm {
 }
 
 impl ProfileForm {
+    pub fn scroll_handle(&self) -> ScrollHandle {
+        if let Some(scroll) = self.vpn_editor_scroll() {
+            scroll
+        } else if self.kind == ConnectionKind::Rdp {
+            self.rdp_view.page_scroll()
+        } else {
+            self.page_scroll[usize::from(self.advanced)].clone()
+        }
+    }
+
     fn standard_pages(&self, compact: bool, cx: &mut Context<Self>) -> gpui::AnyElement {
         let body = if self.advanced {
             match self.kind {
@@ -802,7 +812,7 @@ impl ProfileForm {
             ("profile-content", usize::from(self.advanced)),
             rustterm::i18n::tr(self.page_label(self.advanced)),
             body,
-            self.profile_page_scroll(),
+            self.scroll_handle(),
             compact,
         )
         .into_any_element()

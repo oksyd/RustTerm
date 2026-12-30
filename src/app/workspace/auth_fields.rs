@@ -1,4 +1,4 @@
-use super::connection_labels::target;
+use super::connection_labels::{target, web_endpoint};
 use crate::app::connection_kind::ConnectionKind;
 use rustterm::config::{
     AuthMethod, Connection, ElasticsearchAuth, PveAuth, RedisConfig, RedisTopology,
@@ -70,13 +70,9 @@ pub(super) fn credential(connection: &Connection) -> Option<CredentialField> {
 pub(super) fn identity(connection: &Connection) -> String {
     let protocol = ConnectionKind::of(connection).label();
     let address = match connection {
-        Connection::Pve(pve) => match pve.url() {
-            Ok(endpoint) => endpoint.to_string(),
-            Err(_) => return protocol.to_owned(),
-        },
-        Connection::Elasticsearch(es) => match es.url() {
-            Ok(endpoint) => endpoint.to_string(),
-            Err(_) => return protocol.to_owned(),
+        Connection::Pve(_) | Connection::Elasticsearch(_) => match web_endpoint(connection) {
+            Some(endpoint) => endpoint,
+            None => return protocol.to_owned(),
         },
         _ => target(connection),
     };

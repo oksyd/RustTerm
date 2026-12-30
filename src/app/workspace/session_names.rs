@@ -13,6 +13,15 @@ struct SessionName {
     alias: Option<String>,
 }
 
+// Only a separate, complete suffix identifies a session. A host:port is an address.
+pub(super) fn matches_session_number(number: u64, query: &str) -> bool {
+    if number <= 1 || !query.contains(':') {
+        return false;
+    }
+    let suffix = format!(":{number}");
+    query.split_whitespace().any(|term| term == suffix)
+}
+
 impl SessionNames {
     pub fn assign(&mut self, id: usize, profile: &Profile, saved: Option<SshSessionPosition>) {
         if !matches!(profile.connection, Connection::Ssh(_)) {
@@ -83,9 +92,9 @@ impl SessionNames {
     }
 
     pub fn matches_number(&self, id: usize, query: &str) -> bool {
-        query
-            .split_whitespace()
-            .any(|term| term.starts_with(':') && term == self.suffix(id))
+        self.panes
+            .get(&id)
+            .is_some_and(|entry| matches_session_number(entry.number, query))
     }
 
     pub fn contains(&self, id: usize) -> bool {

@@ -302,7 +302,7 @@ impl PveView {
             });
         let inventory = match self.empty_screen() {
             Some(screen) => inventory.child(self.empty_inventory(screen, cx)),
-            None => inventory.child(self.inventory_list(self.compact(), cx)),
+            None => inventory.child(self.inventory_list(cx)),
         };
         div()
             .flex()

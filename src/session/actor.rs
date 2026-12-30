@@ -3,7 +3,7 @@ use crate::session::state::LifecycleEvent;
 use crate::i18n::messages as i18n_key;
 
 use super::{
-    ActorCommand, COMMAND_CAPACITY, Command, FailureKind, SessionState, budget, is_user_input,
+    ActorCommand, COMMAND_CAPACITY, Command, FailureKind, SessionState, budget,
     state::Shared,
     transport::{Output, SHUTDOWN_TIMEOUT, Transport, WriteCommand},
     zmodem,
@@ -167,7 +167,7 @@ pub(super) async fn run(
                             }
                             continue;
                         }
-                        ActorCommand::User(ref user) if transfer.active() && is_user_input(user) => {
+                        _ if transfer.active() && command.tracks_input() => {
                             // These bytes were admitted before the handshake was seen.
                             // Hold them once, without sending them into the binary protocol.
                             if deferred_input.len() >= COMMAND_CAPACITY {
@@ -453,10 +453,13 @@ fn command_effect(
     {
         terminal.cancel_search_navigation();
     }
-    let follows_input = matches!(&command, ActorCommand::User(command) if is_user_input(command));
+    let follows_input = command.tracks_input();
     let mut write = match command {
-        ActorCommand::User(Command::Input(bytes)) if connected => {
-            Some(WriteCommand::UserInput(bytes))
+        ActorCommand::User(Command::Text(text)) | ActorCommand::Shell(text) if connected => {
+            Some(WriteCommand::UserInput(text.into_bytes()))
+        }
+        ActorCommand::User(Command::MetaText(text)) if connected => {
+            Some(WriteCommand::UserInput(terminal.encode_meta_text(&text)))
         }
         ActorCommand::User(Command::Key {
             key,
@@ -466,7 +469,9 @@ fn command_effect(
         }) if connected => Some(WriteCommand::UserInput(
             terminal.encode_key(&key, ctrl, alt, shift),
         )),
-        ActorCommand::User(Command::Paste(text)) if connected => {
+        ActorCommand::User(Command::Paste(text) | Command::ReviewedPaste { text, .. })
+            if connected =>
+        {
             Some(WriteCommand::UserInput(terminal.encode_paste(&text)))
         }
         ActorCommand::User(Command::InsertCommandDraft { id }) if connected => {
@@ -545,10 +550,6 @@ fn command_effect(
             terminal.select_command_output(id);
             None
         }
-        ActorCommand::User(Command::SetCommandOutputCache(enabled)) => {
-            terminal.set_command_output_cache(enabled);
-            None
-        }
         ActorCommand::User(Command::RevealCommand { id }) => {
             terminal.reveal_command(id);
             None
@@ -589,6 +590,10 @@ fn command_effect(
             extend,
         }) => {
             terminal.begin_selection_at(position, kind, extend);
+            None
+        }
+        ActorCommand::User(Command::DragSelection(pointer)) => {
+            terminal.drag_selection(pointer);
             None
         }
         ActorCommand::User(Command::UpdateSelectionAt(position)) => {
@@ -685,6 +690,7 @@ fn command_effect(
             None
         }
         ActorCommand::User(_)
+        | ActorCommand::Shell(_)
         | ActorCommand::ZmodemStart { .. }
         | ActorCommand::ZmodemCancel { .. } => None,
     };
@@ -787,7 +793,7 @@ mod tests {
             writes.try_recv().is_err(),
             "stale DSR reply must not corrupt the cancelled protocol"
         );
-        session.send(Command::Input(b"after".to_vec())).unwrap();
+        session.send(Command::Text("after".into())).unwrap();
         assert!(
             matches!(tokio::time::timeout(Duration::from_secs(1), writes.recv()).await.unwrap(), Some(WriteCommand::UserInput(bytes)) if bytes == b"after")
         );
@@ -841,20 +847,106 @@ mod tests {
     }
 
     #[test]
+    fn production_preserves_typed_unicode_meta_shortcuts_and_enter_in_order() {
+        let (session, mut terminal, mut commands) = Session::create_with_protection(
+            80,
+            24,
+            10,
+            crate::session::SessionProtection::Production,
+        )
+        .unwrap();
+        session.shared.transition(LifecycleEvent::Connected);
+        let mut received = Vec::new();
+        for command in [
+            Command::Text("中文".into()),
+            Command::MetaText("ç".into()),
+            Command::Key {
+                key: "r".into(),
+                ctrl: true,
+                alt: false,
+                shift: false,
+            },
+            Command::Key {
+                key: "enter".into(),
+                ctrl: false,
+                alt: false,
+                shift: false,
+            },
+        ] {
+            session.send(command).unwrap();
+            let command = commands.try_recv().unwrap();
+            let Some(WriteCommand::UserInput(bytes)) =
+                command_effect(command, &mut terminal, &session.shared, true)
+            else {
+                panic!("missing terminal input")
+            };
+            received.extend(bytes);
+        }
+        assert_eq!(received, "中文\x1bç\x12\r".as_bytes());
+    }
+
+    #[test]
+    fn production_never_caches_remote_command_output_even_after_settings_reload() {
+        let (session, mut terminal, _commands) = Session::create_with_protection(
+            80,
+            24,
+            10,
+            crate::session::SessionProtection::Production,
+        )
+        .unwrap();
+        let mut outbox = Outbox::default();
+        for id in 1..=2 {
+            if id == 2 {
+                session.set_command_output_cache(true);
+            }
+            feed_output(
+                b"\x1b]133;B\x07printf test\r\n\x1b]133;C\x07test\r\n\x1b]133;D;0\x07",
+                &mut terminal,
+                &session.shared,
+                &mut outbox,
+            )
+            .unwrap();
+            let history = session.command_history();
+            assert_eq!(history.len(), id);
+            assert!(history[id - 1].output.is_none());
+            assert!(history[id - 1].output_cache_disabled);
+        }
+    }
+
+    #[test]
+    fn disabling_command_cache_works_even_when_the_input_queue_is_full() {
+        let (session, mut terminal, _commands) = Session::create(80, 24, 10).unwrap();
+        for _ in 0..COMMAND_CAPACITY {
+            session.send(Command::Scroll(1)).unwrap();
+        }
+        assert_eq!(
+            session.send(Command::Scroll(1)),
+            Err(crate::session::SendError::Busy)
+        );
+        session.set_command_output_cache(false);
+        feed_output(
+            b"\x1b]133;B\x07printf test\r\n\x1b]133;C\x07test\r\n\x1b]133;D;0\x07",
+            &mut terminal,
+            &session.shared,
+            &mut Outbox::default(),
+        )
+        .unwrap();
+        assert!(
+            session
+                .command_history()
+                .last()
+                .unwrap()
+                .output_cache_disabled
+        );
+    }
+
+    #[test]
     fn output_cache_setting_reaches_actor_and_preserves_completion_events() {
         let (session, mut terminal, _commands) = Session::create(80, 24, 10).unwrap();
         let mut completions = session.subscribe_command_completions();
         let mut outbox = Outbox::default();
         for (enabled, id) in [(false, 1), (true, 2)] {
-            assert!(
-                command_effect(
-                    ActorCommand::User(Command::SetCommandOutputCache(enabled)),
-                    &mut terminal,
-                    &session.shared,
-                    true,
-                )
-                .is_none()
-            );
+            session.set_command_output_cache(enabled);
             feed_output(
                 b"\x1b]133;B\x07printf test\r\n\x1b]133;C\x07test\r\n\x1b]133;D;0\x07",
                 &mut terminal,
@@ -1242,7 +1334,7 @@ mod tests {
         // A wheel event queued by a full-screen program no longer produces input.
         session.send(Command::AlternateScroll(-1)).unwrap();
         let mut before = session.copy_selection().unwrap();
-        session.send(Command::Input(b"x".to_vec())).unwrap();
+        session.send(Command::Text("x".into())).unwrap();
         let mut after = session.copy_selection().unwrap();
         let mut query = session.selection_search_query().unwrap();
 
@@ -1282,8 +1374,13 @@ mod tests {
 
     #[test]
     fn enclosed_selection_copies_without_writing_to_the_connected_shell() {
-        let (mut session, mut terminal, mut commands) = Session::create(40, 3, 16).unwrap();
-        session.protection = super::super::SessionProtection::Production;
+        let (session, mut terminal, mut commands) = Session::create_with_protection(
+            40,
+            3,
+            16,
+            crate::session::SessionProtection::Production,
+        )
+        .unwrap();
         session.shared.transition(LifecycleEvent::Connected);
         terminal.feed(b"\x1b[?1003h\x1b[?1006h[alpha beta] ()");
         session
@@ -1318,8 +1415,13 @@ mod tests {
             SelectionPoint as P,
             SelectionSide::{Left, Right},
         };
-        let (mut session, mut terminal, mut commands) = Session::create(24, 4, 16).unwrap();
-        session.protection = super::super::SessionProtection::Production;
+        let (session, mut terminal, mut commands) = Session::create_with_protection(
+            24,
+            4,
+            16,
+            crate::session::SessionProtection::Production,
+        )
+        .unwrap();
         session.shared.transition(LifecycleEvent::Connected);
         terminal.feed(b"\x1b[?1003h\x1b[?1006halpha beta");
         session
@@ -1374,7 +1476,7 @@ mod tests {
         let shared = Shared::new(&terminal);
         shared.unacknowledged_inputs.store(1, Ordering::Release);
         let write = command_effect(
-            ActorCommand::User(Command::Input(b"private-command-marker".to_vec())),
+            ActorCommand::User(Command::Text("private-command-marker".into())),
             &mut terminal,
             &shared,
             false,

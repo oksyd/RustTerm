@@ -394,16 +394,20 @@ impl ProfileForm {
                             Icon::Close,
                             i18n_key::RDP_REMOVE_SHARED_DIRECTORY,
                         )
+                        .debug_selector(move || format!("rdp-share-remove-{index}"))
                         .tab_index(0)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.native_pending || this.prompts.is_blocked() {
-                                return;
-                            }
-                            if index < this.rdp.settings.shared_folders.len() {
-                                this.rdp.settings.shared_folders.remove(index);
-                                cx.notify();
-                            }
-                        })),
+                        .on_click(ui::first_click(
+                            cx,
+                            move |this, _, cx| {
+                                if this.native_pending || this.prompts.is_blocked() {
+                                    return;
+                                }
+                                if index < this.rdp.settings.shared_folders.len() {
+                                    this.rdp.settings.shared_folders.remove(index);
+                                    cx.notify();
+                                }
+                            },
+                        )),
                     ),
             );
         }
@@ -423,8 +427,93 @@ impl ProfileForm {
                 .on_click(cx.listener(|this, _, _, cx| this.choose_shared_directory(cx))),
             ),
         )
+        .when_some(self.picker_error, |body, error| {
+            body.child(
+                ui::feedback(tr(error), true).debug_selector(|| "rdp-share-picker-error".into()),
+            )
+        })
         .into_any_element()
     }
+}
+
+#[cfg(test)]
+fn shared_directories(
+    app: &mut gpui::TestAppContext,
+) -> (gpui::Entity<ProfileForm>, &mut gpui::VisualTestContext) {
+    let root = std::env::current_dir().unwrap();
+    let profile = Profile::rdp(
+        "Desktop",
+        RdpConfig {
+            shared_folders: ["First", "Second"]
+                .map(|name| RdpSharedFolder {
+                    name: name.into(),
+                    path: root.join(name),
+                    read_only: true,
+                })
+                .into(),
+            ..Default::default()
+        },
+    );
+    let (form, cx) = app.add_window_view(|window, cx| {
+        window.activate_window();
+        let mut form =
+            ProfileForm::new(profile.into(), vec![], vec![], None, Default::default(), cx);
+        form.rdp_view.page = navigation::RdpPage::Resources;
+        form
+    });
+    cx.simulate_resize(gpui::size(px(960.), px(1080.)));
+    cx.run_until_parked();
+    (form, cx)
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn directory_picker_failures_are_visible_until_retry(app: &mut gpui::TestAppContext) {
+    let (form, cx) = shared_directories(app);
+    form.update(cx, |form, cx| {
+        form.picker_error = Some(i18n_key::COMMON_COULD_NOT_OPEN_THE_FILE_PICKER_PLEASE_TRY_AGAIN);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-share-picker-error").is_some());
+    form.update(cx, |form, cx| form.choose_shared_directory(cx));
+    let selected = std::env::current_dir().unwrap();
+    cx.cx
+        .simulate_path_prompt_response(|_| Some(vec![selected.clone()]));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("rdp-share-picker-error").is_none());
+    form.read_with(cx, |form, _| {
+        assert!(
+            form.rdp
+                .settings
+                .shared_folders
+                .iter()
+                .any(|f| f.path == selected && f.read_only)
+        );
+    });
+}
+
+#[cfg(test)]
+#[gpui::test]
+fn double_clicking_remove_keeps_the_next_shared_directory(app: &mut gpui::TestAppContext) {
+    let (form, cx) = shared_directories(app);
+    let position = cx.debug_bounds("rdp-share-remove-0").unwrap().center();
+    cx.simulate_click(position, Default::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("rdp-share-remove-0")
+            .unwrap()
+            .contains(&position)
+    );
+    crate::app::second_click(cx, position);
+    form.read_with(cx, |form, _| {
+        let folders = &form.rdp.settings.shared_folders;
+        assert_eq!(folders.len(), 1, "one double-click removed two directories");
+        assert_eq!(folders[0].name, "Second");
+    });
+    cx.simulate_click(position, Default::default());
+    cx.run_until_parked();
+    assert!(form.read_with(cx, |form, _| form.rdp.settings.shared_folders.is_empty()));
 }
 
 #[cfg(all(test, target_os = "linux"))]

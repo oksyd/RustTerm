@@ -26,6 +26,14 @@ use std::{
     time::Duration,
 };
 
+// Both lists start with a heading. Follow new or visible selections, but
+// leave a list alone if the user scrolled away from its selection.
+fn follow_selection(scroll: &gpui::ScrollHandle, previous: Option<usize>, index: usize) {
+    if previous.is_none_or(|from| ui::row_fully_visible(scroll, from + 1)) {
+        scroll.scroll_to_item(index + 1);
+    }
+}
+
 fn address(status: &ForwardStatus) -> Option<(String, bool, bool)> {
     if status.rule.kind == ForwardKind::Remote {
         return None;
@@ -114,6 +122,8 @@ pub struct TunnelPanel {
     expanded: Option<Uuid>,
     rule_cursor: Option<Uuid>,
     source_revision: u64,
+    actions_revision: u64,
+    automatic_revision: u64,
     list_focus: FocusHandle,
     rules_scroll: gpui::ScrollHandle,
     detail: Option<RuleDetail>,
@@ -161,6 +171,10 @@ impl TunnelPanel {
                             || this.settings != settings
                             || this.discovery != discovery
                         {
+                            // An external change reverses the action of a pending press.
+                            if this.settings.automatic.enabled != settings.automatic.enabled {
+                                this.automatic_revision = this.automatic_revision.wrapping_add(1);
+                            }
                             this.settings = settings;
                             this.set_statuses(statuses);
                             this.discovery = discovery;
@@ -181,6 +195,8 @@ impl TunnelPanel {
             rule_cursor: statuses.first().map(|status| status.rule.id),
             picker: None,
             source_revision: 0,
+            actions_revision: 0,
+            automatic_revision: 0,
             list_focus: cx.focus_handle().tab_stop(true),
             rules_scroll: gpui::ScrollHandle::new(),
             statuses,
@@ -263,7 +279,7 @@ impl TunnelPanel {
         // A highlighted connection is a pending choice. If it disappears,
         // Enter must wait for the user to choose another source.
         if let Some(picker) = &mut self.picker {
-            picker.cursor = picker
+            let next = picker
                 .cursor
                 .and_then(|index| self.connections.get(index))
                 .and_then(|old| {
@@ -271,6 +287,10 @@ impl TunnelPanel {
                         .iter()
                         .position(|new| new.controller.same_instance(&old.controller))
                 });
+            if let Some(index) = next {
+                follow_selection(&picker.scroll, picker.cursor, index);
+            }
+            picker.cursor = next;
         }
         connections.clone_into(&mut self.connections);
         if let Some(index) = requested {
@@ -346,33 +366,46 @@ impl TunnelPanel {
     }
 
     fn set_statuses(&mut self, statuses: Vec<ForwardStatus>) {
+        self.sync_expanded_rule(&statuses);
         let previous = self.rule_index();
         self.statuses = statuses;
-        if let Some(id) = self.rule_cursor {
-            match self.rule_index() {
-                // A saved rule can reach settings before the controller publishes its row.
-                Some(index) if previous.is_none() => self.rules_scroll.scroll_to_item(index + 1),
-                None if !self.settings.rules.iter().any(|rule| rule.id == id) => {
-                    self.rule_cursor = None;
-                }
-                _ => {}
-            }
-        }
-        if !self
-            .statuses
-            .iter()
-            .any(|s| Some(s.rule.id) == self.expanded)
+        if let Some(index) = self.rule_index() {
+            follow_selection(&self.rules_scroll, previous, index);
+        } else if let Some(id) = self.rule_cursor
+            && !self.settings.rules.iter().any(|rule| rule.id == id)
         {
+            // A saved rule can reach settings before the controller publishes its row.
+            self.rule_cursor = None;
+        }
+    }
+
+    fn sync_expanded_rule(&mut self, statuses: &[ForwardStatus]) {
+        let Some(id) = self.expanded else { return };
+        let current = statuses.iter().find(|s| s.rule.id == id);
+        if let Some(rule) = self.pending_removal()
+            && (!self.settings.rules.contains(rule)
+                || current.is_none_or(|s| s.service.is_some() || s.rule != *rule))
+        {
+            self.detail = None;
+            self.report_rule_change();
+        }
+        let Some(current) = current else {
             self.expanded = None;
             self.detail = None;
-        } else if let Some(RuleDetail::Remove { rule, .. }) = &self.detail
-            && (!self.settings.rules.contains(rule)
-                || !self
-                    .statuses
-                    .iter()
-                    .any(|s| s.service.is_none() && s.rule == *rule))
+            return;
+        };
+        // The rule ID survives edits in other windows. Retire presses on the
+        // old actions without losing the expanded row or its scroll position.
+        if let Some(prior) = self.statuses.iter().find(|s| s.rule.id == id)
+            && (prior.rule != current.rule
+                || prior.enabled != current.enabled
+                || prior.local_address != current.local_address
+                || prior.service != current.service)
         {
-            self.detail = None;
+            self.actions_revision = self.actions_revision.wrapping_add(1);
+            if matches!(self.detail, Some(RuleDetail::Qr(..))) {
+                self.detail = None;
+            }
         }
     }
 
@@ -427,14 +460,16 @@ impl TunnelPanel {
         if copy || matches!(key, "enter" | "return") {
             if !event.is_held
                 && let Some(index) = current
-                && ui::popup::ensure_selection_visible(scroll, index + 1, cx)
             {
+                let visible = ui::popup::ensure_selection_visible(scroll, index + 1, cx);
                 if copy {
                     self.copy_listener(self.statuses[index].rule.id, cx);
-                } else if self.picker.is_some() {
-                    self.choose_source(index, window, cx);
-                } else {
-                    self.toggle_rule_details(self.statuses[index].rule.id, window, cx);
+                } else if visible {
+                    if self.picker.is_some() {
+                        self.choose_source(index, window, cx);
+                    } else {
+                        self.toggle_rule_details(self.statuses[index].rule.id, window, cx);
+                    }
                 }
             }
             return true;
@@ -479,18 +514,21 @@ impl TunnelPanel {
         cx.notify();
     }
 
-    fn apply(&mut self, settings: ForwardSettings, cx: &mut Context<Self>) {
+    fn apply(
+        &mut self,
+        settings: ForwardSettings,
+        cx: &mut Context<Self>,
+    ) -> Option<anyhow::Error> {
         if self.state.is_locked() {
-            return;
+            return None;
         }
-        match self.controller.configure(settings.clone()) {
-            Ok(()) => {
-                self.settings = settings;
-                self.error = None;
-            }
-            Err(error) => self.error = Some(error.to_string()),
+        let error = self.controller.configure(settings.clone()).err();
+        if error.is_none() {
+            self.settings = settings;
         }
+        self.error = error.as_ref().map(ToString::to_string);
         cx.notify();
+        error
     }
     fn edit(
         &mut self,
@@ -517,7 +555,7 @@ impl TunnelPanel {
         });
         self.editor_subscription =
             Some(
-                cx.subscribe_in(&editor, window, move |this, _, event, window, cx| {
+                cx.subscribe_in(&editor, window, move |this, form, event, window, cx| {
                     if this.state.is_locked() {
                         return;
                     }
@@ -539,13 +577,15 @@ impl TunnelPanel {
                                     |current| current.id == rule.id,
                                 )
                             };
-                            if saved {
-                                this.apply(settings, cx);
-                            } else {
-                                this.error = Some(tr(key::PORTS_RULE_CHANGED).into());
-                            }
-                            if this.error.is_some() {
+                            if !saved {
+                                this.report_rule_change();
                                 cx.notify();
+                                return;
+                            }
+                            if let Some(error) = this.apply(settings, cx) {
+                                form.update(cx, |form, cx| {
+                                    form.select_conflicting_port(&error, window, cx)
+                                });
                                 return;
                             }
                             if original.is_none() && automatic.is_none() {
@@ -569,12 +609,16 @@ impl TunnelPanel {
         self.detail = None;
         cx.notify();
     }
+    fn report_rule_change(&mut self) {
+        self.error = Some(tr(key::PORTS_RULE_CHANGED).into());
+    }
+
     fn toggle(&mut self, status: &ForwardStatus, cx: &mut Context<Self>) {
         if self.state.is_locked() {
             return;
         }
         if status.service.is_none() && !self.controller.settings().rules.contains(&status.rule) {
-            self.error = Some(tr(key::PORTS_RULE_CHANGED).into());
+            self.report_rule_change();
         } else {
             self.error = self
                 .controller
@@ -596,12 +640,15 @@ impl TunnelPanel {
     }
 
     fn request_removal(&mut self, rule: &PortForward, window: &mut Window, cx: &mut Context<Self>) {
-        if self.state.is_locked()
-            || self.expanded != Some(rule.id)
-            || !self.controller.settings().rules.contains(rule)
-        {
+        if self.state.is_locked() || self.expanded != Some(rule.id) {
             return;
         }
+        if !self.controller.settings().rules.contains(rule) {
+            self.report_rule_change();
+            cx.notify();
+            return;
+        }
+        self.error = None;
         self.detail = Some(RuleDetail::Remove {
             rule: rule.clone(),
             epoch: self.state.prompts.lock_epoch(),
@@ -625,6 +672,8 @@ impl TunnelPanel {
         if let Some(index) = settings.rules.iter().position(|current| *current == rule) {
             settings.rules.remove(index);
             self.apply(settings, cx);
+        } else {
+            self.report_rule_change();
         }
     }
     fn forward(&mut self, service: &DiscoveredService, cx: &mut Context<Self>) {

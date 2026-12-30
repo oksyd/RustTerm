@@ -22,6 +22,7 @@ include = [
     "/src/**/*.fish",
     "/tests/**/*.rs",
     "/tests/fixtures/**/*.pem",
+    "/tests/openssh/run.sh",
     "/assets/**/*.svg",
     "/assets/**/*.png",
     "/assets/**/*.ico",

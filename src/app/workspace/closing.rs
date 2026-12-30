@@ -1,14 +1,49 @@
-use super::{LeaveAction, Tab, Workspace, tab_windows::SessionWindow};
-use crate::app::pane::Pane;
+use super::{LeaveAction, Tab, Workspace, tab_windows::SessionWindow, targets::DesktopTarget};
+use crate::app::{pane::Pane, ui};
 use gpui::{AnyWindowHandle, App, Context, PromptLevel, Window, WindowId};
-use rustterm::config::Connection;
+use rustterm::config::{Connection, Uuid};
 use rustterm::i18n::{messages as key, tr};
+
+#[derive(PartialEq, Eq)]
+enum LiveSession {
+    Terminal(Uuid),
+    Desktop(DesktopTarget),
+    View(gpui::EntityId),
+}
+
+impl LiveSession {
+    fn current(pane: &Pane, cx: &App) -> Option<Self> {
+        if !pane.is_running(cx) {
+            return None;
+        }
+        Some(match pane {
+            Pane::Pending(_) => return None,
+            Pane::Terminal(view) => Self::Terminal(view.read(cx).connection_run()?),
+            Pane::Rdp(view) => Self::Desktop(DesktopTarget::new(view, cx)),
+            Pane::Database(view) => Self::View(view.entity_id()),
+            Pane::Elasticsearch(view) => Self::View(view.entity_id()),
+            Pane::Redis(view) => Self::View(view.entity_id()),
+            Pane::Pve(view) => Self::View(view.entity_id()),
+            Pane::PveConsole(view) => Self::View(view.entity_id()),
+        })
+    }
+}
 
 struct ClosingPane {
     name: String,
-    running: bool,
+    running: Option<LiveSession>,
     remote: bool,
     warnings: Vec<&'static str>,
+}
+
+impl ClosingPane {
+    fn has_new_risks(&self, previous: &Self) -> bool {
+        (self.running.is_some() && self.running != previous.running)
+            || self
+                .warnings
+                .iter()
+                .any(|warning| !previous.warnings.contains(warning))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +99,13 @@ pub(super) struct ClosePrompt {
 }
 
 impl ClosePrompt {
+    fn prepend_detail(&mut self, message: String) {
+        self.detail = Some(match self.detail.take() {
+            Some(detail) => format!("{message}\n\n{detail}"),
+            None => message,
+        });
+    }
+
     fn with_drafts<'a>(
         prompt: Option<Self>,
         hosts: impl IntoIterator<Item = &'a SessionWindow>,
@@ -111,13 +153,13 @@ impl ClosePrompt {
     }
 
     fn for_panes(panes: &[ClosingPane]) -> Option<Self> {
-        let running = panes.iter().filter(|pane| pane.running).count();
+        let running = panes.iter().filter(|pane| pane.running.is_some()).count();
         if running == 0 && panes.iter().all(|pane| pane.warnings.is_empty()) {
             return None;
         }
         let mut details = Vec::new();
         let (title, confirm) = if let [pane] = panes {
-            let (title, confirm) = if pane.running && pane.remote {
+            let (title, confirm) = if pane.running.is_some() && pane.remote {
                 (
                     key::WORKSPACE_DISCONNECT_NAMED_SESSION,
                     key::COMMON_DISCONNECT,
@@ -125,7 +167,7 @@ impl ClosePrompt {
             } else {
                 (
                     key::WORKSPACE_CLOSE_NAMED_SESSION,
-                    if pane.running {
+                    if pane.running.is_some() {
                         key::WORKSPACE_END_AND_CLOSE
                     } else {
                         key::COMMON_CLOSE
@@ -158,7 +200,7 @@ impl ClosePrompt {
     }
 
     fn for_exit(panes: &[ClosingPane], multiple_windows: bool) -> Option<Self> {
-        let running = panes.iter().filter(|pane| pane.running).count();
+        let running = panes.iter().filter(|pane| pane.running.is_some()).count();
         let mut details: Vec<_> = Self::warnings(panes).collect();
         if running == 0 && details.is_empty() {
             return None;
@@ -222,11 +264,7 @@ impl ClosePrompt {
             prompt.confirm = key::WORKSPACE_CLOSE_ALL_TARGETS;
         }
         if total > 1 && count > 0 {
-            let summary = rustterm::trf!(key::WORKSPACE_TABS_WITH_WORK, count = count);
-            prompt.detail = Some(format!(
-                "{summary}\n\n{}",
-                prompt.detail.unwrap_or_default()
-            ));
+            prompt.prepend_detail(rustterm::trf!(key::WORKSPACE_TABS_WITH_WORK, count = count));
         }
         let partial = (count > 0 && count < total)
             .then(|| rustterm::trf!(key::WORKSPACE_CLOSE_UNPROTECTED, count = total - count));
@@ -273,10 +311,12 @@ impl Workspace {
             Pane::Terminal(view) => {
                 let view = view.read(cx);
                 view.append_transfer_warnings(&mut warnings);
-                view.display_name().to_owned()
+                view.operation_target()
             }
+            Pane::Rdp(view) => view.read(cx).operation_target(),
             _ => self
                 .pane_display_name(id)
+                .map(|name| ui::display_name(&name))
                 .unwrap_or_else(|| tr(key::WORKSPACE_SESSION).to_owned()),
         };
         if let Pane::Database(view) = pane {
@@ -304,7 +344,7 @@ impl Workspace {
             .is_some_and(|p| !matches!(p.connection, Connection::Local(_) | Connection::Sqlite(_)));
         Some(ClosingPane {
             name,
-            running: pane.is_running(cx),
+            running: LiveSession::current(pane, cx),
             remote,
             warnings,
         })
@@ -316,7 +356,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.confirm_pane_loss(ids, CloseTarget::Selection, window, cx);
+        self.confirm_pane_loss(ids, CloseTarget::Selection, None, window, cx);
     }
 
     /// The native close button and the title bar use the same transaction.
@@ -352,7 +392,7 @@ impl Workspace {
             }
         }
         let ids = self.window_pane_ids(id).collect();
-        self.confirm_pane_loss(ids, CloseTarget::Window, window, cx);
+        self.confirm_pane_loss(ids, CloseTarget::Window, None, window, cx);
         false
     }
 
@@ -425,6 +465,7 @@ impl Workspace {
         &mut self,
         ids: Vec<usize>,
         target: CloseTarget,
+        reason: Option<&'static str>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -448,7 +489,7 @@ impl Workspace {
                 && self
                     .window_pane_ids(handle.window_id())
                     .all(|id| ids.contains(&id)));
-        let Some(prompt) = ClosePrompt::with_drafts(
+        let Some(mut prompt) = ClosePrompt::with_drafts(
             ClosePrompt::for_panes(&panes),
             closes_window.then(|| self.host(window)),
             false,
@@ -457,6 +498,9 @@ impl Workspace {
             self.finish_close(ids, target, window, cx);
             return;
         };
+        if let Some(reason) = reason {
+            prompt.prepend_detail(tr(reason).to_owned());
+        }
         let Some(permit) = self.host_state(window).prompts.acquire() else {
             return;
         };
@@ -473,23 +517,27 @@ impl Workspace {
                 if !valid || this.closing {
                     return;
                 }
-                match choice {
-                    CloseChoice::Cancel => {}
-                    CloseChoice::Unprotected => {
-                        let remaining = this.still_unprotected(batch, window, cx);
-                        if !remaining.is_empty() {
-                            this.remove_hosted_panes(&remaining, window, cx);
-                        }
-                    }
-                    CloseChoice::All => {
-                        if this.new_close_risks(&ids, &panes, cx) {
-                            this.confirm_pane_loss(ids, target, window, cx);
-                        } else {
-                            this.finish_close(ids, target, window, cx);
-                        }
-                    }
-                }
                 cx.notify();
+                if choice == CloseChoice::Cancel {
+                    return;
+                }
+                let changed = this.new_close_risks(&ids, &panes, cx);
+                if choice == CloseChoice::Unprotected {
+                    let remaining = this.still_unprotected(batch, &changed, window);
+                    if !remaining.is_empty() {
+                        this.remove_hosted_panes(&remaining, window, cx);
+                    }
+                } else if changed.is_empty() {
+                    this.finish_close(ids, target, window, cx);
+                } else {
+                    this.confirm_pane_loss(
+                        ids,
+                        target,
+                        Some(key::WORKSPACE_CLOSE_REVIEW),
+                        window,
+                        cx,
+                    );
+                }
             });
         })
         .detach();
@@ -497,7 +545,12 @@ impl Workspace {
 
     // Intersect the original choice with complete tabs that are still safe.
     // A finished transfer must not expand the selection after the user saw it.
-    fn still_unprotected(&self, batch: Vec<ClosingTab>, window: &Window, cx: &App) -> Vec<usize> {
+    fn still_unprotected(
+        &self,
+        batch: Vec<ClosingTab>,
+        changed: &[usize],
+        window: &Window,
+    ) -> Vec<usize> {
         let tabs = &self.host(window).tabs;
         batch
             .into_iter()
@@ -507,26 +560,21 @@ impl Workspace {
                     current.id == tab.id && current.layout.pane_ids().eq(tab.panes.iter().copied())
                 })
             })
-            .filter(|tab| {
-                tab.panes.iter().all(|&id| {
-                    self.closing_pane(id, cx)
-                        .is_some_and(|pane| pane.warnings.is_empty())
-                })
-            })
+            .filter(|tab| !tab.panes.iter().any(|id| changed.contains(id)))
             .flat_map(|tab| tab.panes)
             .collect()
     }
 
-    fn new_close_risks(&self, ids: &[usize], original: &[ClosingPane], cx: &App) -> bool {
-        ids.iter().zip(original).any(|(&id, old)| {
-            self.closing_pane(id, cx).is_some_and(|pane| {
-                (!old.running && pane.running)
-                    || pane
-                        .warnings
-                        .iter()
-                        .any(|warning| !old.warnings.contains(warning))
+    fn new_close_risks(&self, ids: &[usize], original: &[ClosingPane], cx: &App) -> Vec<usize> {
+        ids.iter()
+            .copied()
+            .zip(original)
+            .filter_map(|(id, old)| {
+                self.closing_pane(id, cx)
+                    .is_none_or(|pane| pane.has_new_risks(old))
+                    .then_some(id)
             })
-        })
+            .collect()
     }
 
     fn finish_close(
@@ -546,6 +594,100 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn closing_a_terminal_must_not_end_a_new_run_in_the_same_tab(app: &mut gpui::TestAppContext) {
+        use crate::app::terminal_view::ready_terminal_pair;
+        use rustterm::config::{Profile, TelnetConfig};
+
+        let (_dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
+        let (first, _first_peer) = ready_terminal_pair();
+        let (replacement, _next_peer) = ready_terminal_pair();
+        let id = ws.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(None, None);
+            let profile = Profile::telnet(
+                "Console",
+                TelnetConfig {
+                    host: "lab.example".into(),
+                    port: 2023,
+                    ..Default::default()
+                },
+            );
+            ws.add_session(profile, Ok(first), slot, window, cx);
+            ws.confirm_hosted_close(vec![slot.id], window, cx);
+            slot.id
+        });
+        cx.run_until_parked();
+        let (title, detail) = cx.cx.pending_prompt().unwrap();
+        ws.update_in(cx, |ws, _, cx| {
+            let Pane::Terminal(view) = &ws.panes[&id] else {
+                panic!("expected terminal")
+            };
+            view.update(cx, |view, cx| view.reconnect(replacement, cx));
+        });
+        cx.cx.simulate_prompt_answer(tr(key::COMMON_DISCONNECT));
+        cx.run_until_parked();
+        assert!(
+            ws.read_with(cx, |ws, cx| ws
+                .panes
+                .get(&id)
+                .is_some_and(|pane| pane.is_running(cx))),
+            "the old confirmation closed the reconnected terminal"
+        );
+        assert!(
+            title.contains("Console") && title.contains("lab.example:2023"),
+            "{title}"
+        );
+        let (current, changed) = cx.cx.pending_prompt().expect("review the new connection");
+        assert_eq!(current, title);
+        assert_ne!(changed, detail);
+        cx.cx.simulate_prompt_answer(tr(key::COMMON_DISCONNECT));
+        cx.run_until_parked();
+        assert!(!ws.read_with(cx, |ws, _| ws.panes.contains_key(&id)));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_close_confirmation_cannot_follow_a_redirected_desktop(app: &mut gpui::TestAppContext) {
+        use rustterm::config::{Profile, RdpConfig};
+
+        let (_dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let profile = Profile::rdp(
+            "Desktop",
+            RdpConfig {
+                host: "127.0.0.1".into(),
+                port,
+                username: "test".into(),
+                ..Default::default()
+            },
+        );
+        let desktop = ws.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_test_desktop(&profile, None, window, cx)
+        });
+        cx.run_until_parked();
+        let _frames = desktop.update(&mut cx.cx, |v, _| v.simulate_desktop());
+        let id = ws.update_in(cx, |ws, window, cx| {
+            let id = ws.primary.focused();
+            ws.confirm_hosted_close(vec![id], window, cx);
+            id
+        });
+        cx.run_until_parked();
+        let (title, _) = cx.cx.pending_prompt().unwrap();
+        desktop.update_in(cx, |view, window, cx| view.simulate_redirection(window, cx));
+        cx.cx.simulate_prompt_answer(tr(key::COMMON_DISCONNECT));
+        cx.run_until_parked();
+        assert!(
+            ws.read_with(cx, |ws, _| ws.panes.contains_key(&id)),
+            "desktop closed after redirection"
+        );
+        assert!(title.contains(&format!("test@127.0.0.1:{port}")), "{title}");
+        cx.cx.simulate_prompt_answer(tr(key::COMMON_CANCEL));
+        cx.run_until_parked();
+        assert!(desktop.read_with(cx, |view, _| view.is_running()));
+    }
 
     #[gpui::test]
     fn bulk_close_protects_a_whole_split_with_an_upload(app: &mut gpui::TestAppContext) {
@@ -606,7 +748,7 @@ mod tests {
         let (_dir, ws, ref mut cx) = super::super::test_support::workspace(app, Default::default());
         let (upload, _peer, _request) = crate::app::terminal_view::upload_request();
         let (next, _other_peer, _other_request) = crate::app::terminal_view::upload_request();
-        let (first, busy, later) = ws.update_in(cx, |ws, window, cx| {
+        let (first, busy, later, reconnecting) = ws.update_in(cx, |ws, window, cx| {
             let first = ws.primary.focused();
             let busy = ws.reserve_pane(None, None);
             ws.add_session(
@@ -624,11 +766,28 @@ mod tests {
                 window,
                 cx,
             );
-            ws.confirm_hosted_close(vec![first, busy.id, later.id], window, cx);
-            (first, busy.id, later.id)
+            let reconnecting = ws.reserve_pane(None, None);
+            ws.add_session(
+                Profile::local("reconnecting", Default::default()),
+                Err(anyhow::anyhow!("offline")),
+                reconnecting,
+                window,
+                cx,
+            );
+            ws.confirm_hosted_close(vec![first, busy.id, later.id, reconnecting.id], window, cx);
+            (first, busy.id, later.id, reconnecting.id)
         });
         cx.run_until_parked();
+        let (connected, _connected_peer) = crate::app::terminal_view::ready_terminal_pair();
         ws.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(Some(reconnecting), None);
+            ws.add_session(
+                Profile::local("reconnecting", Default::default()),
+                Ok(connected),
+                slot,
+                window,
+                cx,
+            );
             let slot = ws.reserve_pane(Some(later), None);
             ws.add_session(
                 Profile::local("later", Default::default()),
@@ -640,7 +799,7 @@ mod tests {
         });
         cx.cx.simulate_prompt_answer(&rustterm::trf!(
             key::WORKSPACE_CLOSE_UNPROTECTED,
-            count = 2usize
+            count = 3usize
         ));
         cx.run_until_parked();
         cx.read(|cx| {
@@ -648,6 +807,11 @@ mod tests {
             assert!(!ws.panes.contains_key(&first));
             assert!(ws.panes[&busy].is_running(cx));
             assert!(ws.panes[&later].is_running(cx));
+            assert!(
+                ws.panes
+                    .get(&reconnecting)
+                    .is_some_and(|pane| pane.is_running(cx))
+            );
         });
     }
 
@@ -699,7 +863,7 @@ mod tests {
     fn quitting_with_only_unsaved_changes_still_reports_the_specific_loss() {
         let pane = ClosingPane {
             name: "inventory".into(),
-            running: false,
+            running: None,
             remote: true,
             warnings: vec![key::WORKSPACE_CLOSE_UNSAVED_EDITS],
         };
@@ -717,7 +881,7 @@ mod tests {
     fn close_prompt_names_the_session_and_only_describes_actual_losses() {
         let mut ssh = ClosingPane {
             name: "web:2".into(),
-            running: true,
+            running: Some(LiveSession::Terminal(Uuid::new_v4())),
             remote: true,
             warnings: Vec::new(),
         };
@@ -727,7 +891,7 @@ mod tests {
             rustterm::trf!(key::WORKSPACE_DISCONNECT_NAMED_SESSION, name = "web:2")
         );
         assert!(prompt.detail.is_none());
-        ssh.running = false;
+        ssh.running = None;
         assert!(ClosePrompt::for_panes(std::slice::from_ref(&ssh)).is_none());
         ssh.warnings.push(key::WORKSPACE_CLOSE_UPLOADS);
         let prompt = ClosePrompt::for_panes(std::slice::from_ref(&ssh)).unwrap();
@@ -737,7 +901,7 @@ mod tests {
         );
         let database = ClosingPane {
             name: "inventory".into(),
-            running: true,
+            running: Some(LiveSession::Terminal(Uuid::new_v4())),
             remote: true,
             warnings: vec![key::WORKSPACE_CLOSE_TRANSACTION],
         };

@@ -149,12 +149,6 @@ terminal-history-evicted = History evicted
 
 terminal-history-from-an-earlier-connection-was-evicted-by-the-history = History from an earlier connection was evicted by the history budget
 
-terminal-host-host-port-algorithm-algorithm-sha-256-fingerprint-fingerprint-verify =
-    Host: { $host }:{ $port }
-    Algorithm: { $algorithm }
-    SHA-256 fingerprint: { $fingerprint }
-    Verify through a trusted channel before saving.
-
 terminal-host-key-changed = Host key changed
 terminal-ssh-host-identity-changed = SSH host key changed for { $endpoint }
 terminal-ssh-jump-host-identity-changed = SSH jump host key changed for { $endpoint }
@@ -465,6 +459,7 @@ terminal-open-link-hint = Ctrl+click to open { $target }
 terminal-production-paste-review = Review and confirm this multi-line paste before sending it to the production session.
 
 terminal-invalid-shell-action = Unsupported shell or invalid shell action.
+terminal-invalid-text-input = Input contains a control character or an invalid key combination.
 
 terminal-scroll-page = Scroll a page up or down
 terminal-scroll-ends = Scroll to top or bottom

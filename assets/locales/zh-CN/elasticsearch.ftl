@@ -46,8 +46,6 @@ es-index-limit = 仅显示前 2,000 个索引。
 es-response-status = HTTP { $status } · { $milliseconds } 毫秒
 es-connect-ok = Elasticsearch 连接及认证成功。
 es-tunnel-fingerprint = SSH 主机：{ $host }:{ $port }
-    算法：{ $algorithm }
-    指纹：{ $fingerprint }
     此 SSH 连接用于传输 Elasticsearch 请求。
 es-add-connection = 添加 Elasticsearch 连接
 es-paste = 粘贴到 DSL 编辑器

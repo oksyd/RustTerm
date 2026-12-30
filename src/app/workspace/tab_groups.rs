@@ -8,6 +8,11 @@ use std::collections::{HashMap, HashSet};
 #[cfg(test)]
 mod tests;
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static GROUP_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct TabGroup {
     pub profile: Option<Uuid>,
@@ -80,20 +85,21 @@ impl TabGroupColors {
 
 /// A mixed workspace belongs to neither connection's group.
 pub(super) fn tab_profile(tab: &Tab, profiles: &PaneProfiles) -> Option<Uuid> {
-    let leaves = tab.layout.leaves();
-    let first = profiles.current(leaves.first()?)?;
-    leaves
-        .iter()
-        .all(|id| {
-            profiles.current(id).is_some_and(|profile| {
+    let mut panes = tab.layout.pane_ids();
+    let first = profiles.current(&panes.next()?)?;
+    (matches!(first.connection, Connection::Ssh(_))
+        && panes.all(|id| {
+            profiles.current(&id).is_some_and(|profile| {
                 profile.id == first.id && matches!(profile.connection, Connection::Ssh(_))
             })
-        })
-        .then_some(first.id)
+        }))
+    .then_some(first.id)
 }
 
 /// Pinned tabs form an independent prefix; the rest keep automatic SSH groups.
 pub(super) fn group_tabs(tabs: &[Tab], profiles: &PaneProfiles) -> Vec<TabGroup> {
+    #[cfg(test)]
+    GROUP_BUILDS.update(|n| n + 1);
     let mut groups: Vec<TabGroup> = tabs
         .iter()
         .filter(|tab| tab.pinned)
@@ -135,44 +141,40 @@ fn apply_order(tabs: &mut [Tab], groups: &[TabGroup]) {
     tabs.sort_by_key(|tab| positions[&tab.id]);
 }
 
-fn move_tab(tabs: &mut [Tab], profiles: &PaneProfiles, from: usize, to: usize, whole_group: bool) {
-    let Some(source_tab) = tabs.iter().find(|tab| tab.id == from) else {
-        return;
+fn move_group(
+    groups: &mut [TabGroup],
+    profile: Uuid,
+    before: Option<usize>,
+    pinned: usize,
+) -> bool {
+    let Some(source) = groups.iter().position(|g| g.profile == Some(profile)) else {
+        return false;
     };
-    let Some(target_tab) = tabs.iter().find(|tab| tab.id == to) else {
-        return;
-    };
-    if source_tab.pinned != target_tab.pinned {
-        return;
-    }
-    let mut groups = group_tabs(tabs, profiles);
-    let Some(source) = groups.iter().position(|group| group.tabs.contains(&from)) else {
-        return;
-    };
-    let Some(target) = groups.iter().position(|group| group.tabs.contains(&to)) else {
-        return;
-    };
-    if source == target {
-        if whole_group {
-            return;
+    let target = match before {
+        None => groups.len(),
+        Some(id) => {
+            let Some(index) = groups.iter().position(|group| group.tabs.contains(&id)) else {
+                return false;
+            };
+            // The next hidden tab can belong to the group at the right edge.
+            index + usize::from(groups[index].tabs.first() != Some(&id))
         }
-        let members = &mut groups[source].tabs;
-        let from = members.iter().position(|id| *id == from).unwrap();
-        let to = members.iter().position(|id| *id == to).unwrap();
-        let tab = members.remove(from);
-        members.insert(to, tab);
+    };
+    let target = target.max(pinned);
+    if target < source {
+        groups[target..=source].rotate_right(1);
+    } else if target > source + 1 {
+        groups[source..target].rotate_left(1);
     } else {
-        // Automatic membership cannot be broken by dropping into another profile.
-        let group = groups.remove(source);
-        groups.insert(target, group);
+        return false;
     }
-    apply_order(tabs, &groups);
+    true
 }
 
 impl super::tab_windows::SessionWindow {
-    fn order_tabs(&mut self, order: impl FnOnce(&mut [Tab])) {
+    fn apply_group_order(&mut self) {
         let selected = self.selected().map(|tab| tab.id);
-        order(&mut self.tabs);
+        apply_order(&mut self.tabs, &self.tab_groups);
         self.active = self
             .tabs
             .iter()
@@ -181,16 +183,30 @@ impl super::tab_windows::SessionWindow {
     }
 
     pub(super) fn regroup(&mut self, profiles: &PaneProfiles, reveal: bool) {
-        let groups = group_tabs(&self.tabs, profiles);
-        self.order_tabs(|tabs| apply_order(tabs, &groups));
-        let selected = self.selected().map(|tab| tab.id);
+        self.tab_groups = group_tabs(&self.tabs, profiles);
+        self.apply_group_order();
         self.collapsed_tab_groups.retain(|id| {
-            groups.iter().any(|group| {
-                group.profile == Some(*id)
-                    && !(reveal && selected.is_some_and(|tab| group.tabs.contains(&tab)))
-            })
+            self.tab_groups
+                .iter()
+                .any(|group| group.profile == Some(*id))
         });
-        self.tab_group_colors.reconcile(&groups);
+        if reveal {
+            self.reveal_selected_group();
+        }
+        self.tab_group_colors.reconcile(&self.tab_groups);
+    }
+
+    pub(super) fn reveal_selected_group(&mut self) {
+        if !self.collapsed_tab_groups.is_empty()
+            && let Some(tab) = self.selected()
+            && let Some(profile) = self
+                .tab_groups
+                .iter()
+                .find(|group| group.tabs.contains(&tab.id))
+                .and_then(|group| group.profile)
+        {
+            self.collapsed_tab_groups.remove(&profile);
+        }
     }
 }
 
@@ -199,7 +215,7 @@ impl Workspace {
         let Some(host) = self.host_of_tab(id) else {
             return;
         };
-        let Some((host, profiles, _)) = self.host_and_sessions(host.window_id()) else {
+        let Some((host, sessions)) = self.host_and_sessions(host.window_id()) else {
             return;
         };
         let Some(tab) = host.tabs.iter_mut().find(|tab| tab.id == id) else {
@@ -208,7 +224,7 @@ impl Workspace {
         if tab.pinned != pinned {
             tab.pinned = pinned;
             let reveal = host.selected().is_some_and(|tab| tab.id == id);
-            host.regroup(profiles, reveal);
+            host.regroup(sessions.profiles, reveal);
             self.persist_workspace(cx);
             cx.notify();
         }
@@ -234,21 +250,17 @@ impl Workspace {
         cx.notify();
     }
 
-    pub(super) fn reorder_tab(
+    pub(super) fn reorder_group(
         &mut self,
-        from: usize,
-        to: usize,
-        whole_group: bool,
+        profile: Uuid,
+        before: Option<usize>,
+        window: &gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(handle) = self.host_of_tab(from) else {
-            return;
-        };
-        let Some((host, profiles, _)) = self.host_and_sessions(handle.window_id()) else {
-            return;
-        };
-        if host.tabs.iter().any(|tab| tab.id == to) {
-            host.order_tabs(|tabs| move_tab(tabs, profiles, from, to, whole_group));
+        let host = self.host_mut(window);
+        let pinned = host.tabs.iter().take_while(|t| t.pinned).count();
+        if move_group(&mut host.tab_groups, profile, before, pinned) {
+            host.apply_group_order();
             self.mark_workspace_dirty(cx);
             cx.notify();
         }

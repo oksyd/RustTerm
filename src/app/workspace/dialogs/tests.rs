@@ -92,17 +92,56 @@ fn route_picker_and_connection_close_one_layer_per_plain_escape(app: &mut TestAp
     owner.read_with(cx, |ws, _| assert!(ws.primary.ui.dialog.modal.is_none()));
 }
 
-#[gpui::test]
-fn pending_forward_returns_save_test_and_enter_to_the_rule(app: &mut TestAppContext) {
-    let (_directory, owner, ref mut cx) = workspace(app, AppConfig::default());
+fn show_ssh_rules(
+    owner: &gpui::Entity<Workspace>,
+    cx: &mut VisualTestContext,
+) -> gpui::Entity<crate::app::forms::ProfileForm> {
     cx.simulate_resize(size(px(930.), px(650.)));
-    let form = edit_ssh(&owner, cx);
+    let form = edit_ssh(owner, cx);
     click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
     form.update_in(cx, |form, _, cx| {
-        form.scroll_handle().unwrap().scroll_to_bottom();
+        form.scroll_handle().scroll_to_bottom();
         cx.notify();
     });
     cx.run_until_parked();
+    form
+}
+
+#[gpui::test]
+fn switching_windows_interrupts_a_connection_rule_edit(app: &mut TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    show_ssh_rules(&owner, cx);
+    crate::app::interrupt_click(cx, "ssh-add-port");
+    assert!(cx.debug_bounds("ssh-add-port").is_some());
+    assert!(cx.debug_bounds("port-editor-save").is_none());
+    click(cx, "ssh-add-port");
+    assert!(cx.debug_bounds("port-editor-save").is_some());
+}
+
+#[gpui::test]
+fn switching_windows_interrupts_a_dialog_close(app: &mut TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(1024.), px(700.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::Appearance, window, cx);
+    });
+    cx.run_until_parked();
+    crate::app::interrupt_click(cx, "settings-cancel");
+    assert!(cx.debug_bounds("settings-dialog").is_some());
+    cx.deactivate_window();
+    let button = cx.debug_bounds("settings-cancel").unwrap().center();
+    cx.simulate_mouse_down(button, MouseButton::Left, Modifiers::default());
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_mouse_up(button, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("settings-dialog").is_none());
+}
+
+#[gpui::test]
+fn pending_forward_returns_save_test_and_enter_to_the_rule(app: &mut TestAppContext) {
+    let (_directory, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let form = show_ssh_rules(&owner, cx);
     click(cx, "ssh-add-port");
     cx.simulate_input("Preview");
     let rule_name = form.read_with(cx, |form, cx| {
@@ -255,7 +294,7 @@ fn ssh_editor_draft_keeps_probes_across_organization_changes(app: &mut TestAppCo
             }),
             std::time::Duration::from_millis(10),
         );
-        form.scroll_handle().unwrap().scroll_to_bottom();
+        form.scroll_handle().scroll_to_bottom();
         cx.notify();
     });
     cx.run_until_parked();
@@ -304,7 +343,7 @@ fn check_resume_editing(app: &mut TestAppContext, fail_save: bool) {
     let (name, scroll) = form.update_in(cx, |form, window, cx| {
         let name = form.inputs(cx).pop().unwrap();
         name.read(cx).focus_handle().focus(window, cx);
-        (name, form.scroll_handle().unwrap())
+        (name, form.scroll_handle())
     });
     cx.simulate_keystrokes("ctrl-a");
     cx.simulate_input("Server name");
@@ -336,6 +375,186 @@ fn check_resume_editing(app: &mut TestAppContext, fail_save: bool) {
     });
     cx.simulate_input("Revised");
     name.read_with(cx, |input, _| assert_eq!(input.value(), "Revised"));
+}
+
+fn save_trusted_gateway(path: &std::path::Path, ports: &[u16]) -> String {
+    use russh::keys::{Algorithm, PrivateKey};
+    use rustterm::config::KnownHosts;
+    let mut hosts = KnownHosts::default();
+    for &port in ports {
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        hosts
+            .trust(
+                "gateway.example",
+                port,
+                "ssh-ed25519",
+                &key.public_key().to_openssh().unwrap(),
+            )
+            .unwrap();
+    }
+    hosts.save(path).unwrap();
+    hosts.entries().last().unwrap().keys[0]
+        .fingerprint()
+        .unwrap()
+}
+
+#[gpui::test]
+fn removing_a_trusted_host_keeps_the_list_at_the_reviewed_position(app: &mut TestAppContext) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));
+    save_trusted_gateway(&path, &(2200..2224).collect::<Vec<_>>());
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_trust(window, cx);
+    });
+    cx.run_until_parked();
+    let position = cx.debug_bounds("trust-host-0").unwrap().center();
+    cx.simulate_mouse_move(position, None, Default::default());
+    for _ in 0..12 {
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-180.))),
+            ..Default::default()
+        });
+    }
+    cx.run_until_parked();
+    click(cx, "trust-remove-23");
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_REMOVE_TRUST));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("trust-host-23").is_none());
+    assert!(
+        cx.debug_bounds("trust-host-22").is_some(),
+        "scrolled back to the start"
+    );
+}
+
+#[gpui::test]
+fn trust_removal_reloads_a_key_changed_while_confirming_without_removing_it(
+    app: &mut TestAppContext,
+) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));
+    let old = save_trusted_gateway(&path, &[22]);
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_trust(window, cx);
+    });
+    cx.run_until_parked();
+    click(cx, "trust-remove-0");
+    let new = save_trusted_gateway(&path, &[22]);
+    assert_ne!(old, new);
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_REMOVE_TRUST));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("modal-error").is_some());
+    assert_eq!(
+        rustterm::config::KnownHosts::load(&path).unwrap().entries()[0].keys[0]
+            .fingerprint()
+            .unwrap(),
+        new
+    );
+    click(cx, "trust-copy-0-0");
+    let copied = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx));
+    assert_eq!(copied.as_deref(), Some(new.as_str()));
+}
+
+#[gpui::test]
+fn trust_filter_clear_keeps_composition_and_undo_restores_the_matching_host(
+    app: &mut TestAppContext,
+) {
+    use gpui::EntityInputHandler;
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));
+    let expected = save_trusted_gateway(&path, &[22, 2222]);
+    let filter = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_trust(window, cx);
+        ws.ui_for(window).dialog.initial_input(cx).unwrap()
+    });
+    cx.run_until_parked();
+    cx.simulate_input("gateway ");
+    filter.update_in(cx, |input, window, cx| {
+        input.replace_and_mark_text_in_range(None, "22", None, window, cx);
+    });
+    cx.run_until_parked();
+    click(cx, "clear-trust-filter");
+    assert!(filter.read_with(cx, |input, _| input.is_composing()));
+    click(cx, "trust-remove-0");
+    assert!(
+        !cx.has_pending_prompt(),
+        "a pending edit cannot confirm the previous result"
+    );
+    assert!(filter.read_with(cx, |input, _| input.is_composing()));
+    cx.simulate_keystrokes("escape");
+    cx.simulate_input("2222");
+    cx.run_until_parked();
+    for mouse in [true, false] {
+        assert!(cx.debug_bounds("trust-host-1").is_none());
+        if mouse {
+            click(cx, "clear-trust-filter");
+        } else {
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+        }
+        assert!(cx.debug_bounds("trust-host-1").is_some());
+        cx.simulate_keystrokes("ctrl-z");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("trust-host-1").is_none());
+        click(cx, "trust-copy-0-0");
+        let copied =
+            cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx));
+        assert_eq!(copied.as_deref(), Some(expected.as_str()));
+    }
+}
+
+#[gpui::test]
+fn trust_search_distinguishes_ports_and_copies_only_the_selected_fingerprint(
+    app: &mut TestAppContext,
+) {
+    use rustterm::config::KnownHosts;
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(510.), px(420.)));
+    let path = owner.read_with(cx, |ws, _| ws.path.join("known_hosts.toml"));
+    let expected = save_trusted_gateway(&path, &[22, 2222]);
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_trust(window, cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("trust-filter").is_some(),
+        "trusted hosts need a filter"
+    );
+    cx.simulate_input("GATEWAY 2222");
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("modal-error").is_none());
+    assert!(cx.debug_bounds("trust-host-1").is_none());
+    click(cx, "trust-copy-0-0");
+    let copied = cx.update(|_, cx| crate::app::clipboard::SelectionBuffer::Clipboard.read_text(cx));
+    assert_eq!(copied.as_deref(), Some(expected.as_str()));
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("missing");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("trust-no-results").is_some());
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("trust-host-1").is_some());
+    cx.simulate_input(&expected);
+    cx.run_until_parked();
+    click(cx, "trust-remove-0");
+    cx.simulate_prompt_answer(tr(i18n_key::COMMON_CANCEL));
+    cx.run_until_parked();
+    assert_eq!(KnownHosts::load(&path).unwrap().entries().len(), 2);
+    click(cx, "trust-remove-0");
+    cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_REMOVE_TRUST));
+    cx.run_until_parked();
+    let remaining = KnownHosts::load(&path).unwrap();
+    assert_eq!(remaining.entries().len(), 1);
+    assert_eq!(remaining.entries()[0].port, 22);
+    assert!(cx.debug_bounds("trust-no-results").is_some());
+    cx.simulate_keystrokes("escape escape");
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| assert!(ws.primary.ui.dialog.modal.is_none()));
 }
 
 #[gpui::test]
@@ -492,19 +711,22 @@ fn closing_a_pending_repository_draft_does_not_silently_discard_or_connect(
 ) {
     let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     let repository = workspace.update_in(cx, |ws, window, cx| {
+        window.activate_window();
         ws.config.app_lock.password_hash = Some("configured".into());
         ws.open_settings(SettingsSection::Sync, window, cx);
         let repository = ws.primary.ui.dialog.inputs(cx)[0].clone();
-        repository.update(cx, |field, cx| {
-            field.set_value("git@example.invalid:personal.git", cx)
-        });
+        repository.read(cx).focus_handle().focus(window, cx);
         repository
     });
-    workspace.update_in(cx, |ws, window, cx| {
-        ws.request_leave_modal(LeaveAction::CloseModal, window, cx);
-    });
+    cx.run_until_parked();
+    cx.simulate_input("git@example.invalid:personal.gix");
+    cx.simulate_keystrokes("shift-left");
+    cx.run_until_parked();
+    click(cx, "settings-cancel");
     assert!(cx.has_pending_prompt());
     cx.simulate_prompt_answer(tr(i18n_key::WORKSPACE_KEEP_EDITING));
+    cx.run_until_parked();
+    cx.simulate_keystrokes("t");
     cx.run_until_parked();
     cx.update(|window, cx| {
         assert_eq!(
@@ -857,6 +1079,35 @@ fn pending_settings_paste_stays_in_its_field_until_the_new_value_arrives(app: &m
 }
 
 #[gpui::test]
+fn a_held_space_cannot_save_settings_after_switching_windows_or_pressing_cancel(
+    app: &mut TestAppContext,
+) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    cx.simulate_resize(size(px(1024.), px(700.)));
+    owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.open_settings(SettingsSection::Appearance, window, cx);
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("Example Mono");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.primary.ui.dialog.save.focus(window, cx)
+    });
+    cx.simulate_keystrokes("space");
+    crate::app::switch_windows(cx);
+    crate::app::repeat_key(cx, "space");
+    cx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("space").unwrap(),
+    });
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, cx| assert!(!ws.modal_saving && ws.modal_dirty(cx)));
+    crate::app::interrupt_space_with_click(cx, "settings-cancel");
+    assert!(cx.has_pending_prompt());
+    owner.read_with(cx, |ws, cx| assert!(!ws.modal_saving && ws.modal_dirty(cx)));
+}
+
+#[gpui::test]
 fn settings_footer_tracks_edits_and_keeps_save_retries_available(app: &mut TestAppContext) {
     let (_directory, workspace, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(1024.), px(700.)));
@@ -993,6 +1244,103 @@ fn settings_drag_stays_in_the_window_and_resets_on_reopen(app: &mut TestAppConte
     cx.run_until_parked();
     cx.simulate_mouse_up(start, MouseButton::Left, modifiers);
     assert_eq!(cx.debug_bounds("settings-dialog"), Some(clamped));
+}
+
+#[gpui::test]
+fn testing_without_a_required_secret_focuses_the_matching_field(app: &mut TestAppContext) {
+    use crate::app::forms::CredentialChange;
+    use rustterm::config::{ElasticsearchAuth, ElasticsearchConfig, PveAuth, PveConfig, SshConfig};
+
+    for (profile, label) in [
+        (
+            Profile::ssh(
+                "SSH",
+                SshConfig {
+                    host: "host.invalid".into(),
+                    username: "user".into(),
+                    ..Default::default()
+                },
+            ),
+            i18n_key::WORKSPACE_PASSWORD,
+        ),
+        (
+            Profile::rdp(
+                "RDP",
+                RdpConfig {
+                    host: "host.invalid".into(),
+                    username: "user".into(),
+                    ..Default::default()
+                },
+            ),
+            i18n_key::WORKSPACE_PASSWORD,
+        ),
+        (
+            Profile::pve(
+                "PVE",
+                PveConfig {
+                    endpoint: "https://host.invalid:8006".into(),
+                    auth: PveAuth::ApiToken("user@pve!desktop".into()),
+                    ..Default::default()
+                },
+            ),
+            i18n_key::PVE_TOKEN_SECRET,
+        ),
+        (
+            Profile::elasticsearch(
+                "ES",
+                ElasticsearchConfig {
+                    endpoint: "https://host.invalid:9200".into(),
+                    auth: ElasticsearchAuth::ApiKey,
+                    ..Default::default()
+                },
+            ),
+            i18n_key::ES_ENCODED_API_KEY,
+        ),
+    ] {
+        let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+        cx.simulate_resize(size(px(940.), px(640.)));
+        let form = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.edit_profile(profile.into(), window, cx);
+            let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
+                panic!("expected profile editor");
+            };
+            form.clone()
+        });
+        cx.run_until_parked();
+        if form.read_with(cx, |form, _| form.kind != ConnectionKind::Rdp) {
+            click(cx, i18n_key::CONNECTIONS_ADVANCED_TAB);
+        }
+        click(cx, "test-profile");
+        cx.update(|window, cx| {
+            let form = form.read(cx);
+            assert!(
+                form.test.is_none(),
+                "{label} started a probe with no credential"
+            );
+            assert!(
+                form.inputs(cx).iter().any(|input| {
+                    let field = input.read(cx);
+                    field.focus_handle().is_focused(window)
+                        && field
+                            .validation_message()
+                            .is_some_and(|message| message.render().contains(tr(label)))
+                }),
+                "{label} did not receive the error and focus"
+            );
+            assert!(matches!(
+                form.credential_change(cx).unwrap(),
+                CredentialChange::Keep
+            ));
+        });
+        assert!(cx.debug_bounds("input-validation-error").is_some());
+        cx.simulate_input("draft");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("input-validation-error").is_none());
+        form.read_with(cx, |form, cx| {
+            assert!(matches!(form.credential_change(cx).unwrap(), CredentialChange::Store(secret) if secret.expose() == "draft"));
+        });
+    }
 }
 
 #[gpui::test]
@@ -1244,12 +1592,24 @@ fn password_prompt_fits_the_window_and_keeps_actions_within_reach(app: &mut Test
     let label = cx.debug_bounds("remember-secret-label").unwrap();
     cx.simulate_click(label.center(), Modifiers::default());
     assert_eq!(cx.debug_bounds("remember-secret-label"), Some(label));
-    cx.update(|_, cx| {
-        assert!(matches!(
-            &workspace.read(cx).primary.ui.dialog.modal,
-            Some(Modal::Auth { remember: true, .. })
-        ))
-    });
+    for repeated in [false, true] {
+        cx.simulate_keystrokes("space");
+        cx.deactivate_window();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        if repeated {
+            crate::app::repeat_key(cx, "space");
+        }
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        cx.update(|_, cx| {
+            assert!(matches!(
+                &workspace.read(cx).primary.ui.dialog.modal,
+                Some(Modal::Auth { remember: true, .. })
+            ))
+        });
+    }
     cx.simulate_keystrokes("space");
     cx.simulate_event(gpui::KeyUpEvent {
         keystroke: gpui::Keystroke::parse("space").unwrap(),

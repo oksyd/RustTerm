@@ -83,6 +83,7 @@ cargo build --release --locked --features rdp-enterprise
 <details>
 <summary>SSH tunnels, proxies, port forwarding, and VPNs</summary>
 
+- **SSH production protection** — Enable it on the SSH profile and reconnect. RustTerm starts a plain shell, disables monitoring, service discovery and command output caching, and requires confirmation for multiline pastes. Scrollback, SFTP and manual forwarding remain available. If a host key changes, verify the new fingerprint independently before removing the old entry in **Connections → Manage trusted hosts**.
 - **Tunnels** — Use jump hosts for SSH. Route RDP, Telnet, Proxmox VE, Redis, Elasticsearch, MySQL, PostgreSQL, or ClickHouse through a saved SSH profile. The SSH server resolves hostnames. RDP over SSH uses TCP.
 - **Port forwarding** — Open **Ports** in an SSH session. Host service discovery requires Linux and `ss`. To discover published Docker and Compose ports, the SSH user needs the Docker CLI and access to the Docker socket. Forwarding defaults to loopback. To share a service with a phone, select a LAN interface and scan the QR code.
 - **Proxy** — In **Network route**, choose **SOCKS5**, **HTTP CONNECT**, or **HTTPS CONNECT**. Enter `host:port` or `[IPv6]:port`. **Test proxy** opens a TCP tunnel to the target or first SSH jump host without signing in. The proxy resolves destination names. Use HTTPS CONNECT to encrypt proxy credentials. RDP uses TCP through these proxies.

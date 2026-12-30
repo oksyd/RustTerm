@@ -1,4 +1,4 @@
-use super::{CommandHistoryEvent, CommandHistoryView, CommandMenu, Execution, Selection};
+use super::{CommandHistoryEvent, CommandHistoryView, CommandMenu, Execution};
 use crate::app::ui::{self, Icon};
 use gpui::{
     AnyElement, App, ClipboardItem, Context, KeyDownEvent, KeyUpEvent, Pixels, Point, Window,
@@ -55,6 +55,11 @@ const ACTIONS: [(Action, &str, Icon); 4] = [
 ];
 
 impl CommandHistoryView {
+    fn output_focus(&self, target: Execution) -> Option<&gpui::FocusHandle> {
+        let (output, focus) = self.focused_output.as_ref()?;
+        (*output == target).then_some(focus)
+    }
+
     pub(super) fn open_menu(
         &mut self,
         run: Uuid,
@@ -63,36 +68,46 @@ impl CommandHistoryView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // Opening a menu on the output being read must not resume following new commands.
-        if self.run == Some(run) && self.selection == Selection::Reading(command) {
+        let target = Execution { run, command };
+        // Re-selecting the current command resets its scroll and output pin.
+        if self.selection_target() == Some(target) {
             self.sync(cx);
             self.pressed = None;
         } else {
             self.select(run, command, cx);
         }
-        let target = Execution { run, command };
-        let mut menu = CommandMenu {
-            target,
-            position,
-            index: 0,
-        };
         let Some(index) = ACTIONS
             .iter()
             .position(|(action, _, _)| self.command_for_action(target, *action, cx).is_ok())
         else {
             return;
         };
-        menu.index = index;
-        self.menu = Some(menu);
+        self.menu = Some(CommandMenu {
+            target,
+            position,
+            index,
+            // A second right-click can reopen the menu before focus returns to the preview.
+            return_to_output: self
+                .output_focus(target)
+                .is_some_and(|focus| self.resume_output || focus.is_focused(window)),
+        });
         self.menu_scroll.scroll_to_item(index);
         self.menu_focus.focus(window, cx);
         cx.notify();
     }
 
-    fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.menu = None;
+    pub(super) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
         self.pressed = None;
-        self.focus.focus(window, cx);
+        // Window deactivation blurs the menu without moving logical focus.
+        // Respect an explicit focus change to another control.
+        if self.menu_focus.is_focused(window) {
+            // The preview may have disappeared while the menu was open.
+            self.resume_output = menu.return_to_output;
+            self.focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -179,6 +194,12 @@ impl CommandHistoryView {
         );
         let enter = matches!(key, "enter" | "return") && !mods.modified();
         let space = key == "space" && !mods.modified() && self.menu.is_some();
+        // A different key cancels a pending activation. Overlapping Enter and
+        // Space must not arm the second key or confirm the first on release.
+        let interrupted = self
+            .pressed
+            .take_if(|pressed| !matches!(pressed, Pressed::Close) && !pressed.matches(key))
+            .is_some();
         if self.menu.is_none()
             && key != "escape"
             && !(self.focus.is_focused(window) && (copy || enter))
@@ -204,7 +225,7 @@ impl CommandHistoryView {
                 self.ensure_command_visible(cx);
             }
             self.run_action(target, Action::CopyCommand, window, cx);
-        } else if !event.is_held && (enter || space) && self.pressed.is_none() {
+        } else if !event.is_held && (enter || space) && !interrupted && self.pressed.is_none() {
             self.pressed = self.pending_activation(space, cx);
         }
         true
@@ -233,7 +254,7 @@ impl CommandHistoryView {
         };
         window.prevent_default();
         cx.stop_propagation();
-        if !window.is_window_active() {
+        if !window.is_window_active() || !ui::popup::accepts_modifiers(&event.keystroke) {
             return;
         }
         match pressed {
@@ -263,7 +284,6 @@ impl CommandHistoryView {
         let Some(menu) = self.menu else {
             return;
         };
-        self.pressed = None;
         let enabled =
             ACTIONS.map(|(action, _, _)| self.command_for_action(menu.target, action, cx).is_ok());
         if let Some(index) = ui::popup::next_index(event, menu.index, &enabled) {
@@ -295,7 +315,7 @@ impl CommandHistoryView {
             menu.index == index,
         )
         .when(reason.is_none(), |row| {
-            row.on_mouse_move(cx.listener(move |this, _, _, cx| {
+            row.on_mouse_move(ui::popup::select_on_hover(cx, move |this, _, cx| {
                 if let Some(menu) = &mut this.menu
                     && menu.index != index
                     && !matches!(this.pressed, Some(Pressed::Close))
@@ -350,6 +370,10 @@ impl CommandHistoryView {
             .w(width)
             .max_h(height)
             .track_focus(&self.menu_focus)
+            .map(ui::popup::cancel_on_interrupt(cx, |this, _| {
+                this.pressed
+                    .take_if(|key| matches!(key, Pressed::Menu { .. }));
+            }))
             .on_mouse_down_out(cx.listener(|this, event, window, cx| {
                 this.close_menu(window, cx);
                 ui::popup::consume_dismiss_click(event, window, cx);

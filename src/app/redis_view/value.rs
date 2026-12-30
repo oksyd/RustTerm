@@ -231,6 +231,7 @@ impl Access {
 /// flags for collection rows; the original response owns their bytes.
 #[derive(Default)]
 pub(super) struct Details {
+    pub(super) id: uuid::Uuid,
     pub(super) raw: Preview,
     pub(super) json: Option<Document>,
     pub(super) encoding: Option<&'static str>,
@@ -245,6 +246,7 @@ impl Details {
             return Self::default();
         };
         let mut details = Self {
+            id: uuid::Uuid::new_v4(),
             key: Access::text(key.and_then(|bytes| std::str::from_utf8(bytes).ok()), false),
             ..Self::default()
         };
@@ -339,11 +341,12 @@ mod tests {
     use gpui::{px, size};
     use rustterm::redis::KeyType;
 
-    #[gpui::test]
-    fn json_folding_retains_original_line_numbers_and_copy_bytes(app: &mut gpui::TestAppContext) {
-        let (view, cx) = redis_pane(app);
-        let raw = br#"{"group":["a",{"id":123}],"after":"yes"}"#;
-        cx.simulate_resize(size(px(1000.), px(570.)));
+    fn show_string(
+        view: &gpui::Entity<super::super::RedisView>,
+        cx: &mut gpui::VisualTestContext,
+        raw: &[u8],
+        ttl_ms: i64,
+    ) {
         view.update_in(cx, |view, _, cx| {
             view.set_layout_size((1000., 570.), cx);
             view.update_detail(
@@ -351,7 +354,7 @@ mod tests {
                 KeyInfo {
                     kind: KeyType::String,
                     data: KeyData::String(raw.to_vec()),
-                    ttl_ms: -1,
+                    ttl_ms,
                     length: raw.len() as u64,
                     next: None,
                 },
@@ -361,6 +364,79 @@ mod tests {
             cx.notify();
         });
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn raw_and_formatted_strings_keep_independent_reading_positions(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx) = redis_pane(app);
+        cx.simulate_resize(size(px(1000.), px(570.)));
+        let raw = serde_json::to_vec_pretty(&(0..120).collect::<Vec<_>>()).unwrap();
+        show_string(&view, cx, &raw, -1);
+        let switch = |cx: &mut gpui::VisualTestContext, id| {
+            let point = cx.debug_bounds(id).unwrap().center();
+            cx.simulate_click(point, Default::default());
+            cx.run_until_parked();
+        };
+        crate::app::json_view::scroll_preview(cx, 30);
+        let json = cx.debug_bounds("preview-line-33").unwrap();
+        switch(cx, "redis-preview-raw");
+        crate::app::json_view::scroll_preview(cx, 60);
+        let original = cx.debug_bounds("preview-line-63").unwrap();
+        switch(cx, "redis-preview-json");
+        assert_eq!(cx.debug_bounds("preview-line-33"), Some(json));
+        switch(cx, "redis-preview-raw");
+        assert_eq!(cx.debug_bounds("preview-line-63"), Some(original));
+    }
+
+    #[gpui::test]
+    fn refreshing_a_ttl_preserves_folds_only_for_unchanged_json(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        cx.simulate_resize(size(px(1000.), px(570.)));
+        let raw = br#"{"items":[1,2],"total":2}"#;
+        show_string(&view, cx, raw, 120_000);
+        let toggle = cx.debug_bounds("json-fold-2").unwrap().center();
+        cx.simulate_click(toggle, Default::default());
+        assert!(cx.debug_bounds("preview-line-3").is_none());
+        show_string(&view, cx, raw, 90_000);
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.doc.info.as_ref().unwrap().ttl_ms, 90_000)
+        });
+        assert!(
+            cx.debug_bounds("preview-line-3").is_none(),
+            "a TTL-only refresh expanded the array"
+        );
+        show_string(&view, cx, br#"{"items":[1,3],"total":2}"#, 80_000);
+        assert!(cx.debug_bounds("preview-line-3").is_some());
+    }
+
+    #[gpui::test]
+    fn refreshing_json_during_copy_does_not_copy_the_new_value(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        cx.simulate_resize(size(px(1000.), px(570.)));
+        show_string(&view, cx, br#"{"id":42}"#, -1);
+        let row = cx.debug_bounds("preview-line-2").unwrap();
+        cx.simulate_mouse_move(row.center(), None, Default::default());
+        let point = cx.debug_bounds("json-copy-2").unwrap().center();
+        cx.simulate_mouse_move(point, None, Default::default());
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("before".into()));
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        show_string(&view, cx, br#"{"id":99}"#, -1);
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        let clipboard =
+            |cx: &gpui::VisualTestContext| cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(clipboard(cx).as_deref(), Some("before"));
+        cx.simulate_click(point, Default::default());
+        assert_eq!(clipboard(cx).as_deref(), Some("99"));
+    }
+
+    #[gpui::test]
+    fn json_folding_retains_original_line_numbers_and_copy_bytes(app: &mut gpui::TestAppContext) {
+        let (view, cx) = redis_pane(app);
+        let raw = br#"{"group":["a",{"id":123}],"after":"yes"}"#;
+        cx.simulate_resize(size(px(1000.), px(570.)));
+        show_string(&view, cx, raw, -1);
         let group = cx.debug_bounds("json-fold-2").expect("group fold toggle");
         let after = cx.debug_bounds("preview-line-8").unwrap();
         cx.simulate_click(group.center(), Default::default());

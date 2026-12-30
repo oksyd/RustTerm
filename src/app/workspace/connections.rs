@@ -15,8 +15,7 @@ use gpui::prelude::*;
 use gpui::{App, Context, Entity, PromptLevel, Window};
 use rustterm::config::CredentialStore;
 use rustterm::config::{
-    AuthMethod, Connection, CredentialRef, KnownHosts, ProcessCredentialStore, Profile, Secret,
-    SshConfig, Uuid,
+    AuthMethod, Connection, CredentialRef, ProcessCredentialStore, Profile, Secret, SshConfig, Uuid,
 };
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::{Message, tr};
@@ -92,35 +91,55 @@ impl super::window_ui::DialogState {
         }
     }
 
-    pub(super) fn missing_auth_input(&self, cx: &App) -> Option<&Entity<TextInput>> {
-        let Some(Modal::Auth {
+    // Keep keyboard navigation and validation in the order of the visible fields.
+    pub(super) fn auth_inputs(&self) -> impl Iterator<Item = (&Entity<TextInput>, bool)> {
+        let mut fields = [None; 3];
+        if let Some(Modal::Auth {
             profile,
             secret,
             secondary_secret,
             tunnel,
+            auto_connect: false,
             ..
         }) = &self.modal
-        else {
-            return None;
-        };
-        std::iter::once((profile.as_ref(), secret))
-            .chain(
-                tunnel
-                    .iter()
-                    .map(|tunnel| (&tunnel.profile, &tunnel.secret)),
-            )
-            .find_map(|(profile, input)| {
-                (needs_password(profile)
+        {
+            let editable = |profile: &Profile, input: &Entity<TextInput>| {
+                super::auth_fields::credential(&profile.connection).is_some()
                     && self.credential_state(input) == CredentialState::Manual
-                    && input.read(cx).value().is_empty())
-                .then_some(input)
-            })
-            .or_else(|| {
-                secondary_secret.as_ref().filter(|field| {
-                    profile.connection.rdp_gateway_account().is_some()
-                        && field.read(cx).value().is_empty()
-                })
-            })
+            };
+            if editable(profile, secret) {
+                fields[0] = Some((secret, needs_password(profile)));
+            }
+            if let Some(input) = secondary_secret {
+                fields[1] = Some((input, profile.connection.rdp_gateway_account().is_some()));
+            }
+            if let Some(tunnel) = tunnel
+                && editable(&tunnel.profile, &tunnel.secret)
+            {
+                fields[2] = Some((&tunnel.secret, needs_password(&tunnel.profile)));
+            }
+        }
+        fields.into_iter().flatten()
+    }
+
+    pub(super) fn next_auth_input(
+        &self,
+        current: &Entity<TextInput>,
+        cx: &App,
+    ) -> Option<&Entity<TextInput>> {
+        let mut fields = self.auth_inputs();
+        let (_, required) = fields.find(|(field, _)| *field == current)?;
+        let input = current.read(cx);
+        if input.edit_rejected() || (required && input.value().is_empty()) {
+            return None;
+        }
+        fields.find_map(|(field, _)| field.read(cx).value().is_empty().then_some(field))
+    }
+
+    fn missing_auth_input(&self, cx: &App) -> Option<&Entity<TextInput>> {
+        self.auth_inputs().find_map(|(field, required)| {
+            (required && field.read(cx).value().is_empty()).then_some(field)
+        })
     }
 }
 impl Workspace {
@@ -782,6 +801,15 @@ impl Workspace {
             return None;
         };
         let saved = |id| self.config.profiles.iter().find(|item| item.id == id);
+        // A pending login holds a copy of the SSH policy, including for a tunnel.
+        // Editing protection does not change the account or its saved credentials.
+        let gateway = tunnel.as_ref().map_or(profile.as_ref(), |hop| &hop.profile);
+        if let Connection::Ssh(opened) = &gateway.connection
+            && let Some(Connection::Ssh(current)) = saved(gateway.id).map(|p| &p.connection)
+            && opened.production_protection != current.production_protection
+        {
+            return Some(i18n_key::CONNECTIONS_PRODUCTION_PENDING);
+        }
         if let Some(target) = saved_target
             && let Some(change) =
                 TargetChange::check(target, profile.vpn_profile, saved(profile.id))
@@ -1176,102 +1204,6 @@ fn route_matches(route: Option<&Profile>, profiles: &[Profile]) -> bool {
         if super::targets::gateway_matches(profiles, route.id, ssh, route.vpn_profile))
 }
 
-impl Workspace {
-    pub(super) fn open_trust(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closing {
-            return;
-        }
-        self.remember_popup_focus(window, cx);
-        self.dismiss_modal(cx);
-        self.primary.ui.dialog.modal = Some(Modal::Loading);
-        self.primary.ui.dialog.focus.focus(window, cx);
-        let generation = self.modal_generation;
-        let path = self.path.join("known_hosts.toml");
-        let task = cx
-            .background_executor()
-            .spawn(async move { KnownHosts::load(path) });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            crate::app::interaction::update_origin(&this, cx, |this, window, cx| {
-                if this.modal_generation != generation
-                    || !matches!(this.primary.ui.dialog.modal, Some(Modal::Loading))
-                {
-                    return;
-                }
-                match result {
-                    Ok(hosts) => this.primary.ui.dialog.modal = Some(Modal::Trust(hosts)),
-                    Err(error) => {
-                        this.notices
-                            .report(NoticeSource::Workspace, Message::from_error(error));
-                        this.dismiss_modal(cx);
-                        this.restore_popup_focus(window, cx);
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-    pub(super) fn forget_host(
-        &mut self,
-        host: String,
-        port: u16,
-        keys: Vec<rustterm::config::HostKey>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(permit) = self.host_state(window).prompts.acquire() else {
-            return;
-        };
-        let response = window.prompt(
-            PromptLevel::Warning,
-            &rustterm::trf!(i18n_key::WORKSPACE_REMOVE_TRUSTED_KEYS_FOR_HOST_PORT, host = host, port = port),
-            Some(tr(i18n_key::WORKSPACE_ONLY_THE_DISPLAYED_RECORDS_WILL_BE_REMOVED_VERIFY_THE_FINGERPRINT)),
-            &[tr(i18n_key::COMMON_CANCEL), tr(i18n_key::WORKSPACE_REMOVE_TRUST)],
-            cx,
-        );
-        let path = self.path.join("known_hosts.toml");
-        let generation = self.modal_generation;
-        cx.spawn_in(window, async move |this, cx| {
-            let accepted = response.await == Ok(1);
-            let valid = permit.is_valid();
-            drop(permit);
-            if !accepted || !valid {
-                return;
-            }
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    KnownHosts::remove_if_unchanged_and_save(&path, &host, port, &keys)?;
-                    KnownHosts::load(&path)
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if this.modal_generation != generation
-                    || !matches!(this.primary.ui.dialog.modal, Some(Modal::Trust(_)))
-                {
-                    if let Err(error) = result {
-                        this.notices
-                            .report(NoticeSource::Workspace, Message::from_error(error));
-                        cx.notify();
-                    }
-                    return;
-                }
-                match result {
-                    Ok(hosts) => {
-                        this.primary.ui.dialog.error = None;
-                        this.primary.ui.dialog.modal = Some(Modal::Trust(hosts));
-                    }
-                    Err(error) => this.primary.ui.dialog.error = Some(Message::from_error(error)),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-}
-
 #[cfg(test)]
 mod diagnosis_tests;
 
@@ -1310,6 +1242,109 @@ mod tests {
         config.profiles.extend([gateway, target.clone()]);
         let (directory, workspace, cx) = super::super::test_support::workspace(app, config);
         (directory, workspace, cx, target)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn tunneled_login_starts_at_the_first_visible_password(app: &mut gpui::TestAppContext) {
+        let (_directory, workspace, ref mut cx, target) = gateway_auth_prompt(app);
+        let (database, gateway) = workspace.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.open_profile_confirmed(target, None, None, window, cx);
+            let Some(Modal::Auth {
+                secret,
+                tunnel: Some(tunnel),
+                ..
+            }) = ws.modal_in(window)
+            else {
+                panic!("expected a tunneled login")
+            };
+            (secret.clone(), tunnel.secret.clone())
+        });
+        cx.run_until_parked();
+        cx.simulate_input("database");
+        cx.update(|_, cx| {
+            assert_eq!(database.read(cx).value(), "database");
+            assert!(gateway.read(cx).value().is_empty());
+        });
+        cx.simulate_keystrokes("enter");
+        cx.simulate_input("gateway");
+        cx.update(|_, cx| assert_eq!(gateway.read(cx).value(), "gateway"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn enter_visits_the_optional_sentinel_password_before_the_tunnel(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, workspace, ref mut cx, target) = gateway_auth_prompt(app);
+        let redis = Profile::redis(
+            "Cache",
+            RedisConfig {
+                topology: RedisTopology::Sentinel,
+                sentinel_service: Some("primary".into()),
+                ssh_profile: target.connection.ssh_profile(),
+                ..Default::default()
+            },
+        );
+        let (sentinel, tunnel) = workspace.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.profiles.push(redis.clone());
+            ws.open_profile_confirmed(redis, None, None, window, cx);
+            let Some(Modal::Auth {
+                secondary_secret: Some(sentinel),
+                tunnel: Some(tunnel),
+                ..
+            }) = ws.modal_in(window)
+            else {
+                panic!("expected Redis, Sentinel and SSH credentials")
+            };
+            (sentinel.clone(), tunnel.secret.clone())
+        });
+        cx.run_until_parked();
+        cx.simulate_input("redis");
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| assert!(sentinel.read(cx).focus_handle().is_focused(window)));
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| assert!(tunnel.read(cx).focus_handle().is_focused(window)));
+        cx.simulate_keystrokes("enter");
+        cx.update(|window, cx| {
+            assert!(sentinel.read(cx).validation_message().is_none());
+            assert!(tunnel.read(cx).validation_message().is_some());
+            assert!(tunnel.read(cx).focus_handle().is_focused(window));
+        });
+        workspace.update_in(cx, |ws, window, cx| {
+            ws.restore_focus(window, cx);
+            assert!(tunnel.read(cx).focus_handle().is_focused(window));
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn a_protection_change_invalidates_pending_ssh_and_tunnel_logins(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, workspace, ref mut cx, target) = gateway_auth_prompt(app);
+        workspace.update_in(cx, |ws, window, cx| {
+            let index = ws
+                .config
+                .profiles
+                .iter()
+                .position(|p| Some(p.id) == target.connection.ssh_profile())
+                .unwrap();
+            let gateway = ws.config.profiles[index].clone();
+            for profile in [gateway, target] {
+                ws.open_profile_confirmed(profile, None, None, window, cx);
+                assert!(ws.stale_login(ws.modal_in(window).unwrap(), cx).is_none());
+                let Connection::Ssh(ssh) = &mut ws.config.profiles[index].connection else {
+                    panic!("expected SSH gateway")
+                };
+                ssh.production_protection = !ssh.production_protection;
+                assert!(ws.stale_login(ws.modal_in(window).unwrap(), cx).is_some());
+                ws.authenticate(window, cx);
+                assert!(ws.modal_in(window).is_none());
+            }
+        });
     }
 
     #[cfg(target_os = "linux")]

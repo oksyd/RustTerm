@@ -32,9 +32,9 @@ pub use resources::{
     DiskUsage, MemoryUsage, NetworkUsage, ResourceClient, ResourceError, ResourceSnapshot,
 };
 pub use sftp::{
-    FileNameKey, SftpClient, SftpConflict, SftpConflictKind, SftpConflictPolicy, SftpDecision,
-    SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome, SftpTransferProgress,
-    SftpTransferState, local_transfer_path, sftp_filename_parts,
+    FileColumn, FileKey, FileNameKey, FileSort, SftpClient, SftpConflict, SftpConflictKind,
+    SftpConflictPolicy, SftpDecision, SftpEntry, SftpError, SftpTransfer, SftpTransferOutcome,
+    SftpTransferProgress, SftpTransferState, local_transfer_path, sftp_filename_parts,
 };
 pub use ssh::{
     DiscoveredService, DiscoveryStatus, ForwardController, ForwardRegistry, ForwardSettings,
@@ -61,6 +61,7 @@ use tokio::{
     runtime::Runtime,
     sync::{mpsc, oneshot},
 };
+use unicode_segmentation::UnicodeSegmentation;
 
 const COMMAND_CAPACITY: usize = 64;
 pub const MAX_INPUT_BYTES: usize = 64 * 1024;
@@ -143,9 +144,12 @@ impl SessionState {
     }
 }
 
-#[derive(Debug)]
+/// May contain secrets typed into an interactive program. Keep out of debug logs.
 pub enum Command {
-    Input(Vec<u8>),
+    /// Committed text only. Control keys and pasted content have separate paths.
+    Text(String),
+    /// One printable, possibly composed, character typed with Alt.
+    MetaText(String),
     Key {
         key: String,
         ctrl: bool,
@@ -153,6 +157,11 @@ pub enum Command {
         shift: bool,
     },
     Paste(String),
+    /// Approval belongs to the session shown when the preview opened.
+    ReviewedPaste {
+        run: uuid::Uuid,
+        text: String,
+    },
     InsertCommandDraft {
         id: u64,
     },
@@ -207,6 +216,7 @@ pub enum Command {
         extend: bool,
     },
     UpdateSelectionAt(crate::terminal::SelectionPoint),
+    DragSelection(crate::terminal::SelectionPointer),
     UpdateSelection {
         column: u16,
         row: u16,
@@ -242,7 +252,6 @@ pub enum Command {
     SetHighlight(bool),
     SetSelectionHighlight(bool),
     SetWordDelimiters(String),
-    SetCommandOutputCache(bool),
     SetTheme(crate::config::Theme),
     SetHistoryBudget {
         lines: usize,
@@ -256,6 +265,20 @@ pub enum Command {
 }
 
 impl Command {
+    pub fn is_terminal_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Text(_)
+                | Self::MetaText(_)
+                | Self::Key { .. }
+                | Self::Paste(_)
+                | Self::ReviewedPaste { .. }
+                | Self::InsertCommandDraft { .. }
+                | Self::AlternateScroll(_)
+                | Self::Mouse { .. }
+        )
+    }
+
     pub fn navigates_commands(&self) -> bool {
         matches!(
             self,
@@ -271,6 +294,7 @@ impl Command {
             Self::BeginSelection { .. }
                 | Self::BeginSelectionAt { .. }
                 | Self::UpdateSelectionAt(..)
+                | Self::DragSelection(..)
                 | Self::UpdateSelection { .. }
                 | Self::SelectAll
                 | Self::SelectCommandOutput { .. }
@@ -287,6 +311,8 @@ pub enum SendError {
     PasteReviewRequired,
     #[error("{}", crate::i18n::tr(i18n_key::TERMINAL_INVALID_SHELL_ACTION))]
     InvalidShellAction,
+    #[error("{}", crate::i18n::tr(i18n_key::TERMINAL_INVALID_TEXT_INPUT))]
+    InvalidText,
     #[error(
         "{}",
         crate::i18n::tr(i18n_key::CONNECTIONS_THE_SESSION_INPUT_QUEUE_IS_FULL_PLEASE_RETRY_LATER)
@@ -348,6 +374,7 @@ impl ResizeReceipt {
 
 enum ActorCommand {
     User(Command),
+    Shell(String),
     CopySelection {
         read: fn(&Terminal) -> Option<String>,
         reply: oneshot::Sender<Option<String>>,
@@ -382,8 +409,18 @@ impl Session {
         rows: u16,
         history: usize,
     ) -> Result<(Self, Terminal, mpsc::Receiver<ActorCommand>)> {
+        Self::create_with_protection(columns, rows, history, SessionProtection::Standard)
+    }
+
+    fn create_with_protection(
+        columns: u16,
+        rows: u16,
+        history: usize,
+        protection: SessionProtection,
+    ) -> Result<(Self, Terminal, mpsc::Receiver<ActorCommand>)> {
         validate_size(columns, rows)?;
-        let terminal = Terminal::new(columns, rows, history);
+        let mut terminal = Terminal::new(columns, rows, history);
+        terminal.set_command_output_cache(protection.cache_command_output(true));
         let shared = Shared::new(&terminal);
         budget::register(&shared);
         let (commands, receiver) = mpsc::channel(COMMAND_CAPACITY);
@@ -391,7 +428,7 @@ impl Session {
             Self {
                 commands,
                 shared,
-                protection: SessionProtection::Standard,
+                protection,
             },
             terminal,
             receiver,
@@ -421,8 +458,12 @@ impl Session {
             crate::i18n::tr(i18n_key::CONNECTIONS_SSH_HOST_PORT_AND_USERNAME_ARE_REQUIRED)
         );
         let runtime = runtime()?;
-        let (mut handle, terminal, commands) = Self::create(columns, rows, history)?;
-        handle.protection = options.production_protection.into();
+        let (handle, terminal, commands) = Self::create_with_protection(
+            columns,
+            rows,
+            history,
+            options.production_protection.into(),
+        )?;
         runtime.spawn(crate::connection_progress::Progress::inherit(ssh::run(
             options,
             terminal,
@@ -494,34 +535,32 @@ impl Session {
         )));
         Ok(handle)
     }
-    /// Nonblocking admission. Errors mean that the command was not accepted.
-    pub fn send(&self, command: Command) -> std::result::Result<(), SendError> {
-        self.send_checked(command, false)
-    }
-
     pub fn protection(&self) -> SessionProtection {
         self.protection
+    }
+
+    /// A preference for future completions, independent of input backpressure.
+    pub fn set_command_output_cache(&self, enabled: bool) {
+        self.shared.cache_command_output.store(
+            self.protection.cache_command_output(enabled),
+            Ordering::Release,
+        );
     }
 
     pub fn send_shell_action(&self, action: ShellAction) -> std::result::Result<(), SendError> {
         if !self.protection.allows_enhancements() {
             return Err(SendError::Protected);
         }
+        self.check_input()?;
         let command = action.command().ok_or(SendError::InvalidShellAction)?;
-        self.send(Command::Input(command.into_bytes()))
+        if command.len() > MAX_INPUT_BYTES {
+            return Err(SendError::TooLarge);
+        }
+        self.enqueue(ActorCommand::Shell(command))
     }
 
-    /// Call only after a preview has been approved for this exact session.
-    /// The UI must discard approval when its target session changes.
-    pub fn paste_confirmed(&self, text: String) -> std::result::Result<(), SendError> {
-        self.send_checked(Command::Paste(text), true)
-    }
-
-    fn send_checked(
-        &self,
-        command: Command,
-        paste_confirmed: bool,
-    ) -> std::result::Result<(), SendError> {
+    /// Nonblocking admission. Errors mean that the command was not accepted.
+    pub fn send(&self, command: Command) -> std::result::Result<(), SendError> {
         if self.shared.actor_stop.is_cancelled() {
             return Err(SendError::Closed);
         }
@@ -538,31 +577,17 @@ impl Session {
                 .ok_or(SendError::NoHostKeyPrompt)?;
             return reply.send(accept).map_err(|_| SendError::NoHostKeyPrompt);
         }
-        let input = matches!(
-            command,
-            Command::Input(_)
-                | Command::Key { .. }
-                | Command::Paste(_)
-                | Command::InsertCommandDraft { .. }
-                | Command::AlternateScroll(_)
-                | Command::Mouse { .. }
-                | Command::Focus(_)
-        );
-        if input && (self.shared.io_stop.is_cancelled() || self.state() != SessionState::Connected)
-        {
-            return Err(SendError::NotConnected);
-        }
-        if input && self.zmodem_status().is_some_and(|s| s.is_active()) {
-            return Err(SendError::TransferBusy);
+        if command.is_terminal_input() || matches!(command, Command::Focus(_)) {
+            self.check_input()?;
         }
         match &command {
             Command::SetWordDelimiters(text) if !crate::terminal::valid_word_delimiters(text) => {
                 return Err(SendError::InvalidWordDelimiters);
             }
-            Command::Input(bytes) if bytes.len() > MAX_INPUT_BYTES => {
-                return Err(SendError::TooLarge);
-            }
-            Command::Paste(text)
+            Command::Text(text)
+            | Command::MetaText(text)
+            | Command::Paste(text)
+            | Command::ReviewedPaste { text, .. }
             | Command::Key { key: text, .. }
             | Command::Search { query: text, .. }
             | Command::SearchScoped { query: text, .. }
@@ -570,24 +595,44 @@ impl Session {
             {
                 return Err(SendError::TooLarge);
             }
+            Command::Text(text) | Command::MetaText(text) | Command::Key { key: text, .. }
+                if text.chars().any(char::is_control) =>
+            {
+                return Err(SendError::InvalidText);
+            }
+            // Meta adds ESC on the wire. Never accept a whole escape sequence as one key.
+            Command::MetaText(text) if text.graphemes(true).take(2).count() != 1 => {
+                return Err(SendError::InvalidText);
+            }
+            Command::Paste(text) if self.protection.requires_paste_review(text) => {
+                return Err(SendError::PasteReviewRequired);
+            }
+            Command::ReviewedPaste { run, .. } if *run != self.id() => {
+                return Err(SendError::PasteReviewRequired);
+            }
             _ => {}
         }
-        if let Command::Paste(text) = &command
-            && !paste_confirmed
-            && self.protection.requires_paste_review(text)
-        {
-            return Err(SendError::PasteReviewRequired);
+        self.enqueue(ActorCommand::User(command))
+    }
+
+    fn check_input(&self) -> std::result::Result<(), SendError> {
+        if self.shared.io_stop.is_cancelled() || self.state() != SessionState::Connected {
+            return Err(SendError::NotConnected);
         }
-        let tracked = is_user_input(&command);
+        if self.zmodem_status().is_some_and(|s| s.is_active()) {
+            return Err(SendError::TransferBusy);
+        }
+        Ok(())
+    }
+
+    fn enqueue(&self, command: ActorCommand) -> std::result::Result<(), SendError> {
+        let tracked = command.tracks_input();
         if tracked {
             self.shared
                 .unacknowledged_inputs
                 .fetch_add(1, Ordering::AcqRel);
         }
-        let result = self
-            .commands
-            .try_send(ActorCommand::User(command))
-            .map_err(map_send_error);
+        let result = self.commands.try_send(command).map_err(map_send_error);
         if tracked && result.is_err() {
             self.shared.input_completed();
         }
@@ -760,10 +805,7 @@ impl Session {
             .cloned()
     }
     pub fn resources(&self) -> Option<ResourceClient> {
-        if !self.protection.allows_enhancements()
-            || self.shared.io_stop.is_cancelled()
-            || self.state() != SessionState::Connected
-        {
+        if self.shared.io_stop.is_cancelled() || self.state() != SessionState::Connected {
             return None;
         }
         self.shared
@@ -935,14 +977,20 @@ impl Drop for Session {
         self.close();
     }
 }
-fn is_user_input(command: &Command) -> bool {
-    match command {
-        Command::Input(bytes) => !bytes.is_empty(),
-        Command::Key { key, .. } => !key.is_empty(),
-        Command::Paste(text) => !text.is_empty(),
-        Command::InsertCommandDraft { .. } => true,
-        Command::AlternateScroll(lines) => *lines != 0,
-        _ => false,
+impl ActorCommand {
+    fn tracks_input(&self) -> bool {
+        match self {
+            Self::User(
+                Command::Text(text)
+                | Command::MetaText(text)
+                | Command::Paste(text)
+                | Command::ReviewedPaste { text, .. }
+                | Command::Key { key: text, .. },
+            ) => !text.is_empty(),
+            Self::User(Command::InsertCommandDraft { .. }) | Self::Shell(_) => true,
+            Self::User(Command::AlternateScroll(lines)) => *lines != 0,
+            _ => false,
+        }
     }
 }
 fn validate_size(columns: u16, rows: u16) -> std::result::Result<(), SendError> {
@@ -976,6 +1024,64 @@ pub(crate) fn runtime() -> Result<&'static Runtime> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paste_reviewed_for_a_previous_run_cannot_reach_its_replacement() {
+        let (first, _, _queue) =
+            Session::create_with_protection(80, 24, 10, SessionProtection::Production).unwrap();
+        let reviewed_run = first.id();
+        first.close();
+        let (replacement, _, mut queue) =
+            Session::create_with_protection(80, 24, 10, SessionProtection::Production).unwrap();
+        replacement.shared.transition(LifecycleEvent::Connected);
+        assert_ne!(reviewed_run, replacement.id());
+        assert_eq!(
+            replacement.send(Command::ReviewedPaste {
+                run: reviewed_run,
+                text: "first\nsecond".into()
+            }),
+            Err(SendError::PasteReviewRequired)
+        );
+        assert!(queue.try_recv().is_err());
+    }
+
+    #[test]
+    fn meta_input_accepts_one_composed_key_but_not_a_sequence() {
+        let (session, _, mut commands) =
+            Session::create_with_protection(80, 24, 10, SessionProtection::Production).unwrap();
+        session.shared.transition(LifecycleEvent::Connected);
+        assert_eq!(
+            session.send(Command::MetaText("[201~".into())),
+            Err(SendError::InvalidText)
+        );
+        assert!(commands.try_recv().is_err());
+        session.send(Command::MetaText("e\u{301}".into())).unwrap();
+        assert!(commands.try_recv().is_ok());
+    }
+
+    #[test]
+    fn text_cannot_submit_commands_or_send_control_sequences_as_ordinary_typing() {
+        let (session, _terminal, mut receiver) =
+            Session::create_with_protection(80, 24, 10, SessionProtection::Production).unwrap();
+        session.shared.transition(LifecycleEvent::Connected);
+        for text in ["first\nsecond", "first\r", "\x1b[201~", "cmd\x03"] {
+            for command in [
+                Command::Text(text.into()),
+                Command::MetaText(text.into()),
+                Command::Key {
+                    key: text.into(),
+                    ctrl: false,
+                    alt: true,
+                    shift: false,
+                },
+            ] {
+                assert_eq!(session.send(command), Err(SendError::InvalidText));
+            }
+        }
+        assert!(receiver.try_recv().is_err());
+        session.send(Command::Text("输入".into())).unwrap();
+        assert!(receiver.try_recv().is_ok());
+    }
 
     #[test]
     fn files_can_rebind_only_while_the_authenticated_session_accepts_channels() {
@@ -1019,7 +1125,7 @@ mod tests {
                 commands,
                 shared: shared.clone(),
             };
-            session.send(Command::Input(b"pending".to_vec())).unwrap();
+            session.send(Command::Text("pending".into())).unwrap();
             let waker = Waker::from(Arc::new(InputLossOnCancel(shared.clone())));
             let mut cancellation = pin!(shared.io_stop.cancelled());
             assert!(
@@ -1057,15 +1163,15 @@ mod tests {
             commands,
             shared: shared.clone(),
         };
-        session.send(Command::Input(b"first".to_vec())).unwrap();
+        session.send(Command::Text("first".into())).unwrap();
         assert_eq!(
-            session.send(Command::Input(b"second".to_vec())),
+            session.send(Command::Text("second".into())),
             Err(SendError::Busy)
         );
         assert_eq!(shared.unacknowledged_inputs.load(Ordering::Acquire), 1);
         shared.io_stop.cancel();
         assert_eq!(
-            session.send(Command::Input(b"third".to_vec())),
+            session.send(Command::Text("third".into())),
             Err(SendError::NotConnected)
         );
         assert_eq!(shared.unacknowledged_inputs.load(Ordering::Acquire), 1);

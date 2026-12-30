@@ -4,10 +4,13 @@ use gpui::{AnyElement, Context, Entity, KeyDownEvent, Window, div, prelude::*, p
 use rustterm::{
     config::Uuid,
     i18n::{messages as key, tr},
+    session::Command,
 };
 
 pub(super) struct PastePreview {
     pub input: Entity<TextInput>,
+    // Tab retires pending clicks, so focus must survive rebuilding the button row.
+    pub trim_focus: gpui::FocusHandle,
     pub cancel_focus: gpui::FocusHandle,
     pub confirm_focus: gpui::FocusHandle,
     pub scroll: gpui::ScrollHandle,
@@ -17,10 +20,18 @@ pub(super) struct PastePreview {
     pub filtered: bool,
     pub send_error: Option<rustterm::i18n::Message>,
     pub confirm_pressed: bool,
+    pub actions_revision: u64,
     pub _input_subscriptions: [gpui::Subscription; 3],
 }
 
 impl PastePreview {
+    // GPUI retains mouse presses by element ID across redraws. Retire the
+    // whole row along with a held Ctrl+Enter when the review is interrupted.
+    pub(super) fn interrupt_actions(&mut self) {
+        self.confirm_pressed = false;
+        self.actions_revision = self.actions_revision.wrapping_add(1);
+    }
+
     fn cycle_focus(&self, backwards: bool, window: &mut Window, cx: &mut gpui::App) {
         let editor = self.input.read(cx).focus_handle();
         let last = if self.can_confirm(cx) {
@@ -74,14 +85,18 @@ impl TerminalView {
             && self
                 .runs
                 .get(self.viewed_run)
-                .is_some_and(|run| run.id() == preview.run)
-            && self.is_running();
+                .is_some_and(|run| run.id() == preview.run);
+        // A disconnect on this same run is a send error. Keep the draft available to copy.
         if confirm && valid {
             if !preview.can_confirm(cx) {
                 return;
             }
-            let text = preview.input.read(cx).value().to_owned();
-            if !self.send_confirmed_paste(text, cx) {
+            let paste = Command::ReviewedPaste {
+                run: preview.run,
+                text: preview.input.read(cx).value().to_owned(),
+            };
+            self.flush_motion(cx);
+            if !self.send_input(paste, cx) {
                 return;
             }
         }
@@ -107,7 +122,7 @@ impl TerminalView {
             && (key.modifiers == gpui::Modifiers::default()
                 || key.modifiers == gpui::Modifiers::shift())
         {
-            preview.confirm_pressed = false;
+            preview.interrupt_actions();
             // An unhandled Tab can replace the IME preedit with a literal tab.
             if !input.has_pending_input() {
                 preview.cycle_focus(key.modifiers.shift, window, cx);
@@ -162,9 +177,11 @@ impl TerminalView {
         &self,
         preview: &PastePreview,
         compact: bool,
+        window: &Window,
         cx: &Context<Self>,
-    ) -> gpui::Div {
+    ) -> gpui::Stateful<gpui::Div> {
         let enabled = preview.can_confirm(cx);
+        let can_trim = preview.trim_at(cx).is_some();
         let buttons = div()
             .flex()
             .flex_grow(1.)
@@ -173,6 +190,7 @@ impl TerminalView {
             .gap(px(ui::metrics::GAP))
             .child(
                 ui::text_button("paste-cancel", key::COMMON_CANCEL, ui::ButtonStyle::Neutral)
+                    .debug_selector(|| "paste-cancel".into())
                     .track_focus(&preview.cancel_focus)
                     .on_click(
                         cx.listener(|this, _, window, cx| this.finish_paste(false, window, cx)),
@@ -190,11 +208,10 @@ impl TerminalView {
                 .tooltip(ui::hint("Ctrl+Enter"))
                 .on_click(cx.listener(|this, _, window, cx| this.finish_paste(true, window, cx))),
             );
-        div()
-            .flex()
+        ui::form_actions([&preview.input], window, cx)
+            .id(("paste-actions", preview.actions_revision))
             .flex_shrink_0()
             .flex_wrap()
-            .map(ui::preserve_input_focus)
             .items_center()
             .gap(px(ui::metrics::GAP))
             .child(
@@ -206,8 +223,9 @@ impl TerminalView {
                         key::TERMINAL_REMOVE_TRAILING_NEWLINES
                     },
                     ui::ButtonStyle::Neutral,
-                    preview.trim_at(cx).is_some(),
+                    can_trim,
                 )
+                .track_focus(&preview.trim_focus.clone().tab_stop(can_trim))
                 .debug_selector(|| "paste-trim-newline".into())
                 .when(compact, |button| {
                     button.tooltip(ui::hint(tr(key::TERMINAL_REMOVE_TRAILING_NEWLINES)))
@@ -292,7 +310,7 @@ impl TerminalView {
             .gap(px(ui::metrics::GAP))
             .p(inset)
             .child(ui::scrollable(body, Some(preview.scroll.clone())))
-            .child(self.paste_actions(preview, compact, cx));
+            .child(self.paste_actions(preview, compact, window, cx));
         Some(
             div()
                 .absolute()
@@ -304,9 +322,14 @@ impl TerminalView {
                 .justify_center()
                 .bg(gpui::rgba(0x00000080))
                 .p(inset)
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .map(ui::popup::cancel_on_interrupt(cx, |this, _| {
+                    if let Some(preview) = &mut this.paste_preview {
+                        preview.confirm_pressed = false;
+                    }
+                }))
                 .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
                 .on_mouse_move(|_, _, cx| cx.stop_propagation())
-                .on_scroll(|_, _, cx| cx.stop_propagation())
                 .capture_key_down(cx.listener(Self::paste_preview_key))
                 .capture_key_up(cx.listener(Self::paste_preview_key_up))
                 .child(card)
@@ -439,6 +462,24 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tab_from_the_paste_editor_keeps_trim_keyboard_accessible(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
+        cx.simulate_keystrokes("tab");
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("enter").unwrap(),
+        });
+        cx.update(|window, cx| {
+            let preview = pane.read(cx).paste_preview.as_ref().unwrap();
+            let editor = preview.input.read(cx);
+            assert_eq!(editor.value(), "first\nsecond");
+            assert!(editor.focus_handle().is_focused(window));
+        });
+    }
+
+    #[gpui::test]
     fn paste_review_skips_disabled_actions_when_cycling_focus(app: &mut gpui::TestAppContext) {
         let (_dir, _server, pane, ref mut cx) = open_preview(app);
         let editor = pane.read_with(cx, |view, cx| {
@@ -462,6 +503,9 @@ mod tests {
             });
         }
         cx.simulate_keystrokes("shift-tab enter");
+        // Terminal output can redraw the review before the key is released.
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("enter").unwrap(),
         });
@@ -575,6 +619,86 @@ mod tests {
         cx.simulate_event(gpui::KeyUpEvent {
             keystroke: gpui::Keystroke::parse("ctrl-enter").unwrap(),
         });
+    }
+
+    #[gpui::test]
+    fn ssh_disconnect_keeps_an_unsent_paste_available_to_copy(app: &mut gpui::TestAppContext) {
+        let (_dir, server, pane, ref mut cx) = open_preview(app);
+        cx.simulate_input("edited ");
+        drop(server);
+        super::super::test_support::wait_for_terminal(&pane, cx, "SSH disconnect", |view, _| {
+            !view.is_running()
+        });
+        confirm(cx);
+        pane.read_with(cx, |view, _| {
+            let preview = view.paste_preview.as_ref().expect("unsent edits were lost");
+            let error = preview.send_error.as_ref().expect("missing paste error");
+            assert!(
+                error
+                    .render()
+                    .contains(tr(key::CONNECTIONS_THE_SESSION_IS_NOT_CONNECTED))
+            );
+        });
+        cx.simulate_keystrokes("ctrl-a ctrl-c");
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text())
+                .as_deref(),
+            Some("edited first\nsecond\n")
+        );
+        cx.simulate_keystrokes("escape");
+        pane.read_with(cx, |view, _| assert!(view.paste_preview.is_none()));
+    }
+
+    #[gpui::test]
+    fn held_paste_actions_cannot_act_on_an_edited_draft(app: &mut gpui::TestAppContext) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            pane.update_in(cx, |view, window, cx| {
+                view.paste_text("first\nsecond\n".into(), window, cx);
+            });
+            cx.run_until_parked();
+            for (button, draft) in [
+                ("paste-confirm", "edited\none\n"),
+                ("paste-trim-newline", "edited\ntwo\n"),
+                ("paste-cancel", "edited\nthree\n"),
+            ] {
+                let point = cx.debug_bounds(button).unwrap().center();
+                cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+                let input = pane.read_with(cx, |view, _| {
+                    view.paste_preview.as_ref().unwrap().input.clone()
+                });
+                input.update_in(cx, |input, window, cx| {
+                    let end = input.value().encode_utf16().count();
+                    input.replace_text_in_range(Some(0..end), draft, window, cx);
+                });
+                cx.run_until_parked();
+                assert!(cx.debug_bounds(button).unwrap().contains(&point));
+                cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+                cx.run_until_parked();
+                pane.read_with(cx, |view, cx| {
+                    let preview = view.paste_preview.as_ref().expect(button);
+                    assert_eq!(preview.input.read(cx).value(), draft, "{button}");
+                });
+            }
+            let paste = cx.debug_bounds("paste-confirm").unwrap().center();
+            cx.simulate_click(paste, Default::default());
+            assert!(pane.read_with(cx, |view, _| view.paste_preview.is_none()));
+        });
+        assert_eq!(sent, b"edited\r\nthree\r\n");
+    }
+
+    #[gpui::test]
+    fn held_paste_does_not_survive_window_deactivation(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
+        let point = cx.debug_bounds("paste-confirm").unwrap().center();
+        cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+        cx.deactivate_window();
+        cx.run_until_parked();
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+        assert!(pane.read_with(cx, |view, _| view.paste_preview.is_some()));
+        cx.simulate_click(point, Default::default());
+        assert!(pane.read_with(cx, |view, _| view.paste_preview.is_none()));
     }
 
     #[gpui::test]
@@ -735,6 +859,93 @@ mod tests {
     }
 
     #[gpui::test]
+    fn paste_button_requires_a_fresh_press_after_focus_moves(app: &mut gpui::TestAppContext) {
+        let (_dir, _server, pane, ref mut cx) = open_preview(app);
+        cx.simulate_keystrokes("shift-tab");
+        cx.run_until_parked();
+        let release = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+        };
+        crate::app::repeat_key(cx, "enter");
+        release(cx);
+        assert!(pane.read_with(cx, |view, _| view.paste_preview.is_some()));
+        cx.simulate_keystrokes("enter");
+        release(cx);
+        assert!(pane.read_with(cx, |view, _| view.paste_preview.is_none()));
+    }
+
+    #[gpui::test]
+    fn tabbing_to_cancel_interrupts_a_mouse_press_on_paste(app: &mut gpui::TestAppContext) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            pane.update_in(cx, |view, window, cx| {
+                view.paste_text("echo ok\n".into(), window, cx);
+            });
+            cx.run_until_parked();
+            let paste = cx.debug_bounds("paste-confirm").unwrap().center();
+            cx.simulate_mouse_down(paste, gpui::MouseButton::Left, Default::default());
+            cx.simulate_keystrokes("tab tab");
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let preview = pane.read(cx).paste_preview.as_ref().unwrap();
+                assert!(preview.cancel_focus.is_focused(window));
+            });
+            let release = paste + gpui::point(px(1.), px(0.));
+            cx.simulate_mouse_move(release, gpui::MouseButton::Left, Default::default());
+            cx.simulate_mouse_up(release, gpui::MouseButton::Left, Default::default());
+            assert!(pane.read_with(cx, |view, _| view.paste_preview.is_some()));
+            cx.simulate_keystrokes("enter");
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+            assert!(pane.read_with(cx, |view, _| view.paste_preview.is_none()));
+        });
+        assert!(sent.is_empty(), "command sent while cancelling: {sent:?}");
+    }
+
+    #[gpui::test]
+    fn pressing_cancel_interrupts_a_keyboard_press_on_paste(app: &mut gpui::TestAppContext) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            pane.update_in(cx, |view, window, cx| {
+                view.paste_text("echo ok\n".into(), window, cx);
+            });
+            cx.run_until_parked();
+            cx.simulate_keystrokes("shift-tab");
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                let preview = pane.read(cx).paste_preview.as_ref().unwrap();
+                assert!(preview.confirm_focus.is_focused(window));
+            });
+            crate::app::interrupt_space_with_click(cx, "paste-cancel");
+            assert!(pane.read_with(cx, |view, _| view.paste_preview.is_none()));
+        });
+        assert!(
+            sent.is_empty(),
+            "command sent while pressing Cancel: {sent:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn pressing_trim_cancels_a_held_paste_before_mouse_up(app: &mut gpui::TestAppContext) {
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            pane.update_in(cx, |view, window, cx| {
+                view.paste_text("echo ok\n".into(), window, cx);
+            });
+            cx.run_until_parked();
+            let trim = cx.debug_bounds("paste-trim-newline").unwrap().center();
+            cx.simulate_keystrokes("ctrl-enter");
+            cx.simulate_mouse_down(trim, gpui::MouseButton::Left, Default::default());
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+            cx.simulate_mouse_up(trim, gpui::MouseButton::Left, Default::default());
+            confirm(cx);
+        });
+        assert_eq!(sent, b"echo ok");
+    }
+
+    #[gpui::test]
     fn trimming_a_paste_returns_focus_for_a_fresh_confirmation(app: &mut gpui::TestAppContext) {
         let (_dir, _server, pane, ref mut cx) = open_preview(app);
         cx.simulate_keystrokes("ctrl-enter");
@@ -756,19 +967,59 @@ mod tests {
     }
 
     #[gpui::test]
-    fn paste_release_after_blur_or_edit_does_not_approve_the_preview(
-        app: &mut gpui::TestAppContext,
-    ) {
+    fn scrolling_a_script_requires_a_fresh_paste_confirmation(app: &mut gpui::TestAppContext) {
+        let script = "echo review\n".repeat(48);
+        let sent = super::super::test_support::capture_terminal_input(app, |pane, cx, _| {
+            pane.update_in(cx, |view, window, cx| {
+                view.paste_text(script.clone(), window, cx);
+            });
+            cx.run_until_parked();
+            let (editor, body) = pane.read_with(cx, |view, _| {
+                let review = view.paste_preview.as_ref().unwrap();
+                (review.input.clone(), review.scroll.clone())
+            });
+            let before = editor.read_with(cx, |input, _| input.scroll_offset());
+            cx.simulate_keystrokes("ctrl-enter");
+            cx.simulate_event(gpui::ScrollEvent {
+                position: body.bounds().center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-90.))),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            assert_ne!(
+                editor.read_with(cx, |input, _| input.scroll_offset()),
+                before
+            );
+            cx.simulate_event(gpui::KeyUpEvent {
+                keystroke: gpui::Keystroke::parse("enter").unwrap(),
+            });
+            pane.read_with(cx, |view, cx| {
+                let review = view
+                    .paste_preview
+                    .as_ref()
+                    .expect("scrolling interrupted confirmation");
+                assert_eq!(review.input.read(cx).value(), script);
+            });
+            confirm(cx);
+        });
+        assert_eq!(sent, script.replace('\n', "\r\n").as_bytes());
+    }
+
+    #[gpui::test]
+    fn interrupted_paste_release_does_not_approve_the_preview(app: &mut gpui::TestAppContext) {
         let (_dir, _server, pane, ref mut cx) = open_preview(app);
         let input = pane.read_with(cx, |view, _| {
             view.paste_preview.as_ref().unwrap().input.clone()
         });
-        for change in ["blur", "edit"] {
+        for change in ["blur", "modifier", "edit"] {
             cx.simulate_keystrokes("ctrl-enter");
             if change == "blur" {
                 cx.update(|window, cx| window.blur(cx));
                 cx.run_until_parked();
                 cx.update(|window, cx| input.read(cx).focus_handle().focus(window, cx));
+            } else if change == "modifier" {
+                cx.simulate_modifiers_change(gpui::Modifiers::shift());
+                cx.simulate_modifiers_change(Default::default());
             } else {
                 cx.simulate_input("x");
             }

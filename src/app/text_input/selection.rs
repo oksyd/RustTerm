@@ -21,7 +21,8 @@ pub(super) enum Interaction {
     Drag {
         unit: Unit,
         origin: Range<usize>,
-        edge: Option<(Point<Pixels>, Instant)>,
+        pointer: Point<Pixels>,
+        edge: Option<Instant>,
     },
 }
 
@@ -130,8 +131,7 @@ impl TextInput {
         }
     }
 
-    fn unit_at(&self, position: Point<Pixels>, unit: Unit) -> Range<usize> {
-        let offset = self.index_at(position, unit);
+    fn unit_at(&self, offset: usize, unit: Unit) -> Range<usize> {
         if matches!(unit, Unit::Caret) {
             return offset..offset;
         }
@@ -152,13 +152,31 @@ impl TextInput {
             .unwrap_or(offset..offset)
     }
 
+    // Hit-test the text that was visible at press time. Cancelling preedit
+    // restores the original selection and invalidates the shaped lines.
+    fn press_offset(&mut self, position: Point<Pixels>, unit: Unit) -> usize {
+        let hit = self.index_at(position, unit);
+        let marked = self.marked.clone();
+        let len = self.content.len();
+        self.cancel_composition();
+        let Some(marked) = marked else { return hit };
+        // The unchanged suffix stays the same distance from the end.
+        let offset = if hit >= marked.end {
+            self.content.len().saturating_sub(len - hit)
+        } else {
+            hit.min(marked.start)
+        };
+        grapheme_boundary(&self.content, offset)
+    }
+
     pub(super) fn start_selection(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         let unit = match event.click_count {
             0 | 1 => Unit::Caret,
             2 => Unit::Word,
             _ => Unit::Line,
         };
-        let mut origin = self.unit_at(event.position, unit);
+        let offset = self.press_offset(event.position, unit);
+        let mut origin = self.unit_at(offset, unit);
         let cursor = origin.end;
         if event.modifiers.shift && matches!(unit, Unit::Caret) {
             origin = self.anchor..self.anchor;
@@ -168,6 +186,7 @@ impl TextInput {
         self.interaction = Interaction::Drag {
             unit,
             origin,
+            pointer: event.position,
             edge: None,
         };
     }
@@ -184,7 +203,7 @@ impl TextInput {
             }
             let Some(input) = input.upgrade() else { return };
             input.update(cx, |this, cx| {
-                let Interaction::Drag { edge, .. } = &mut this.interaction else {
+                let Interaction::Drag { pointer, edge, .. } = &mut this.interaction else {
                     return;
                 };
                 if event.pressed_button != Some(MouseButton::Left)
@@ -196,20 +215,22 @@ impl TextInput {
                     return;
                 }
                 let position = event.position;
+                cx.stop_propagation();
+                if *pointer == position {
+                    return;
+                }
+                *pointer = position;
                 let outside = this
                     .bounds
                     .is_some_and(|bounds| !bounds.contains(&position));
                 if outside {
-                    let tracking =
-                        edge.get_or_insert_with(|| (position, cx.background_executor().now()));
-                    tracking.0 = position;
+                    edge.get_or_insert_with(|| cx.background_executor().now());
                 } else {
                     *edge = None;
                 }
                 if this.extend_selection(position) || outside {
                     cx.notify();
                 }
-                cx.stop_propagation();
             });
         });
     }
@@ -220,10 +241,11 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !matches!(self.interaction, Interaction::Drag { .. }) {
+        let Interaction::Drag { pointer, .. } = self.interaction else {
             return;
-        }
-        if window.is_window_active() && self.focus.is_focused(window) {
+        };
+        // A redraw under a stationary pointer is not a drag.
+        if event.position != pointer && window.is_window_active() && self.focus.is_focused(window) {
             self.extend_selection(event.position);
         }
         self.interaction = Interaction::Idle;
@@ -241,7 +263,7 @@ impl TextInput {
         let mut end = bounds.bottom_right();
         end.y = (end.y - px(1.)).max(bounds.top());
         let position = position.clamp(&bounds.origin, &end);
-        let target = self.unit_at(position, *unit);
+        let target = self.unit_at(self.index_at(position, *unit), *unit);
         let (anchor, cursor) = if target.start < origin.start {
             (origin.end, target.start)
         } else {
@@ -265,7 +287,8 @@ impl TextInput {
         cx: &App,
     ) -> Option<Point<Pixels>> {
         let Interaction::Drag {
-            edge: Some((pointer, last)),
+            pointer,
+            edge: Some(last),
             ..
         } = &mut self.interaction
         else {

@@ -1,12 +1,11 @@
-use super::Workspace;
 use crate::app::ui;
-use gpui::{Bounds, Context, Div, Pixels, ScrollHandle, Window, div, point, prelude::*, px, size};
+use gpui::{Bounds, Div, Pixels, ScrollHandle, Window, div, point, prelude::*, px, size};
 use std::{cell::RefCell, ops::Range, rc::Rc};
 
 // GPUI indexes physical children, including spacers. Keyboard navigation,
-// drag targets and search anchors all refer to logical tree rows instead.
+// drag targets and search anchors all refer to logical rows instead.
 #[derive(Clone, Default)]
-pub(in crate::app::workspace) struct LibraryScroll {
+pub(super) struct RowScroll {
     pub(super) handle: ScrollHandle,
     rows: Rc<RefCell<Rows>>,
 }
@@ -27,7 +26,7 @@ impl Rows {
     }
 }
 
-impl LibraryScroll {
+impl RowScroll {
     pub(super) fn bounds(&self) -> Bounds<Pixels> {
         self.handle.bounds()
     }
@@ -75,7 +74,8 @@ impl LibraryScroll {
     }
 
     pub(super) fn set_offset(&self, offset: gpui::Point<Pixels>) {
-        self.rows.borrow_mut().reveal = None;
+        // A restored offset belongs to the next layout. Search rows can be taller.
+        self.rows.take();
         self.handle.set_offset(offset);
     }
 
@@ -89,12 +89,12 @@ impl LibraryScroll {
             })
     }
 
-    pub(super) fn ensure_visible(&self, index: usize, cx: &mut Context<Workspace>) -> bool {
+    pub(super) fn ensure_visible(&self, index: usize, window: &mut Window) -> bool {
         if self.visible(index) {
             return true;
         }
         self.scroll_to_item(index);
-        cx.notify();
+        window.refresh();
         false
     }
 
@@ -102,17 +102,11 @@ impl LibraryScroll {
         &self,
         edges: &Rc<[Pixels]>,
         selected: Option<usize>,
-        window: &Window,
-        cx: &Context<Workspace>,
+        height: Pixels,
     ) -> (Div, Range<usize>, Pixels) {
         let follow = selected.filter(|&index| self.visible(index));
         let mut rows = self.rows.borrow_mut();
         rows.edges = edges.clone();
-        let height = if self.bounds().is_empty() {
-            window.viewport_size().height
-        } else {
-            self.bounds().size.height
-        };
         let count = rows.edges.len() - 1;
         let target = rows.reveal.take().or(follow).filter(|&i| i < count);
         let mut top = -self.offset().y;
@@ -134,15 +128,14 @@ impl LibraryScroll {
                 .scroll_to_item(i - start + usize::from(start != 0));
         }
         let scroll = self.handle.clone();
-        let view = cx.entity_id();
         let list = div()
             .when(start != 0, |list| list.child(div().h(before)))
-            .on_children_prepainted(move |_, _, cx| {
+            .on_children_prepainted(move |_, window, cx| {
                 // A resize or offset clamp can expose a spacer during layout.
                 // Only redraw if there are missing rows, never for rounding.
                 let top = -scroll.offset().y;
                 if top < before || (end < count && top + scroll.bounds().size.height > bottom) {
-                    cx.defer(move |cx| cx.notify(view));
+                    window.defer(cx, |window, _| window.refresh());
                 }
             });
         (list, start..end, after)

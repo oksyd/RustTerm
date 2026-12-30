@@ -153,7 +153,9 @@ connections-enable-application-lock = 启用应用锁定
 
 connections-enter-a-replacement-password-or-choose-remove-to-stop-saving = 请输入新密码，或选择移除以停止保存凭据。
 
-connections-enter-a-replacement-to-save-testing-with-an-empty-field = 请输入新密码后保存。测试时留空将使用空密码。
+connections-replace-credential-help = 保存连接时将替换原凭据。
+connections-test-credential-required = 测试连接前请填写“{ $field }”。
+connections-test-credential-removed = 请先撤销移除凭据的操作，再测试连接。
 
 connections-enter-an-idle-timeout-from-1-to-1440-minutes = 请输入 1 至 1440 分钟的闲置时间。
 
@@ -272,8 +274,6 @@ connections-jump-hosts-use-ssh-agent-identities-unless-imported-with-a = 跳板�
 connections-l-127-0-0-1-8080-host-80-r-127 = 示例：L 127.0.0.1:8080 host:80；R 127.0.0.1:9000 localhost:3000；D 127.0.0.1:1080（规则使用英文分号分隔）
 
 connections-label-is-empty-too-long-or-contains-control-characters = { $label }为空、超长或包含控制字符
-
-connections-leave-blank-to-enter-a-password-when-connecting-testing-with = 留空则在连接时输入密码。测试时留空将使用空密码。
 
 connections-listening = 正在监听
 
@@ -421,24 +421,20 @@ connections-ssh-configuration-must-be-a-regular-file = SSH 配置必须是普通
 
 connections-ssh-environment-variable-is-unavailable-name = SSH 环境变量不可用：{ $name }
 
+connections-ssh-fingerprint-sha256 = SHA-256 指纹 · { $algorithm }
+
 connections-ssh-fingerprint-confirmation =
     SSH 主机：{ $host }:{ $port }
-    算法：{ $algorithm }
-    SHA-256 指纹：{ $fingerprint }
 
     保存前请通过可信渠道核实此指纹。
 
 connections-ssh-fingerprint-database-tunnel =
     SSH 主机：{ $host }:{ $port }
-    算法：{ $algorithm }
-    SHA-256 指纹：{ $fingerprint }
 
     此 SSH 连接将承载发往 { $target }:{ $target_port } 的数据库流量。保存前请通过可信渠道核实指纹。
 
 connections-ssh-fingerprint-redis-tunnel =
     SSH 主机：{ $host }:{ $port }
-    算法：{ $algorithm }
-    SHA-256 指纹：{ $fingerprint }
 
     此 SSH 连接将转发 Redis 流量至 { $target }:{ $target_port }。请通过可信渠道核实指纹后再保存。
 
@@ -544,7 +540,7 @@ connections-the-hostname-did-not-resolve-to-an-address = 主机地址没有解�
 
 connections-the-hostname-is-empty-too-long-or-contains-whitespace-or = 主机名为空、超长或含空白/控制字符
 
-connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authentication = SSH 主机 { $host }:{ $port } 的密钥已变更（{ $algorithm } { $fingerprint }）。请重新连接终端并核对指纹，再使用转发。
+connections-the-key-for-host-port-has-changed-algorithm-fingerprint-authentication = SSH 主机 { $host }:{ $port } 的密钥已变更（{ $algorithm } { $fingerprint }），已阻止认证。请通过独立渠道核实新指纹后，再在「连接 → 主机信任管理」中移除旧密钥。
 
 connections-the-local-file-shrank-during-upload = 上传期间本地文件缩短
 
@@ -574,7 +570,7 @@ connections-the-remote-shell-was-terminated-by-a-signal = 远端 Shell 被信号
 
 connections-the-same-host-has-duplicate-records-for-one-key-algorithm = 同一目标存在重复算法记录
 
-connections-the-saved-credential-is-no-longer-available-choose-replace-and = 已保存的凭据已不可用。请先选择更换并输入密码，再测试连接。
+connections-the-saved-credential-is-no-longer-available-choose-replace-and = 已保存的凭据不可用，请选择“更换”重新输入。
 
 connections-the-saved-credential-will-be-removed-when-you-save-this = 保存此连接时将移除已保存的凭据。
 
@@ -721,7 +717,7 @@ connections-custom-ca = 自定义 CA 证书
 connections-ssh-options-summary = { $jumps } 个跳板 · { $forwards } 个转发 · 超时：{ $seconds } 秒
 connections-startup-options = 启动选项
 connections-startup-summary = { $arguments } 个参数 · { $variables } 个环境变量
-connections-credential-help = 保存时写入系统凭据库。留空则在连接时询问，测试使用空凭据。
+connections-credential-help = 保存连接时写入系统凭据库。留空可在连接时输入。
 connections-display-tab = 显示
 connections-advanced-tab = 高级
 connections-launch-options = 可选启动参数
@@ -732,8 +728,6 @@ connections-invalid-ssh-route = SSH 隧道必须引用已有的 SSH 连接。
 
 connections-ssh-fingerprint-tunnel =
     SSH 主机：{ $host }:{ $port }
-    算法：{ $algorithm }
-    SHA-256 指纹：{ $fingerprint }
 
     此 SSH 连接将承载发往 { $target }:{ $target_port } 的流量。保存前请通过可信渠道核实指纹。
 
@@ -744,7 +738,7 @@ connections-ssh-route-in-use = 此 SSH 连接正被其他连接用作隧道，�
 
 connections-ssh-production-protection = SSH 生产保护
 
-connections-production-description = 禁用客户端 Shell 注入、资源采集和自动服务发现，强制多行粘贴预览。已有会话需重连后生效。
+connections-production-description = 使用普通 Shell，禁用资源采集、服务发现和命令输出缓存。多行粘贴需确认，主机密钥变更时拒绝连接。重连后生效。
 
 connections-production-blocked = SSH 生产保护已禁用此操作。
 

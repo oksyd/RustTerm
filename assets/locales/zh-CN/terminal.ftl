@@ -141,12 +141,6 @@ terminal-history-evicted = 历史已回收
 
 terminal-history-from-an-earlier-connection-was-evicted-by-the-history = 较早连接的历史已按内存预算回收
 
-terminal-host-host-port-algorithm-algorithm-sha-256-fingerprint-fingerprint-verify =
-    主机：{ $host }:{ $port }
-    算法：{ $algorithm }
-    SHA-256 指纹：{ $fingerprint }
-    请通过可信渠道核对后保存。
-
 terminal-host-key-changed = 主机密钥变化
 terminal-ssh-host-identity-changed = SSH 主机 { $endpoint } 的密钥已变更
 terminal-ssh-jump-host-identity-changed = SSH 跳板机 { $endpoint } 的密钥已变更
@@ -424,6 +418,7 @@ terminal-trim-newlines-compact = 移除末尾 ↵
 terminal-open-link-hint = Ctrl+点击打开 { $target }
 
 terminal-production-paste-review = 请预览并确认多行粘贴内容，再发送至生产会话。
+terminal-invalid-text-input = 输入含有控制字符或无效的组合键。
 
 terminal-invalid-shell-action = 不支持的 Shell 或无效的 Shell 操作。
 

@@ -111,15 +111,16 @@ pub(super) struct Directory {
 impl Directory {
     /// Blocking filesystem work. Typing a file path selects it in its parent.
     pub(super) fn open(path: &Path, mode: PickerMode) -> io::Result<Self> {
-        let requires_directory = path.to_string_lossy().ends_with(std::path::is_separator);
-        let path = std::path::absolute(path)?;
-        if requires_directory {
-            return Self::browse(&path, mode);
-        }
+        // A trailing slash or "/." requires a directory. Inspect the final
+        // component itself so a trailing slash cannot make metadata follow a link.
+        let target = path.components().as_path();
+        let accepts_file = mode.accepts(false) && target.as_os_str() == path.as_os_str();
+        let can_create = accepts_file && mode == PickerMode::SaveFile;
+        let path = std::path::absolute(target)?;
         match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_dir() => return Self::browse(&path, mode),
-            Ok(metadata) if metadata.is_file() && mode.accepts(false) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound && mode == PickerMode::SaveFile => {}
+            Ok(metadata) if metadata.is_dir() => return Self::read_directory(&path, mode),
+            Ok(metadata) if accepts_file && metadata.is_file() => {}
+            Err(e) if can_create && e.kind() == io::ErrorKind::NotFound => {}
             Ok(_) => return Err(io::ErrorKind::InvalidInput.into()),
             Err(e) => return Err(e),
         }
@@ -151,8 +152,27 @@ impl Directory {
         Ok(listing)
     }
 
-    /// Navigation and history restoration must never reinterpret a missing folder as a file.
+    /// A refresh can restore checks by name. Don't follow a replacement link
+    /// into a different folder when reopening a known directory.
+    pub(super) fn reopen(directory: &Path, mode: PickerMode) -> io::Result<Self> {
+        let directory = directory.components().as_path();
+        if !directory.symlink_metadata()?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        Self::read_directory(directory, mode)
+    }
+
+    /// A known location such as Downloads may itself be a link. Keep its
+    /// resolved directory for subsequent selections and refreshes.
     pub(super) fn browse(directory: &Path, mode: PickerMode) -> io::Result<Self> {
+        let directory = directory.components().as_path();
+        if directory.symlink_metadata()?.is_symlink() {
+            return Self::read_directory(&fs::canonicalize(directory)?, mode);
+        }
+        Self::read_directory(directory, mode)
+    }
+
+    fn read_directory(directory: &Path, mode: PickerMode) -> io::Result<Self> {
         // Resolve .. through the filesystem so that the displayed parent matches
         // what the OS opened, even when a prefix is a link.
         let directory = if directory.components().any(|c| c == Component::ParentDir) {
@@ -203,7 +223,12 @@ impl Directory {
         {
             return Ok(dir);
         }
-        Self::browse(&initial_directory(mode), mode)
+        let mut dir = Self::browse(&initial_directory(mode), mode)?;
+        // A different starting point for browsing is not a replacement destination.
+        if last.is_some() && mode.needs_destination() {
+            dir.clear_destination();
+        }
+        Ok(dir)
     }
 
     pub(super) fn len(&self) -> usize {
@@ -320,6 +345,25 @@ impl Directory {
         self.selected.contains(&row)
     }
 
+    /// An import has one current file. Other modes keep explicit checks or a save name.
+    pub(super) fn follow_cursor(&mut self, row: Option<usize>) {
+        if self.mode != PickerMode::RdpFile {
+            return;
+        }
+        if let Some(row) = row.filter(|&i| self.row(i).is_some_and(|entry| !entry.is_dir)) {
+            self.select(row);
+        } else {
+            self.clear_destination();
+            // A folder can be the point to return to after search, even though
+            // it cannot be imported. The anchor follows sorting and refresh.
+            self.anchor = row;
+        }
+    }
+
+    pub(super) fn import_cursor(&self) -> Option<usize> {
+        self.anchor
+    }
+
     // Every sort keeps directories before files, so eligible rows form one range.
     pub(super) fn source_indices(&self) -> std::ops::Range<usize> {
         if !self.mode.selects_sources() {
@@ -423,7 +467,7 @@ impl Directory {
         }
     }
 
-    fn single_target(&self) -> Option<&Path> {
+    pub(super) fn single_target(&self) -> Option<&Path> {
         match self.unlisted_selection() {
             Some(path) => Some(path),
             None => Some(&self.row(*self.selected.first()?)?.path),
@@ -525,9 +569,12 @@ pub(super) fn resolve_path(current: &Path, input: &str) -> io::Result<PathBuf> {
             .ok_or_else(|| io::ErrorKind::InvalidInput.into());
     }
     let path = Path::new(input);
-    if let Ok(suffix) = path.strip_prefix("~") {
+    // Path::strip_prefix normalizes away the user's trailing directory marker.
+    if let Some(suffix) = input.strip_prefix('~')
+        && (suffix.is_empty() || suffix.starts_with(std::path::is_separator))
+    {
         return dirs::home_dir()
-            .map(|home| home.join(suffix))
+            .map(|home| home.join(suffix.trim_start_matches(std::path::is_separator)))
             .ok_or_else(|| io::ErrorKind::NotFound.into());
     }
     #[cfg(windows)]

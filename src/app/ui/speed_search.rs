@@ -1,21 +1,54 @@
 use super::{self as ui, Icon};
 use crate::app::text_input::{InputEvent, TextInput};
-use gpui::{AnyElement, App, AppContext, Entity, Window, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, App, AppContext, Context, Entity, Subscription, Window, div, prelude::*, px, rgb,
+};
 use rustterm::i18n::{messages as i18n_key, tr};
 use std::ops::Range;
 
 pub(crate) fn input(cx: &mut App) -> Entity<TextInput> {
-    cx.new(|cx| {
+    search_input(cx, None)
+}
+
+/// Flattening pasted lines into spaces can silently select a different file.
+pub(crate) fn file_input(cx: &mut App, invalid_name: &'static str) -> Entity<TextInput> {
+    search_input(cx, Some(invalid_name))
+}
+
+fn search_input(cx: &mut App, invalid_name: Option<&'static str>) -> Entity<TextInput> {
+    cx.new(move |cx| {
         let mut input = TextInput::new("", false, cx);
         input.set_borderless(true, cx);
         input.set_compact(true, cx);
-        cx.subscribe_self(|field, event, cx| {
+        if invalid_name.is_some() {
+            input.set_literal(false, cx);
+        }
+        cx.subscribe_self(move |field, event, cx| {
             if let InputEvent::Rejected(reason) = event {
-                field.show_rejection(reason, cx);
+                let message = match (invalid_name, *reason) {
+                    (_, i18n_key::REDIS_TEXT_IS_LIMITED_TO_64_KIB) | (None, _) => *reason,
+                    (Some(message), _) => message,
+                };
+                field.show_rejection(message, cx);
             }
         })
         .detach();
         input
+    })
+}
+
+pub(crate) fn on_leave<T: 'static>(
+    query: &Entity<TextInput>,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    leave: fn(&mut T, &mut Context<T>),
+) -> Subscription {
+    let focus = query.read(cx).focus_handle();
+    cx.on_blur(&focus.clone(), window, move |this, window, cx| {
+        // Window deactivation also emits blur without moving focus off the list.
+        if !focus.is_focused(window) {
+            leave(this, cx);
+        }
     })
 }
 
@@ -25,25 +58,33 @@ pub(crate) fn active(query: &Entity<TextInput>, window: &Window, cx: &App) -> bo
         && (!input.value().is_empty() || input.is_composing() || input.edit_rejected())
 }
 
-// A failed replacement leaves the previous query visible. Only a new edit
-// or explicit navigation confirms that the old matches are still wanted.
-pub(crate) fn blocks_activation(
+/// Escape dismisses just the rejected edit when a valid query remains.
+/// Navigation clears the error and continues on the list in the same stroke.
+pub(crate) fn handle_rejected_key(
     query: &Entity<TextInput>,
     event: &gpui::KeyDownEvent,
+    window: &mut Window,
     cx: &mut App,
 ) -> bool {
     if !query.read(cx).edit_rejected() {
         return false;
     }
     let key = event.keystroke.key.as_str();
-    if !event.keystroke.modifiers.modified() && navigation_key(key) {
-        if event.is_held {
-            return true;
+    let empty = query.read(cx).value().is_empty();
+    let dismiss = key == "escape" && !empty;
+    let blocked = if !event.keystroke.modifiers.modified() && (dismiss || navigation_key(key)) {
+        if !event.is_held {
+            query.update(cx, |field, cx| field.clear_validation_error(cx));
         }
-        query.update(cx, |field, cx| field.clear_validation_error(cx));
+        dismiss || event.is_held
+    } else {
+        matches!(key, "enter" | "return" | "menu" | "f10") || (key == "space" && empty)
+    };
+    if blocked {
+        window.prevent_default();
+        cx.stop_propagation();
     }
-    matches!(key, "enter" | "return" | "menu" | "f10")
-        || (key == "space" && query.read(cx).value().is_empty())
+    blocked
 }
 
 pub(crate) fn field(
@@ -127,7 +168,57 @@ pub(crate) fn highlighted_ranges(
 }
 
 pub(crate) fn folded(text: &str) -> String {
-    text.chars().flat_map(char::to_lowercase).collect()
+    folded_chars(text).collect()
+}
+
+fn folded_chars(text: &str) -> impl Iterator<Item = char> {
+    text.chars().flat_map(char::to_lowercase)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SEARCH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Row numbers are valid only for one directory in one sort order.
+#[derive(Default)]
+pub(crate) struct FileMatches {
+    needle: String,
+    rows: Vec<usize>,
+}
+
+impl FileMatches {
+    pub(crate) fn rows(&self) -> &[usize] {
+        &self.rows
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.needle.clear();
+        self.rows.clear();
+    }
+
+    pub(crate) fn update<'a>(
+        &mut self,
+        query: &str,
+        len: usize,
+        name: impl Fn(usize) -> Option<&'a str>,
+    ) {
+        let needle = folded(query);
+        let matches = |&index: &usize| {
+            #[cfg(test)]
+            SEARCH_VISITS.update(|count| count + 1);
+            name(index).is_some_and(|name| folded(&ui::escaped_name(name)).contains(&needle))
+        };
+        if !self.needle.is_empty() && needle.contains(&self.needle) {
+            self.rows.retain(matches);
+        } else {
+            self.rows.clear();
+            if !needle.is_empty() {
+                self.rows.extend((0..len).filter(matches));
+            }
+        }
+        self.needle = needle;
+    }
 }
 
 pub(crate) fn matching_names<S: AsRef<str>>(
@@ -175,9 +266,33 @@ pub(crate) fn match_ranges(name: &str, query: &str) -> Vec<Range<usize>> {
     ranges
 }
 
-pub(crate) fn nearest_match(matches: &[usize], cursor: Option<usize>) -> Option<usize> {
+/// Prefer a whole name on a fresh edit. Keep rows in display order for arrow
+/// keys and break ties from the current row, wrapping once.
+pub(crate) fn preferred_match<'a>(
+    matches: &[usize],
+    cursor: Option<usize>,
+    query: &str,
+    name: impl Fn(usize) -> Option<&'a str>,
+) -> Option<usize> {
     let start = matches.partition_point(|&index| index < cursor.unwrap_or(0));
-    matches.get(start).or(matches.first()).copied()
+    let (before, after) = matches.split_at(start);
+    let nearest = after.first().or(before.first()).copied();
+    if matches.len() < 2 || query.is_empty() {
+        return nearest;
+    }
+    let mut whole = None;
+    for &index in after.iter().chain(before) {
+        let Some(candidate) = name(index) else {
+            continue;
+        };
+        if candidate == query {
+            return Some(index);
+        }
+        if whole.is_none() && folded_chars(candidate).eq(folded_chars(query)) {
+            whole = Some(index);
+        }
+    }
+    whole.or(nearest)
 }
 
 pub(crate) fn navigation_key(key: &str) -> bool {

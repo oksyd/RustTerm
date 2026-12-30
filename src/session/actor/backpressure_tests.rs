@@ -114,10 +114,7 @@ async fn zmodem_cancel_preserves_queued_resize_and_accepts_subsequent_input() {
         fixture.next_write().await,
         WriteCommand::Resize(90, 3)
     ));
-    fixture
-        .session
-        .send(Command::Input(b"after".to_vec()))
-        .unwrap();
+    fixture.session.send(Command::Text("after".into())).unwrap();
     assert!(
         matches!(fixture.next_write().await, WriteCommand::UserInput(bytes) if bytes == b"after")
     );
@@ -128,13 +125,10 @@ async fn zmodem_cancel_preserves_queued_resize_and_accepts_subsequent_input() {
 #[tokio::test]
 async fn blocked_writer_keeps_output_snapshot_and_copy_live_without_reordering_input() {
     let mut fixture = BlockedWriter::start();
+    fixture.session.send(Command::Text("first".into())).unwrap();
     fixture
         .session
-        .send(Command::Input(b"first".to_vec()))
-        .unwrap();
-    fixture
-        .session
-        .send(Command::Input(b"second".to_vec()))
+        .send(Command::Text("second".into()))
         .unwrap();
     fixture.session.resize(81, 3).unwrap();
     fixture
@@ -211,8 +205,9 @@ async fn continuous_local_interaction_cannot_starve_the_remote_stream() {
 #[tokio::test]
 async fn saturated_outbox_preserves_accepted_input_and_continues_reading_output() {
     let mut fixture = BlockedWriter::start();
-    for value in 0_u8..60 {
-        fixture.session.send(Command::Input(vec![value])).unwrap();
+    let expected = (0..120).map(|i| format!("{i:03}")).collect::<Vec<_>>();
+    for value in &expected[..60] {
+        fixture.session.send(Command::Text(value.clone())).unwrap();
     }
     // Ensure the first batch is waiting in the actor before filling the
     // command queue again. The transport remains blocked throughout.
@@ -223,8 +218,8 @@ async fn saturated_outbox_preserves_accepted_input_and_continues_reading_output(
     .await
     .unwrap()
     .unwrap();
-    for value in 60_u8..120 {
-        fixture.session.send(Command::Input(vec![value])).unwrap();
+    for value in &expected[60..] {
+        fixture.session.send(Command::Text(value.clone())).unwrap();
     }
     let waiting_commands = 120 - (COMMAND_CAPACITY - 1);
     let remaining_capacity = COMMAND_CAPACITY - waiting_commands;
@@ -258,7 +253,8 @@ async fn saturated_outbox_preserves_accepted_input_and_continues_reading_output(
     );
     let mut received = Vec::new();
     let mut replies = 0;
-    while received.len() < 120 || replies == 0 {
+    let expected = expected.concat();
+    while received.len() < expected.len() || replies == 0 {
         match fixture.next_write().await {
             WriteCommand::UserInput(bytes) => {
                 received.extend(bytes);
@@ -271,7 +267,7 @@ async fn saturated_outbox_preserves_accepted_input_and_continues_reading_output(
             WriteCommand::Resize(..) => panic!("unexpected resize"),
         }
     }
-    assert_eq!(received, (0_u8..120).collect::<Vec<_>>());
+    assert_eq!(received, expected.as_bytes());
     assert_eq!(replies, 1);
     assert_eq!(
         fixture
@@ -298,7 +294,7 @@ async fn zmodem_handshake_quarantines_writes_already_waiting_for_transport_capac
     fixture.snapshot_containing("ready").await;
     fixture
         .session
-        .send(Command::Input(b"do not replay".to_vec()))
+        .send(Command::Text("do not replay".into()))
         .unwrap();
     fixture
         .session
@@ -368,10 +364,7 @@ async fn zmodem_handshake_quarantines_writes_already_waiting_for_transport_capac
         0
     );
     assert!(fixture.writes.try_recv().is_err());
-    fixture
-        .session
-        .send(Command::Input(b"after".to_vec()))
-        .unwrap();
+    fixture.session.send(Command::Text("after".into())).unwrap();
     assert!(
         matches!(fixture.next_write().await, WriteCommand::UserInput(bytes) if bytes == b"after")
     );

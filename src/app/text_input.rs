@@ -23,7 +23,7 @@ use gpui::{
     rgb, size,
 };
 use rustterm::i18n::{Message, tr};
-use std::ops::Range;
+use std::{collections::VecDeque, ops::Range};
 use unicode_segmentation::{GraphemeCursor, UnicodeSegmentation};
 use zeroize::Zeroizing;
 
@@ -124,19 +124,20 @@ pub struct TextInput {
     history: History,
     menu: Option<Box<menu::Menu>>,
     bounds: Option<Bounds<Pixels>>,
-    layout: Vec<InputLine>,
+    layout: VecDeque<InputLine>,
+    layout_style: Option<(rustterm::config::AppTheme, f32)>,
     #[cfg(test)]
-    layout_rows_visited: usize,
+    rows_shaped: usize,
     scroll_x: Pixels,
     scroll_y: Pixels,
     interaction: selection::Interaction,
-    paste_keys: super::interaction::ShortcutKeys,
+    clipboard_keys: super::interaction::ShortcutKeys,
     bound_window: Option<gpui::WindowId>,
     blur_subscription: Option<Subscription>,
-    focus_subscription: Option<Subscription>,
+    was_focused: bool,
     activation_subscription: Option<Subscription>,
     scroll_container: Option<gpui::ScrollHandle>,
-    scroll_on_focus: bool,
+    reveal_field: bool,
     validation_error: Option<FieldError>,
     invalid: bool,
     sql: Option<sql::Editor>,
@@ -173,19 +174,20 @@ impl TextInput {
             history: History::default(),
             menu: None,
             bounds: None,
-            layout: Vec::new(),
+            layout: VecDeque::new(),
+            layout_style: None,
             #[cfg(test)]
-            layout_rows_visited: 0,
+            rows_shaped: 0,
             scroll_x: px(0.),
             scroll_y: px(0.),
             interaction: selection::Interaction::Idle,
-            paste_keys: Default::default(),
+            clipboard_keys: Default::default(),
             bound_window: None,
             blur_subscription: None,
-            focus_subscription: None,
+            was_focused: false,
             activation_subscription: None,
             scroll_container: None,
-            scroll_on_focus: false,
+            reveal_field: false,
             validation_error: None,
             invalid: false,
             sql: None,
@@ -215,6 +217,12 @@ impl TextInput {
             self.placeholder = placeholder;
             cx.notify();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_placeholder(&self, key: &str) {
+        assert!(self.content.is_empty());
+        assert_eq!(self.layout[0].shaped.text.as_ref(), tr(key));
     }
 
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
@@ -337,6 +345,10 @@ impl TextInput {
         cx: &mut Context<Self>,
     ) {
         self.set_exact_line(name, invalid, cx);
+        self.select_filename_stem(is_dir, cx);
+    }
+
+    pub(super) fn select_filename_stem(&mut self, is_dir: bool, cx: &mut Context<Self>) {
         let (stem, _) = rustterm::session::sftp_filename_parts(self.value(), is_dir);
         self.select_prefix(stem.len(), cx);
     }
@@ -398,6 +410,9 @@ impl TextInput {
     }
 
     fn reject_edit(&mut self, reason: &'static str, cx: &mut Context<Self>) {
+        if self.is_composing() {
+            self.cancel_composition();
+        }
         // Record the failed replacement before notifying the owner. The old
         // text is still editable but must not be submitted as the new value.
         self.show_error(
@@ -412,12 +427,28 @@ impl TextInput {
 
     fn show_error(&mut self, error: FieldError, cx: &mut Context<Self>) {
         self.validation_error = Some(error);
-        self.scroll_on_focus = true;
+        self.reveal_field = true;
         cx.notify();
     }
 
     pub(super) fn edit_rejected(&self) -> bool {
         self.rejection().is_some()
+    }
+
+    /// A field can still own focus after the user scrolls its error out of view.
+    pub(super) fn focus_rejected(
+        field: &gpui::Entity<Self>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let Some(reason) = field.read(cx).rejection() else {
+            return false;
+        };
+        field.update(cx, |input, cx| {
+            input.show_rejection(reason, cx);
+            input.focus.focus(window, cx);
+        });
+        true
     }
 
     pub(super) fn accepted_value(&self) -> Option<&str> {
@@ -523,6 +554,7 @@ impl TextInput {
     fn set_size(&mut self, size: InputSize, cx: &mut Context<Self>) {
         if self.size != size {
             self.size = size;
+            self.layout.clear();
             cx.notify();
         }
     }
@@ -564,7 +596,6 @@ impl TextInput {
             self.size = InputSize::Normal;
         }
         self.reveal_cursor = true;
-        self.layout.clear();
         self.scroll_y = px(0.);
         cx.notify();
     }
@@ -620,12 +651,10 @@ impl TextInput {
         window: &mut Window,
         cx: &mut App,
     ) {
-        if matches!(event.button, MouseButton::Left | MouseButton::Right)
-            && inputs.iter().any(|field| {
-                let input = field.read(cx);
-                input.is_pasting() && !input.bounds.is_some_and(|b| b.contains(&event.position))
-            })
-        {
+        if inputs.iter().any(|field| {
+            let input = field.read(cx);
+            input.is_pasting() && !input.bounds.is_some_and(|b| b.contains(&event.position))
+        }) {
             window.prevent_default();
             cx.stop_propagation();
         }
@@ -667,7 +696,7 @@ impl TextInput {
 
     fn cancel_interaction(&mut self, cx: &mut Context<Self>) {
         self.menu = None;
-        self.paste_keys.clear();
+        self.clipboard_keys.clear();
         self.cancel_composition();
         self.interaction = selection::Interaction::Idle;
         self.history.boundary();
@@ -717,16 +746,18 @@ impl TextInput {
             return false;
         }
         self.commit_text(range.clone(), &text, edit, cx);
-        if self.multiline {
-            self.update_lines(&range, &text);
-        }
         self.reveal_cursor = true;
-        if let Some(editor) = &mut self.sql {
+        let recolor_end = self.sql.as_mut().map_or(0, |editor| {
             editor.edit(
                 &self.content,
-                range,
+                range.clone(),
                 self.original.is_none().then_some(self.cursor),
-            );
+            )
+        });
+        if self.multiline {
+            self.update_lines(&range, &text, recolor_end);
+        } else {
+            self.layout.clear();
         }
         true
     }
@@ -818,7 +849,7 @@ impl TextInput {
         }
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if Self::is_paste_shortcut(&event.keystroke) && !self.paste_keys.press(event, cx) {
+        if self.repeats_clipboard_action(event, cx) {
             window.prevent_default();
             cx.stop_propagation();
             return;
@@ -960,7 +991,7 @@ impl TextInput {
 
     fn display_index(&self, byte: usize) -> usize {
         if self.password_masked() {
-            self.content[..byte].chars().count() * '•'.len_utf8()
+            self.content[..byte].graphemes(true).count() * '•'.len_utf8()
         } else {
             byte
         }
@@ -968,7 +999,7 @@ impl TextInput {
     fn content_index(&self, display_byte: usize) -> usize {
         if self.password_masked() {
             self.content
-                .char_indices()
+                .grapheme_indices(true)
                 .nth(display_byte / '•'.len_utf8())
                 .map(|(byte, _)| byte)
                 .unwrap_or(self.content.len())
@@ -984,6 +1015,8 @@ impl TextInput {
     // Byte offsets refer to the displayed text, including any IME preedit.
     // The first line and a trailing empty line need no extra sentinel entries.
     fn index_lines(&mut self) {
+        self.layout.clear();
+        self.layout_style = None;
         self.line_breaks.clear();
         if self.multiline {
             self.line_breaks
@@ -991,9 +1024,10 @@ impl TextInput {
         }
     }
 
-    fn update_lines(&mut self, range: &Range<usize>, inserted: &str) {
+    fn update_lines(&mut self, range: &Range<usize>, inserted: &str, recolor_end: usize) {
         let first = self.line_breaks.partition_point(|&i| i < range.start);
         let tail = self.line_breaks.partition_point(|&i| i < range.end);
+        let suffix = self.line_breaks.len() - tail;
         if range.len() != inserted.len() {
             for offset in &mut self.line_breaks[tail..] {
                 *offset = *offset - range.len() + inserted.len();
@@ -1003,6 +1037,21 @@ impl TextInput {
             first..tail,
             inserted.match_indices('\n').map(|(i, _)| range.start + i),
         );
+        if self.layout_style.is_none() {
+            return;
+        }
+        // The glyphs are line-relative. Move unchanged suffix lines to their
+        // new offsets, except where an SQL comment or literal changed color.
+        let new_tail = self.line_breaks.len() - suffix;
+        self.layout.retain_mut(|line| {
+            if line.row <= tail {
+                return line.row < first;
+            }
+            line.row = line.row - tail + new_tail;
+            line.range.start = line.range.start - range.len() + inserted.len();
+            line.range.end = line.range.end - range.len() + inserted.len();
+            line.range.start >= recolor_end
+        });
     }
 
     fn row_range(&self, row: usize) -> Range<usize> {
@@ -1072,6 +1121,110 @@ impl TextInput {
         line.shaped.x_for_index(byte)
     }
 
+    fn shape_row(&mut self, row: usize, window: &Window) -> InputLine {
+        let empty = self.content.is_empty();
+        #[cfg(test)]
+        {
+            self.rows_shaped += 1;
+        }
+        let range = self.row_range(row);
+        let text: SharedString = if empty {
+            tr(self.placeholder.as_ref()).to_owned().into()
+        } else if self.password_masked() {
+            "•".repeat(self.content.graphemes(true).count()).into()
+        } else {
+            self.content[range.clone()].to_owned().into()
+        };
+        let run = TextRun {
+            len: text.len(),
+            font: font(if self.multiline || self.size == InputSize::Inline {
+                crate::app::ui::MONOSPACE_FONT
+            } else {
+                ".SystemUIFont"
+            }),
+            color: rgb(if empty {
+                ui::colors().faint
+            } else {
+                ui::colors().text
+            })
+            .into(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let runs = if empty {
+            vec![run]
+        } else {
+            self.sql_runs(range.clone(), &run)
+        };
+        let shaped = window.text_system().shape_line(
+            text,
+            px(if self.multiline {
+                13.
+            } else {
+                match self.size {
+                    InputSize::Inline | InputSize::Normal => 12.,
+                    InputSize::Compact => 11.,
+                    InputSize::Large => 14.,
+                }
+            }),
+            &runs,
+            None,
+        );
+        InputLine { range, row, shaped }
+    }
+
+    // Multiline rows have fixed typography and never wrap. Edits leave gaps
+    // in the ordered visible rows until the next layout.
+    fn layout_rows(&mut self, bounds: Bounds<Pixels>, window: &Window) {
+        let height = f32::from(self.line_height(bounds));
+        let first = (f32::from(self.scroll_y) / height).max(0.) as usize;
+        let visible = (f32::from(bounds.size.height) / height).ceil() as usize + 1;
+        let rows = first..(first + visible).min(self.line_count());
+        let style =
+            (!self.content.is_empty()).then(|| (ui::current_theme(), window.scale_factor()));
+        if style.is_none() || self.layout_style != style {
+            self.layout.clear();
+        }
+        self.layout_style = style;
+
+        while self
+            .layout
+            .front()
+            .is_some_and(|line| line.row < rows.start)
+        {
+            self.layout.pop_front();
+        }
+        while self.layout.back().is_some_and(|line| line.row >= rows.end) {
+            self.layout.pop_back();
+        }
+        let first = self.layout.front().map_or(rows.start, |line| line.row);
+        for row in (rows.start..first).rev() {
+            let line = self.shape_row(row, window);
+            self.layout.push_front(line);
+        }
+        if self.layout.len() < rows.len() {
+            for (index, row) in rows.enumerate() {
+                if self.layout.get(index).is_none_or(|line| line.row != row) {
+                    let line = self.shape_row(row, window);
+                    self.layout.insert(index, line);
+                }
+            }
+        }
+    }
+
+    fn layout_for_ime(&mut self, window: &mut Window, cx: &App) -> Option<Bounds<Pixels>> {
+        let bounds = self.bounds?;
+        // The IME can ask for either side of the text/point mapping before
+        // paint. A pending caret reveal also changes the viewport offset.
+        if self.reveal_cursor && self.focus.is_focused(window) {
+            self.layout(bounds, window, cx);
+        } else {
+            self.layout_rows(bounds, window);
+        }
+        Some(bounds)
+    }
+
     fn layout(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &App) {
         // On resize, follow the caret only on axes where it was still visible.
         let previous = self.bounds.replace(bounds).filter(|old| {
@@ -1079,13 +1232,17 @@ impl TextInput {
                 && !self.read_only
                 && self.focus.is_focused(window)
         });
-        let empty = self.content.is_empty();
         let height = self.line_height(bounds);
         let cursor_row = self
             .line_breaks
             .partition_point(|&offset| offset < self.cursor);
         let line_count = self.line_count();
         let reveal = std::mem::take(&mut self.reveal_cursor);
+        // Reading elsewhere in the form is independent of the caret until
+        // the user edits or moves it again.
+        if reveal && self.scroll_container.is_some() && self.accepts_text(window) {
+            self.reveal_field = true;
+        }
         let y = height * cursor_row as f32;
         if reveal
             || previous.is_some_and(|old| {
@@ -1103,64 +1260,7 @@ impl TextInput {
         let max_y = (height * line_count as f32 - bounds.size.height).max(px(0.));
         self.scroll_y = self.scroll_y.clamp(px(0.), max_y);
         let pointer = self.scroll_selection(bounds, max_y, window, cx);
-        let first = (f32::from(self.scroll_y) / f32::from(height)).max(0.) as usize;
-        let visible = (f32::from(bounds.size.height) / f32::from(height)).ceil() as usize + 1;
-        self.layout.clear();
-        #[cfg(test)]
-        {
-            self.layout_rows_visited = 0;
-        }
-        for row in first..(first + visible).min(line_count) {
-            #[cfg(test)]
-            {
-                self.layout_rows_visited += 1;
-            }
-            let range = self.row_range(row);
-            let text: SharedString = if empty {
-                tr(self.placeholder.as_ref()).to_owned().into()
-            } else if self.password_masked() {
-                "•".repeat(self.content.chars().count()).into()
-            } else {
-                self.content[range.clone()].to_owned().into()
-            };
-            let run = TextRun {
-                len: text.len(),
-                font: font(if self.multiline || self.size == InputSize::Inline {
-                    crate::app::ui::MONOSPACE_FONT
-                } else {
-                    ".SystemUIFont"
-                }),
-                color: rgb(if empty {
-                    ui::colors().faint
-                } else {
-                    ui::colors().text
-                })
-                .into(),
-                background_color: None,
-                underline: None,
-                strikethrough: None,
-            };
-            let runs = if empty {
-                vec![run]
-            } else {
-                self.sql_runs(range.clone(), &run)
-            };
-            let shaped = window.text_system().shape_line(
-                text,
-                px(if self.multiline {
-                    13.
-                } else {
-                    match self.size {
-                        InputSize::Inline | InputSize::Normal => 12.,
-                        InputSize::Compact => 11.,
-                        InputSize::Large => 14.,
-                    }
-                }),
-                &runs,
-                None,
-            );
-            self.layout.push(InputLine { range, row, shaped });
-        }
+        self.layout_rows(bounds, window);
         let narrowed = previous.filter(|old| old.size.width > bounds.size.width);
         if (reveal || narrowed.is_some())
             && let Some(line) = self.layout.iter().find(|line| line.row == cursor_row)
@@ -1287,13 +1387,26 @@ impl TextInput {
         .into_any_element()
     }
 
-    fn scroll_into_view(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
-        if !std::mem::take(&mut self.scroll_on_focus) {
+    fn scroll_into_view(&mut self, mut bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+        if !std::mem::take(&mut self.reveal_field) {
             return;
         }
         let Some(scroll) = &self.scroll_container else {
             return;
         };
+        // A tall editor cannot fit in a short dialog. Reveal the line being edited.
+        if self.multiline
+            && self.validation_error.is_none()
+            && bounds.size.height > scroll.bounds().size.height
+            && let Some(line) = self
+                .layout
+                .iter()
+                .find(|line| line.contains_caret(self.cursor))
+        {
+            let height = self.line_height(bounds);
+            bounds.origin.y += height * line.row as f32 - self.scroll_y;
+            bounds.size.height = height;
+        }
         ui::reveal_bounds(scroll, bounds, self.validation_error.is_some(), window, cx);
     }
 
@@ -1385,18 +1498,14 @@ impl Render for TextInput {
         let host = window.window_handle().window_id();
         if self.bound_window != Some(host) {
             if self.bound_window.replace(host).is_some() {
+                self.layout_style = None;
                 self.hide_password();
                 self.cancel_interaction(cx);
             }
             self.blur_subscription = Some(cx.on_blur(&self.focus, window, |this, _, cx| {
                 this.cancel_interaction(cx);
             }));
-            self.scroll_on_focus = self.focus.is_focused(window);
-            self.focus_subscription = Some(cx.on_focus(&self.focus, window, |this, _, cx| {
-                this.scroll_on_focus = true;
-                this.reveal_edit_cursor();
-                cx.notify();
-            }));
+            self.was_focused = false;
             self.activation_subscription =
                 Some(cx.observe_window_activation(window, |this, window, cx| {
                     if !window.is_window_active() {
@@ -1406,6 +1515,19 @@ impl Render for TextInput {
                         this.cancel_interaction(cx);
                     }
                 }));
+        }
+        // Handle focus in the frame that paints it. A delayed focus callback
+        // would undo the first wheel gesture after the dialog opens.
+        let focused = self.focus.is_focused(window);
+        if focused && !self.was_focused {
+            self.reveal_field = true;
+            self.reveal_edit_cursor();
+        }
+        self.was_focused = focused;
+        // The eye has its own tab stop. Mask before painting the first frame
+        // with focus outside the field, including when focus leaves the eye.
+        if self.password_revealed && !self.focus.contains_focused(window, cx) {
+            self.hide_password();
         }
         let input = cx.entity();
         let paint_input = input.clone();
@@ -1454,7 +1576,7 @@ impl Render for TextInput {
             .border_1()
             .border_color(rgb(if self.invalid || self.validation_error.is_some() {
                 crate::app::ui::colors().danger
-            } else if self.focus.is_focused(window) {
+            } else if focused {
                 ui::colors().accent
             } else {
                 ui::colors().border
@@ -1478,7 +1600,7 @@ impl Render for TextInput {
             .when(caps_lock, |field| field.flex().items_center().gap_1())
             .on_key_down(cx.listener(Self::key_down))
             .on_key_up(cx.listener(|this, event: &gpui::KeyUpEvent, _, _| {
-                this.paste_keys.release(&event.keystroke.key);
+                this.clipboard_keys.release(&event.keystroke.key);
             }))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
             .on_scroll(cx.listener(|this, event, _, cx| this.scroll(event, cx)))
@@ -1486,7 +1608,6 @@ impl Render for TextInput {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
-                    this.cancel_composition();
                     this.start_selection(event, cx);
                     cx.stop_propagation();
                 }),
@@ -1767,10 +1888,10 @@ impl EntityInputHandler for TextInput {
         &mut self,
         range: Range<usize>,
         _: Bounds<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let bounds = self.bounds?;
+        let bounds = self.layout_for_ime(window, cx)?;
         let range = from_utf16(&self.content, range);
         let line = self
             .layout
@@ -1793,9 +1914,10 @@ impl EntityInputHandler for TextInput {
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _: &mut Window,
-        _: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> Option<usize> {
+        self.layout_for_ime(window, cx)?;
         Some(
             self.content[..self.index_at(point, selection::Unit::Caret)]
                 .encode_utf16()
@@ -1928,6 +2050,35 @@ mod tests {
         });
         cx.simulate_keystrokes("ctrl-v");
         input.read_with(cx, |field, _| assert_eq!(field.value(), "中!😀"));
+    }
+
+    #[gpui::test]
+    fn leaving_the_visibility_button_masks_the_password(app: &mut gpui::TestAppContext) {
+        let (password, cx) = app.add_window_view(|window, cx| {
+            let mut field = TextInput::new("", true, cx);
+            field.set_password_visibility_toggle(true, cx);
+            field.set_value("sample", cx);
+            window.activate_window();
+            field.focus_handle().focus(window, cx);
+            field
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| window.focus_next(cx));
+        cx.run_until_parked();
+        cx.simulate_keystrokes("space");
+        cx.simulate_event(gpui::KeyUpEvent {
+            keystroke: gpui::Keystroke::parse("space").unwrap(),
+        });
+        cx.run_until_parked();
+        password.read_with(cx, |field, _| {
+            assert_eq!(field.layout[0].shaped.text.as_ref(), "sample");
+        });
+        cx.update(|window, cx| window.blur(cx));
+        cx.run_until_parked();
+        password.read_with(cx, |field, _| {
+            assert_eq!(field.layout[0].shaped.text.as_ref(), "••••••");
+            assert_eq!(field.value(), "sample");
+        });
     }
 
     #[gpui::test]

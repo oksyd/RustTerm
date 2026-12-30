@@ -105,7 +105,7 @@ pub(in crate::app::forms::profile) struct RdpFormView {
 }
 
 impl RdpFormView {
-    fn page_scroll(&self) -> ScrollHandle {
+    pub(in crate::app::forms::profile) fn page_scroll(&self) -> ScrollHandle {
         self.scroll[self.page as usize].clone()
     }
 
@@ -134,21 +134,6 @@ impl RdpFormView {
 }
 
 impl ProfileForm {
-    pub fn scroll_handle(&self) -> Option<ScrollHandle> {
-        if self.editing_vpn() {
-            return self.vpn_editor_scroll();
-        }
-        Some(self.profile_page_scroll())
-    }
-
-    pub(in crate::app::forms::profile) fn profile_page_scroll(&self) -> ScrollHandle {
-        if self.kind == super::super::ConnectionKind::Rdp {
-            self.rdp_view.page_scroll()
-        } else {
-            self.page_scroll[usize::from(self.advanced)].clone()
-        }
-    }
-
     pub(in crate::app::forms::profile) fn rdp_inputs(&self, cx: &App) -> Vec<Entity<TextInput>> {
         self.rdp_page_inputs(self.rdp_view.page, false, cx)
     }
@@ -329,7 +314,7 @@ impl ProfileForm {
             ("rdp-profile-page", self.rdp_view.page as usize),
             tr(self.rdp_view.page.label()),
             body,
-            self.profile_page_scroll(),
+            self.scroll_handle(),
             compact,
         )
         .into_any_element()
@@ -588,14 +573,14 @@ mod tests {
         });
         form.update_in(cx, |form, window, cx| {
             let offset = |y| gpui::point(px(0.), px(y));
-            form.scroll_handle().unwrap().set_offset(offset(-86.));
+            form.scroll_handle().set_offset(offset(-86.));
             form.select_rdp_page(RdpPage::Session, window, cx);
-            assert_eq!(form.scroll_handle().unwrap().offset(), offset(0.));
-            form.scroll_handle().unwrap().set_offset(offset(-42.));
+            assert_eq!(form.scroll_handle().offset(), offset(0.));
+            form.scroll_handle().set_offset(offset(-42.));
             form.select_rdp_page(RdpPage::Connection, window, cx);
-            assert_eq!(form.scroll_handle().unwrap().offset(), offset(-86.));
+            assert_eq!(form.scroll_handle().offset(), offset(-86.));
             form.select_rdp_page(RdpPage::Session, window, cx);
-            assert_eq!(form.scroll_handle().unwrap().offset(), offset(-42.));
+            assert_eq!(form.scroll_handle().offset(), offset(-42.));
         });
     }
 }

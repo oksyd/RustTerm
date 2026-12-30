@@ -1,6 +1,6 @@
 use super::Workspace;
 use crate::app::route_labels::RouteLabels;
-use gpui::{Context, SharedString, Window};
+use gpui::{Context, MouseButton, SharedString, Window};
 use rustterm::config::TabSwitchOrder;
 use std::collections::HashSet;
 
@@ -15,6 +15,25 @@ struct TabPreview {
     tab: usize,
     pane: usize,
     detail: SharedString,
+    pointer: Option<MouseButton>,
+}
+
+// The previous session is still painted while Ctrl+Tab previews another tab.
+// Leave the tab strip and sidebars scrollable, and let an existing pinch finish.
+pub(super) fn capture_preview_gestures(bounds: gpui::Bounds<gpui::Pixels>, window: &mut Window) {
+    let capture = move |position, phase, cx: &mut gpui::App| {
+        if phase == gpui::DispatchPhase::Capture && bounds.contains(&position) {
+            cx.stop_propagation();
+        }
+    };
+    window.on_mouse_event(move |event: &gpui::ScrollEvent, phase, _, cx| {
+        capture(event.position, phase, cx);
+    });
+    window.on_mouse_event(move |event: &gpui::PinchEvent, phase, _, cx| {
+        if event.phase == gpui::TouchPhase::Started {
+            capture(event.position, phase, cx);
+        }
+    });
 }
 
 impl TabHistory {
@@ -33,6 +52,10 @@ impl TabHistory {
 
     pub(super) fn cancel(&mut self) -> bool {
         self.pending.take().is_some()
+    }
+
+    fn preview_button(&self) -> Option<MouseButton> {
+        self.pending.as_ref()?.pointer
     }
 
     pub(super) fn sync_open(&mut self, ids: impl Iterator<Item = usize> + Clone) {
@@ -93,6 +116,7 @@ impl Workspace {
             tab: tab.id,
             pane: tab.focused,
             detail: detail.lines.join("  ·  ").into(),
+            pointer: None,
         }
     }
 
@@ -114,6 +138,9 @@ impl Workspace {
     ) {
         let order = self.config.settings.tab_switch_order;
         let host = self.host(window);
+        if host.history.preview_button().is_some() {
+            return;
+        }
         let Some(tab) = host.selected() else { return };
         let current = host.history.preview().unwrap_or(tab.id);
         let target = match order {
@@ -129,18 +156,45 @@ impl Workspace {
                 .and_then(|id| host.tabs.iter().find(|tab| tab.id == id)),
         };
         self.host_mut(window).history.pending = target.map(|tab| self.tab_preview(tab, cx));
-        cx.notify();
+        window.refresh();
     }
 
-    pub(super) fn cancel_tab_switch(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
-        let cancelled = self.host_mut(window).history.cancel();
-        if cancelled {
-            cx.notify();
+    pub(super) fn cancel_tab_switch(&mut self, window: &mut Window) {
+        if self.host_mut(window).history.cancel() {
+            window.refresh();
         }
-        cancelled
+    }
+
+    // Freeze the temporarily expanded strip until mouse-up. Once the pointer
+    // takes over, neither Tab repeats nor releasing Ctrl can visit a session.
+    pub(super) fn hold_tab_preview(
+        &mut self,
+        event: &gpui::MouseDownEvent,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if matches!(event.button, MouseButton::Left | MouseButton::Middle)
+            && let Some(preview) = &mut self.host_mut(window).history.pending
+        {
+            preview.pointer = Some(event.button);
+        }
+    }
+
+    pub(super) fn release_tab_preview(
+        &mut self,
+        event: &gpui::MouseUpEvent,
+        window: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if self.host(window).history.preview_button() == Some(event.button) {
+            self.cancel_tab_switch(window);
+        }
     }
 
     pub(super) fn commit_tab_switch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.host(window).history.preview_button().is_some() {
+            return;
+        }
         let destination = self.preview_target(window).map(|(tab, _)| tab.id);
         if !self.host_mut(window).history.cancel() {
             return;
@@ -164,13 +218,11 @@ impl Workspace {
 mod tests {
     use super::*;
 
-    #[gpui::test]
-    fn tab_preview_escape_keeps_a_held_tab_from_switching_on_ctrl_release(
-        app: &mut gpui::TestAppContext,
-    ) {
-        let (_dir, owner, ref mut cx) =
-            super::super::test_support::workspace(app, Default::default());
-        let origin = owner.update_in(cx, |ws, window, cx| {
+    fn open_second_terminal(
+        owner: &gpui::Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> usize {
+        let id = owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
             ws.open_profile(
                 rustterm::config::Profile::local("Second", Default::default()),
@@ -181,6 +233,16 @@ mod tests {
             ws.primary.focused()
         });
         cx.run_until_parked();
+        id
+    }
+
+    #[gpui::test]
+    fn tab_preview_escape_keeps_a_held_tab_from_switching_on_ctrl_release(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        let origin = open_second_terminal(&owner, cx);
         cx.simulate_modifiers_change(gpui::Modifiers::control());
         cx.simulate_keystrokes("ctrl-tab escape");
         cx.simulate_event(gpui::KeyDownEvent {
@@ -196,6 +258,54 @@ mod tests {
         cx.simulate_modifiers_change(Default::default());
         cx.run_until_parked();
         assert_ne!(owner.read_with(cx, |ws, _| ws.primary.focused()), origin);
+    }
+
+    #[gpui::test]
+    fn tab_preview_keeps_gestures_from_zooming_the_previous_terminal(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use gpui::TouchPhase::{Ended, Moved, Started};
+
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        let origin = open_second_terminal(&owner, cx);
+        let position = cx.update(|window, _| window.viewport_size().center());
+        let height = |cx: &mut gpui::VisualTestContext| {
+            owner.read_with(cx, |ws, cx| ws.panes[&origin].minimum_size(cx).1)
+        };
+        let wheel = |cx: &mut gpui::VisualTestContext| {
+            cx.simulate_event(gpui::ScrollEvent {
+                position,
+                delta: gpui::ScrollDelta::Lines(gpui::point(0., 1.)),
+                modifiers: gpui::Modifiers::control(),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+        };
+        let pinch = |cx: &mut gpui::VisualTestContext| {
+            for (phase, delta) in [(Started, 0.), (Moved, 0.25), (Ended, 0.)] {
+                cx.simulate_event(gpui::PinchEvent {
+                    position,
+                    phase,
+                    delta,
+                    ..Default::default()
+                });
+            }
+            cx.run_until_parked();
+        };
+        let initial = height(cx);
+        cx.simulate_modifiers_change(gpui::Modifiers::control());
+        cx.simulate_keystrokes("ctrl-tab");
+        pinch(cx);
+        assert_eq!(height(cx), initial, "pinch reached the old session");
+        wheel(cx);
+        assert_eq!(height(cx), initial, "Ctrl+wheel reached the old session");
+        cx.simulate_keystrokes("escape");
+        wheel(cx);
+        let zoomed = height(cx);
+        assert!(zoomed > initial);
+        pinch(cx);
+        assert!(height(cx) > zoomed);
     }
 
     #[cfg(target_os = "linux")]

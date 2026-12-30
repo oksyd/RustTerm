@@ -7,12 +7,12 @@ pub(super) use search::MenuSearch;
 mod tabs;
 
 use super::sidebar::LibraryItem;
+use super::targets::DesktopTarget;
 use super::{Modal, Workspace};
 use crate::app::connection_kind::ConnectionKind;
 use crate::app::forms::SettingsSection;
 use crate::app::layout::Axis;
 use crate::app::pane::{Pane, PaneCommand, PaneEvent, SessionTool};
-use crate::app::rdp_view::RdpView;
 use crate::app::ui;
 use gpui::{App, Context, KeyDownEvent, Pixels, Window};
 use rustterm::config::{Connection, Profile, Uuid};
@@ -57,21 +57,7 @@ pub(super) const APPLICATION_MENUS: [(Menu, &str); 5] = [
     (Menu::Help, i18n_key::COMMON_HELP),
 ];
 
-/// Reconnecting can replace a pane's view. Server redirection reuses it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct DesktopTarget {
-    view: gpui::EntityId,
-    epoch: u64,
-}
-
 impl DesktopTarget {
-    fn new(view: &gpui::Entity<RdpView>, cx: &App) -> Self {
-        Self {
-            view: view.entity_id(),
-            epoch: view.read(cx).session_epoch(),
-        }
-    }
-
     fn element_id(self, action: &str) -> gpui::ElementId {
         gpui::ElementId::NamedInteger(
             format!("{action}-{}", self.epoch).into(),
@@ -135,15 +121,39 @@ pub(super) enum MenuAction {
     CloseTabsToRight,
     CloseTabGroup,
 }
-#[derive(Clone)]
+
+// The index is scoped to the current rows. Commands remain bound to stable tab and pane IDs.
+#[derive(Clone, PartialEq, Eq)]
+struct TabRow {
+    index: usize,
+    database: super::connection_labels::SessionDatabase,
+    group_line: Option<usize>,
+    directory_line: Option<usize>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum RowContext {
+    Plain,
+    Tab(TabRow),
+    File(String),
+}
+
+#[derive(Clone, PartialEq, Eq)]
 struct MenuItem {
     label: std::borrow::Cow<'static, str>,
     details: Vec<String>,
-    group_line: Option<usize>,
+    context: RowContext,
     shortcut: &'static str,
     action: MenuAction,
 }
 impl MenuItem {
+    fn tab(&self) -> Option<&TabRow> {
+        match &self.context {
+            RowContext::Tab(tab) => Some(tab),
+            _ => None,
+        }
+    }
+
     const fn session(label: &'static str, command: PaneCommand) -> Self {
         Self::new(label, "", MenuAction::Session(command))
     }
@@ -202,7 +212,7 @@ impl MenuItem {
         Self {
             label: std::borrow::Cow::Borrowed(label),
             details: Vec::new(),
-            group_line: None,
+            context: RowContext::Plain,
             shortcut,
             action,
         }
@@ -433,14 +443,22 @@ impl Workspace {
         let tabs = self.window_tabs(host).0;
         let routes = crate::app::route_labels::RouteLabels::new(&self.config);
         let groups = std::cell::LazyCell::new(|| self.tab_group_paths());
-        let row = |tab, pane, label: String, detailed: bool| {
+        let row = |index: usize, pane, label: String, detailed: bool| {
             let details = self.tab_details(pane, detailed.then(|| &*groups), &routes, cx);
             MenuItem {
                 label: label.into(),
                 details: details.lines,
-                group_line: details.group_line,
+                context: RowContext::Tab(TabRow {
+                    index,
+                    database: details.database,
+                    group_line: details.group_line,
+                    directory_line: details.directory_line,
+                }),
                 shortcut: "",
-                action: MenuAction::ActivateTab { tab, pane },
+                action: MenuAction::ActivateTab {
+                    tab: tabs[index].id,
+                    pane,
+                },
             }
         };
         // Search the split tree in layout order, including panes hidden by zoom
@@ -448,12 +466,13 @@ impl Workspace {
         if searching {
             return tabs
                 .iter()
-                .flat_map(|tab| {
+                .enumerate()
+                .flat_map(|(index, tab)| {
                     tab.layout.pane_ids().map(move |pane| {
                         let label = self
                             .pane_display_name(pane)
                             .unwrap_or_else(|| tab.title.clone());
-                        row(tab.id, pane, label, true)
+                        row(index, pane, label, true)
                     })
                 })
                 .collect();
@@ -468,9 +487,10 @@ impl Workspace {
         }
         tabs.iter()
             .zip(&names)
-            .map(|(tab, name)| {
+            .enumerate()
+            .map(|(index, (tab, name))| {
                 let detailed = counts.get(name).is_some_and(|count| *count > 1);
-                row(tab.id, tab.focused, name.clone(), detailed)
+                row(index, tab.focused, name.clone(), detailed)
             })
             .collect()
     }
@@ -530,7 +550,7 @@ impl Workspace {
                 .map(|(id, label, details)| MenuItem {
                     label: label.into(),
                     details,
-                    group_line: None,
+                    context: RowContext::Plain,
                     shortcut: "",
                     action: MenuAction::ReopenClosedTab(id),
                 })
@@ -555,7 +575,7 @@ impl Workspace {
                 .map(|(id, pane, caption)| MenuItem {
                     label: caption.into(),
                     details: Vec::new(),
-                    group_line: None,
+                    context: RowContext::Plain,
                     shortcut: "",
                     action: MenuAction::ShowNotice { id, pane },
                 })
@@ -563,17 +583,23 @@ impl Workspace {
             Menu::Transfers(host) => self
                 .background_transfers(host, cx)
                 .into_iter()
-                .map(|entry| MenuItem {
-                    label: entry.label.into(),
-                    details: entry.details,
-                    group_line: None,
-                    shortcut: "",
-                    action: MenuAction::ShowTransfers(entry.target),
+                .map(|entry| {
+                    let (context, details) = match entry.file {
+                        Some(file) => (RowContext::File(file.name), file.paths.into()),
+                        None => (RowContext::Plain, Vec::new()),
+                    };
+                    MenuItem {
+                        label: entry.label.into(),
+                        details,
+                        context,
+                        shortcut: "",
+                        action: MenuAction::ShowTransfers(entry.target),
+                    }
                 })
                 .chain(super::transfers::storage_label(cx).map(|label| MenuItem {
                     label: label.into(),
                     details: Vec::new(),
-                    group_line: None,
+                    context: RowContext::Plain,
                     shortcut: "",
                     action: MenuAction::ReviewRdpFiles,
                 }))
@@ -632,7 +658,7 @@ impl Workspace {
         self.primary.ui.menu.index = 0;
         self.primary.ui.menu.scroll.scroll_to_item(0);
         self.primary.ui.menu.focus.focus(window, cx);
-        cx.notify();
+        window.refresh();
     }
 
     pub(super) fn application_menu(&self) -> Option<Menu> {
@@ -689,7 +715,7 @@ impl Workspace {
         state.select(index, MenuAction::OpenChild(child));
         state.scroll.scroll_to_item(index);
         state.focus_popup(window, cx);
-        cx.notify();
+        window.refresh();
     }
 
     pub(super) fn open_profile_menu(
@@ -717,7 +743,7 @@ impl Workspace {
         self.primary.ui.menu.index = 0;
         self.primary.ui.menu.scroll.scroll_to_item(0);
         self.primary.ui.menu.focus.focus(window, cx);
-        cx.notify();
+        window.refresh();
     }
     pub(super) fn menu_in(&self, window: &Window) -> Option<Menu> {
         self.ui_for(window).menu.open
@@ -778,7 +804,7 @@ impl Workspace {
             state.scroll.scroll_to_item(current.unwrap_or(0));
             state.focus_popup(window, cx);
         }
-        cx.notify();
+        window.refresh();
     }
     fn align_live_menu(
         &mut self,
@@ -789,8 +815,7 @@ impl Workspace {
     ) -> bool {
         // The parent is also rendered behind a submenu, but only the active
         // menu owns the selection.
-        let Some((host, profiles, names)) =
-            self.host_and_sessions(window.window_handle().window_id())
+        let Some((host, sessions)) = self.host_and_sessions(window.window_handle().window_id())
         else {
             return false;
         };
@@ -804,18 +829,19 @@ impl Workspace {
             Menu::Notices(_) | Menu::Child(ChildMenu::RecentlyClosed(_)) => 2,
             _ => return true,
         };
-        let had_query = state.match_indices().is_some();
+        let was_searching = state.match_indices().is_some();
         if items.len() >= minimum
-            && let Some(index) = state.tracked_index(menu, items, profiles, names, cx)
+            && let Some(index) = state.tracked_index(menu, items, &sessions, cx)
         {
-            // Entering or leaving search changes row heights even for the same selection.
+            // Search owns the initial reveal and restores the old offset on
+            // clear. Only follow a matching row reordered within the same list.
             if state.index != index
-                || state.tracked != Some(items[index].action)
-                || had_query != state.match_indices().is_some()
+                && was_searching == state.match_indices().is_some()
+                && state.matches_row(index)
             {
-                state.select(index, items[index].action);
                 state.scroll_for(menu).scroll_to_item(index);
             }
+            state.select(index, items[index].action);
             return true;
         }
         // Keep keyboard focus here if the recent tab disappeared. The old
@@ -881,21 +907,24 @@ impl Workspace {
             // Keep the native text input and IME in charge of edits.
             return true;
         }
-        if !ui::popup::accepts_modifiers(&event.keystroke) {
+        let copy_notice = matches!(menu, Menu::Notices(_))
+            && crate::app::clipboard::copy_shortcut(
+                &event.keystroke,
+                event.keystroke.modifiers == gpui::Modifiers::secondary_key(cx),
+            );
+        if !copy_notice && !ui::popup::accepts_modifiers(&event.keystroke) {
             return false;
         }
         if let Some(search) = &state.search
-            && ui::speed_search::blocks_activation(&search.input, event, cx)
+            && ui::speed_search::handle_rejected_key(&search.input, event, window, cx)
         {
-            cx.stop_propagation();
-            window.prevent_default();
             return true;
         }
         let items = self.menu_rows(menu, state.searching(window, cx), cx);
         if !self.align_live_menu(menu, &items, window, cx) {
             cx.stop_propagation();
             window.prevent_default();
-            cx.notify();
+            window.refresh();
             return true;
         }
         self.ui_for_mut(window).menu.index = self
@@ -933,9 +962,9 @@ impl Workspace {
                     ui::popup::next_index(event, state.index, &enabled.collect::<Vec<_>>())
                 };
                 if let Some(index) = next {
-                    self.ui_for_mut(window)
-                        .menu
-                        .select(index, items[index].action);
+                    let state = &mut self.ui_for_mut(window).menu;
+                    state.select(index, items[index].action);
+                    state.scroll_for(menu).scroll_to_item(index);
                 }
             }
             "right"
@@ -967,23 +996,26 @@ impl Workspace {
             "delete" if matches!(menu, Menu::Profile(_)) => {
                 self.menu_action(MenuAction::DeleteProfile, window, cx)
             }
-            "enter" | "return" | "space" => {
+            _ if copy_notice || matches!(key, "enter" | "return" | "space") => {
                 if !event.is_held
                     && let Some(item) = selected
-                    && ui::popup::ensure_selection_visible(state.scroll_for(menu), state.index, cx)
+                    && state.scroll_for(menu).ensure_visible(state.index, window)
                 {
-                    self.menu_action(item.action, window, cx);
+                    if copy_notice {
+                        crate::app::clipboard::write(
+                            cx,
+                            gpui::ClipboardItem::new_string(item.label.to_string()),
+                        );
+                    } else {
+                        self.menu_action(item.action, window, cx);
+                    }
                 }
             }
             _ => {}
         }
-        if let Some(menu) = self.ui_for(window).menu.open {
-            let state = &self.ui_for(window).menu;
-            state.scroll_for(menu).scroll_to_item(state.index);
-        }
         cx.stop_propagation();
         window.prevent_default();
-        cx.notify();
+        window.refresh();
         true
     }
     pub(super) fn menu_action(
@@ -998,7 +1030,7 @@ impl Workspace {
             || self.host_state(window).prompts.is_busy()
             || !self.action_enabled(action, window, cx)
         {
-            cx.notify();
+            window.refresh();
             return;
         }
         if let MenuAction::OpenChild(child) = action {
@@ -1011,7 +1043,7 @@ impl Workspace {
                 state.select(0, first.action);
                 state.submenu_scroll.scroll_to_item(0);
                 state.focus_popup(window, cx);
-                cx.notify();
+                window.refresh();
             }
             return;
         }
@@ -1067,8 +1099,12 @@ impl Workspace {
                 return;
             }
             OpenChild(_) => return,
-            Palette => self.toggle_palette(super::palette::PaletteScope::Commands, window, cx),
-            QuickOpen => self.toggle_palette(super::palette::PaletteScope::Connections, window, cx),
+            Palette => {
+                return self.toggle_palette(super::palette::PaletteScope::Commands, window, cx);
+            }
+            QuickOpen => {
+                return self.toggle_palette(super::palette::PaletteScope::Connections, window, cx);
+            }
             Forwards => self.open_all_ports(window, cx),
             EditProfile | OpenProfile | OpenProfileRight | OpenProfileBelow | ReviewTunnelUsers
             | DeleteProfile => {
@@ -1219,7 +1255,11 @@ impl Workspace {
                 self.primary.ui.dialog.modal = Some(Modal::Help);
             }
         }
-        cx.notify();
+        if matches!(action, FilterType(_) | Filter | Sidebar) {
+            window.refresh();
+        } else {
+            cx.notify();
+        }
     }
 }
 #[cfg(test)]

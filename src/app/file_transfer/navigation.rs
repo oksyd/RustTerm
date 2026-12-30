@@ -10,6 +10,41 @@ fn within_remote_tree(path: &str, root: &str) -> bool {
         .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with('/'))
 }
 
+fn rebase_directory(path: &mut String, entry: &SftpEntry, new_path: &str) {
+    if entry.is_dir && !entry.is_symlink && within_remote_tree(path, &entry.path) {
+        path.replace_range(..entry.path.len(), new_path);
+    }
+}
+
+impl TransferQueue {
+    fn upload_links(&mut self) -> impl Iterator<Item = &mut TransferRow> {
+        self.rows
+            .iter_mut()
+            .filter(|row| matches!(row.reveal, Some(RevealLocation::Remote)))
+    }
+
+    pub(super) fn renamed(&mut self, entry: &SftpEntry, new_path: &str) {
+        for row in self.upload_links() {
+            if row.remote == entry.path {
+                new_path.clone_into(&mut row.remote);
+            } else {
+                rebase_directory(&mut row.remote, entry, new_path);
+            }
+        }
+    }
+
+    pub(super) fn forget_uploads(&mut self, removed: &BTreeSet<String>) {
+        if removed.is_empty() {
+            return;
+        }
+        for row in self.upload_links() {
+            if removed.contains(&row.remote) {
+                row.reveal = None;
+            }
+        }
+    }
+}
+
 pub(super) fn path_input(directory: &str, cx: &mut Context<TextInput>) -> TextInput {
     let mut input = TextInput::new(i18n_key::TERMINAL_REMOTE_PATH, false, cx);
     input.set_literal(false, cx);
@@ -33,6 +68,12 @@ fn edit_path(input: &mut TextInput, directory: &str, cx: &mut Context<TextInput>
         input.set_exact_line(Some(directory), i18n_key::SFTP_INVALID_INPUT, cx);
     }
     input.select_all(cx);
+}
+
+pub(super) enum ListingSource {
+    Browser,
+    Address,
+    UploadRefresh(BTreeSet<String>),
 }
 
 enum ListingTarget {
@@ -82,12 +123,17 @@ impl ListingTarget {
         Ok((resolved, None))
     }
 
-    async fn read(&self, client: &SftpClient, path: &str) -> Result<ListingOutcome, SftpError> {
+    async fn read(
+        &self,
+        client: &SftpClient,
+        path: &str,
+        sort: FileSort,
+    ) -> Result<ListingOutcome, SftpError> {
         if matches!(self, Self::OpenSymlink) && !client.is_dir(path).await? {
             return Ok(ListingOutcome::FileSymlink);
         }
         let (directory, selected) = self.resolve(client, path).await?;
-        let entries = client.list_dir(&directory).await?;
+        let entries = client.list_dir_sorted(&directory, sort).await?;
         if let Some(name) = &selected
             && !entries.iter().any(|entry| &entry.name == name)
         {
@@ -113,6 +159,20 @@ fn initial_listing<'a>(
 }
 
 impl FileTransferView {
+    pub(super) fn loading(&self) -> bool {
+        matches!(
+            self.listing_task,
+            Some((ListingSource::Browser | ListingSource::Address, _))
+        )
+    }
+
+    // Keep completed uploads pending until their listing actually reaches the screen.
+    fn cancel_listing(&mut self) {
+        if let Some((ListingSource::UploadRefresh(paths), _)) = self.listing_task.take() {
+            self.queue.uploaded_paths.extend(paths);
+        }
+    }
+
     pub(super) fn open_initial_directory(&mut self, cx: &mut Context<Self>) {
         let (path, target) = initial_listing(
             self.followed_directory.as_deref(),
@@ -131,7 +191,7 @@ impl FileTransferView {
     }
 
     pub(super) fn navigate_pending(&mut self, cx: &mut Context<Self>) {
-        if !self.loading
+        if !self.loading()
             && self.pending_directory.is_some()
             && self.can_follow(cx)
             && let Some(path) = self.pending_directory.take()
@@ -171,8 +231,17 @@ impl FileTransferView {
         cx.notify();
     }
 
+    // A submission belongs to one edit, even when a later draft has identical text.
+    pub(super) fn cancel_path_lookup(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.listing_task, Some((ListingSource::Address, _))) {
+            self.cancel_listing();
+            cx.notify();
+        }
+    }
+
     pub(super) fn cancel_path_edit(&mut self, cx: &mut Context<Self>) {
         if self.editing_path(cx) {
+            self.cancel_path_lookup(cx);
             self.path_error = None;
             self.path_input
                 .update(cx, |input, cx| display_path(input, &self.directory, cx));
@@ -223,8 +292,16 @@ impl FileTransferView {
         self.history.destination(direction)
     }
 
-    pub(super) fn travel(&mut self, direction: NavigationDirection, cx: &mut Context<Self>) {
+    pub(super) fn travel(
+        &mut self,
+        direction: NavigationDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(path) = self.history_destination(direction, cx) {
+            if self.path_controls.contains_focused(window, cx) {
+                self.focus_handle(cx).focus(window, cx);
+            }
             self.navigate_requested(path.to_owned(), ListingTarget::Travel(direction), cx);
         }
     }
@@ -290,7 +367,9 @@ impl FileTransferView {
     }
 
     pub(super) fn refresh_directory(&mut self, cx: &mut Context<Self>) {
-        self.refresh_directory_selecting(None, cx);
+        if !self.loading() {
+            self.refresh_directory_selecting(None, cx);
+        }
     }
 
     fn can_apply_uploads(&self, cx: &App) -> bool {
@@ -329,14 +408,31 @@ impl FileTransferView {
         self.last_upload_refresh = Some(now);
         let directory = self.directory.clone();
         let client = self.client.clone();
-        self.listing_task = Some(cx.spawn(async move |this, cx| {
-            let result = client.list_dir(&directory).await;
+        let mut sort = self.sort;
+        let refresh = cx.spawn(async move |this, cx| {
+            let mut result = client.list_dir_sorted(&directory, sort).await;
+            // The upload refresh leaves column headers active. Reuse the response if
+            // the user changed the sort order while the request was in flight.
+            while let Ok(entries) = &mut result
+                && let Ok(latest) = this.read_with(cx, |this, _| this.sort)
+                && latest != sort
+            {
+                sort = latest;
+                let mut batch = std::mem::take(entries);
+                *entries = cx
+                    .background_executor()
+                    .spawn(async move {
+                        sort.sort_entries(&mut batch);
+                        batch
+                    })
+                    .await;
+            }
             let _ = this.update(cx, |this, cx| {
-                this.listing_task = None;
                 if !this.can_apply_uploads(cx) {
-                    this.queue.uploaded_paths.extend(uploads);
+                    this.cancel_listing();
                     return;
                 }
+                this.listing_task = None;
                 match result {
                     Ok(entries) => {
                         this.generation = this.generation.wrapping_add(1);
@@ -353,7 +449,8 @@ impl FileTransferView {
                 this.refresh_completed_uploads(cx);
                 cx.notify();
             });
-        }));
+        });
+        self.listing_task = Some((ListingSource::UploadRefresh(uploads), refresh));
     }
 
     pub(super) fn refresh_directory_selecting(
@@ -380,9 +477,16 @@ impl FileTransferView {
     fn navigation_error(&mut self, target: &ListingTarget, message: rustterm::i18n::Message) {
         if target.editor().is_some() {
             self.path_error = Some(message);
-        } else {
-            self.error = Some(message);
+            return;
         }
+        // Enter must not download an unrelated file after an explicit reveal failed.
+        if matches!(
+            target,
+            ListingTarget::RevealPath(None) | ListingTarget::Directory { selected: Some(_) }
+        ) {
+            self.select_only(None);
+        }
+        self.error = Some(message);
     }
 
     fn listing_failed(
@@ -392,47 +496,53 @@ impl FileTransferView {
         error: SftpError,
         cx: &mut Context<Self>,
     ) {
-        // Reopening the current path from the address bar is also a refresh.
-        // A failed visit elsewhere leaves the current folder usable.
+        let message = rustterm::i18n::Message::with_arg(
+            if matches!(target, ListingTarget::OpenSymlink) {
+                i18n_key::TERMINAL_COULD_NOT_OPEN_ITEM_ERROR
+            } else {
+                i18n_key::SFTP_COULD_NOT_READ_DIRECTORY_ERROR
+            },
+            "error",
+            rustterm::i18n::Message::from_error(error),
+        );
+        // Reopening the current path is a refresh. Its error belongs to the
+        // unavailable listing even when the request came from the address bar.
         if same_remote_directory(requested, &self.directory) {
             self.directory_ready = false;
             self.drop_target = None;
             self.menu = None;
             let change = self.replace_listing(self.directory.clone(), Vec::new(), None);
             self.sync_file_search(change, cx);
+            self.error = Some(message);
+        } else {
+            self.navigation_error(target, message);
         }
-        self.navigation_error(
-            target,
-            rustterm::i18n::Message::with_arg(
-                if matches!(target, ListingTarget::OpenSymlink) {
-                    i18n_key::TERMINAL_COULD_NOT_OPEN_ITEM_ERROR
-                } else {
-                    i18n_key::SFTP_COULD_NOT_READ_DIRECTORY_ERROR
-                },
-                "error",
-                rustterm::i18n::Message::from_error(error),
-            ),
-        );
     }
 
     fn load_directory(&mut self, requested: String, target: ListingTarget, cx: &mut Context<Self>) {
+        self.cancel_listing();
+        self.blocked_selection = None;
         self.generation = self.generation.wrapping_add(1);
         let generation = self.generation;
-        self.loading = true;
+        let source = if target.editor().is_some() {
+            ListingSource::Address
+        } else {
+            ListingSource::Browser
+        };
         self.error = None;
         self.notice = None;
         let client = self.client.clone();
+        let sort = self.sort;
         let task = cx.background_executor().spawn(async move {
-            let result = target.read(&client, &requested).await;
+            let result = target.read(&client, &requested, sort).await;
             (requested, target, result)
         });
-        self.listing_task = Some(cx.spawn(async move |this, cx| {
+        let listing = cx.spawn(async move |this, cx| {
             let (requested, target, result) = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.closed || generation != this.generation {
                     return;
                 }
-                this.loading = false;
                 this.listing_task = None;
                 // A slow response must not replace a corrected or cancelled draft.
                 if (target.editor().is_some() && !this.matches_draft(&requested, cx))
@@ -447,7 +557,9 @@ impl FileTransferView {
                     (_, Ok(ListingOutcome::Directory(listing))) => {
                         this.arrive(&requested, target, listing, cx)
                     }
-                    (_, Ok(ListingOutcome::FileSymlink)) => this.blocked_download = Some(1),
+                    (_, Ok(ListingOutcome::FileSymlink)) => {
+                        this.blocked_selection = Some(SelectionAction::Download)
+                    }
                     (ListingTarget::Travel(direction), Err(SftpError::MissingPath(_))) => {
                         this.history.skip_missing(*direction, &this.directory);
                         if let Some(next) = this.history_destination(*direction, cx) {
@@ -483,7 +595,8 @@ impl FileTransferView {
                 this.refresh_completed_uploads(cx);
                 cx.notify();
             });
-        }));
+        });
+        self.listing_task = Some((source, listing));
         cx.notify();
     }
 
@@ -541,6 +654,7 @@ impl FileTransferView {
             // Rematch text typed during the round trip against the destination.
             self.reset_search_preview();
         }
+        let retracing = step == Some(Back) && self.history.origin().is_some();
         // Failed refreshes invalidate rows, not the location in history.
         if self.last_browsed_directory().is_some() {
             self.history
@@ -566,6 +680,9 @@ impl FileTransferView {
                     escaped_name(&name).into_owned(),
                 ));
             }
+        } else if retracing && let Some(row) = self.selected_row() {
+            // New siblings can push the folder we just left out of its saved viewport.
+            ui::ensure_uniform_selection_visible(&self.scroll, row, px(FILE_ROW_HEIGHT), cx);
         }
         self.sync_file_search(change, cx);
         self.directory_ready = self.client.is_connected();
@@ -581,7 +698,7 @@ impl FileTransferView {
     fn replace_listing(
         &mut self,
         directory: String,
-        mut entries: Vec<SftpEntry>,
+        entries: Vec<SftpEntry>,
         position: Option<ListingPosition>,
     ) -> SearchChange {
         // Read visibility before the refreshed listing moves the viewport and row indices.
@@ -592,9 +709,6 @@ impl FileTransferView {
         } else {
             SearchChange::Listing
         };
-        if self.sort != FileSort::default() {
-            listing::sort_entries(&mut entries, self.sort);
-        }
         let position = if directory == self.directory {
             Some(self.listing_position())
         } else {
@@ -627,10 +741,15 @@ impl FileTransferView {
         ScrollPosition::capture(&self.entries, viewport, self.sort)
     }
 
-    pub(super) fn restore_scroll(&self, position: ScrollPosition) {
+    pub(super) fn restore_scroll(&mut self, position: ScrollPosition) {
         if self.sort == position.sort {
             self.set_scroll_offset(position.restore(&self.entries));
         } else if let Some(row) = self.primary_selection().or(self.cursor) {
+            // Ctrl-click may have left the range anchor on a deselected row.
+            if self.cursor.is_some_and(|cursor| cursor != row) {
+                self.cursor = Some(row);
+                self.anchor = Some(row);
+            }
             self.scroll
                 .scroll_to_item_strict(row, ScrollStrategy::Center);
         } else {
@@ -845,11 +964,6 @@ impl DirectoryHistory {
                 name.clone_into(child);
             }
         };
-        let rebase = |path: &mut String| {
-            if entry.is_dir && !entry.is_symlink && within_remote_tree(path, &entry.path) {
-                path.replace_range(..entry.path.len(), new_path);
-            }
-        };
         for visit in &mut self.visits {
             if visit.directory == parent {
                 let position = &mut visit.position;
@@ -864,7 +978,7 @@ impl DirectoryHistory {
                     name.clone_into(&mut saved.name);
                 }
             }
-            rebase(&mut visit.directory);
+            rebase_directory(&mut visit.directory, entry, new_path);
         }
         // 'via' names the entry in the directory we left. On the forward
         // stack that directory is the previous stop, starting at the panel.
@@ -872,7 +986,7 @@ impl DirectoryHistory {
             if stop.directory == parent {
                 rename_child(&mut stop.via);
             }
-            rebase(&mut stop.directory);
+            rebase_directory(&mut stop.directory, entry, new_path);
         }
         let mut from_parent = true;
         for stop in self.forward.iter_mut().rev() {
@@ -880,7 +994,7 @@ impl DirectoryHistory {
                 rename_child(&mut stop.via);
             }
             from_parent = stop.directory == parent;
-            rebase(&mut stop.directory);
+            rebase_directory(&mut stop.directory, entry, new_path);
         }
     }
 
@@ -952,9 +1066,9 @@ impl DirectoryHistory {
             .iter()
             .find(|visit| visit.directory == directory)
             .map(|visit| &visit.position);
-        let child = entries
-            .iter()
-            .position(|entry| entry.path == previous && (entry.is_dir || entry.is_symlink));
+        let child = entries.iter().position(|entry| {
+            (entry.is_dir || entry.is_symlink) && within_remote_tree(previous, &entry.path)
+        });
         let cursor = child.or_else(|| {
             let position = position?;
             let saved = position
@@ -988,6 +1102,38 @@ pub(super) fn finish_listing(files: &Entity<FileTransferView>, cx: &mut gpui::Vi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn sftp_listing_arrives_already_in_selected_order(app: &mut gpui::TestAppContext) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (server, files) = test_support::open_files(&ws, dir.path(), cx);
+        finish_listing(&files, cx);
+        let client = files.read_with(cx, |view, _| view.client.clone());
+        for folder in ["item-2", "item-10"] {
+            server
+                .block_on(client.mkdir(&format!("/srv/build/{folder}")))
+                .unwrap();
+        }
+        let mut sort = FileSort::default();
+        sort.select(ui::file_sort::Column::Name);
+        let result = server
+            .block_on(ListingTarget::Reconnect.read(&client, "/srv/build", sort))
+            .unwrap();
+        let ListingOutcome::Directory(listing) = result else {
+            panic!("expected directory");
+        };
+        assert_eq!(
+            listing
+                .entries
+                .iter()
+                .filter(|entry| entry.is_dir)
+                .map(|e| &*e.name)
+                .collect::<Vec<_>>(),
+            ["item-10", "item-2"]
+        );
+    }
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
@@ -1334,6 +1480,67 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[gpui::test]
+    fn sftp_follow_button_preserves_the_address_edit_until_submit_or_cancel(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        finish_listing(&files, cx);
+        for (key, expected) in [("enter", "/other"), ("escape", "/srv/build")] {
+            browse_data_without_following(&files, cx);
+            cx.simulate_keystrokes("ctrl-l");
+            cx.simulate_input("/othr");
+            cx.simulate_keystrokes("left");
+            let button = cx.debug_bounds("follow-terminal").unwrap();
+            cx.simulate_click(button.center(), Default::default());
+            finish_listing(&files, cx);
+            cx.update(|window, cx| {
+                let view = files.read(cx);
+                assert_eq!(view.followed_directory(), Some("/srv/build"));
+                assert_eq!(view.directory, "/data");
+                assert!(view.path_input.read(cx).focus_handle().is_focused(window));
+            });
+            cx.simulate_input("e");
+            files.read_with(cx, |view, cx| {
+                assert_eq!(view.path_input.read(cx).value(), "/other")
+            });
+            cx.simulate_keystrokes(key);
+            finish_listing(&files, cx);
+            files.read_with(cx, |view, _| assert_eq!(view.directory, expected));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
+    fn sftp_leaving_more_for_the_terminal_resumes_directory_follow(app: &mut gpui::TestAppContext) {
+        use crate::app::workspace::test_support;
+        let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
+        let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
+        finish_listing(&files, cx);
+        browse_data_without_following(&files, cx);
+        cx.simulate_keystrokes("ctrl-l");
+        cx.simulate_input("/draft");
+        files.update_in(cx, |_, _, cx| cx.emit(FileTransferEvent::ToggleFollow));
+        finish_listing(&files, cx);
+        let more = files.read_with(cx, |view, _| view.menu_button.unwrap().center());
+        cx.simulate_click(more, Default::default());
+        let shell = files.read_with(cx, |view, cx| {
+            assert!(view.panel_menu_open());
+            assert_eq!(view.directory, "/data");
+            view.terminal.read(cx).focus_handle().clone()
+        });
+        cx.update(|window, cx| shell.focus(window, cx));
+        finish_listing(&files, cx);
+        cx.update(|window, cx| {
+            assert!(shell.is_focused(window));
+            assert_eq!(files.read(cx).directory, "/srv/build");
+            assert_eq!(files.read(cx).path_input.read(cx).value(), "/srv/build");
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    #[gpui::test]
     fn sftp_follow_resumes_after_dismissing_a_rejected_search(app: &mut gpui::TestAppContext) {
         use crate::app::workspace::test_support;
         let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
@@ -1366,7 +1573,7 @@ mod tests {
                     view.terminal
                         .update(cx, |terminal, _| terminal.set_sftp_follow(true));
                     view.follow_directory(Some("/srv/build".into()), cx);
-                    assert!(view.loading);
+                    assert!(view.loading());
                     view.search
                         .query
                         .update(cx, |input, cx| input.insert_text("report", cx));
@@ -1405,7 +1612,7 @@ mod tests {
         finish_listing(&files, cx);
         files.update_in(cx, |view, _, cx| {
             view.follow_directory(Some("/srv/build".into()), cx);
-            assert!(view.loading);
+            assert!(view.loading());
             view.follow_directory(None, cx);
         });
         finish_listing(&files, cx);
@@ -1504,7 +1711,7 @@ mod tests {
         files.read_with(cx, |view, _| {
             assert_eq!(view.directory, "/other");
             assert_eq!(view.pending_directory.as_deref(), Some("/srv/build"));
-            assert!(!view.loading);
+            assert!(!view.loading());
             assert!(view.queue.rows.is_empty());
         });
         cx.simulate_event(gpui::FileDropEvent::Exited);
@@ -1793,7 +2000,7 @@ mod tests {
                     .path_input
                     .update(cx, |input, cx| input.set_value("/data/report.txt", cx));
                 files.submit_path(window, cx);
-                assert!(files.loading);
+                assert!(files.loading());
                 if cancel {
                     files.cancel_path_edit(cx);
                 } else {
@@ -1876,8 +2083,8 @@ mod tests {
             finish_listing(&files, cx);
         }
         files.update_in(cx, |view, window, cx| {
-            view.travel(Back, cx);
-            assert!(view.loading);
+            view.travel(Back, window, cx);
+            assert!(view.loading());
             view.begin_path_edit(window, cx);
             view.path_input
                 .update(cx, |field, cx| field.insert_text("child", cx));
@@ -1907,7 +2114,7 @@ mod tests {
                 ..entry("link")
             }];
             view.open_entry(0, window, cx);
-            assert!(view.loading);
+            assert!(view.loading());
             view.begin_path_edit(window, cx);
             view.path_input
                 .update(cx, |field, cx| field.insert_text("/data", cx));
@@ -1930,26 +2137,37 @@ mod tests {
         let (dir, ws, ref mut cx) = test_support::workspace(app, Default::default());
         let (_server, files) = test_support::open_files(&ws, dir.path(), cx);
         finish_listing(&files, cx);
-        for path in ["/data/report.txt", "/data"] {
-            files.update_in(cx, |view, window, cx| {
-                view.entries = vec![SftpEntry {
-                    path: path.into(),
-                    is_symlink: true,
-                    ..entry("link")
-                }];
-                view.select_only(Some(0));
-                view.open_entry(0, window, cx);
-            });
-            finish_listing(&files, cx);
-            if path == "/data/report.txt" {
-                files.read_with(cx, |view, _| {
-                    assert_eq!(view.directory, "/srv/build");
-                    assert!(view.visible_error().is_some());
-                    assert!(view.queue.rows.is_empty());
-                });
-                assert!(cx.debug_bounds("picker-filename").is_none());
-            }
-        }
+        files.update_in(cx, |view, window, cx| {
+            view.entries = [
+                ("report-link", "/data/report.txt"),
+                ("folder-link", "/data"),
+            ]
+            .map(|(name, path)| SftpEntry {
+                path: path.into(),
+                is_symlink: true,
+                ..entry(name)
+            })
+            .into();
+            view.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("home enter");
+        finish_listing(&files, cx);
+        files.read_with(cx, |view, _| {
+            assert_eq!(view.directory, "/srv/build");
+            assert!(view.visible_error().is_some());
+            assert!(view.queue.rows.is_empty());
+        });
+        assert!(cx.debug_bounds("picker-filename").is_none());
+        cx.simulate_keystrokes("down");
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("sftp-error").is_none(),
+            "the file warning followed the selection onto a browsable folder"
+        );
+        cx.simulate_keystrokes("enter");
+        finish_listing(&files, cx);
         files.read_with(cx, |view, _| {
             assert_eq!(view.directory, "/data");
             assert!(view.visible_error().is_none());
@@ -1973,8 +2191,8 @@ mod tests {
             .block_on(client.rename("/data/old", "/data/new"))
             .unwrap();
         files.update_in(cx, |view, window, cx| {
-            view.travel(Back, cx);
-            assert!(view.loading);
+            view.travel(Back, window, cx);
+            assert!(view.loading());
             view.begin_path_edit(window, cx);
             view.path_input
                 .update(cx, |field, cx| field.insert_text("child", cx));
@@ -2096,6 +2314,49 @@ mod tests {
                 "{action}"
             );
         }
+    }
+
+    #[test]
+    fn moving_a_folder_only_rebases_completed_uploads_inside_it() {
+        let mut queue = TransferQueue::default();
+        let jobs = ["logs/2026", "logs-old", "logs/pending"].map(|directory| TransferJob {
+            direction: Direction::Upload,
+            name: "build.zip".into(),
+            local: LocalTarget::Ready("build.zip".into()),
+            remote: format!("/data/{directory}/build.zip"),
+        });
+        assert!(queue.enqueue(jobs.into(), SftpConflictPolicy::Rename));
+        for row in &mut queue.rows[..2] {
+            row.finish_locally(
+                SftpTransferState::Completed(SftpTransferOutcome::Transferred {
+                    name: "build.zip".into(),
+                    files: 1,
+                    skipped: 0,
+                    needs_names: Default::default(),
+                }),
+                &mut queue.plans,
+            );
+        }
+        let folder = SftpEntry {
+            is_dir: true,
+            ..entry("logs")
+        };
+        queue.renamed(&folder, "/data/archive");
+        assert!(
+            queue.rows[0]
+                .path_hint()
+                .contains("/data/archive/2026/build.zip")
+        );
+        assert!(
+            queue.rows[1]
+                .path_hint()
+                .contains("/data/logs-old/build.zip")
+        );
+        assert!(
+            queue.rows[2]
+                .path_hint()
+                .contains("/data/logs/pending/build.zip")
+        );
     }
 
     #[test]

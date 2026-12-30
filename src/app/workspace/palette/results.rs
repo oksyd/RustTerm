@@ -183,9 +183,9 @@ impl Palette {
         Some(action)
     }
 
-    pub(super) fn navigate(&mut self, items: &Results, key: &str, window: &Window) {
+    pub(super) fn navigate(&mut self, items: &Results, key: &str, window: &Window, cx: &App) {
         let count = items.len();
-        self.selected = match (key, self.selected) {
+        self.selected = match (key, self.active_selection(cx)) {
             _ if count == 0 => None,
             ("up", current) => Some((current.unwrap_or(0) + count - 1) % count),
             ("down", Some(current)) => Some((current + 1) % count),
@@ -207,7 +207,8 @@ impl Palette {
             }
         };
         if let Some(index) = self.selected {
-            items.reveal(index, &self.scroll);
+            self.scroll
+                .scroll_to_item(items.item_row(index), ui::navigation_scroll(key));
         }
     }
 }
@@ -234,7 +235,8 @@ impl Workspace {
                         if is_heading {
                             return Some(container.child(heading(item)).into_any_element());
                         }
-                        let selected = Some(index) == this.ui_for(window).palette.selected;
+                        let selected =
+                            Some(index) == this.ui_for(window).palette.active_selection(cx);
                         let description =
                             this.palette_description(window, item, index, selected, cx);
                         let result = container
@@ -250,13 +252,10 @@ impl Workspace {
                             .child(description)
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
+                                cx.listener(move |this, _, window, _| {
                                     let panel = &mut this.ui_for_mut(window).palette;
-                                    panel.pressed = if panel.has_pending_input(cx) {
-                                        None
-                                    } else {
-                                        panel.displayed_action(index).map(Pressed::Mouse)
-                                    };
+                                    panel.pressed =
+                                        panel.displayed_action(index).map(Pressed::Mouse);
                                 }),
                             )
                             .on_click(cx.listener(move |this, event, window, cx| {
@@ -277,6 +276,11 @@ impl Workspace {
         .flex_1();
         div()
             .relative()
+            .when(
+                panel.query.read(cx).focus_handle().is_focused(window),
+                ui::preserve_input_focus,
+            )
+            .capture_any_mouse_down(preserve_pending_input(&panel.query))
             .flex()
             .flex_col()
             .min_h_0()

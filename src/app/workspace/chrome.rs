@@ -1,7 +1,7 @@
 pub(in crate::app::workspace) mod tab_drag;
 
 use super::menus::{Menu, MenuAction};
-use super::tab_groups::{TabGroup, group_tabs};
+use super::tab_groups::TabGroup;
 use super::tab_windows::SessionWindow;
 use super::{Tab, Workspace};
 use crate::app::pane::{Pane, PaneEvent};
@@ -18,14 +18,16 @@ use gpui::{
 use rustterm::config::{Connection, Group, Uuid};
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
-use std::{cell::Cell, collections::HashMap, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use super::menus::APPLICATION_MENUS;
 
 #[derive(Default)]
 pub(super) struct TabDetails {
     pub(super) lines: Vec<String>,
+    pub(super) database: super::connection_labels::SessionDatabase,
     pub(super) group_line: Option<usize>,
+    pub(super) directory_line: Option<usize>,
 }
 
 impl Tab {
@@ -144,26 +146,91 @@ enum TabAppearance {
     Preview,
 }
 
-type ButtonPress = Rc<Cell<Option<MouseDownEvent>>>;
+#[derive(Default)]
+enum StripPress {
+    #[default]
+    Idle,
+    Held {
+        event: MouseDownEvent,
+        closing: Option<Rc<[usize]>>,
+        _escape: gpui::Subscription,
+    },
+    Cancelled,
+}
 
-fn button_press(button: MouseButton, window: &mut Window) -> ButtonPress {
+type ButtonPress = Rc<RefCell<StripPress>>;
+
+impl StripPress {
+    fn release(self, closing: Option<&[usize]>) -> Option<MouseDownEvent> {
+        // A split can finish opening without moving the tab.
+        match self {
+            Self::Held {
+                event,
+                closing: panes,
+                ..
+            } if panes.as_deref() == closing => Some(event),
+            _ => None,
+        }
+    }
+}
+
+fn cancel_press_on_escape(
+    press: &ButtonPress,
+    window: &Window,
+    cx: &mut App,
+) -> gpui::Subscription {
+    let host = window.window_handle();
+    let press = Rc::downgrade(press);
+    cx.intercept_keystrokes(move |event, window, cx| {
+        // Ctrl may still be down when cancelling a click during tab preview.
+        if window.window_handle() == host
+            && event.keystroke.key == "escape"
+            && let Some(press) = press.upgrade()
+            && !cx.has_active_drag()
+        {
+            press.replace(StripPress::Cancelled);
+            window.refresh();
+            window.prevent_default();
+            cx.stop_propagation();
+        }
+    })
+}
+
+fn button_press(button: MouseButton, window: &mut Window, cx: &App) -> ButtonPress {
     let key = if button == MouseButton::Left {
         "left-press"
     } else {
         "middle-press"
     };
-    window.with_global_id(key.into(), |id, window| {
+    let press = window.with_global_id(key.into(), |id, window| {
         window.with_element_state(id, |press: Option<ButtonPress>, _| {
             let press = press.unwrap_or_default();
             (press.clone(), press)
         })
-    })
+    });
+    if !window.is_window_active() || cx.has_active_drag() {
+        press.take();
+    } else if button == MouseButton::Left && matches!(*press.borrow(), StripPress::Cancelled) {
+        // GPUI still remembers mouse-down until release. Moving after
+        // Escape must not turn a cancelled click into a tab drag.
+        let cancelled = press.clone();
+        window.on_mouse_event(move |event: &gpui::MouseMoveEvent, phase, _, cx| {
+            if phase.capture()
+                && event.pressed_button == Some(MouseButton::Left)
+                && matches!(*cancelled.borrow(), StripPress::Cancelled)
+            {
+                cx.stop_propagation();
+            }
+        });
+    }
+    press
 }
 
 /// A keypress suppresses GPUI hover. Match mouse releases against the
 /// pressed control's current hitbox, leaving keyboard and touch to GPUI.
 fn strip_click(
     button: MouseButton,
+    closing: Option<Rc<[usize]>>,
     activate: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl FnOnce(Stateful<Div>) -> Stateful<Div> {
     let activate = Rc::new(activate);
@@ -173,21 +240,23 @@ fn strip_click(
             {
                 let activate = activate.clone();
                 move |_, hitbox: gpui::Hitbox, window: &mut Window, cx: &mut App| {
-                    let press = button_press(button, window);
-                    if cx.has_active_drag() {
-                        press.take();
-                    }
+                    let press = button_press(button, window, cx);
                     let down = press.clone();
+                    let panes = closing.clone();
                     let id = hitbox.id;
-                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, _| {
+                    window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
                         if phase.bubble() && event.button == button && id.is_hovered(window) {
-                            down.set(Some(event.clone()));
+                            down.replace(StripPress::Held {
+                                event: event.clone(),
+                                closing: panes.clone(),
+                                _escape: cancel_press_on_escape(&down, window, cx),
+                            });
                         }
                     });
                     let mut released = None;
                     window.on_mouse_event(move |event: &gpui::MouseUpEvent, phase, window, cx| {
                         if phase.capture() {
-                            released = press.take();
+                            released = press.take().release(closing.as_deref());
                         } else if let Some(down) = released.take()
                             && event.button == button
                             && !cx.has_active_drag()
@@ -292,7 +361,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.lock_screen.locked && self.dismiss_menu(window, cx).is_some() {
-            cx.notify();
+            window.refresh();
         }
         // Ancestor focus handlers prevent Windows' default caption action.
         // Own the gesture once, then hand movement to the native move loop.
@@ -355,7 +424,7 @@ impl Workspace {
                 cx.listener(|this, _, window, cx| {
                     if !this.lock_screen.locked && this.dismiss_menu(window, cx).is_some() {
                         window.prevent_default();
-                        cx.notify();
+                        window.refresh();
                     }
                 }),
             )
@@ -698,13 +767,22 @@ impl Workspace {
                 }
             }
             if self.pane_profiles.previous_target(pane) || groups.is_some() {
+                if let Some(view) = self.panes.get(&pane) {
+                    details.database = super::connection_labels::SessionDatabase::selected(
+                        view,
+                        &profile.connection,
+                        cx,
+                    );
+                }
+                let display = details.database.display(profile);
                 details
                     .lines
-                    .push(self.session_description(pane, profile, routes));
+                    .push(self.session_description(pane, &display, routes));
             }
             if (groups.is_some() || !matches!(profile.connection, Connection::Local(_)))
                 && let Some(path) = self.session_directory(pane, &profile.connection, cx)
             {
+                details.directory_line = Some(details.lines.len());
                 details.lines.push(path);
             }
         }
@@ -754,7 +832,9 @@ impl Workspace {
                 activate(this, event, window, cx);
             }
         });
-        move |button| ui::preserve_input_focus(button).map(strip_click(MouseButton::Left, on_click))
+        move |button| {
+            ui::preserve_input_focus(button).map(strip_click(MouseButton::Left, None, on_click))
+        }
     }
 
     fn render_workspace_tab(
@@ -766,8 +846,7 @@ impl Workspace {
     ) -> AnyElement {
         let id = tab.id;
         let active = appearance == TabAppearance::Active;
-        let leaves = tab.layout.leaves();
-        let close_ids = leaves.clone();
+        let leaves: Rc<[usize]> = tab.layout.pane_ids().collect();
         let activity = self.tab_activity_color(&leaves, cx);
         let protected = self.pane_protected(tab.focused, cx);
         let glyph = if tab.layout.is_split() && protected {
@@ -881,15 +960,21 @@ impl Workspace {
                 )
             })
             .when(!tab.pinned, |d| {
-                let d = d.map(strip_click(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.dismiss_menu(window, cx);
-                        this.confirm_hosted_close(leaves.clone(), window, cx);
-                    }),
-                ));
-                d.child(
+                let close = |button| {
+                    let ids = leaves.clone();
+                    strip_click(
+                        button,
+                        Some(ids.clone()),
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            if button == MouseButton::Middle {
+                                this.dismiss_menu(window, cx);
+                            }
+                            this.confirm_hosted_close(ids.to_vec(), window, cx);
+                        }),
+                    )
+                };
+                d.map(close(MouseButton::Middle)).child(
                     icon_button(
                         ("tab-close", id),
                         Icon::Close,
@@ -909,18 +994,12 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
                             if this.dismiss_menu(window, cx).is_some() {
-                                cx.notify();
+                                window.refresh();
                             }
                             cx.stop_propagation();
                         }),
                     )
-                    .map(strip_click(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.confirm_hosted_close(close_ids.clone(), window, cx);
-                        }),
-                    )),
+                    .map(close(MouseButton::Left)),
                 )
             })
             .child(
@@ -984,6 +1063,7 @@ impl Workspace {
         };
         let (name, short_name) = self.tab_group_label(host, group);
         let collapsed = host.group_folded(group);
+        let preview_expanded = !collapsed && host.collapsed_tab_groups.contains(&profile);
         let active = host
             .selected()
             .is_some_and(|tab| group.tabs.contains(&tab.id));
@@ -1091,8 +1171,13 @@ impl Workspace {
             .map(ui::preserve_input_focus)
             .map(strip_click(
                 MouseButton::Left,
-                cx.listener(move |this, _, window, cx| {
-                    this.toggle_tab_group(profile, window, cx);
+                None,
+                ui::first_click(cx, move |this, window, cx| {
+                    // The strip keeps headers in place until mouse-up, then
+                    // restores any group expanded only for Ctrl+Tab.
+                    if !preview_expanded {
+                        this.toggle_tab_group(profile, window, cx);
+                    }
                     cx.stop_propagation();
                 }),
             ))
@@ -1125,7 +1210,7 @@ impl Workspace {
         let tabs = &owner.tabs;
         let selected_tab = owner.selected().map(|tab| tab.id);
         let preview = owner.history.preview();
-        let groups = group_tabs(tabs, &self.pane_profiles);
+        let groups = &owner.tab_groups;
         let entries: Vec<_> = groups
             .iter()
             .flat_map(|group| {
@@ -1174,7 +1259,7 @@ impl Workspace {
             });
         }
         let mut strip = div()
-            .id("tab-strip")
+            .id(ui::press_scope("tab-strip", window, cx))
             .relative()
             .h_full()
             .flex_1()
@@ -1277,6 +1362,18 @@ impl Workspace {
             .and_then(|&last| entries.get(last + 1))
             .map(|entry| entry.id);
         let visible_pins = visible.partition_point(|&index| index < pinned);
+        let strip = strip.when(preview.is_some(), |strip| {
+            // A single non-occluding hitbox spans the individually occluding tab controls.
+            strip.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .capture_any_mouse_down(cx.listener(Self::hold_tab_preview))
+                    .capture_any_mouse_up(cx.listener(Self::release_tab_preview))
+                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::release_tab_preview))
+                    .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::release_tab_preview)),
+            )
+        });
         tab_drag::strip(
             strip,
             selected_tab,
@@ -1391,9 +1488,10 @@ fn visible_strip(
     if entries.is_empty() {
         return 0..0;
     }
-    let first = anchors
+    // A drag can change which of the previously visible tabs comes first.
+    let first = entries
         .iter()
-        .find_map(|&id| entries.iter().position(|entry| entry.id == id))
+        .position(|entry| anchors.contains(&entry.id))
         .unwrap_or(0);
     let center = entries
         .iter()
@@ -1431,7 +1529,7 @@ fn short_group_name(host: &str) -> &str {
 mod strip_tests {
     use super::*;
 
-    fn overflowing_workspace(
+    pub(super) fn overflowing_workspace(
         app: &mut gpui::TestAppContext,
     ) -> (
         tempfile::TempDir,
@@ -1467,7 +1565,16 @@ mod strip_tests {
         config.settings.sidebar_visible = true;
         config.profiles.push(profile.clone());
         let (dir, owner, mut cx) = super::super::test_support::workspace(app, config);
-        owner.update_in(&mut cx, |ws, window, cx| {
+        add_ssh_group(&owner, &profile, &mut cx);
+        (dir, owner, cx)
+    }
+
+    fn add_ssh_group(
+        owner: &gpui::Entity<Workspace>,
+        profile: &rustterm::config::Profile,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
             for _ in 0..2 {
                 let slot = ws.reserve_pane(None, None);
@@ -1481,7 +1588,6 @@ mod strip_tests {
             }
         });
         cx.run_until_parked();
-        (dir, owner, cx)
     }
 
     fn click_while_typing(cx: &mut gpui::VisualTestContext, target: &'static str) {
@@ -1490,6 +1596,70 @@ mod strip_tests {
         cx.simulate_keystrokes("end");
         cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn switching_tabs_reveals_the_selected_group_without_regrouping(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::tab_groups::GROUP_BUILDS;
+
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        let group = cx.debug_bounds("ssh-tab-group-expanded").unwrap();
+        cx.simulate_click(group.center(), Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ssh-tab-group-collapsed").is_some());
+        let order = owner.read_with(cx, |ws, _| {
+            ws.primary.tabs.iter().map(|t| t.id).collect::<Vec<_>>()
+        });
+        GROUP_BUILDS.set(0);
+        for &id in &order[..2] {
+            owner.update_in(cx, |ws, window, cx| ws.select_hosted_tab(id, window, cx));
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| {
+                assert_eq!(ws.primary.selected().unwrap().id, id);
+                assert!(
+                    ws.primary
+                        .tabs
+                        .iter()
+                        .map(|t| t.id)
+                        .eq(order.iter().copied())
+                );
+            });
+        }
+        assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
+        assert_eq!(GROUP_BUILDS.get(), 0);
+    }
+
+    #[gpui::test]
+    fn adding_and_closing_a_mixed_split_updates_the_visible_ssh_group(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        cx.simulate_resize(gpui::size(px(1600.), px(800.)));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
+        let (ssh, split) = owner.update_in(cx, |ws, window, cx| {
+            let ssh = ws.primary.focused();
+            let slot = ws.reserve_pane(None, Some((ssh, crate::app::layout::Axis::Horizontal)));
+            ws.add_session(
+                rustterm::config::Profile::local("Local", Default::default()),
+                Err(anyhow::anyhow!("offline")),
+                slot,
+                window,
+                cx,
+            );
+            (ssh, slot.id)
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ssh-tab-group-expanded").is_none());
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.primary.focused(), split);
+            ws.remove_hosted_panes(&[split], window, cx);
+            assert_eq!(ws.primary.focused(), ssh);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
     }
 
     #[gpui::test]
@@ -1505,6 +1675,175 @@ mod strip_tests {
     }
 
     #[gpui::test]
+    fn double_clicking_an_ssh_group_folds_it_once(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        let first = owner.read_with(cx, |ws, _| ws.primary.focused());
+        let point = cx.debug_bounds("ssh-tab-group-expanded").unwrap().center();
+        cx.simulate_click(point, Default::default());
+        assert!(
+            cx.debug_bounds("ssh-tab-group-collapsed")
+                .unwrap()
+                .contains(&point)
+        );
+        crate::app::second_click(cx, point);
+        assert!(cx.debug_bounds("ssh-tab-group-collapsed").is_some());
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), first);
+    }
+
+    #[gpui::test]
+    fn folding_a_previewed_group_keeps_the_original_session(app: &mut gpui::TestAppContext) {
+        for (initially_folded, ctrl_first) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let (_dir, owner, ref mut cx) = grouped_workspace(app);
+            let group = cx.debug_bounds("ssh-tab-group-expanded").unwrap().center();
+            if initially_folded {
+                cx.simulate_click(group, Default::default());
+                assert!(cx.debug_bounds("ssh-tab-group-collapsed").is_some());
+            }
+            let origin = owner.update_in(cx, |ws, window, cx| {
+                ws.config.settings.tab_switch_order = rustterm::config::TabSwitchOrder::TabBar;
+                ws.set_active(0, window, cx);
+                ws.primary.focused()
+            });
+            cx.run_until_parked();
+            let ctrl = gpui::Modifiers::control();
+            cx.simulate_modifiers_change(ctrl);
+            cx.simulate_keystrokes("ctrl-tab");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("preview-workspace-tab").is_some());
+            let group = cx.debug_bounds("ssh-tab-group-expanded").unwrap().center();
+            cx.simulate_mouse_down(group, MouseButton::Left, ctrl);
+            if ctrl_first {
+                cx.simulate_modifiers_change(Default::default());
+                cx.simulate_mouse_up(group, MouseButton::Left, Default::default());
+            } else {
+                cx.simulate_mouse_up(group, MouseButton::Left, ctrl);
+                cx.simulate_modifiers_change(Default::default());
+            }
+            cx.run_until_parked();
+            assert_eq!(owner.read_with(cx, |ws, _| ws.primary.focused()), origin);
+            assert!(cx.debug_bounds("ssh-tab-group-collapsed").is_some());
+        }
+    }
+
+    #[gpui::test]
+    fn clicking_the_next_group_during_tab_preview_expands_it_without_switching(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        cx.simulate_resize(gpui::size(px(1600.), px(800.)));
+        let build = cx.debug_bounds("ssh-tab-group-expanded").unwrap().center();
+        cx.simulate_click(build, Default::default());
+        let other = rustterm::config::Profile::ssh("Deploy", Default::default());
+        add_ssh_group(&owner, &other, cx);
+        let origin = owner.update_in(cx, |ws, window, cx| {
+            ws.config.settings.tab_switch_order = rustterm::config::TabSwitchOrder::TabBar;
+            ws.set_active(0, window, cx);
+            ws.toggle_tab_group(other.id, window, cx);
+            ws.primary.focused()
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("ssh-tab-group-expanded").is_none());
+
+        let ctrl = gpui::Modifiers::control();
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_keystrokes("ctrl-tab");
+        cx.run_until_parked();
+        let point = cx.debug_bounds("ssh-tab-group-collapsed").unwrap().center();
+        assert!(cx.debug_bounds("preview-workspace-tab").unwrap().right() < point.x);
+        cx.simulate_mouse_down(point, MouseButton::Left, ctrl);
+        cx.simulate_modifiers_change(Default::default());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("preview-workspace-tab").is_none());
+        assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.focused(), origin);
+            assert!(!ws.primary.collapsed_tab_groups.contains(&other.id));
+        });
+    }
+
+    #[gpui::test]
+    fn clicking_another_tab_in_a_previewed_group_selects_that_session(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        cx.simulate_resize(gpui::size(px(1500.), px(800.)));
+        cx.run_until_parked();
+        let point = cx.debug_bounds("active-workspace-tab").unwrap().center();
+        let [original, last] = owner.update_in(cx, |ws, window, cx| {
+            ws.config.settings.tab_switch_order = rustterm::config::TabSwitchOrder::TabBar;
+            ws.set_active(0, window, cx);
+            [ws.primary.tabs[0].id, ws.primary.tabs[2].id]
+        });
+        cx.run_until_parked();
+        let group = cx.debug_bounds("ssh-tab-group-expanded").unwrap().center();
+        cx.simulate_click(group, Default::default());
+        assert!(cx.debug_bounds("ssh-tab-group-collapsed").is_some());
+        let ctrl = gpui::Modifiers::control();
+        for (release, expected) in [(group, original), (point, last)] {
+            cx.simulate_modifiers_change(ctrl);
+            cx.simulate_keystrokes("ctrl-tab");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("preview-workspace-tab").unwrap().right() < point.x);
+            cx.simulate_mouse_down(point, MouseButton::Left, ctrl);
+            cx.run_until_parked();
+            if release == point {
+                crate::app::repeat_key(cx, "ctrl-tab");
+            }
+            cx.simulate_modifiers_change(Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().id),
+                original,
+                "releasing Ctrl during a pointer press must not visit the previewed tab"
+            );
+            cx.simulate_mouse_up(release, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().id),
+                expected
+            );
+            assert!(cx.debug_bounds("preview-workspace-tab").is_none());
+        }
+        assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
+    }
+
+    #[gpui::test]
+    fn opening_a_tab_menu_takes_over_from_ctrl_tab(app: &mut gpui::TestAppContext) {
+        for (selector, button) in [
+            ("preview-workspace-tab", MouseButton::Right),
+            ("all-workspace-tabs", MouseButton::Left),
+        ] {
+            let (_dir, owner, ref mut cx) = overflowing_workspace(app);
+            let origin = owner.read_with(cx, |ws, _| ws.primary.focused());
+            let control = gpui::Modifiers::control();
+            cx.simulate_modifiers_change(control);
+            cx.simulate_keystrokes("ctrl-tab");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("preview-workspace-tab").is_some());
+            let point = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_mouse_down(point, button, control);
+            cx.simulate_mouse_up(point, button, control);
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("workspace-popup").is_some());
+            cx.simulate_modifiers_change(Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.focused()),
+                origin,
+                "{selector}"
+            );
+            assert!(cx.debug_bounds("workspace-popup").is_some());
+            cx.simulate_keystrokes("escape");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("workspace-popup").is_none());
+        }
+    }
+
+    #[gpui::test]
     fn tab_menu_click_survives_a_keypress_before_release(app: &mut gpui::TestAppContext) {
         let (_dir, owner, ref mut cx) = overflowing_workspace(app);
         owner.update_in(cx, |ws, window, cx| {
@@ -1512,6 +1851,151 @@ mod strip_tests {
         });
         click_while_typing(cx, "all-workspace-tabs");
         assert!(cx.debug_bounds("workspace-popup").is_some());
+    }
+
+    #[gpui::test]
+    fn escape_cancels_a_tab_press_before_dragging_without_touching_search(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        let other = cx.debug_bounds("active-workspace-tab").unwrap().center();
+        let origin = owner.update_in(cx, |ws, window, cx| {
+            ws.set_active(1, window, cx);
+            ws.session_filter.read(cx).focus_handle().focus(window, cx);
+            ws.primary.focused()
+        });
+        cx.simulate_input("Build");
+        for point in [
+            other,
+            cx.debug_bounds("ssh-tab-group-expanded").unwrap().center(),
+            cx.debug_bounds("new-workspace-tab").unwrap().center(),
+        ] {
+            cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+            cx.simulate_keystrokes("escape");
+            cx.simulate_mouse_move(
+                point + gpui::point(px(9.), px(0.)),
+                MouseButton::Left,
+                Default::default(),
+            );
+            assert!(!cx.update(|_, cx| cx.has_active_drag()));
+            cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, cx| {
+                assert_eq!(ws.primary.focused(), origin);
+                assert_eq!(ws.session_filter.read(cx).value(), "Build");
+            });
+            assert!(cx.debug_bounds("ssh-tab-group-expanded").is_some());
+        }
+        cx.simulate_keystrokes("escape");
+        assert!(owner.read_with(cx, |ws, cx| ws.session_filter.read(cx).value().is_empty()));
+        cx.simulate_mouse_down(other, MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(
+            other + gpui::point(px(9.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_keystrokes("escape");
+        cx.simulate_mouse_up(other, MouseButton::Left, Default::default());
+    }
+
+    #[gpui::test]
+    fn switching_windows_retires_a_tab_press_before_it_becomes_a_drag(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, _owner, ref mut cx) = grouped_workspace(app);
+        let point = cx.debug_bounds("active-workspace-tab").unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Left, Default::default());
+        crate::app::switch_windows(cx);
+        cx.simulate_mouse_move(
+            point + gpui::point(px(9.), px(0.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        assert!(!cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_up(point, MouseButton::Left, Default::default());
+    }
+
+    #[gpui::test]
+    fn escape_while_holding_ctrl_cancels_a_previewed_tab_close(app: &mut gpui::TestAppContext) {
+        let (_dir, owner, ref mut cx) = grouped_workspace(app);
+        let origin = owner.read_with(cx, |ws, _| ws.primary.focused());
+        let ctrl = gpui::Modifiers::control();
+        cx.simulate_modifiers_change(ctrl);
+        cx.simulate_keystrokes("ctrl-shift-tab");
+        cx.run_until_parked();
+        let point = cx.debug_bounds("preview-workspace-tab").unwrap().center();
+        cx.simulate_mouse_down(point, MouseButton::Middle, ctrl);
+        cx.simulate_keystrokes("ctrl-escape");
+        cx.simulate_mouse_up(point, MouseButton::Middle, ctrl);
+        cx.simulate_modifiers_change(Default::default());
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.tabs.len(), 3);
+            assert_eq!(ws.primary.focused(), origin);
+        });
+        assert!(!cx.cx.has_pending_prompt());
+        assert!(cx.debug_bounds("preview-workspace-tab").is_none());
+    }
+
+    #[gpui::test]
+    fn escape_cancels_a_held_tab_close_without_clearing_the_filter(app: &mut gpui::TestAppContext) {
+        for (target, button) in [
+            ("active-tab-close", MouseButton::Left),
+            ("active-workspace-tab", MouseButton::Middle),
+        ] {
+            let (_dir, owner, ref mut cx) = grouped_workspace(app);
+            owner.update_in(cx, |ws, window, cx| {
+                ws.session_filter.read(cx).focus_handle().focus(window, cx);
+            });
+            cx.simulate_input("Build");
+            cx.run_until_parked();
+            let point = cx.debug_bounds(target).unwrap().center();
+            cx.simulate_mouse_down(point, button, Default::default());
+            cx.simulate_keystrokes("escape");
+            crate::app::repeat_key(cx, "escape");
+            cx.simulate_mouse_up(point, button, Default::default());
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, cx| {
+                assert_eq!(ws.primary.tabs.len(), 3, "{target}");
+                assert_eq!(ws.session_filter.read(cx).value(), "Build");
+            });
+            cx.simulate_keystrokes("escape");
+            assert!(owner.read_with(cx, |ws, cx| ws.session_filter.read(cx).value().is_empty()));
+            cx.simulate_mouse_down(point, button, Default::default());
+            cx.simulate_mouse_up(point, button, Default::default());
+            cx.run_until_parked();
+            assert_eq!(owner.read_with(cx, |ws, _| ws.primary.tabs.len()), 2);
+        }
+    }
+
+    #[gpui::test]
+    fn switching_windows_cancels_a_held_tab_close(app: &mut gpui::TestAppContext) {
+        for (target, button) in [
+            ("active-tab-close", MouseButton::Left),
+            ("active-workspace-tab", MouseButton::Middle),
+        ] {
+            let (_dir, owner, ref mut cx) = grouped_workspace(app);
+            let point = cx.debug_bounds(target).unwrap().center();
+            cx.simulate_mouse_down(point, button, Default::default());
+            crate::app::switch_windows(cx);
+            cx.simulate_mouse_up(point, button, Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.tabs.len()),
+                3,
+                "{target}"
+            );
+
+            cx.simulate_mouse_down(point, button, Default::default());
+            cx.simulate_mouse_up(point, button, Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.tabs.len()),
+                2,
+                "{target}"
+            );
+        }
     }
 
     #[gpui::test]
@@ -1529,6 +2013,42 @@ mod strip_tests {
         cx.run_until_parked();
         click_while_typing(cx, "active-tab-close");
         assert_eq!(owner.read_with(cx, |ws, _| ws.primary.tabs.len()), 2);
+    }
+
+    #[gpui::test]
+    fn held_close_does_not_include_a_split_that_arrives_before_release(
+        app: &mut gpui::TestAppContext,
+    ) {
+        for (button, selector) in [
+            (MouseButton::Left, "active-tab-close"),
+            (MouseButton::Middle, "active-workspace-tab"),
+        ] {
+            let (_dir, owner, ref mut cx) = grouped_workspace(app);
+            cx.simulate_resize(gpui::size(px(1600.), px(800.)));
+            cx.run_until_parked();
+            let point = cx.debug_bounds(selector).unwrap().center();
+            cx.simulate_mouse_down(point, button, Default::default());
+            let panes = owner.update_in(cx, |ws, window, cx| {
+                let ssh = ws.primary.focused();
+                let profile = ws.pane_profiles.get(&ssh).unwrap().clone();
+                let slot = ws.reserve_pane(None, Some((ssh, crate::app::layout::Axis::Horizontal)));
+                ws.add_session(profile, Err(anyhow::anyhow!("offline")), slot, window, cx);
+                [ssh, slot.id]
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(selector).unwrap().contains(&point));
+            cx.simulate_mouse_up(point, button, Default::default());
+            cx.run_until_parked();
+            assert_eq!(
+                owner.read_with(cx, |ws, _| ws.primary.selected().unwrap().layout.leaves()),
+                panes,
+                "{selector}"
+            );
+            cx.simulate_mouse_down(point, button, Default::default());
+            cx.simulate_mouse_up(point, button, Default::default());
+            cx.run_until_parked();
+            assert_eq!(owner.read_with(cx, |ws, _| ws.primary.tabs.len()), 2);
+        }
     }
 
     #[gpui::test]
@@ -1600,7 +2120,15 @@ mod strip_tests {
         });
         for reordered in [false, true] {
             if reordered {
-                owner.update(cx, |ws, cx| ws.reorder_tab(tabs[0].0, tabs[1].0, false, cx));
+                owner.update_in(cx, |ws, window, cx| {
+                    ws.move_dragged_tab(
+                        tabs[1].0,
+                        Some(window.window_handle().window_id()),
+                        Some(tabs[0].0),
+                        window,
+                        cx,
+                    );
+                });
             }
             cx.run_until_parked();
             let group = cx.debug_bounds("ssh-tab-group-collapsed").unwrap();
@@ -1697,6 +2225,86 @@ mod strip_tests {
         owner.read_with(cx, |ws, cx| {
             assert_eq!(ws.session_filter.read(cx).value(), "Build")
         });
+    }
+
+    #[gpui::test]
+    fn refining_tab_search_reveals_the_same_match_after_scrolling_away(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = overflowing_workspace(app);
+        owner.update_in(cx, |ws, window, cx| ws.set_active(10, window, cx));
+        cx.simulate_resize(gpui::size(px(420.), px(260.)));
+        cx.run_until_parked();
+        let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+        cx.simulate_click(trigger.center(), Default::default());
+        cx.simulate_input("Build");
+        cx.run_until_parked();
+        let (index, scroll) = owner.read_with(cx, |ws, _| {
+            let menu = &ws.primary.ui.menu;
+            assert_eq!(menu.index, 10);
+            (menu.index, menu.scroll.clone())
+        });
+        let visible = || {
+            ui::fully_visible(
+                scroll.bounds_for_item(index).unwrap() + scroll.offset(),
+                scroll.bounds(),
+            )
+        };
+        assert!(visible());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), scroll.handle.max_offset().y)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(!visible());
+        cx.simulate_input(" 9");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.ui.menu.index), index);
+        assert!(visible(), "the sole matching tab stayed offscreen");
+    }
+
+    #[gpui::test]
+    fn cancelling_tab_search_preserves_manual_scrolling_past_the_selection(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) = overflowing_workspace(app);
+        cx.simulate_resize(gpui::size(px(420.), px(260.)));
+        cx.run_until_parked();
+        for (keys, target, direction, clear) in [
+            ("up", 11, 1., "escape"),
+            ("home down down down down down", 5, -1., "ctrl-a backspace"),
+        ] {
+            let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+            cx.simulate_click(trigger.center(), Default::default());
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+            let scroll = owner.read_with(cx, |ws, _| ws.primary.ui.menu.scroll.clone());
+            let delta = scroll.handle.max_offset().y * direction;
+            cx.simulate_event(gpui::ScrollEvent {
+                position: scroll.bounds().center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), delta)),
+                ..Default::default()
+            });
+            cx.run_until_parked();
+            let origin = scroll.offset();
+            assert!(!ui::fully_visible(
+                scroll.bounds_for_item(target).unwrap() + origin,
+                scroll.bounds(),
+            ));
+            cx.simulate_input("Build 8");
+            cx.run_until_parked();
+            assert_ne!(scroll.offset(), origin);
+            cx.simulate_keystrokes(clear);
+            cx.run_until_parked();
+            assert_eq!(scroll.offset(), origin, "{clear}");
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("selected-tab-menu-row").is_some());
+            cx.simulate_keystrokes("enter");
+            cx.run_until_parked();
+            owner.read_with(cx, |ws, _| assert_eq!(ws.primary.active, target));
+        }
     }
 
     #[gpui::test]

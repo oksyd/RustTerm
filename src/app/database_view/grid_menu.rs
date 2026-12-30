@@ -168,7 +168,7 @@ impl DatabaseView {
                     .debug_selector(move || id.into())
                     .child(ui::icon(icon))
                     .child(div().min_w_0().truncate().child(tr(label)))
-                    .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                    .on_mouse_move(ui::popup::select_on_hover(cx, move |this, _, cx| {
                         if let Some(menu) = this.grid_menu.as_mut()
                             && menu.selected != index
                         {

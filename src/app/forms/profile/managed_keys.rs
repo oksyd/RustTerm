@@ -459,5 +459,27 @@ mod tests {
                 assert!(form.inputs(cx).contains(&lock));
             })
         });
+        cx.simulate_resize(gpui::size(px(960.), px(900.)));
+        cx.run_until_parked();
+        let toggle = cx.debug_bounds("export-ssh-key-plaintext").unwrap();
+        cx.simulate_click(toggle.center(), Default::default());
+        cx.run_until_parked();
+        form.update(cx, |form, cx| {
+            let fields = form.managed.inputs().collect::<Vec<_>>();
+            assert_eq!(fields.len(), 2);
+            for input in &fields {
+                input.update(cx, |field, cx| field.insert_text("temporary secret", cx));
+                assert!(!input.read(cx).value().is_empty());
+            }
+            form.clear_sensitive(cx);
+            for input in &fields {
+                assert!(form.inputs(cx).contains(input));
+                assert!(
+                    input.read(cx).value().is_empty(),
+                    "export secret survived lock"
+                );
+            }
+            assert!(!form.is_dirty(cx));
+        });
     }
 }

@@ -23,6 +23,12 @@ common-cancel = 取消
 common-caps-lock = 大写
 common-caps-lock-on = 大写锁定已开启
 
+common-certificate-saved-sha256 = 已保存的 SHA-256 指纹
+
+common-certificate-presented-sha256 = 本次证书的 SHA-256 指纹
+
+common-certificate-replace = 替换已保存的指纹
+
 common-cli-help =
     RustTerm — Ubuntu/Linux 原生终端
 

@@ -106,6 +106,25 @@ impl Results {
         }
     }
 
+    fn switch_page(&mut self, page: Page) {
+        // Keep only the position with each indexed document. The live handle
+        // belongs to the visible page, including pending scroll requests.
+        let position = self.search.scroll.0.borrow().base_handle.offset();
+        if let Some(Content::Ready { offset, .. }) = self.content_mut(Target::Search, self.page) {
+            *offset = position;
+        }
+        self.page = page;
+        self.search.scroll = UniformListScrollHandle::default();
+        if let Some(Content::Ready { offset, .. }) = self.document() {
+            self.search
+                .scroll
+                .0
+                .borrow()
+                .base_handle
+                .set_offset(*offset);
+        }
+    }
+
     fn response(&self) -> Option<&PreparedResponse> {
         self.active().response.as_ref()
     }
@@ -202,8 +221,7 @@ impl ElasticsearchView {
                 });
             }));
         }
-        self.results.page = page;
-        self.results.search.scroll = UniformListScrollHandle::default();
+        self.results.switch_page(page);
         cx.notify();
     }
 
@@ -226,6 +244,8 @@ impl ElasticsearchView {
         };
         let page = self.results.page();
         div()
+            // Row numbers and toolbar actions only identify a target within one response.
+            .id(response.id)
             .flex()
             .flex_col()
             .flex_1()

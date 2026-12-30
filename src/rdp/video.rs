@@ -134,6 +134,42 @@ impl FrameLayout {
     }
 }
 
+#[cfg(any(windows, test))]
+struct DxgiOutput {
+    frame: FrameLayout,
+    contiguous_only: bool,
+}
+
+#[cfg(any(windows, test))]
+impl DxgiOutput {
+    fn new(frame: FrameLayout) -> Self {
+        Self {
+            frame,
+            contiguous_only: false,
+        }
+    }
+
+    fn mapping(&mut self) -> Option<&mut Self> {
+        (!self.contiguous_only).then_some(self)
+    }
+
+    fn validate_mapping(
+        &mut self,
+        pitch: i32,
+        bytes: u32,
+        starts_at_base: bool,
+    ) -> Option<FrameLayout> {
+        // A successful lock with hidden padding would otherwise force a
+        // second GPU readback on every frame. Never cache a successful pitch.
+        let layout = self
+            .frame
+            .with_pitch(pitch, bytes)
+            .filter(|_| starts_at_base);
+        self.contiguous_only = layout.is_none();
+        layout
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,6 +201,30 @@ mod tests {
                 .unwrap();
             assert_eq!(output, expected);
         }
+    }
+
+    #[test]
+    fn dxgi_rechecks_each_lock_but_skips_hidden_padding_until_the_format_changes() {
+        let frame = FrameLayout::new((8, 6), [0, 0, 8, 6]).unwrap();
+        let mut output = DxgiOutput::new(frame);
+        let mut locks = 0;
+        let mut lock = |output: &mut DxgiOutput, sizes: Option<(i32, u32)>| {
+            let eligible = output.mapping()?;
+            locks += 1;
+            let (pitch, bytes) = sizes?;
+            eligible.validate_mapping(pitch, bytes, true)
+        };
+
+        // A failed lock says nothing about the next sample's layout.
+        assert!(lock(&mut output, None).is_none());
+        assert_eq!(lock(&mut output, Some((12, 108))).unwrap().bytes(), 108);
+        // Extra storage can hide padding between the planes. Use the checked
+        // contiguous copy for this and all further samples of this format.
+        assert!(lock(&mut output, Some((12, 144))).is_none());
+        assert!(lock(&mut output, Some((12, 144))).is_none());
+        output = DxgiOutput::new(frame);
+        assert_eq!(lock(&mut output, Some((8, 72))).unwrap().bytes(), 72);
+        assert_eq!(locks, 4);
     }
 
     #[test]

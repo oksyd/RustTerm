@@ -46,8 +46,6 @@ es-index-limit = Showing the first 2,000 indices.
 es-response-status = HTTP { $status } · { $milliseconds } ms
 es-connect-ok = Elasticsearch is reachable and authenticated.
 es-tunnel-fingerprint = SSH host: { $host }:{ $port }
-    Algorithm: { $algorithm }
-    Fingerprint: { $fingerprint }
     This SSH connection carries Elasticsearch requests.
 es-add-connection = Add Elasticsearch connection
 es-paste = Paste into DSL editor

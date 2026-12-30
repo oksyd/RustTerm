@@ -301,7 +301,7 @@ database-the-database-request-was-cancelled-and-the-connection-was-closed = 数�
 
 database-the-database-returned-an-invalid-or-unsupported-response = 数据库返回了无效或不受支持的响应
 
-database-the-database-ssh-host-key-was-rejected-or-changed = 数据库 SSH 主机密钥被拒绝或已更改
+database-the-database-ssh-host-key-was-rejected-or-changed = 数据库 SSH 主机密钥被拒绝或已变更。如有变更，请先通过独立渠道核实，再在「连接 → 主机信任管理」中更新记录。
 
 database-the-export-file-already-exists-choose-a-new-filename = 导出文件已存在，请选择新的文件名。
 

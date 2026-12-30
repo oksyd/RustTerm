@@ -8,6 +8,11 @@ pub enum SessionProtection {
     Production,
 }
 
+pub(super) enum ShellStartup {
+    Plain,
+    Integrated,
+}
+
 impl SessionProtection {
     pub fn is_production(self) -> bool {
         self == Self::Production
@@ -15,6 +20,17 @@ impl SessionProtection {
 
     pub fn allows_enhancements(self) -> bool {
         !self.is_production()
+    }
+
+    pub(super) fn shell_startup(self, integration: bool) -> ShellStartup {
+        match (self, integration) {
+            (Self::Standard, true) => ShellStartup::Integrated,
+            _ => ShellStartup::Plain,
+        }
+    }
+
+    pub(super) fn cache_command_output(self, enabled: bool) -> bool {
+        self.allows_enhancements() && enabled
     }
 
     pub fn requires_paste_review(self, text: &str) -> bool {

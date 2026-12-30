@@ -10,6 +10,7 @@ pub(in crate::app::workspace) struct LibraryDragPreview {
     source: LibraryItem,
     name: String,
     scroll: gpui::ScrollHandle,
+    _activation: gpui::Subscription,
 }
 
 #[derive(Clone, Copy)]
@@ -123,10 +124,17 @@ impl Workspace {
             cx.notify();
         });
         row.on_drag(source, move |source, _, window, cx| {
-            let preview = cx.new(|_| LibraryDragPreview {
+            let preview = cx.new(|cx| LibraryDragPreview {
                 source: *source,
                 name: name.clone(),
                 scroll: scroll.clone(),
+                // Library moves are local to this window. Only a continuous
+                // drag in the tree may change a saved connection's group.
+                _activation: cx.observe_window_activation(window, |_, window, cx| {
+                    if !window.is_window_active() {
+                        cx.stop_active_drag(window);
+                    }
+                }),
             });
             started(&preview, window, cx);
             preview

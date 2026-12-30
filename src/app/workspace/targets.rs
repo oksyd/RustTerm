@@ -4,6 +4,22 @@ use rustterm::config::{Connection, Profile, SshConfig, Uuid, VpnGateway};
 use rustterm::i18n::messages as i18n_key;
 use std::collections::HashMap;
 
+/// Reconnecting can replace a pane's view. Server redirection reuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DesktopTarget {
+    pub(super) view: gpui::EntityId,
+    pub(super) epoch: u64,
+}
+
+impl DesktopTarget {
+    pub(super) fn new(view: &gpui::Entity<crate::app::rdp_view::RdpView>, cx: &gpui::App) -> Self {
+        Self {
+            view: view.entity_id(),
+            epoch: view.read(cx).session_epoch(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum TargetChange {
     Edited,
@@ -107,7 +123,10 @@ impl PaneProfile {
 }
 
 #[derive(Default)]
-pub(super) struct PaneProfiles(HashMap<usize, PaneProfile>);
+pub(super) struct PaneProfiles {
+    entries: HashMap<usize, PaneProfile>,
+    revision: u64,
+}
 
 fn gateway_label(kind: &str, address: &str, username: Option<&str>) -> String {
     let host = display_authority(address);
@@ -173,12 +192,17 @@ fn route_description(connection: &Connection, tunnel: Option<&SshConfig>) -> Str
 }
 
 impl PaneProfiles {
+    // A login or routing change can affect search even when the tab title is unchanged.
+    pub(super) fn revision(&self) -> u64 {
+        self.revision
+    }
+
     pub(super) fn replacement<'a>(
         &self,
         id: usize,
         profiles: &'a [Profile],
     ) -> Option<&'a Profile> {
-        let pane = self.0.get(&id)?;
+        let pane = self.entries.get(&id)?;
         let saved = profiles.iter().find(|item| item.id == pane.opened.id)?;
         if let Some(route) = saved.connection.ssh_profile() {
             gateway(profiles, route)?;
@@ -192,7 +216,7 @@ impl PaneProfiles {
         current: &Profile,
         profiles: &[Profile],
     ) -> Option<String> {
-        let pane = self.0.get(&id)?;
+        let pane = self.entries.get(&id)?;
         let route = current
             .connection
             .ssh_profile()
@@ -217,11 +241,11 @@ impl PaneProfiles {
     }
 
     pub(super) fn get(&self, id: &usize) -> Option<&Profile> {
-        self.0.get(id).map(|entry| &entry.opened)
+        self.entries.get(id).map(|entry| &entry.opened)
     }
 
     pub(super) fn ssh_login(&self, id: usize) -> Option<(Uuid, &SshConfig)> {
-        let entry = self.0.get(&id)?;
+        let entry = self.entries.get(&id)?;
         match &entry.opened.connection {
             Connection::Ssh(ssh) => Some((entry.opened.id, ssh)),
             target => Some((target.ssh_profile()?, &entry.gateway.as_ref()?.ssh)),
@@ -229,7 +253,10 @@ impl PaneProfiles {
     }
 
     pub(super) fn vpn_route(&self, id: usize) -> Option<Uuid> {
-        let entry = self.0.get(&id).filter(|entry| !entry.previous_target)?;
+        let entry = self
+            .entries
+            .get(&id)
+            .filter(|entry| !entry.previous_target)?;
         entry
             .opened
             .vpn_profile
@@ -237,20 +264,22 @@ impl PaneProfiles {
     }
 
     pub(super) fn current(&self, id: &usize) -> Option<&Profile> {
-        self.0
+        self.entries
             .get(id)
             .filter(|entry| !entry.previous_target)
             .map(|entry| &entry.opened)
     }
 
     pub(super) fn saved_target(&self, id: usize) -> bool {
-        self.0
+        self.entries
             .get(&id)
             .is_some_and(|entry| entry.saved && !entry.previous_target)
     }
 
     pub(super) fn previous_target(&self, id: usize) -> bool {
-        self.0.get(&id).is_some_and(|entry| entry.previous_target)
+        self.entries
+            .get(&id)
+            .is_some_and(|entry| entry.previous_target)
     }
 
     pub(super) fn bind(&mut self, id: usize, mut profile: Profile, saved: &[Profile]) {
@@ -284,13 +313,15 @@ impl PaneProfiles {
             previous_target: false,
         };
         entry.previous_target = entry.change(original, saved).is_some();
-        self.0.insert(id, entry);
+        self.entries.insert(id, entry);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     /// Reconcile on edits, not on every frame of a desktop session. Launch and
     /// persistence still check the exact configuration being used for the operation.
     pub(super) fn refresh(&mut self, profiles: &[Profile]) {
-        for entry in self.0.values_mut() {
+        self.revision = self.revision.wrapping_add(1);
+        for entry in self.entries.values_mut() {
             let saved = profiles.iter().find(|item| item.id == entry.opened.id);
             entry.previous_target = entry.change(saved, profiles).is_some();
             if !entry.previous_target
@@ -303,11 +334,13 @@ impl PaneProfiles {
     }
 
     pub(super) fn remove(&mut self, id: &usize) {
-        self.0.remove(id);
+        if self.entries.remove(id).is_some() {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     pub(super) fn route_matches(&self, id: usize, profiles: &[Profile]) -> bool {
-        self.0.get(&id).is_some_and(|entry| {
+        self.entries.get(&id).is_some_and(|entry| {
             if let Some(opened) = entry.opened.connection.vpn_gateway() {
                 return profiles
                     .iter()
@@ -326,7 +359,7 @@ impl PaneProfiles {
         next: &Profile,
         profiles: &[Profile],
     ) -> bool {
-        self.0.get(&id).is_some_and(|entry| {
+        self.entries.get(&id).is_some_and(|entry| {
             if matches!(next.connection, Connection::Ssh(_)) {
                 // Switching authentication methods can still reconnect the same account.
                 entry.opened.vpn_profile == next.vpn_profile
@@ -338,7 +371,7 @@ impl PaneProfiles {
     }
 
     pub(super) fn change(&self, id: usize, profiles: &[Profile]) -> Option<TargetChange> {
-        let entry = self.0.get(&id)?;
+        let entry = self.entries.get(&id)?;
         let saved = profiles.iter().find(|item| item.id == entry.opened.id);
         entry.change(saved, profiles)
     }

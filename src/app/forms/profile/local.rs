@@ -109,52 +109,52 @@ impl ProfileForm {
                             .items_start()
                             .gap_1()
                             .child(div().flex_1().min_w_0().child(argument.value.clone()))
-                            .child(
+                            .child(Self::navigation_button(
                                 ui::icon_button(
                                     ("remove-argument", id),
                                     Icon::Close,
                                     i18n_key::CONNECTIONS_REMOVE_ARGUMENT,
                                 )
+                                .debug_selector(|| i18n_key::CONNECTIONS_REMOVE_ARGUMENT.into())
                                 .tab_index(0)
                                 .border_1()
                                 .border_color(rgb(ui::colors().border))
-                                .focus(|style| style.border_color(rgb(ui::colors().accent)))
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        let index = this
-                                            .arguments
-                                            .iter()
-                                            .position(|row| row.id == id)
-                                            .unwrap_or(0);
-                                        this.arguments.retain(|row| row.id != id);
-                                        if let Some(row) = this
-                                            .arguments
-                                            .get(index.min(this.arguments.len().saturating_sub(1)))
-                                        {
-                                            row.value.read(cx).focus_handle().focus(window, cx);
-                                        } else {
-                                            this.page_focus[1].focus(window, cx);
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
+                                .focus(|style| style.border_color(rgb(ui::colors().accent))),
+                                cx,
+                                move |this, window, cx| {
+                                    let index = this
+                                        .arguments
+                                        .iter()
+                                        .position(|row| row.id == id)
+                                        .unwrap_or(0);
+                                    this.arguments.retain(|row| row.id != id);
+                                    if let Some(row) = this
+                                        .arguments
+                                        .get(index.min(this.arguments.len().saturating_sub(1)))
+                                    {
+                                        row.value.read(cx).focus_handle().focus(window, cx);
+                                    } else {
+                                        this.page_focus[1].focus(window, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
                     }))
                     .child(
-                        div().flex().child(
+                        div().flex().child(Self::navigation_button(
                             ui::text_button_with_reason(
                                 "add-argument",
                                 i18n_key::CONNECTIONS_ADD_ARGUMENT,
                                 ButtonStyle::Neutral,
                                 (self.arguments.len() >= MAX_ARGUMENTS).then_some(i18n_key::CONNECTIONS_ARGUMENT_LIMIT),
                             )
+                            .debug_selector(|| i18n_key::CONNECTIONS_ADD_ARGUMENT.into())
                             .border_1()
                             .border_color(rgb(ui::colors().border))
-                            .focus(|style| style.border_color(rgb(ui::colors().accent)))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.add_argument(window, cx)),
-                            ),
-                        ),
+                            .focus(|style| style.border_color(rgb(ui::colors().accent))),
+                            cx,
+                            Self::add_argument,
+                        )),
                     )
                     .child(hint(
                         i18n_key::CONNECTIONS_EACH_ROW_IS_ONE_ARGUMENT_QUOTES_AND_SPACES_ARE_KEPT,
@@ -171,51 +171,51 @@ impl ProfileForm {
                             .gap_1()
                             .child(div().flex_1().min_w_0().child(entry.key.clone()))
                             .child(div().flex_1().min_w_0().child(entry.value.clone()))
-                            .child(
+                            .child(Self::navigation_button(
                                 ui::icon_button(
                                     ("remove-environment", id),
                                     Icon::Close,
                                     i18n_key::CONNECTIONS_REMOVE_ENVIRONMENT_VARIABLE,
                                 )
+                                .debug_selector(|| i18n_key::CONNECTIONS_REMOVE_ENVIRONMENT_VARIABLE.into())
                                 .tab_index(0)
                                 .border_1()
                                 .border_color(rgb(ui::colors().border))
-                                .focus(|style| style.border_color(rgb(ui::colors().accent)))
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| {
-                                        let index = this
-                                            .environment
-                                            .iter()
-                                            .position(|row| row.id == id)
-                                            .unwrap_or(0);
-                                        this.environment.retain(|row| row.id != id);
-                                        if let Some(row) = this.environment.get(
-                                            index.min(this.environment.len().saturating_sub(1)),
-                                        ) {
-                                            row.key.read(cx).focus_handle().focus(window, cx);
-                                        } else {
-                                            this.page_focus[1].focus(window, cx);
-                                        }
-                                        cx.notify();
-                                    },
-                                )),
-                            )
+                                .focus(|style| style.border_color(rgb(ui::colors().accent))),
+                                cx,
+                                move |this, window, cx| {
+                                    let index = this
+                                        .environment
+                                        .iter()
+                                        .position(|row| row.id == id)
+                                        .unwrap_or(0);
+                                    this.environment.retain(|row| row.id != id);
+                                    if let Some(row) = this.environment.get(
+                                        index.min(this.environment.len().saturating_sub(1)),
+                                    ) {
+                                        row.key.read(cx).focus_handle().focus(window, cx);
+                                    } else {
+                                        this.page_focus[1].focus(window, cx);
+                                    }
+                                    cx.notify();
+                                },
+                            ))
                     }))
                     .child(
-                        div().flex().child(
+                        div().flex().child(Self::navigation_button(
                             ui::text_button_with_reason(
                                 "add-environment",
                                 i18n_key::CONNECTIONS_ADD_VARIABLE,
                                 ButtonStyle::Neutral,
                                 (self.environment.len() >= MAX_ENVIRONMENT).then_some(i18n_key::CONNECTIONS_VARIABLE_LIMIT),
                             )
+                            .debug_selector(|| i18n_key::CONNECTIONS_ADD_VARIABLE.into())
                             .border_1()
                             .border_color(rgb(ui::colors().border))
-                            .focus(|style| style.border_color(rgb(ui::colors().accent)))
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.add_environment(window, cx)),
-                            ),
-                        ),
+                            .focus(|style| style.border_color(rgb(ui::colors().accent))),
+                            cx,
+                            Self::add_environment,
+                        )),
                     ),
             ))
             .when(imported_controls, |body| {

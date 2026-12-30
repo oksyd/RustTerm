@@ -480,8 +480,15 @@ impl RdpView {
                 this.drop_control();
                 async {}
             }),
-            cx.on_focus_out(focus, window, |this: &mut Self, _, _, _| {
+            cx.on_focus_out(focus, window, |this: &mut Self, _, window, cx| {
                 this.menu_keys_down.clear();
+                // A clipboard command can start on a toolbar button, without
+                // the desktop ever receiving (or losing) keyboard focus.
+                if !this.focus.contains_focused(window, cx) {
+                    this.cancel_clipboard_export();
+                    this.cancel_file_clipboard_read();
+                    cx.notify();
+                }
             }),
             cx.on_blur(menu_focus, window, |this: &mut Self, _, cx| {
                 if this.menu.take().is_some() {
@@ -532,6 +539,7 @@ impl RdpView {
                         || this.toolbar_focus.focused(window).is_some()
                     {
                         this.focus.focus(window, cx);
+                        this.hide_fullscreen_bar_later(cx);
                     }
                     this.menu = None;
                     this.suspend_control(cx);
@@ -935,7 +943,7 @@ impl RdpView {
         let mut warnings = Vec::new();
         direction.append_warning(&mut warnings);
         transfer::confirm_disconnect(
-            &ui::display_name(&self.title),
+            &self.operation_target(),
             warnings,
             permit,
             window,
@@ -977,6 +985,14 @@ impl RdpView {
             self.request_resize(cx);
             cx.notify();
         }
+    }
+
+    pub(in crate::app) fn operation_target(&self) -> String {
+        format!(
+            "{} · {}",
+            ui::display_name(&self.title),
+            ui::escaped_name(&self.target())
+        )
     }
 
     fn target(&self) -> String {

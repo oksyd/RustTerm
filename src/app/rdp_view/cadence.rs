@@ -8,6 +8,7 @@ use std::{
 const HISTORY: Duration = Duration::from_secs(10);
 const RTT_MAX_AGE: Duration = Duration::from_secs(30);
 const SSH_MAX_AGE: Duration = Duration::from_secs(4);
+const SEVERE_RTT: Duration = Duration::from_millis(400);
 const SSH_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,7 +61,7 @@ impl TunnelReading {
     fn at(now: Instant, ssh: SshLatency) -> Self {
         if let Some(start) = ssh.pending_since {
             let elapsed = now.saturating_duration_since(start);
-            if elapsed >= SSH_WAIT {
+            if elapsed >= SEVERE_RTT {
                 return Self::Waiting(elapsed);
             }
         }
@@ -127,6 +128,7 @@ impl Cadence {
 
     pub fn ssh_diagnostic(&mut self, next: &Readout) -> Option<(&'static str, Duration)> {
         let (alert, value) = match next.ssh.as_ref()? {
+            TunnelReading::Waiting(elapsed) if *elapsed < SSH_WAIT => return None,
             TunnelReading::Waiting(elapsed) => (Some(SshAlert::Waiting), *elapsed),
             TunnelReading::Reply(_) => {
                 // A stale sample or closed probe is not evidence of recovery.
@@ -204,32 +206,42 @@ impl Readout {
         }
     }
 
-    pub fn waiting_seconds(&self) -> Option<u64> {
-        match self.ssh {
-            Some(TunnelReading::Waiting(elapsed)) => Some(elapsed.as_secs()),
-            _ => None,
-        }
+    fn wait_time(&self) -> Option<Duration> {
+        let Some(TunnelReading::Waiting(elapsed)) = self.ssh else {
+            return None;
+        };
+        // Truncate to the displayed precision so the bound never overstates the wait.
+        Some(if elapsed < SSH_WAIT {
+            Duration::from_millis(elapsed.as_millis() as u64 / 100 * 100)
+        } else {
+            Duration::from_secs(elapsed.as_secs())
+        })
     }
 
     pub fn latency_level(&self) -> LatencyLevel {
         // Presentation thresholds only. Transport timeouts are independent.
-        if self.waiting_seconds().is_some() {
+        if matches!(self.ssh, Some(TunnelReading::Waiting(_))) {
             return LatencyLevel::Severe;
         }
-        match self.current_rtt().unwrap_or_default().as_millis() {
-            400.. => LatencyLevel::Severe,
-            150.. => LatencyLevel::High,
+        match self.current_rtt() {
+            Some(rtt) if rtt >= SEVERE_RTT => LatencyLevel::Severe,
+            Some(rtt) if rtt >= Duration::from_millis(150) => LatencyLevel::High,
             _ => LatencyLevel::Normal,
         }
     }
 
     pub fn tunnel_warning(&self) -> bool {
-        self.ssh.is_some() && self.latency_level() == LatencyLevel::Severe
+        match self.ssh {
+            Some(TunnelReading::Waiting(elapsed)) => elapsed >= SSH_WAIT,
+            Some(TunnelReading::Reply(_)) => self.latency_level() == LatencyLevel::Severe,
+            None => false,
+        }
     }
 
     pub fn same_latency(&self, other: &Self) -> bool {
-        self.current_rtt() == other.current_rtt()
-            && self.waiting_seconds() == other.waiting_seconds()
+        self.current_rtt().map(|rtt| rtt.as_millis())
+            == other.current_rtt().map(|rtt| rtt.as_millis())
+            && self.wait_time() == other.wait_time()
             && self.ssh.is_some() == other.ssh.is_some()
     }
 
@@ -244,13 +256,23 @@ impl Readout {
         Some(match self.ssh.as_ref()? {
             TunnelReading::Reply(Some(sample)) => sample.detail(),
             TunnelReading::Reply(None) => "—".into(),
-            TunnelReading::Waiting(_) => self.rtt_label(),
+            TunnelReading::Waiting(_) => self.warning_label(),
         })
     }
 
+    pub fn warning_label(&self) -> String {
+        if let Some(elapsed) = self.wait_time() {
+            return rustterm::trf!(
+                key::RDP_QUALITY_SSH_WAITING,
+                seconds = elapsed.as_secs_f64().to_string()
+            );
+        }
+        self.rtt_label()
+    }
+
     pub fn rtt_label(&self) -> String {
-        if let Some(seconds) = self.waiting_seconds() {
-            return rustterm::trf!(key::RDP_QUALITY_SSH_WAITING, seconds = seconds);
+        if let Some(elapsed) = self.wait_time() {
+            return format!("SSH ≥{} s", elapsed.as_secs_f64());
         }
         let prefix = if self.ssh.is_some() { "SSH " } else { "" };
         self.current_rtt().map_or_else(
@@ -283,6 +305,40 @@ impl Readout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_tunnel_probe_replaces_a_fast_reply_before_warning_over_the_desktop() {
+        let start = Instant::now();
+        let mut cadence = Cadence::default();
+        let pending = Some(SshLatency {
+            last_reply: Some((start, Duration::from_millis(24))),
+            pending_since: Some(start),
+        });
+        let read = |ms| cadence.read(start + Duration::from_millis(ms), None, pending);
+        assert_eq!(read(399).rtt_label(), "SSH 24 ms");
+        assert_eq!(read(400).rtt_label(), "SSH ≥0.4 s");
+        let slow = read(1499);
+        assert_eq!(slow.rtt_label(), "SSH ≥1.4 s");
+        assert!(slow.ssh_detail().unwrap().contains("1.4"));
+        assert!(!slow.tunnel_warning());
+        let stalled = read(2000);
+        assert!(stalled.tunnel_warning());
+        assert_eq!(stalled.rtt_label(), "SSH ≥2 s");
+        assert_eq!(cadence.ssh_diagnostic(&slow), None);
+        assert_eq!(
+            cadence.ssh_diagnostic(&stalled),
+            Some(("rdp-ssh-wait-us", SSH_WAIT))
+        );
+    }
+
+    #[test]
+    fn submillisecond_jitter_does_not_change_the_displayed_latency() {
+        let now = Instant::now();
+        let reading =
+            |us| Cadence::default().read(now, Some((now, Duration::from_micros(us))), None);
+        assert!(reading(24100).same_latency(&reading(24999)));
+        assert!(!reading(24999).same_latency(&reading(25000)));
+    }
 
     #[test]
     fn ssh_diagnostics_only_report_changes_and_never_use_the_desktop_rtt() {
@@ -372,12 +428,12 @@ mod tests {
             assert_eq!(fresh.rtt_detail(), "18 ms");
             let waiting = cadence.read(now + SSH_WAIT, rdp, ssh);
             assert!(waiting.latency_level() == LatencyLevel::Severe);
-            assert_eq!(waiting.waiting_seconds(), Some(2));
+            assert_eq!(waiting.wait_time(), Some(SSH_WAIT));
             assert!(!fresh.same_latency(&waiting));
         }
         let starting = cadence.read(now, rdp, Some(SshLatency::default()));
         assert_eq!(starting.rtt_label(), "SSH — ms");
-        assert_eq!(starting.waiting_seconds(), None);
+        assert_eq!(starting.wait_time(), None);
     }
 
     #[test]

@@ -243,7 +243,7 @@ impl Fixture {
     async fn echo(&self, marker: &str) {
         assert_eq!(self.session.state(), SessionState::Connected);
         self.session
-            .send(Command::Input(format!("{marker}\r\n").into_bytes()))
+            .send(Command::Paste(format!("{marker}\r\n")))
             .unwrap();
         let mut snapshots = self.session.subscribe_snapshots();
         loop {

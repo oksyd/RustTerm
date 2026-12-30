@@ -50,7 +50,7 @@ impl WorkspaceLayout {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum DockPanel {
     Connections,
     Tools,
@@ -300,8 +300,8 @@ impl PaneNode {
         value: f32,
         extent: f32,
         leaf: &impl Fn(usize) -> (f32, f32),
-    ) {
-        if let Self::Split {
+    ) -> bool {
+        let Self::Split {
             id,
             axis,
             ratio,
@@ -309,27 +309,28 @@ impl PaneNode {
             second,
             ..
         } = self
-        {
-            if *id == target {
-                let a = first.minimum_size(leaf);
-                let b = second.minimum_size(leaf);
-                let (a, b) = match axis {
-                    Axis::Horizontal => (a.0, b.0),
-                    Axis::Vertical => (a.1, b.1),
-                };
-                if extent.is_finite()
-                    && extent >= a + b + WorkspaceLayout::DIVIDER_WIDTH
-                    && value.is_finite()
-                {
-                    *ratio = (value * extent)
-                        .clamp(a, (extent - b - WorkspaceLayout::DIVIDER_WIDTH).max(a))
-                        / extent;
-                }
-            } else {
-                first.set_ratio(target, value, extent, leaf);
-                second.set_ratio(target, value, extent, leaf);
-            }
+        else {
+            return false;
+        };
+        if *id != target {
+            return first.set_ratio(target, value, extent, leaf)
+                || second.set_ratio(target, value, extent, leaf);
         }
+        let a = first.minimum_size(leaf);
+        let b = second.minimum_size(leaf);
+        let (a, b) = match axis {
+            Axis::Horizontal => (a.0, b.0),
+            Axis::Vertical => (a.1, b.1),
+        };
+        if !extent.is_finite()
+            || extent < a + b + WorkspaceLayout::DIVIDER_WIDTH
+            || !value.is_finite()
+        {
+            return false;
+        }
+        let next = (value * extent).clamp(a, (extent - b - WorkspaceLayout::DIVIDER_WIDTH).max(a))
+            / extent;
+        std::mem::replace(ratio, next) != next
     }
 }
 #[cfg(test)]
@@ -464,7 +465,8 @@ mod tests {
         n.split(1, 2, 10, Axis::Horizontal, 0.5);
         n.split(2, 3, 11, Axis::Horizontal, 0.5);
         assert_eq!(n.minimum_size(&|_| (200., 100.)), (610., 100.));
-        n.set_ratio(10, 0.99, 1000., &|_| (200., 100.));
+        assert!(n.set_ratio(10, 0.99, 1000., &|_| (200., 100.)));
+        assert!(!n.set_ratio(10, 1., 1000., &|_| (200., 100.)));
         let PaneNode::Split { ratio, .. } = n else {
             unreachable!()
         };

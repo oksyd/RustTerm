@@ -1,4 +1,5 @@
 use super::*;
+use rustterm::config::Group;
 
 fn split_first_pair(state: &mut rustterm::config::WorkspaceState) {
     state.snapshot.windows[0].tabs.truncate(1);
@@ -110,10 +111,332 @@ fn reopen_matching_tab(
 fn reopening_by_exact_title_prefers_the_named_tab_over_a_newer_prefix(
     app: &mut gpui::TestAppContext,
 ) {
-    let profiles = ["Build", "Build-backup", "Current"]
-        .map(|name| Profile::local(name, LocalConfig::default()));
+    let profiles =
+        ["Build", "Build-backup"].map(|name| Profile::local(name, LocalConfig::default()));
+    check_reopen_exact(app, profiles, &[], None, "build");
+}
+
+#[gpui::test]
+fn recently_closed_finds_the_session_number_even_when_the_port_starts_with_it(
+    app: &mut gpui::TestAppContext,
+) {
+    let profile = Profile::ssh(
+        "Build",
+        SshConfig {
+            username: "deploy".into(),
+            ..Default::default()
+        },
+    );
+    for from_menu in [true, false] {
+        let (mut config, state) = startup_layout(
+            &[
+                Profile::local("Current", Default::default()),
+                profile.clone(),
+                profile.clone(),
+                profile.clone(),
+            ],
+            0,
+        );
+        config.profiles.dedup_by_key(|p| p.id);
+        let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+            ws.cancel_workspace_recovery(window, cx);
+            let [second, third] = [2, 3].map(|i| ws.primary.tabs[i].focused);
+            ws.session_names.set_alias(second, "Logs");
+            ws.remove_hosted_panes(&[second, third], window, cx);
+            assert_eq!(ws.last_closed_tab().unwrap().1, "Build:3");
+        });
+        reopen_matching_tab(&owner, cx, from_menu, "deploy :2");
+        owner.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.tabs.len(), 3, "menu={from_menu}");
+            assert_eq!(
+                ws.workspace_tab_title(ws.primary.selected().unwrap()),
+                "Build:2",
+                "menu={from_menu}"
+            );
+            assert_eq!(ws.last_closed_tab().unwrap().1, "Build:3");
+        });
+    }
+}
+
+#[gpui::test]
+fn recently_closed_prefers_the_exact_ssh_host_to_a_newer_prefix(app: &mut gpui::TestAppContext) {
+    let profiles = ["192.0.2.1", "192.0.2.10"].map(|host| {
+        Profile::ssh(
+            "Build",
+            SshConfig {
+                host: host.into(),
+                username: "dev".into(),
+                ..Default::default()
+            },
+        )
+    });
+    check_reopen_exact(app, profiles, &[], None, "192.0.2.1");
+}
+
+#[gpui::test]
+fn recently_closed_prefers_the_exact_project_when_tab_names_match(app: &mut gpui::TestAppContext) {
+    let company = Group::new("Company");
+    let projects = ["Production", "Preproduction"].map(|name| {
+        let mut group = Group::new(name);
+        group.parent = Some(company.id);
+        group
+    });
+    let profiles = projects.each_ref().map(|project| {
+        let mut profile = Profile::ssh("Gateway", Default::default());
+        profile.group = Some(project.id);
+        profile
+    });
+    let [prod, pre] = projects;
+    check_reopen_exact(
+        app,
+        profiles,
+        &[company, prod, pre],
+        None,
+        "production gateway",
+    );
+}
+
+#[gpui::test]
+fn recently_closed_accepts_a_copied_ssh_uri_and_preserves_login_case(
+    app: &mut gpui::TestAppContext,
+) {
+    let profiles = ["Build", "build"].map(|username| {
+        Profile::ssh(
+            "Gateway",
+            SshConfig {
+                username: username.into(),
+                host: "server.example".into(),
+                ..Default::default()
+            },
+        )
+    });
+    check_reopen_exact(app, profiles, &[], None, "ssh://Build@SERVER.example/");
+}
+
+#[gpui::test]
+fn restored_tabs_label_the_selected_databases_without_changing_the_saved_targets(
+    app: &mut gpui::TestAppContext,
+) {
+    let profiles = [
+        Profile::postgres("Reports", rustterm::config::SqlConfig::postgres()),
+        Profile::redis("Cache", Default::default()),
+        Profile::local("Shell", Default::default()),
+    ];
+    let (config, mut state) = startup_layout(&profiles, 2);
+    state.snapshot.panes[0].sql_database = Some("Sales".into());
+    state.snapshot.panes[1].database = Some(8);
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        ws.cancel_workspace_recovery(window, cx);
+        let sql = &ws.primary.tabs[0];
+        let redis = &ws.primary.tabs[1];
+        let sql_label = ws.tab_tooltip(sql.id, cx).unwrap();
+        let redis_label = ws.tab_tooltip(redis.id, cx).unwrap();
+        assert!(sql_label.contains(" / Sales"), "{sql_label}");
+        assert!(redis_label.contains(" 8"), "{redis_label}");
+        for original in &profiles[..2] {
+            let saved = ws
+                .config
+                .profiles
+                .iter()
+                .find(|p| p.id == original.id)
+                .unwrap();
+            assert!(saved.connection.same_session_target(&original.connection));
+        }
+        ws.remove_hosted_panes(&[sql.focused, redis.focused], window, cx);
+        let labels = ws
+            .recent_tabs(true)
+            .flat_map(|(_, _, lines)| lines)
+            .collect::<Vec<_>>();
+        assert!(labels.iter().any(|line| line.contains(" / Sales")));
+        assert!(labels.iter().any(|line| line.contains(" 8")));
+    });
+}
+
+#[gpui::test]
+fn copied_sql_address_finds_the_selected_database_before_and_after_close(
+    app: &mut gpui::TestAppContext,
+) {
+    check_selected_database(
+        app,
+        Profile::postgres("Reports", rustterm::config::SqlConfig::postgres()),
+        |pane| pane.sql_database = Some("Sales".into()),
+        "postgresql://postgres@127.0.0.1:5432/postgres",
+        "postgresql://postgres@127.0.0.1:5432/Sales",
+    );
+}
+
+#[gpui::test]
+fn copied_redis_address_finds_the_selected_database_before_and_after_close(
+    app: &mut gpui::TestAppContext,
+) {
+    check_selected_database(
+        app,
+        Profile::redis("Cache", Default::default()),
+        |pane| pane.database = Some(11),
+        "redis://127.0.0.1:6379/0",
+        "redis://127.0.0.1:6379/11",
+    );
+}
+
+fn check_selected_database(
+    app: &mut gpui::TestAppContext,
+    profile: Profile,
+    select: impl FnOnce(&mut PanePosition),
+    saved_address: &str,
+    address: &str,
+) {
+    use crate::app::workspace::palette::PaletteScope;
+    let name = profile.name.clone();
+    let profiles = [profile, Profile::local("Shell", Default::default())];
+    let (config, mut state) = startup_layout(&profiles, 1);
+    select(&mut state.snapshot.panes[0]);
+    let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
+    cx.simulate_resize(gpui::size(gpui::px(420.), gpui::px(460.)));
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        window.activate_window();
+        ws.toggle_palette(PaletteScope::Connections, window, cx);
+    });
+    cx.run_until_parked();
+    cx.simulate_input(saved_address);
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("palette-empty").is_some(),
+        "the saved database must not redirect to an open tab using another database"
+    );
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input(address);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        assert_eq!(ws.primary.selected().unwrap().title, name);
+        ws.cancel_workspace_recovery(window, cx);
+        ws.set_active(1, window, cx);
+    });
+    cx.run_until_parked();
+    let trigger = cx.debug_bounds("all-workspace-tabs").unwrap();
+    cx.simulate_click(trigger.center(), Default::default());
+    cx.run_until_parked();
+    cx.simulate_input(address);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    Workspace::in_test_window(&owner, cx, |ws, window, cx| {
+        assert_eq!(ws.primary.selected().unwrap().title, name);
+        ws.remove_hosted_panes(&[ws.primary.tabs[0].focused], window, cx);
+    });
+    reopen_matching_tab(&owner, cx, false, address);
+    owner.read_with(cx, |ws, _| {
+        assert_eq!(ws.primary.selected().unwrap().title, name);
+    });
+}
+
+#[gpui::test]
+fn recently_closed_finds_the_copied_database_even_when_names_only_differ_in_case(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::SqlConfig;
+    let profiles = ["Sales", "sales"].map(|database| {
+        Profile::postgres(
+            "Reports",
+            SqlConfig {
+                host: "db.test".into(),
+                database: database.into(),
+                ..SqlConfig::postgres()
+            },
+        )
+    });
+    check_reopen_exact(
+        app,
+        profiles,
+        &[],
+        None,
+        "postgresql://postgres@db.test:5432/Sales",
+    );
+}
+
+#[gpui::test]
+fn recently_closed_prefers_the_pasted_web_path_over_a_newer_tenant(app: &mut gpui::TestAppContext) {
+    let profiles = ["Prod", "prod"].map(|path| {
+        Profile::elasticsearch(
+            "Search",
+            rustterm::config::ElasticsearchConfig {
+                endpoint: format!("https://search.example/{path}"),
+                ..Default::default()
+            },
+        )
+    });
+    check_reopen_exact(app, profiles, &[], None, "https://SEARCH.example/Prod");
+}
+
+#[gpui::test]
+fn recently_closed_respects_the_desktop_port_and_redis_tls(app: &mut gpui::TestAppContext) {
+    use rustterm::config::{RdpConfig, RedisConfig};
+    let desktops = [3389, 3390].map(|port| {
+        Profile::rdp(
+            "Desktop",
+            RdpConfig {
+                host: "desktop.invalid".into(),
+                username: "user".into(),
+                port,
+                ..Default::default()
+            },
+        )
+    });
+    check_reopen_exact(app, desktops, &[], None, "rdp://user@desktop.invalid");
+    let caches = [true, false].map(|tls| {
+        Profile::redis(
+            "Cache",
+            RedisConfig {
+                host: "cache.invalid".into(),
+                port: 6380,
+                tls,
+                ..Default::default()
+            },
+        )
+    });
+    check_reopen_exact(app, caches, &[], None, "rediss://cache.invalid:6380");
+}
+
+#[gpui::test]
+fn recently_closed_prefers_the_exact_directory_to_a_newer_subdirectory(
+    app: &mut gpui::TestAppContext,
+) {
+    for other in ["/work/build/logs", "/work/Build"] {
+        let profiles = ["Shell", "Shell"].map(|name| Profile::local(name, LocalConfig::default()));
+        check_reopen_exact(
+            app,
+            profiles,
+            &[],
+            Some(["/work/build", other]),
+            "/work/build/",
+        );
+    }
+}
+
+fn check_reopen_exact(
+    app: &mut gpui::TestAppContext,
+    [first, second]: [Profile; 2],
+    groups: &[Group],
+    directories: Option<[&str; 2]>,
+    query: &str,
+) {
+    let expected = first.id;
+    let profiles = [
+        first,
+        second,
+        Profile::local("Current", LocalConfig::default()),
+    ];
     for from_menu in [false, true] {
-        let (config, state) = startup_layout(&profiles, 2);
+        let (mut config, mut state) = startup_layout(&profiles, 2);
+        config.groups.extend_from_slice(groups);
+        if let Some(paths) = directories {
+            for (pane, path) in state.snapshot.panes.iter_mut().zip(paths) {
+                pane.directory = Some(path.into());
+            }
+        }
         let (_dir, owner, ref mut cx) = workspace_from(app, config, Some(state));
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
@@ -121,17 +444,18 @@ fn reopening_by_exact_title_prefers_the_named_tab_over_a_newer_prefix(
             ws.cancel_workspace_recovery(window, cx);
             let closing = [ws.primary.tabs[0].focused, ws.primary.tabs[1].focused];
             ws.remove_hosted_panes(&closing, window, cx);
-            assert_eq!(ws.last_closed_tab().unwrap().1, "Build-backup");
+            assert_eq!(ws.last_closed_tab().unwrap().1, profiles[1].name);
         });
-        reopen_matching_tab(&owner, cx, from_menu, "build");
+        reopen_matching_tab(&owner, cx, from_menu, query);
         owner.read_with(cx, |ws, _| {
             assert_eq!(ws.primary.tabs.len(), 2, "menu={from_menu}");
+            assert_eq!(ws.primary.selected().unwrap().title, profiles[0].name);
+            assert_eq!(ws.last_closed_tab().unwrap().1, profiles[1].name);
             assert_eq!(
-                ws.primary.selected().unwrap().title,
-                "Build",
+                ws.pane_profiles.get(&ws.primary.focused()).unwrap().id,
+                expected,
                 "menu={from_menu}"
             );
-            assert_eq!(ws.last_closed_tab().unwrap().1, "Build-backup");
         });
     }
 }
@@ -243,10 +567,15 @@ fn recently_closed_search_finds_a_split_by_its_unfocused_ssh_alias(app: &mut gpu
     let profiles = [
         Profile::local("Local", LocalConfig::default()),
         Profile::ssh("Build", Default::default()),
-        Profile::local("Newer", LocalConfig::default()),
+        Profile::local("BuildLogs-backup", LocalConfig::default()),
         Profile::local("Current", LocalConfig::default()),
     ];
-    for from_menu in [true, false] {
+    for (from_menu, query) in [
+        (true, "buildlogs"),
+        (false, "buildlogs"),
+        (true, "build"),
+        (false, "build"),
+    ] {
         let (config, mut state) = startup_layout(&profiles, 0);
         let tail = state.snapshot.windows[0].tabs.split_off(2);
         split_first_pair(&mut state);
@@ -262,7 +591,7 @@ fn recently_closed_search_finds_a_split_by_its_unfocused_ssh_alias(app: &mut gpu
             ws.remove_hosted_panes(&ids, window, cx);
             ws.remove_hosted_panes(&[ws.primary.tabs[0].focused], window, cx);
         });
-        reopen_matching_tab(&owner, cx, from_menu, "buildlogs");
+        reopen_matching_tab(&owner, cx, from_menu, query);
         owner.read_with(cx, |ws, _| {
             assert_eq!(
                 ws.primary.tabs.len(),
@@ -275,7 +604,7 @@ fn recently_closed_search_finds_a_split_by_its_unfocused_ssh_alias(app: &mut gpu
                 ws.pane_profiles.get(&tab.focused).unwrap().id,
                 profiles[0].id
             );
-            assert_eq!(ws.last_closed_tab().unwrap().1, "Newer");
+            assert_eq!(ws.last_closed_tab().unwrap().1, profiles[2].name);
         });
     }
 }

@@ -8,7 +8,7 @@ use crate::app::{
     ui,
 };
 use futures_util::FutureExt;
-use gpui::{Context, PromptLevel, ScrollHandle, Window, prelude::*};
+use gpui::{Context, ScrollHandle, Window, prelude::*};
 use rustterm::config::Settings;
 use rustterm::i18n::messages as i18n_key;
 use rustterm::i18n::tr;
@@ -24,9 +24,7 @@ fn apply_view_settings(session: &Session, settings: &Settings) {
         settings.highlight_selection_matches,
     ));
     let _ = session.send(Command::SetWordDelimiters(settings.word_delimiters.clone()));
-    let _ = session.send(Command::SetCommandOutputCache(
-        settings.cache_command_output,
-    ));
+    session.set_command_output_cache(settings.cache_command_output);
     let _ = session.send(Command::SetTheme(settings.theme.clone()));
 }
 
@@ -193,6 +191,10 @@ impl TerminalView {
             window_state,
             selection_drag: None,
             search_input,
+            search_focus: cx.focus_handle(),
+            search_command_focus: cx.focus_handle().tab_stop(true),
+            search_history_focus: cx.focus_handle().tab_stop(true),
+            search_navigation_focus: cx.focus_handle(),
             search_seed: super::search::Seed::Idle,
             search_origin: None,
             search_enter_pressed: false,
@@ -301,8 +303,13 @@ impl TerminalView {
             }
             cx.notify();
         });
-        let menu_blur = cx.on_blur(menu_focus, window, |this: &mut Self, _, cx| {
+        let menu_blur = cx.on_blur(menu_focus, window, |this: &mut Self, window, cx| {
             if this.menu.is_some() {
+                // Deactivation blurs the menu without moving logical focus.
+                // An explicit focus change to another control wins.
+                if this.menu_focus.is_focused(window) {
+                    this.restore_input_focus(window, cx);
+                }
                 this.dismiss_menu();
                 cx.notify();
             }
@@ -479,6 +486,10 @@ impl TerminalView {
         else {
             return None;
         };
+        self.connection_run()
+    }
+
+    pub(in crate::app) fn connection_run(&self) -> Option<rustterm::config::Uuid> {
         self.evicted_connection
             .as_ref()
             .map(|connection| connection.id)
@@ -766,7 +777,7 @@ impl TerminalView {
         self.copy_task.take();
         self.primary_copy_task.take();
         self.frame_motion.discard();
-        self.reset_search(cx);
+        self.close_search(cx);
         self.link_press = None;
         self.selection_drag = None;
         if self.show_final_alternate {
@@ -830,7 +841,7 @@ impl TerminalView {
         }
         self.release_input();
         if !visible {
-            self.search_seed = super::search::Seed::Idle;
+            self.search_seed.cancel_read();
             self.paste_preview = None;
             self.report_focus(false);
         }
@@ -995,23 +1006,15 @@ impl TerminalView {
         let generation = self.generation;
         self.trust_prompt = Some(review_id);
         let answer = if previous.is_empty() {
-            let detail = rustterm::trf!(
-                i18n_key::TERMINAL_HOST_HOST_PORT_ALGORITHM_ALGORITHM_SHA_256_FINGERPRINT_FINGERPRINT_VERIFY,
-                host = host, port = port, algorithm = algorithm, fingerprint = fingerprint
-            );
-            window
-                .prompt(
-                    PromptLevel::Warning,
-                    tr(i18n_key::TERMINAL_FIRST_CONNECTION_VERIFY_THE_HOST_KEY),
-                    Some(&detail),
-                    &[
-                        tr(i18n_key::COMMON_CANCEL),
-                        tr(i18n_key::TERMINAL_TRUST_AND_SAVE),
-                    ],
-                    cx,
-                )
-                .map(|answer| answer == Ok(1))
-                .left_future()
+            ui::prompt::first_ssh_host_key(
+                (&host, port),
+                &algorithm,
+                &fingerprint,
+                ui::prompt::SshHostContext::Terminal,
+                window,
+                cx,
+            )
+            .left_future()
         } else {
             ui::prompt::review_ssh_host_key(
                 (&host, port),
@@ -1076,8 +1079,6 @@ impl TerminalView {
             self.primary_copy_task.take();
             self.dismiss_menu();
             self.selection_drag = None;
-        } else if self.menu.is_some() && !window.is_window_active() {
-            self.close_menu_restoring_focus(window, cx);
         }
         let surface_visible = self.content_visible();
         if surface_visible != self.surface_visible {
@@ -1192,9 +1193,10 @@ impl TerminalView {
             }
             _ => 0.,
         };
-        if (distance > 0. && snapshot.display_offset < snapshot.history_size)
-            || (distance < 0. && snapshot.display_offset > 0)
-        {
+        // The oldest row can still be clipped after a fractional scroll.
+        let can_scroll_up =
+            snapshot.display_offset < snapshot.history_size || snapshot.scroll_fraction > 0.;
+        if (distance > 0. && can_scroll_up) || (distance < 0. && snapshot.display_offset > 0) {
             distance
         } else {
             0.
@@ -1227,33 +1229,15 @@ impl TerminalView {
 
     pub(super) fn send(&mut self, command: Command, cx: &mut Context<Self>) {
         self.flush_motion(cx);
-        self.send_input(command, false, cx);
+        self.send_input(command, cx);
     }
 
-    pub(super) fn send_confirmed_paste(&mut self, text: String, cx: &mut Context<Self>) -> bool {
-        self.flush_motion(cx);
-        self.send_input(Command::Paste(text), true, cx)
-    }
-
-    pub(super) fn send_input(
-        &mut self,
-        command: Command,
-        confirmed: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub(super) fn send_input(&mut self, command: Command, cx: &mut Context<Self>) -> bool {
         if self.window_state.is_locked() {
             self.paste_preview = None;
             return false;
         }
-        let remote_input = matches!(
-            command,
-            Command::Input(_)
-                | Command::Key { .. }
-                | Command::Paste(_)
-                | Command::AlternateScroll(_)
-                | Command::InsertCommandDraft { .. }
-                | Command::Mouse { .. }
-        );
+        let remote_input = command.is_terminal_input();
         let direct_input = remote_input && !matches!(command, Command::Mouse { motion: true, .. });
         let selecting = command.selects_text();
         let navigating = command.navigates_commands()
@@ -1287,19 +1271,17 @@ impl TerminalView {
         }
         if let Some(session) = self.runs.get(self.viewed_run) {
             let clearing = matches!(command, Command::ClearSelection);
-            let result = match command {
-                Command::Paste(text) if confirmed => session.paste_confirmed(text),
-                command => session.send(command),
-            };
+            let reviewed = matches!(command, Command::ReviewedPaste { .. });
+            let result = session.send(command);
             let accepted = result.is_ok();
-            if accepted && self.search_origin.is_some() {
+            if accepted {
                 if selecting {
                     self.search_seed = super::search::Seed::Pending;
                 } else if clearing {
                     self.search_seed = super::search::Seed::Idle;
                 }
-                if navigating || selecting || direct_input {
-                    self.search_scope.cancel_navigation();
+                if self.search_origin.is_some() && (navigating || selecting || direct_input) {
+                    self.cancel_search_navigation();
                 }
             }
             if let Err(error) = result {
@@ -1308,7 +1290,7 @@ impl TerminalView {
                     "error",
                     rustterm::i18n::Message::from_error(error),
                 );
-                if confirmed && let Some(preview) = &mut self.paste_preview {
+                if reviewed && let Some(preview) = &mut self.paste_preview {
                     preview.send_error = Some(message);
                 } else {
                     self.notices.report(message);
@@ -1422,6 +1404,91 @@ pub(super) fn state_label(state: SessionState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn first_ssh_host_copy_does_not_answer_the_terminal_prompt(app: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (view, ref mut cx, _peer) = super::super::test_support::focused_terminal(app, &dir);
+        let fingerprint = "SHA256:host+key/123";
+        view.update_in(cx, |view, window, cx| {
+            ui::prompt::install(cx);
+            view.prompt_host_key(
+                SessionState::WaitingHostKey {
+                    review_id: rustterm::config::Uuid::new_v4(),
+                    previous: vec![],
+                    is_jump: false,
+                    host: "dev.example".into(),
+                    port: 2222,
+                    algorithm: "ssh-ed25519".into(),
+                    fingerprint: fingerprint.into(),
+                },
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(
+            cx.read_from_clipboard()
+                .and_then(|item| item.text())
+                .as_deref(),
+            Some(fingerprint)
+        );
+        assert!(cx.debug_bounds("prompt-answer-0").is_some());
+        cx.simulate_keystrokes("escape");
+    }
+
+    #[gpui::test]
+    fn dragging_to_the_top_reveals_and_copies_a_partially_hidden_first_line(
+        app: &mut gpui::TestAppContext,
+    ) {
+        use super::super::test_support::{focused_terminal, wait_for_terminal};
+        use gpui::{Modifiers, MouseButton};
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let (view, ref mut cx, mut peer) = focused_terminal(app, &dir);
+        write!(peer, "first\r\nsecond\r\nthird\r\n{}", "log\r\n".repeat(90)).unwrap();
+        wait_for_terminal(&view, cx, "scrollback", |view, _| {
+            view.snapshot.as_ref().unwrap().history_size > 0
+        });
+        cx.simulate_keystrokes("shift-home");
+        wait_for_terminal(&view, cx, "first line", |view, _| {
+            let frame = view.snapshot.as_ref().unwrap();
+            frame.display_offset == frame.history_size && frame.lines[0].cells[0].text == "f"
+        });
+        let (top, line) = view.read_with(cx, |view, _| {
+            let origin = view.cell_origin(view.bounds.unwrap(), 0, 0);
+            (
+                origin + gpui::point(view.cell_width * 0.2, view.line_height * 0.5),
+                view.line_height,
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.send(Command::ScrollFractional(-0.75), cx)
+        });
+        wait_for_terminal(&view, cx, "clipped first line", |view, _| {
+            view.snapshot.as_ref().unwrap().scroll_fraction > 0.5
+        });
+        let start = view.read_with(cx, |view, _| {
+            view.cell_origin(view.bounds.unwrap(), 2, 4)
+                + gpui::point(view.cell_width * 0.8, line * 0.5)
+        });
+        cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_move(top, MouseButton::Left, Modifiers::none());
+        wait_for_terminal(&view, cx, "end of drag scrolling", |view, _| {
+            view.selection_scroll_distance() == 0.
+        });
+        cx.simulate_mouse_up(top, MouseButton::Left, Modifiers::none());
+        cx.simulate_keystrokes("ctrl-shift-c");
+        wait_for_terminal(&view, cx, "copy", |_, cx| {
+            cx.read_from_clipboard().is_some()
+        });
+        assert_eq!(
+            cx.update(|_, cx| cx.read_from_clipboard().unwrap().text())
+                .as_deref(),
+            Some("first\nsecond\nthird")
+        );
+    }
 
     #[gpui::test]
     fn reconnect_reserves_foreground_history_only_for_the_viewed_run(
@@ -1777,7 +1844,7 @@ mod tests {
         cx.simulate_keystrokes("shift-enter");
         wait(cx, Some(1), true);
         pane.update_in(cx, |view, _, cx| {
-            assert!(!view.send_input(Command::Input(b"old".to_vec()), false, cx));
+            assert!(!view.send_input(Command::Text("old".into()), cx));
             view.set_sftp_follow(true);
             assert_eq!(view.sftp_follow().target(), Some("/srv/build"));
         });

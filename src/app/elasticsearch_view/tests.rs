@@ -231,6 +231,75 @@ fn index_rows_fill_the_browser_and_only_exceptional_states_need_annotations(
 }
 
 #[gpui::test]
+fn inspecting_a_hit_keeps_the_full_json_reading_position(app: &mut TestAppContext) {
+    let (view, cx) = pane(app);
+    let hit =
+        json!({"_index":"orders","_id":"42","_source":{"values":(0..120).collect::<Vec<_>>()}});
+    view.update_in(cx, |view, _, cx| {
+        view.results.show_response(
+            Some(default_query()),
+            response(json!({"hits":{"hits":[hit]}})),
+        );
+        cx.notify();
+    });
+    cx.run_until_parked();
+    click(cx, "es-json");
+    cx.run_until_parked();
+    crate::app::json_view::scroll_preview(cx, 30);
+    let full = cx.debug_bounds("preview-line-33").unwrap();
+    click(cx, "es-documents");
+    click(cx, "es-document-0");
+    cx.run_until_parked();
+    crate::app::json_view::scroll_preview(cx, 60);
+    let detail = cx.debug_bounds("preview-line-63").unwrap();
+    click(cx, "es-back-to-documents");
+    click(cx, "es-json");
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("preview-line-33"), Some(full));
+    click(cx, "es-documents");
+    click(cx, "es-document-0");
+    assert_eq!(cx.debug_bounds("preview-line-63"), Some(detail));
+    view.update_in(cx, |view, _, cx| {
+        let next = response(json!({"values": (120..240).collect::<Vec<_>>()}));
+        view.results.show_response(Some(default_query()), next);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("preview-line-1").is_some());
+}
+
+#[gpui::test]
+fn refreshing_hits_during_a_click_does_not_open_the_replacement(app: &mut TestAppContext) {
+    let (view, cx) = pane(app);
+    let show = |cx: &mut VisualTestContext, id| {
+        view.update_in(cx, |view, _, cx| {
+            view.results.show_response(
+                Some(default_query()),
+                response(json!({
+                    "hits": {"hits": [{"_index": "orders", "_id": id}]}
+                })),
+            );
+            cx.notify();
+        });
+        cx.run_until_parked();
+    };
+    show(cx, "first");
+    let point = cx.debug_bounds("es-document-0").unwrap().center();
+    cx.simulate_mouse_down(point, gpui::MouseButton::Left, Default::default());
+    show(cx, "second");
+    assert!(cx.debug_bounds("es-document-0").unwrap().contains(&point));
+    cx.simulate_mouse_up(point, gpui::MouseButton::Left, Default::default());
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("es-document-0").is_some(),
+        "opened the replacement hit"
+    );
+    click(cx, "es-document-0");
+    click(cx, "es-copy-document");
+    view.read_with(cx, |_, cx| assert_eq!(clipboard(cx)["_id"], "second"));
+}
+
+#[gpui::test]
 fn expanding_a_hit_copies_that_document_without_replacing_the_full_response(
     app: &mut TestAppContext,
 ) {

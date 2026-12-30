@@ -6,7 +6,7 @@ use gpui::{AnyElement, div, px, rgb};
 use std::time::Duration;
 use ui::Icon;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Source {
     Request,
     Logon,
@@ -17,7 +17,7 @@ enum Source {
     ReceivedFiles(u64),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Error,
     Warning,
@@ -25,13 +25,13 @@ enum Kind {
     Progress,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum FeedbackAction {
     RetryCopy,
     ShareFolder,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Item {
     source: Source,
     kind: Kind,
@@ -210,6 +210,9 @@ impl RdpView {
 
     fn feedback_controls(&self, item: Item, cx: &Context<Self>) -> AnyElement {
         let mut row = div()
+            // A press belongs to the displayed message, even when its replacement
+            // has the same controls at exactly the same positions.
+            .id(("rdp-feedback-controls", gpui::hash(&item)))
             .flex()
             .min_w_0()
             .flex_1()
@@ -251,18 +254,20 @@ impl RdpView {
                 .text_size(px(11.))
                 .tooltip(ui::hint(tr(i18n_key::RDP_SHARE_SESSION_FOLDER))),
             };
-            row = row.child(button.on_click(cx.listener(move |this, _, window, cx| {
-                if window.is_window_active() && this.active_item().as_ref() == Some(&expected) {
-                    this.focus.focus(window, cx);
-                    match action {
-                        FeedbackAction::RetryCopy => this.copy_clipboard(cx),
-                        FeedbackAction::ShareFolder => {
-                            this.dismiss_item(&expected, cx);
-                            this.choose_session_folder(window, cx);
+            row = row.child(
+                button.on_click(ui::first_click(cx, move |this, window, cx| {
+                    if window.is_window_active() && this.active_item().as_ref() == Some(&expected) {
+                        this.focus.focus(window, cx);
+                        match action {
+                            FeedbackAction::RetryCopy => this.copy_clipboard(cx),
+                            FeedbackAction::ShareFolder => {
+                                this.dismiss_item(&expected, cx);
+                                this.choose_session_folder(window, cx);
+                            }
                         }
                     }
-                }
-            })));
+                })),
+            );
         }
         if matches!(item.source, Source::Clipboard(_)) || item.kind != Kind::Progress {
             row = row.child(
@@ -273,8 +278,10 @@ impl RdpView {
                 )
                 .debug_selector(|| "rdp-dismiss".into())
                 .size(px(22.))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.focus.focus(window, cx);
+                .on_click(ui::first_click(cx, move |this, window, cx| {
+                    if this.toolbar_focus.focused(window).is_none() {
+                        this.focus.focus(window, cx);
+                    }
                     this.dismiss_item(&item, cx);
                 })),
             );
@@ -344,6 +351,8 @@ impl RdpView {
             );
         }
         let row = div()
+            // Focusing a transient button on mouse-down releases desktop control.
+            .map(ui::preserve_input_focus)
             .w_full()
             .h(px(32.))
             .flex_shrink_0()
@@ -814,6 +823,10 @@ mod tests {
             cx.update(|_, cx| assert!(view.read(cx).pressed_buttons.is_empty()));
             cx.simulate_mouse_up(button, gpui::MouseButton::Left, Default::default());
             cx.run_until_parked();
+            if remaining == 3 {
+                assert!(cx.debug_bounds("rdp-dismiss").unwrap().contains(&button));
+                crate::app::second_click(cx, button);
+            }
             cx.update(|window, cx| {
                 let view = view.read(cx);
                 assert!(view.error.is_none());
@@ -830,6 +843,45 @@ mod tests {
             assert!(view.notice.is_none());
             assert!(view.clipboard.feedback.is_some());
         });
+    }
+
+    #[gpui::test]
+    fn holding_dismiss_on_a_clipboard_progress_message_cannot_hide_a_new_error(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _session) = test_support::connected_desktop(app);
+        view.update_in(cx, |view, window, cx| {
+            window.toggle_fullscreen();
+            view.fullscreen = true;
+            view.clipboard.operation =
+                Some(clipboard::Operation::Receive(clipboard::ContentKind::Text));
+            view.clipboard.feedback = Some(clipboard::Feedback::Requesting);
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let close = cx.debug_bounds("rdp-dismiss").unwrap().center();
+        cx.simulate_mouse_down(close, gpui::MouseButton::Left, Default::default());
+        view.update(&mut cx.cx, |view, cx| {
+            view.clipboard.feedback = Some(clipboard::Feedback::Rejected(
+                rustterm::rdp::RdpError::ClipboardUnavailable,
+            ));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-dismiss").unwrap().contains(&close));
+        assert!(cx.debug_bounds("rdp-retry").is_some());
+        cx.simulate_mouse_up(close, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("rdp-retry").is_some(),
+            "the new error was dismissed"
+        );
+        cx.simulate_mouse_down(close, gpui::MouseButton::Left, Default::default());
+        view.update(&mut cx.cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        cx.simulate_mouse_up(close, gpui::MouseButton::Left, Default::default());
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("rdp-feedback").is_none());
     }
 
     #[gpui::test]

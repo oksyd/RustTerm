@@ -269,6 +269,12 @@ impl RdpView {
             || (window.is_window_active() && self.focus.is_focused(window))
     }
 
+    // Keyboard menu commands return focus to their button when control is released.
+    // A paste shortcut or an unsolicited offer still requires the desktop itself.
+    fn clipboard_command_focused(&self, window: &Window, cx: &App) -> bool {
+        window.is_window_active() && self.focus.contains_focused(window, cx)
+    }
+
     pub(super) fn release_input(&mut self) {
         self.relative.release();
         #[cfg(any(windows, target_os = "linux"))]
@@ -372,10 +378,7 @@ impl RdpView {
                 cx.stop_propagation();
                 return;
             }
-            if !modifiers.modified() && self.preedit.is_empty() && self.physical_buttons.is_empty()
-            {
-                self.release_gesture.reset();
-            }
+            self.reset_release_if_idle(modifiers);
         }
         if self.has_native_capture() {
             self.poll_control(window, cx);
@@ -483,9 +486,7 @@ impl RdpView {
             // Keep Home repeats with this shortcut even if Ctrl and Alt are released first.
             self.menu_keys_down
                 .insert(MenuKey::from(key.key.as_str()), mods);
-            let resume = self.menu_control();
-            self.release_control(cx);
-            self.toolbar_focus.resume_remote = resume;
+            self.toolbar_focus.resume_remote = self.take_menu_control(cx);
             self.toolbar_focus
                 .handle(if self.can_switch_desktop() {
                     fullscreen::ToolbarButton::Session
@@ -616,16 +617,24 @@ impl RdpView {
         if self.remote_input_enabled() {
             self.refresh_keyboard_locks(window, cx);
         }
-        if !is_modifier(&event.keystroke.key)
-            && !window.modifiers().modified()
-            && self.preedit.is_empty()
-            && self.physical_buttons.is_empty()
-        {
+        if !is_modifier(&event.keystroke.key) {
+            self.reset_release_if_idle(window.modifiers());
+        }
+    }
+
+    // A completed pointer or IME interaction cancels only the current Ctrl+Alt.
+    pub(super) fn reset_release_if_idle(&mut self, modifiers: Modifiers) {
+        if !modifiers.modified() && self.preedit.is_empty() && self.physical_buttons.is_empty() {
             self.release_gesture.reset();
         }
     }
 
-    pub(super) fn track_pointer_button(&mut self, button: RdpMouseButton, pressed: bool) {
+    pub(super) fn track_pointer_button(
+        &mut self,
+        button: RdpMouseButton,
+        pressed: bool,
+        modifiers: Modifiers,
+    ) {
         if pressed {
             if !self.physical_buttons.contains(&button) {
                 self.physical_buttons.push(button);
@@ -634,6 +643,7 @@ impl RdpView {
             self.physical_buttons.retain(|held| *held != button);
         }
         self.update_release_gate();
+        self.reset_release_if_idle(modifiers);
     }
 
     pub(super) fn mouse_button(
@@ -649,10 +659,7 @@ impl RdpView {
         if self.touch.promoted(position, Some(pressed)) {
             return;
         }
-        self.track_pointer_button(button, pressed);
-        if pressed {
-            self.interrupt_release_gesture();
-        }
+        self.track_pointer_button(button, pressed, modifiers);
         if (!self.remote_input_enabled() || (self.relative.enabled && !self.relative.captured()))
             && pressed
         {
@@ -661,10 +668,6 @@ impl RdpView {
         if !pressed && !self.pressed_buttons.contains(&button) {
             if self.remote_input_enabled() {
                 self.refresh_keyboard_locks(window, cx);
-            }
-            if !modifiers.modified() && self.preedit.is_empty() && self.physical_buttons.is_empty()
-            {
-                self.release_gesture.reset();
             }
             return;
         }
@@ -707,9 +710,6 @@ impl RdpView {
                     self.refresh_keyboard_locks(window, cx);
                 }
             }
-        }
-        if !modifiers.modified() && self.preedit.is_empty() && self.physical_buttons.is_empty() {
-            self.release_gesture.reset();
         }
         cx.stop_propagation();
     }
@@ -799,7 +799,6 @@ impl RdpView {
             || !self.has_desktop()
             || !self.input_enabled()
             || self.relative.captured()
-            || self.toolbar_position.is_pressed()
         {
             return;
         }
@@ -843,13 +842,11 @@ impl RdpView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.interrupt_release_gesture();
-        if !event.modifiers.modified()
-            && self.preedit.is_empty()
-            && self.physical_buttons.is_empty()
-        {
-            self.release_gesture.reset();
+        if self.toolbar_position.is_pressed() {
+            cx.stop_propagation();
+            return;
         }
+        self.track_wheel(event.modifiers);
         if !self.captures_keyboard() {
             if window.is_window_active() {
                 self.pan_desktop(event, cx);
@@ -1032,15 +1029,16 @@ impl RdpView {
                 {
                     return;
                 }
-                if input.is_cancelled()
+                let focused = match (application, paste) {
+                    (Some(_), _) => window.is_window_active(),
+                    (None, None) => this.clipboard_command_focused(window, cx),
+                    (None, Some(_)) => this.desktop_clipboard_focused(window),
+                };
+                if !focused
+                    || input.is_cancelled()
                     || !this.input_enabled()
                     || !this.preedit.is_empty()
                     || this.applications.active != application
-                    || if application.is_none() {
-                        !this.desktop_clipboard_focused(window)
-                    } else {
-                        !window.is_window_active()
-                    }
                 {
                     this.cancel_file_clipboard_read();
                     return;
@@ -1387,9 +1385,10 @@ impl RdpView {
             || self.state != State::Connected
             || self.menu.is_some()
             || self.window_state.prompts.is_busy()
-            || (!self.focus.is_focused(window)
-                && !self.desktop_clipboard_focused(window)
-                && !application_active)
+            || !(application_active
+                || self.focus.is_focused(window)
+                || self.auxiliary_keyboard_focused()
+                || (explicit && self.clipboard_command_focused(window, cx)))
         {
             self.clipboard.cancel_export();
             return;
@@ -1431,7 +1430,7 @@ impl RdpView {
             || self.menu.is_some()
             || self.window_state.prompts.is_busy()
             || !(application_active
-                || self.desktop_clipboard_focused(window)
+                || self.clipboard_command_focused(window, cx)
                 || (cx.compositor_name() == "X11" && self.focus.is_focused(window)))
             || !self.clipboard.export_ready()
             || self.content_publication.is_some()
@@ -1615,9 +1614,7 @@ impl EntityInputHandler for RdpView {
         self.preedit.clear();
         self.preedit_selection = 0..0;
         self.update_release_gate();
-        if !window.modifiers().modified() && self.physical_buttons.is_empty() {
-            self.release_gesture.reset();
-        }
+        self.reset_release_if_idle(window.modifiers());
         cx.notify();
     }
 
@@ -1637,9 +1634,7 @@ impl EntityInputHandler for RdpView {
         if self.remote_input_enabled() && self.focus.is_focused(window) {
             self.release_gesture.interrupt();
             self.commit_text(text, cx);
-            if !window.modifiers().modified() && self.physical_buttons.is_empty() {
-                self.release_gesture.reset();
-            }
+            self.reset_release_if_idle(window.modifiers());
         }
         if had_preedit {
             cx.notify();
@@ -1683,12 +1678,7 @@ impl EntityInputHandler for RdpView {
             })
             .unwrap_or(start + length..start + length);
         self.update_release_gate();
-        if self.preedit.is_empty()
-            && !window.modifiers().modified()
-            && self.physical_buttons.is_empty()
-        {
-            self.release_gesture.reset();
-        }
+        self.reset_release_if_idle(window.modifiers());
         cx.notify();
     }
 

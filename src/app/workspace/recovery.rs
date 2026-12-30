@@ -264,6 +264,11 @@ impl Workspace {
             _ => None,
         };
         let progress = progress.filter(|_| notice.is_some() || !self.grouped_gateway(id, cx));
+        let target_unchanged = || {
+            self.pane_profiles
+                .change(id, &self.config.profiles)
+                .is_none()
+        };
         if let Pane::Rdp(view) = pane {
             use crate::app::rdp_view::DesktopRetry;
             let retry = progress.and_then(|phase| {
@@ -275,10 +280,7 @@ impl Workspace {
                 Some(match notice {
                     Some(message) => DesktopRetry::Paused {
                         reason: message.clone(),
-                        can_retry: self
-                            .pane_profiles
-                            .change(id, &self.config.profiles)
-                            .is_none(),
+                        can_retry: target_unchanged(),
                     },
                     None => DesktopRetry::Progress(phase),
                 })
@@ -306,7 +308,9 @@ impl Workspace {
         {
             return None;
         }
-        let can_retry = notice.is_none() && !running && !progress.in_flight();
+        let can_retry = !running
+            && !progress.in_flight()
+            && (notice.is_none() || (matches!(pane, Pane::Redis(_)) && target_unchanged()));
         let content = match (notice, pane) {
             (Some(message), _) => ui::copyable_error(message.render()),
             (_, Pane::Redis(_)) => div().child(progress.label()),
@@ -347,45 +351,52 @@ impl Workspace {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(content.flex_1().min_w(px(140.)))
                 .when(can_retry, |d| {
-                    d.child(
-                        ui::text_button(
-                            ("retry-now", id),
-                            i18n_key::WORKSPACE_RETRY_NOW,
-                            ui::ButtonStyle::Neutral,
+                    let (action, label) = if changed {
+                        (
+                            "open-updated-profile",
+                            i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE,
                         )
-                        .debug_selector(|| "retry-now".into())
-                        .tab_index(0)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
+                    } else {
+                        ("retry-now", i18n_key::WORKSPACE_RETRY_NOW)
+                    };
+                    d.child(
+                        ui::text_button((action, id), label, ui::ButtonStyle::Neutral)
+                            .debug_selector(move || action.into())
+                            .tab_index(0)
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.panes.get(&id).is_some_and(|pane| !pane.is_running(cx)) {
                                     this.pane_event(&PaneEvent::Reconnect(id), window, cx);
                                 }
-                            },
-                        )),
+                            })),
                     )
                 })
-                .child(if progress == RetryProgress::Stopped {
-                    ui::icon_button(
-                        ("dismiss-reconnect-notice", id),
-                        ui::Icon::Close,
-                        i18n_key::TERMINAL_DISMISS_NOTIFICATION,
+                .when(progress == RetryProgress::Stopped, |bar| {
+                    bar.child(
+                        ui::icon_button(
+                            ("dismiss-reconnect-notice", id),
+                            ui::Icon::Close,
+                            i18n_key::TERMINAL_DISMISS_NOTIFICATION,
+                        )
+                        .debug_selector(|| "dismiss-reconnect-notice".into())
+                        .tab_index(0)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dismiss_pane_retry(id, cx);
+                        })),
                     )
-                    .debug_selector(|| "dismiss-reconnect-notice".into())
-                    .tab_index(0)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.dismiss_pane_retry(id, cx);
-                    }))
-                } else {
-                    ui::text_button(
-                        ("retry-stop", id),
-                        i18n_key::WORKSPACE_RETRY_STOP,
-                        ui::ButtonStyle::Neutral,
+                })
+                .when(progress.can_stop(), |bar| {
+                    bar.child(
+                        ui::text_button(
+                            ("retry-stop", id),
+                            i18n_key::WORKSPACE_RETRY_STOP,
+                            ui::ButtonStyle::Neutral,
+                        )
+                        .debug_selector(|| "retry-stop".into())
+                        .tab_index(0)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.stop_pane_retry(id, cx);
+                        })),
                     )
-                    .debug_selector(|| "retry-stop".into())
-                    .tab_index(0)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.stop_pane_retry(id, cx);
-                    }))
                 })
                 .into_any_element(),
         )
@@ -1118,14 +1129,7 @@ pub(super) fn apply_position(profile: &mut Profile, position: &PanePosition) {
             }
         }
         Connection::Redis(redis) => {
-            redis.database = if redis.topology == rustterm::config::RedisTopology::Cluster {
-                0
-            } else {
-                position
-                    .database
-                    .filter(|database| *database <= i32::MAX as u32)
-                    .unwrap_or(redis.database)
-            };
+            redis.database = position.redis_database(redis);
         }
         Connection::Mysql(config)
         | Connection::Postgres(config)
@@ -1514,24 +1518,25 @@ mod tests {
         });
     }
 
-    #[gpui::test]
-    fn stopping_a_redis_retry_cancels_the_connection_and_keeps_manual_retry_available(
-        app: &mut gpui::TestAppContext,
-    ) {
+    fn failed_redis(
+        owner: &Entity<Workspace>,
+        cx: &mut gpui::VisualTestContext,
+        username: Option<String>,
+    ) -> (socket2::Socket, usize) {
         use crate::app::redis_view::RedisLaunch;
         use rustterm::config::RedisConfig;
 
-        // Refuse the initial connection, then hold the retry in the handshake.
+        // Keep the port reserved without accepting the initial connection.
         let listener =
             socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
         listener
             .bind(&std::net::SocketAddr::from(([127, 0, 0, 1], 0)).into())
             .unwrap();
-        let (_directory, owner, ref mut cx) = workspace(app);
         let id = owner.update_in(cx, |ws, window, cx| {
             window.activate_window();
             ws.config.settings.auto_reconnect = false;
             let config = RedisConfig {
+                username,
                 host: "127.0.0.1".into(),
                 port: listener.local_addr().unwrap().as_socket().unwrap().port(),
                 tls: true,
@@ -1555,7 +1560,7 @@ mod tests {
             );
             id
         });
-        gateway::wait_for_failures(&owner, cx, &[id]);
+        gateway::wait_for_failures(owner, cx, &[id]);
         owner.update_in(cx, |ws, window, cx| {
             ws.config.settings.auto_reconnect = true;
             ws.reconnect_tick(window, cx);
@@ -1565,6 +1570,77 @@ mod tests {
             ));
         });
         cx.run_until_parked();
+        (listener, id)
+    }
+
+    fn paused_redis_retry(owner: &Entity<Workspace>, cx: &mut gpui::VisualTestContext) -> usize {
+        let (_listener, id) = failed_redis(owner, cx, Some("operator".into()));
+        owner.update_in(cx, |ws, window, cx| {
+            ws.recovery.retries.get_mut(&id).unwrap().phase = RetryPhase::Scheduled(Instant::now());
+            ws.reconnect_tick(window, cx);
+            assert_eq!(
+                ws.recovery.progress(id, Instant::now()),
+                Some(RetryProgress::Stopped)
+            );
+            assert!(ws.modal_in(window).is_none());
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("dismiss-reconnect-notice").is_some());
+        id
+    }
+
+    fn sign_in_from_retry(owner: &Entity<Workspace>, cx: &mut gpui::VisualTestContext, id: usize) {
+        let retry = cx
+            .debug_bounds("retry-now")
+            .expect("sign in from the retry bar");
+        cx.simulate_click(retry.center(), Default::default());
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, _| {
+            assert!(matches!(ws.modal_in(window), Some(Modal::Auth { .. })));
+            assert_eq!(ws.window_focus(window), id);
+            assert_eq!(ws.primary.tabs.len(), 2);
+            assert!(ws.recovery.progress(id, Instant::now()).is_none());
+        });
+    }
+
+    #[gpui::test]
+    fn paused_redis_retry_offers_sign_in_in_the_same_tab(app: &mut gpui::TestAppContext) {
+        let (_directory, owner, ref mut cx) = workspace(app);
+        let id = paused_redis_retry(&owner, cx);
+        sign_in_from_retry(&owner, cx, id);
+    }
+
+    #[gpui::test]
+    fn paused_redis_retry_withdraws_sign_in_when_the_target_changes_or_disappears(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, owner, ref mut cx) = workspace(app);
+        let id = paused_redis_retry(&owner, cx);
+        assert!(cx.debug_bounds("retry-now").is_some());
+        for deleted in [false, true] {
+            owner.update_in(cx, |ws, _, cx| {
+                let target = ws.pane_profiles.get(&id).unwrap().id;
+                if deleted {
+                    ws.config.profiles.retain(|p| p.id != target);
+                } else if let Some(profile) = ws.config.profiles.iter_mut().find(|p| p.id == target)
+                    && let Connection::Redis(redis) = &mut profile.connection
+                {
+                    redis.host = "replacement.test".into();
+                }
+                cx.notify();
+            });
+            cx.run_until_parked();
+            assert!(cx.debug_bounds("retry-now").is_none());
+            assert!(cx.debug_bounds("dismiss-reconnect-notice").is_some());
+        }
+    }
+
+    #[gpui::test]
+    fn stopping_a_redis_retry_cancels_the_connection_and_keeps_manual_retry_available(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_directory, owner, ref mut cx) = workspace(app);
+        let (listener, id) = failed_redis(&owner, cx, None);
         assert!(cx.debug_bounds("retry-now").is_some());
         assert!(cx.debug_bounds("retry-stop").is_some());
         listener.listen(1).unwrap();
@@ -1588,14 +1664,7 @@ mod tests {
                 Some(RetryProgress::Stopped)
             );
         });
-        let retry = cx.debug_bounds("retry-now").unwrap();
-        cx.simulate_click(retry.center(), Default::default());
-        cx.run_until_parked();
-        owner.update_in(cx, |ws, window, _| {
-            assert!(matches!(ws.modal_in(window), Some(Modal::Auth { .. })));
-            assert_eq!(ws.window_focus(window), id);
-            assert!(ws.recovery.progress(id, Instant::now()).is_none());
-        });
+        sign_in_from_retry(&owner, cx, id);
     }
 
     #[gpui::test]

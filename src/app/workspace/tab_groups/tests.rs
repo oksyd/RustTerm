@@ -60,20 +60,6 @@ fn pinned_tabs_stay_before_groups_and_unpinning_restores_automatic_membership() 
 }
 
 #[test]
-fn dragging_respects_the_pin_boundary_and_keeps_both_partitions_reorderable() {
-    let (mut tabs, profiles) = fixture(&vec![Profile::local("local", Default::default()); 4]);
-    tabs[0].pinned = true;
-    tabs[1].pinned = true;
-    move_tab(&mut tabs, &profiles, 1, 2, false);
-    assert_eq!(ids(&tabs), [2, 1, 3, 4]);
-    move_tab(&mut tabs, &profiles, 4, 3, false);
-    assert_eq!(ids(&tabs), [2, 1, 4, 3]);
-    move_tab(&mut tabs, &profiles, 1, 3, false);
-    move_tab(&mut tabs, &profiles, 4, 2, false);
-    assert_eq!(ids(&tabs), [2, 1, 4, 3]);
-}
-
-#[test]
 fn groups_same_ssh_profile_at_first_position_and_leaves_other_protocols_separate() {
     let a = Profile::ssh("server", Default::default());
     let b = Profile::ssh("server", Default::default());
@@ -174,33 +160,34 @@ fn groups_appear_on_second_tab_and_disappear_when_only_one_remains() {
 }
 
 #[test]
-fn dragging_reorders_members_and_moves_whole_groups_without_splitting_them() {
+fn dragging_a_group_respects_pins_hidden_members_and_vanished_targets() {
     let a = Profile::ssh("A", Default::default());
     let b = Profile::ssh("B", Default::default());
     let (mut tabs, profiles) = fixture(&[
+        Profile::local("pinned", Default::default()),
         a.clone(),
-        a,
-        Profile::local("local", Default::default()),
+        a.clone(),
         b.clone(),
-        b,
+        b.clone(),
+        Profile::local("tail", Default::default()),
     ]);
-    move_tab(&mut tabs, &profiles, 1, 2, false);
-    assert_eq!(ids(&tabs), vec![2, 1, 3, 4, 5]);
-    move_tab(&mut tabs, &profiles, 2, 4, true);
-    assert_eq!(ids(&tabs), vec![3, 4, 5, 2, 1]);
-    move_tab(&mut tabs, &profiles, 3, 5, false);
-    assert_eq!(ids(&tabs), vec![4, 5, 3, 2, 1]);
-    move_tab(&mut tabs, &profiles, 2, 1, true);
-    assert_eq!(ids(&tabs), vec![4, 5, 3, 2, 1]);
-    move_tab(&mut tabs, &profiles, 1, 4, false);
-    assert_eq!(ids(&tabs), vec![2, 1, 4, 5, 3]);
+    tabs[0].pinned = true;
+    let mut groups = group_tabs(&tabs, &profiles);
+    // Only B's first member is visible. Its second member must stay with it.
+    assert!(move_group(&mut groups, a.id, Some(5), 1));
+    apply_order(&mut tabs, &groups);
+    assert_eq!(ids(&tabs), [1, 4, 5, 2, 3, 6]);
+    assert!(!move_group(&mut groups, a.id, Some(2), 1));
+    assert!(!move_group(&mut groups, a.id, Some(6), 1));
+    assert!(!move_group(&mut groups, a.id, Some(99), 1));
+    assert!(!move_group(&mut groups, Uuid::new_v4(), None, 1));
+    assert!(move_group(&mut groups, a.id, Some(1), 1));
+    apply_order(&mut tabs, &groups);
+    assert_eq!(ids(&tabs), [1, 2, 3, 4, 5, 6]);
     assert!(
         tabs.iter()
-            .all(|tab| tab.layout.leaves() == vec![tab.id] && tab.focused == tab.id)
+            .all(|tab| tab.layout.leaves() == [tab.id] && tab.focused == tab.id)
     );
-    move_tab(&mut tabs, &profiles, 99, 4, false);
-    move_tab(&mut tabs, &profiles, 1, 99, false);
-    assert_eq!(ids(&tabs), vec![2, 1, 4, 5, 3]);
 }
 
 fn colliding_color_groups(count: usize) -> Vec<TabGroup> {

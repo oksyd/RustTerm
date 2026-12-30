@@ -96,7 +96,7 @@ impl ProfileForm {
                 (msg::ES_AUTH_API_KEY, ElasticsearchAuth::ApiKey),
             ]
             .map(|(label, auth)| {
-                Self::mode_button(label, self.es_auth == auth, cx, move |this, _, cx| {
+                self.mode_button(label, self.es_auth == auth, cx, move |this, _, cx| {
                     if this.es_auth != auth {
                         this.credentials.reset(cx);
                         this.es_auth = auth;

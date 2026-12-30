@@ -1,6 +1,78 @@
 use super::super::test_support::{routed_desktops, workspace};
 use super::*;
 
+#[gpui::test]
+fn quick_open_navigation_reuses_live_results_and_tracks_changed_sessions(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let profile = rustterm::config::Profile::ssh("Builder", Default::default());
+    let pane = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.remove_hosted_panes(&[ws.primary.focused()], window, cx);
+        for _ in 0..3 {
+            let slot = ws.reserve_pane(None, None);
+            ws.add_session(
+                profile.clone(),
+                Err(anyhow::anyhow!("offline")),
+                slot,
+                window,
+                cx,
+            );
+        }
+        ws.toggle_palette(PaletteScope::Connections, window, cx);
+        ws.primary.focused()
+    });
+    cx.run_until_parked();
+    cx.simulate_input("builder");
+    cx.run_until_parked();
+    quick_open::SESSION_RANKINGS.set(0);
+    cx.simulate_keystrokes("down down up");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, _, cx| {
+        let panel = &ws.primary.ui.palette;
+        assert_eq!(panel.selected, Some(1));
+        assert_eq!(panel.displayed_items.as_ref().unwrap().items.len(), 3);
+        assert_eq!(quick_open::SESSION_RANKINGS.get(), 0);
+        ws.session_names.set_alias(pane, "Runner");
+        cx.notify();
+    });
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        let visible = &ws
+            .primary
+            .ui
+            .palette
+            .displayed_items
+            .as_ref()
+            .unwrap()
+            .items;
+        assert!(visible.iter().any(|item| item.label == "Runner"));
+    });
+    cx.simulate_keystrokes("ctrl-a");
+    cx.simulate_input("runner");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        let visible = &ws
+            .primary
+            .ui
+            .palette
+            .displayed_items
+            .as_ref()
+            .unwrap()
+            .items;
+        assert_eq!(visible.len(), 1);
+        assert!(matches!(visible[0].action, Action::Switch { pane: id, .. } if id == pane));
+        ws.remove_hosted_panes(&[pane], window, cx);
+    });
+    cx.run_until_parked();
+    owner.read_with(cx, |ws, _| {
+        let panel = &ws.primary.ui.palette;
+        assert!(panel.displayed_items.as_ref().unwrap().items.is_empty());
+        assert!(panel.selected.is_none());
+    });
+}
+
 #[test]
 fn refining_a_command_or_tunnel_search_visits_only_the_matching_connections() {
     let config = routed_desktops();
@@ -10,8 +82,18 @@ fn refining_a_command_or_tunnel_search_visits_only_the_matching_connections() {
     ] {
         let mut picker = QuickOpenResults::default();
         let mut labels = Default::default();
-        let mut lookup =
-            |query: &str| picker.items(&config, &mut labels, &[], query, scope, Default::default());
+        let mut lookup = |query: &str| {
+            picker
+                .items(
+                    &config,
+                    &mut labels,
+                    &[],
+                    &ConnectionQuery::new(query),
+                    scope,
+                    Default::default(),
+                )
+                .items
+        };
         assert_eq!(lookup("desk").len(), expected.len());
         quick_open::PROFILES_VISITED.set(0);
         let matches = lookup("desktop");
@@ -66,6 +148,124 @@ fn shared_server_with_users(users: [&str; 2]) -> AppConfig {
 }
 
 #[gpui::test]
+fn switching_pickers_keeps_the_chosen_login_for_the_same_search(app: &mut gpui::TestAppContext) {
+    for (from, to) in [
+        ("ctrl-shift-p", "ctrl-shift-space"),
+        ("ctrl-shift-space", "ctrl-shift-p"),
+    ] {
+        let mut config = servers(["backup.example", "prod.example"]);
+        // Push the same login to a different row in the command palette.
+        config.quick_commands.push(QuickCommand {
+            id: Uuid::new_v4(),
+            name: "Check API".into(),
+            command: "pwd".into(),
+        });
+        let backup = config.profiles[0].id;
+        let (_dir, owner, ref mut cx) = workspace(app, config);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes(from);
+        cx.simulate_input("api");
+        cx.simulate_keystrokes("up");
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(matches!(
+                ws.palette_selection(window, cx),
+                Some(Action::Connect { id, .. }) if id == backup
+            ));
+        });
+        cx.simulate_keystrokes(to);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let Some(super::super::Modal::Auth { profile, .. }) = owner.read(cx).modal_in(window)
+            else {
+                panic!("expected the chosen SSH login")
+            };
+            assert_eq!(profile.id, backup, "switching to {to} changed the login");
+        });
+    }
+}
+
+#[gpui::test]
+fn switching_pickers_does_not_replace_a_removed_login(app: &mut gpui::TestAppContext) {
+    let config = servers(["backup.example", "prod.example"]);
+    let backup = config.profiles[0].id;
+    let (_dir, owner, ref mut cx) = workspace(app, config);
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.simulate_input("api");
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, _, cx| {
+        let mut config = ws.config.clone();
+        config.profiles.pop();
+        ws.adopt_committed_config(config, true, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    for (key, scope) in [
+        ("ctrl-shift-p", PaletteScope::Commands),
+        ("ctrl-shift-space", PaletteScope::Connections),
+    ] {
+        cx.simulate_keystrokes(key);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, _| {
+            assert!(
+                ws.primary.ui.dialog.modal.is_none(),
+                "{key} chose another login"
+            );
+            assert!(ws.primary.ui.palette.is_open());
+            assert_eq!(ws.primary.ui.palette.scope, scope);
+        });
+    }
+    cx.simulate_keystrokes("down enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let Some(super::super::Modal::Auth { profile, .. }) = owner.read(cx).modal_in(window)
+        else {
+            panic!("expected a fresh choice to open the remaining login")
+        };
+        assert_eq!(profile.id, backup);
+    });
+}
+
+#[gpui::test]
+fn quick_open_keeps_manual_selection_after_equivalent_edits(app: &mut gpui::TestAppContext) {
+    for (config, query, edit) in [
+        (servers(["backup.example", "prod.example"]), "api", "api "),
+        (
+            shared_server_with_users(["Ops", "ops"]),
+            "ops@db.example",
+            "ops@DB.EXAMPLE",
+        ),
+    ] {
+        let backup = config.profiles[0].id;
+        let (_dir, owner, ref mut cx) = workspace(app, config);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.simulate_input(query);
+        cx.simulate_keystrokes("down");
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(matches!(
+                ws.palette_selection(window, cx),
+                Some(Action::Connect { id, .. }) if id == backup
+            ));
+        });
+        cx.update(|_, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(edit.into())));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let Some(super::super::Modal::Auth { profile, .. }) = owner.read(cx).modal_in(window)
+            else {
+                panic!("expected the chosen SSH login")
+            };
+            assert_eq!(profile.id, backup, "{edit:?} changed the login target");
+        });
+    }
+}
+
+#[gpui::test]
 fn quick_open_cannot_connect_to_the_old_result_during_a_paste(app: &mut gpui::TestAppContext) {
     let config = servers(["prod.example", "test.example"]);
     let target = config.profiles[1].id;
@@ -93,6 +293,86 @@ fn quick_open_cannot_connect_to_the_old_result_during_a_paste(app: &mut gpui::Te
         let Some(super::super::Modal::Auth { profile, .. }) = owner.read(cx).modal_in(window)
         else {
             panic!("the new result should open its login dialog")
+        };
+        assert_eq!(profile.id, target);
+    });
+}
+
+#[gpui::test]
+fn quick_open_retry_never_switches_from_the_chosen_host_to_the_first_result(
+    app: &mut gpui::TestAppContext,
+) {
+    for changed in [false, true] {
+        let config = servers(["backup.example", "prod.example"]);
+        let backup = config.profiles[0].id;
+        let (_dir, owner, ref mut cx) = workspace(app, config);
+        cx.update(|window, _| window.activate_window());
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.simulate_input("api");
+        cx.simulate_keystrokes("down");
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(matches!(ws.palette_selection(window, cx),
+                Some(Action::Connect { id, .. }) if id == backup));
+        });
+        crate::app::text_input::paste_oversized_text(cx);
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(ws.palette_selection(window, cx).is_none());
+            if changed {
+                let mut next = ws.config.clone();
+                let Connection::Ssh(ssh) = &mut next.profiles[0].connection else {
+                    panic!("expected SSH");
+                };
+                ssh.host = "new-backup.example".into();
+                ws.adopt_committed_config(next, true, cx);
+                cx.notify();
+            }
+        });
+        cx.run_until_parked();
+        cx.cx
+            .write_to_clipboard(gpui::ClipboardItem::new_string("api".into()));
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            let selected = ws.palette_selection(window, cx);
+            if changed {
+                assert!(selected.is_none(), "the edited host needs a fresh choice");
+            } else {
+                assert!(
+                    matches!(selected, Some(Action::Connect { id, .. }) if id == backup),
+                    "retrying the same search switched hosts"
+                );
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn quick_open_accepts_a_valid_retry_of_the_same_address_after_rejection(
+    app: &mut gpui::TestAppContext,
+) {
+    let config = servers(["prod.example", "test.example"]);
+    let target = config.profiles[1].id;
+    let (_dir, owner, ref mut cx) = workspace(app, config);
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_keystrokes("ctrl-shift-space");
+    cx.simulate_input("test.example");
+    cx.run_until_parked();
+    crate::app::text_input::paste_oversized_text(cx);
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("input-validation-error").is_some());
+    assert!(owner.read_with(cx, |ws, _| ws.primary.ui.dialog.modal.is_none()));
+    cx.cx
+        .write_to_clipboard(gpui::ClipboardItem::new_string("test.example".into()));
+    cx.simulate_keystrokes("ctrl-a ctrl-v");
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("input-validation-error").is_none());
+    cx.simulate_keystrokes("enter");
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        let Some(super::super::Modal::Auth { profile, .. }) = owner.read(cx).modal_in(window)
+        else {
+            panic!("valid retry did not open the matching login")
         };
         assert_eq!(profile.id, target);
     });
@@ -135,6 +415,153 @@ fn switching_to_quick_open_after_a_rejected_paste_requires_a_new_choice(
     cx.simulate_keystrokes("down enter");
     cx.run_until_parked();
     assert!(cx.debug_bounds("connection-auth-dialog").is_some());
+}
+
+fn search_endpoints(paths: [&str; 2]) -> AppConfig {
+    use rustterm::config::{ElasticsearchAuth, ElasticsearchConfig, Profile};
+    let mut config = AppConfig::default();
+    config.settings.sidebar_visible = true;
+    config.profiles = paths
+        .map(|path| {
+            Profile::elasticsearch(
+                "Search",
+                ElasticsearchConfig {
+                    endpoint: format!("https://search.example/{path}"),
+                    auth: ElasticsearchAuth::Basic,
+                    username: "operator".into(),
+                    ..Default::default()
+                },
+            )
+        })
+        .into();
+    config
+}
+
+#[gpui::test]
+fn exact_web_endpoint_beats_a_nested_path_in_quick_open_and_the_sidebar(
+    app: &mut gpui::TestAppContext,
+) {
+    let config = search_endpoints(["prod/archive", "prod"]);
+    let queries = [
+        "https://search.example/prod/",
+        "https://search.example/prod",
+    ];
+    assert_exact_destination(app, config, &queries);
+}
+
+#[gpui::test]
+fn pasted_web_paths_prefer_the_correct_tenant_in_quick_open_and_the_sidebar(
+    app: &mut gpui::TestAppContext,
+) {
+    assert_exact_destination(
+        app,
+        search_endpoints(["prod", "Prod"]),
+        &[
+            "https://SEARCH.example/Prod",
+            "https://search.example:443/Prod/",
+        ],
+    );
+}
+
+#[gpui::test]
+fn editing_only_web_path_case_updates_the_destination_even_with_a_url_as_name(
+    app: &mut gpui::TestAppContext,
+) {
+    let mut config = search_endpoints(["prod", "Prod"]);
+    config.profiles[0].name = "https://search.example/prod".into();
+    let (_dir, owner, ref mut cx) = workspace(app, config);
+    cx.update(|window, _| window.activate_window());
+    cx.simulate_keystrokes("ctrl-shift-space");
+    for (path, expected) in [("prod", 0), ("Prod", 1), ("prod", 0)] {
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input(&format!("https://search.example/{path}"));
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert!(
+                matches!(
+                    ws.palette_selection(window, cx),
+                    Some(Action::Connect { index, .. }) if index == expected
+                ),
+                "{path}"
+            );
+        });
+    }
+}
+
+#[gpui::test]
+fn exact_pve_url_beats_a_longer_host_in_quick_open_and_the_sidebar(app: &mut gpui::TestAppContext) {
+    use rustterm::config::{Profile, PveAuth, PveConfig};
+    let mut config = AppConfig::default();
+    config.settings.sidebar_visible = true;
+    config.profiles = ["node.example.lab", "node.example"]
+        .map(|host| {
+            Profile::pve(
+                "VMs",
+                PveConfig {
+                    endpoint: format!("https://{host}"),
+                    auth: PveAuth::Password("operator@pam".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .into();
+    assert_exact_destination(app, config, &["https://node.example"]);
+}
+
+#[gpui::test]
+fn a_desktop_account_with_spaces_beats_a_longer_login_on_the_same_host(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{Profile, RdpConfig};
+    let mut config = AppConfig::default();
+    config.settings.sidebar_visible = true;
+    config.profiles = ["DevOps Admin", "Ops Admin"]
+        .map(|username| {
+            Profile::rdp(
+                "Desk",
+                RdpConfig {
+                    host: "desktop.test".into(),
+                    username: username.into(),
+                    domain: Some("Office".into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .into();
+    assert_exact_destination(
+        app,
+        config,
+        &[
+            "Ops Admin@desktop.test:3389",
+            "Desk Ops Admin@desktop.test",
+            "desktop.test:3389 Ops Admin",
+            "Ops Admin",
+        ],
+    );
+}
+
+fn assert_exact_destination(app: &mut gpui::TestAppContext, config: AppConfig, queries: &[&str]) {
+    let exact = config.profiles[1].id;
+    let (_dir, owner, ref mut cx) = workspace(app, config.clone());
+    cx.update(|window, _| window.activate_window());
+    for &query in queries {
+        cx.simulate_keystrokes("ctrl-shift-space");
+        cx.simulate_input(query);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("palette-name-1").is_some());
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let Some(super::super::Modal::Auth { profile, .. }) = owner.read(cx).modal_in(window)
+            else {
+                panic!("expected a login for {query}");
+            };
+            assert_eq!(profile.id, exact, "{query}");
+        });
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+    }
+    assert_filter_prefers_second(app, config, queries);
 }
 
 #[gpui::test]
@@ -213,9 +640,29 @@ fn a_compact_group_path_finds_the_same_destination_in_the_tree_and_quick_open(
     assert_filter_prefers_second(
         app,
         config.clone(),
-        &["production/office", "production/office ssh"],
+        &[
+            "production/office",
+            "production/office ssh",
+            "production/ office",
+            "production /office",
+        ],
     );
-    assert_saved_beats_active(app, config, "production/office gateway");
+    for query in [
+        "production/office gateway",
+        "production/ office gateway",
+        "production /office gateway",
+    ] {
+        assert_saved_beats_active(app, config.clone(), query);
+    }
+
+    let root = Group::new("Region");
+    for group in &mut config.groups {
+        if group.parent.is_none() {
+            group.parent = Some(root.id);
+        }
+    }
+    config.groups.push(root);
+    assert_filter_prefers_second(app, config, &["region / production/office"]);
 }
 
 #[gpui::test]
@@ -268,6 +715,49 @@ fn shared_host_quick_open_prefers_the_named_connection_to_an_open_backup(
 ) {
     assert_saved_beats_active(app, shared_server(), "api db.example");
     assert_saved_beats_active(app, servers(["db.example"; 2]), "deploy@db.example api");
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn quick_open_keeps_a_live_alias_ahead_of_a_new_login_when_adding_the_host(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{Profile, SshConfig};
+    let (dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let (_server, ssh, [session]) = crate::app::test_ssh::with_output(dir.path(), "Ready");
+    let host = ssh.host.clone();
+    let pane = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let opened = Profile::ssh("Builder", ssh.clone());
+        let other = Profile::ssh(
+            "Deploy",
+            SshConfig {
+                username: "backup".into(),
+                ..ssh
+            },
+        );
+        ws.config.profiles = vec![opened.clone(), other];
+        let slot = ws.reserve_pane(None, None);
+        ws.add_session(opened, Ok(session), slot, window, cx);
+        ws.session_names.set_alias(slot.id, "Deploy");
+        slot.id
+    });
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-shift-space");
+    for text in ["deploy", &format!(" {host}")] {
+        cx.simulate_input(text);
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.palette_items(window, cx).len(), 2);
+            assert!(
+                matches!(
+                    ws.palette_selection(window, cx),
+                    Some(Action::Switch { pane: id, .. }) if id == pane
+                ),
+                "appending {text:?} selected a new login"
+            );
+        });
+    }
 }
 
 #[gpui::test]
@@ -455,6 +945,104 @@ fn exact_login_in_saved_results_accepts_a_domain_and_bracketed_ipv6() {
 }
 
 #[test]
+fn copied_sql_addresses_select_the_exact_account_and_database() {
+    use rustterm::config::{Profile, SqlConfig};
+    let mut config = AppConfig::default();
+    let mysql = SqlConfig {
+        host: "db.test".into(),
+        username: "Ops".into(),
+        database: "Sales".into(),
+        ..SqlConfig::mysql()
+    };
+    config.profiles = vec![
+        Profile::mysql("sales", mysql.clone()),
+        Profile::mysql(
+            "lowercase",
+            SqlConfig {
+                database: "sales".into(),
+                ..mysql.clone()
+            },
+        ),
+        Profile::mysql(
+            "other account",
+            SqlConfig {
+                username: "ops".into(),
+                ..mysql.clone()
+            },
+        ),
+        Profile::postgres(
+            "report",
+            SqlConfig {
+                host: "2001:db8::1".into(),
+                ..SqlConfig::postgres()
+            },
+        ),
+        Profile::mysql("no database", SqlConfig::mysql()),
+        Profile::clickhouse(
+            "secure",
+            SqlConfig {
+                tls: true,
+                ..SqlConfig::clickhouse()
+            },
+        ),
+        Profile::clickhouse("plain", SqlConfig::clickhouse()),
+    ];
+    for (query, expected) in [
+        ("mysql://Ops@DB.TEST:3306/Sales", "sales"),
+        ("mysql://Ops@db.test:3306/sales", "lowercase"),
+        ("mysql://ops@db.test:3306/Sales", "other account"),
+        (
+            "postgresql://postgres@[2001:db8::1]:5432/postgres",
+            "report",
+        ),
+        ("mysql://root@127.0.0.1:3306/", "no database"),
+        ("https://default@127.0.0.1:8123/default", "secure"),
+        ("http://default@127.0.0.1:8123/default", "plain"),
+    ] {
+        let rows = connection_items(&config, &[], query, PaletteScope::Connections);
+        assert_eq!(rows.len(), 1, "{query}");
+        assert_eq!(rows[0].label, expected);
+    }
+    for query in [
+        "mysql://Ops@db.test:33060/Sales",
+        "postgresql://Ops@db.test:3306/Sales",
+        "mysql://Ops@db.test:3306/Sale",
+    ] {
+        assert!(connection_items(&config, &[], query, PaletteScope::Connections).is_empty());
+    }
+}
+
+#[test]
+fn redis_addresses_with_a_database_select_only_that_database() {
+    use rustterm::config::{Profile, RedisConfig};
+    let mut config = AppConfig::default();
+    for database in [10, 1, 0] {
+        config.profiles.push(Profile::redis(
+            format!("cache-{database}"),
+            RedisConfig {
+                host: "cache.test".into(),
+                database,
+                ..Default::default()
+            },
+        ));
+    }
+    let find = |query: &str| connection_items(&config, &[], query, PaletteScope::Connections);
+    assert_eq!(find("redis://cache.test:6379").len(), 3);
+    for database in [0, 1, 10] {
+        let rows = find(&format!("redis://CACHE.test:6379/{database}"));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].label.as_ref(), format!("cache-{database}"));
+    }
+    for other in [
+        "redis://cache.test:637/1",
+        "redis://cache.test:6379/11",
+        "rediss://cache.test:6379/1",
+    ] {
+        assert!(find(other).is_empty(), "{other}");
+    }
+}
+
+#[test]
 fn copied_session_address_distinguishes_redis_tls_on_a_shared_endpoint() {
     use rustterm::config::{Profile, RedisConfig};
     let mut config = AppConfig::default();
@@ -564,11 +1152,62 @@ fn copied_session_address_in_the_sidebar_selects_the_same_login(app: &mut gpui::
     });
 }
 
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn changing_only_login_case_reselects_the_exact_saved_or_open_session(
+    app: &mut gpui::TestAppContext,
+) {
+    use rustterm::config::{Profile, SshConfig};
+    let (dir, owner, ref mut cx) = workspace(app, AppConfig::default());
+    let (_server, ssh, [session]) = crate::app::test_ssh::with_output(dir.path(), "Ready");
+    let login = ssh.username.clone();
+    let other = login.to_uppercase();
+    let address = format!("{}:{}", ssh.host, ssh.port);
+    let saved = Profile::ssh(
+        "Server",
+        SshConfig {
+            username: other.clone(),
+            ..ssh.clone()
+        },
+    );
+    let exact = saved.id;
+    let active = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        let opened = Profile::ssh("Server", ssh);
+        ws.config.profiles = vec![opened.clone(), saved];
+        let slot = ws.reserve_pane(None, None);
+        ws.add_session(opened, Ok(session), slot, window, cx);
+        ws.toggle_palette(PaletteScope::Connections, window, cx);
+        slot.id
+    });
+    for user in [&login, &other, &login] {
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(format!("{user}@{address}")))
+        });
+        cx.simulate_keystrokes("ctrl-a ctrl-v");
+        cx.run_until_parked();
+        owner.update_in(cx, |ws, window, cx| {
+            assert_eq!(ws.palette_items(window, cx).len(), 3);
+            let selected = ws.palette_selection(window, cx);
+            if user == &other {
+                assert!(matches!(selected, Some(Action::Connect { id, .. }) if id == exact));
+            } else {
+                assert!(matches!(selected, Some(Action::Switch { pane, .. }) if pane == active));
+            }
+        });
+    }
+}
+
 #[gpui::test]
 fn copied_ssh_address_preserves_the_login_across_saved_and_open_sessions(
     app: &mut gpui::TestAppContext,
 ) {
     let config = shared_server_with_users(["Ops", "ops"]);
+    assert_filter_prefers_second(
+        app,
+        config.clone(),
+        &["ops@DB.EXAMPLE", "ops@db.example:22"],
+    );
     let exact = config.profiles[1].id;
     let (_dir, owner, ref mut cx) = workspace(app, config);
     owner.update_in(cx, |ws, window, cx| {
@@ -756,7 +1395,7 @@ fn live_desktop_search_and_tooltip_never_claim_a_reassigned_route(app: &mut gpui
         let desktop = ws.open_test_desktop(&profile, None, window, cx);
         let _frames = desktop.update(cx, |v, _| v.simulate_desktop());
         let tab = ws.primary.selected().unwrap().id;
-        let items = ws.quick_open_items("east bastion rdp", window, cx);
+        let items = ws.quick_open_items(&ConnectionQuery::new("east bastion rdp"), window, cx);
         assert_eq!(items.len(), 1);
         assert!(matches!(
             items.get(0).unwrap().action,
@@ -774,7 +1413,8 @@ fn live_desktop_search_and_tooltip_never_claim_a_reassigned_route(app: &mut gpui
         ws.pane_profiles.refresh(&ws.config.profiles);
         assert!(!ws.tab_tooltip(tab, cx).unwrap().contains("West VPN"));
         assert!(
-            ws.session_items(None, &connection_query("West VPN"), window, cx)
+            ws.session_items(None, &ConnectionQuery::new("West VPN"), window, cx)
+                .items
                 .is_empty()
         );
     });

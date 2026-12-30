@@ -3,7 +3,7 @@ use crate::app::{
     file_transfer::format_bytes,
     pane::{Pane, SessionTool},
     rdp_view::staging::{Cleanup, Staging},
-    transfer::{Activity, Source},
+    transfer::{Activity, Source, TransferFile},
     ui::{self, Icon},
 };
 use gpui::{AnyElement, App, Context, EntityId, Window, div, prelude::*, px, rgb};
@@ -41,7 +41,7 @@ impl TransferTarget {
 pub(super) struct TransferStatus {
     pub target: TransferTarget,
     pub label: String,
-    pub details: Vec<String>,
+    pub file: Option<TransferFile>,
     count: usize,
     failed: usize,
     metric: Option<String>,
@@ -65,7 +65,7 @@ impl Workspace {
         let mut entries = Vec::new();
         for tab in self.window_tabs(host).0 {
             for pane in tab.layout.pane_ids() {
-                let mut add = |view, activity: Activity, details| {
+                let mut add = |view, activity: Activity, file| {
                     let session = self
                         .pane_display_name(pane)
                         .unwrap_or_else(|| tab.title.clone());
@@ -90,7 +90,7 @@ impl Workspace {
                             source: activity.source,
                         },
                         label,
-                        details,
+                        file,
                         count: activity.count,
                         failed: activity.failed,
                         metric: activity.metric,
@@ -98,22 +98,22 @@ impl Workspace {
                 };
                 if let Some(files) = self.panes.files(pane) {
                     if expand_queues {
-                        for (job, paths) in files.read(cx).transfer_jobs() {
-                            add(files.entity_id(), job, paths.into());
+                        for (job, file) in files.read(cx).transfer_jobs() {
+                            add(files.entity_id(), job, Some(file));
                         }
                     } else if let Some(activity) = files.read(cx).transfer_activity() {
-                        add(files.entity_id(), activity, Vec::new());
+                        add(files.entity_id(), activity, None);
                     }
                 }
                 match self.panes.get(&pane) {
                     Some(Pane::Terminal(view)) => {
                         if let Some(activity) = view.read(cx).transfer_activity() {
-                            add(view.entity_id(), activity, Vec::new());
+                            add(view.entity_id(), activity, None);
                         }
                     }
                     Some(Pane::Rdp(view)) => {
                         if let Some(activity) = view.read(cx).transfer_activity() {
-                            add(view.entity_id(), activity, Vec::new());
+                            add(view.entity_id(), activity, None);
                         }
                     }
                     _ => {}
@@ -178,12 +178,16 @@ impl Workspace {
     }
 
     pub(super) fn review_rdp_files(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_composing(window, cx) {
+            return;
+        }
         let Some(review) = Staging::review(cx) else {
             return;
         };
         let Some(permit) = self.host_state(window).prompts.acquire() else {
             return;
         };
+        self.remember_popup_focus(window, cx);
         let title = staged_label(review.total);
         let answer = if review.can_clean() {
             window.prompt(
@@ -206,14 +210,17 @@ impl Workspace {
             )
         };
         cx.spawn_in(window, async move |this, cx| {
-            let confirmed = answer.await == Ok(1) && permit.is_valid() && review.can_clean();
+            let confirmed = answer.await == Ok(1) && review.can_clean();
+            if !permit.is_valid() {
+                return;
+            }
             drop(permit);
             let Ok(Some(task)) =
                 Self::update_host(&this, cx.window_handle(), cx, |ws, window, cx| {
                     if ws.lock_screen.locked || ws.closing {
                         return None;
                     }
-                    ws.restore_focus(window, cx);
+                    ws.restore_popup_focus(window, cx);
                     confirmed.then(|| review.clean(cx))
                 })
             else {
@@ -482,6 +489,43 @@ mod tests {
         other.simulate_click(badge.center(), Default::default());
         other.run_until_parked();
         assert!(other.debug_bounds("revealed-zmodem-transfer").is_some());
+    }
+
+    #[gpui::test]
+    fn refining_transfer_search_reveals_the_same_job_without_undoing_manual_scroll(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, owner, ref mut cx) =
+            super::super::test_support::workspace(app, Default::default());
+        cx.simulate_resize(gpui::size(px(960.), px(192.)));
+        let _uploads = [(); 3].map(|_| background_uploads(&owner, cx));
+        cx.run_until_parked();
+        let badge = cx.debug_bounds("background-transfers").unwrap();
+        cx.simulate_click(badge.center(), Default::default());
+        cx.simulate_input("o");
+        cx.run_until_parked();
+        let scroll = owner.read_with(cx, |ws, _| ws.primary.ui.menu.scroll.clone());
+        cx.simulate_event(gpui::ScrollEvent {
+            position: scroll.bounds().center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), -scroll.handle.max_offset().y)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+        assert!(scroll.top_item() > 0);
+        owner.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert!(scroll.top_item() > 0, "refresh undid manual scrolling");
+        cx.simulate_input("ne");
+        cx.run_until_parked();
+        assert_eq!(owner.read_with(cx, |ws, _| ws.primary.ui.menu.index), 0);
+        assert_eq!(scroll.offset().y, px(0.), "the matching job stayed hidden");
+
+        // "ZMODEM · one" contains both terms but not the literal phrase.
+        cx.simulate_keystrokes("ctrl-a");
+        cx.simulate_input("ZMODEM one");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("workspace-popup").is_some());
     }
 
     #[gpui::test]

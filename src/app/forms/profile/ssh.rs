@@ -153,7 +153,7 @@ impl ProfileForm {
         });
         self.forward_subscription =
             Some(
-                cx.subscribe_in(&editor, window, |this, _, event, window, cx| {
+                cx.subscribe_in(&editor, window, |this, editor, event, window, cx| {
                     if this.prompts.is_blocked() {
                         return;
                     }
@@ -165,17 +165,20 @@ impl ProfileForm {
                             } else {
                                 rules.push(rule.as_ref().clone());
                             }
-                            if let Err(error) = (rustterm::session::ForwardSettings {
-                                rules: rules.clone(),
+                            let settings = rustterm::session::ForwardSettings {
+                                rules,
                                 automatic: this.auto_forward.clone(),
-                            })
-                            .validate()
-                            {
+                            };
+                            if let Err(error) = settings.validate() {
+                                let error = anyhow::Error::from(error);
+                                editor.update(cx, |editor, cx| {
+                                    editor.select_conflicting_port(&error, window, cx)
+                                });
                                 this.forward_error = Some(error.to_string());
                                 cx.notify();
                                 return;
                             }
-                            this.forwards = rules;
+                            this.forwards = settings.rules;
                             this.forward_editor = None;
                             this.forward_subscription = None;
                             this.forward_error = None;
@@ -261,9 +264,9 @@ impl ProfileForm {
                         .debug_selector(move || format!("ssh-edit-port-{index}"))
                         .when(finish_edit.is_none(), |button| {
                             let edit = rule.clone();
-                            button.on_click(cx.listener(move |this, _, window, cx| {
+                            Self::navigation_button(button, cx, move |this, window, cx| {
                                 this.edit_forward(Some(edit.clone()), window, cx)
-                            }))
+                            })
                         }),
                     )
                     .child(
@@ -275,10 +278,10 @@ impl ProfileForm {
                         )
                         .debug_selector(move || format!("ssh-remove-port-{index}"))
                         .when(finish_edit.is_none(), |button| {
-                            button.on_click(cx.listener(move |this, _, _, cx| {
+                            Self::navigation_button(button, cx, move |this, _, cx| {
                                 this.forwards.retain(|rule| rule.id != id);
                                 cx.notify();
-                            }))
+                            })
                         }),
                     ),
             );
@@ -293,9 +296,9 @@ impl ProfileForm {
                 )
                 .debug_selector(|| "ssh-add-port".into())
                 .when(finish_edit.is_none(), |button| {
-                    button.on_click(
-                        cx.listener(|this, _, window, cx| this.edit_forward(None, window, cx)),
-                    )
+                    Self::navigation_button(button, cx, |this, window, cx| {
+                        this.edit_forward(None, window, cx)
+                    })
                 }),
             ),
         );
@@ -534,7 +537,7 @@ impl ProfileForm {
                     .into_iter()
                     .map(|auth| {
                         let label = auth.label();
-                        Self::mode_button(
+                        self.mode_button(
                             label,
                             self.ssh_auth == auth,
                             cx,
@@ -563,7 +566,6 @@ impl ProfileForm {
                                 cx.notify();
                             },
                         )
-                        .focus(|style| style.border_color(rgb(ui::colors().accent)))
                     }),
                 ),
             ))
@@ -764,6 +766,62 @@ mod tests {
     }
 
     #[gpui::test]
+    fn double_clicking_remove_keeps_the_next_forwarding_rule(app: &mut gpui::TestAppContext) {
+        let (form, cx) = port_form(app);
+        form.update(cx, |form, cx| {
+            form.forwards = rustterm::config::ssh::parse_forwards("D 1080; D 1081").unwrap();
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let remove = "ssh-remove-port-0";
+        let point = cx.debug_bounds(remove).unwrap().center();
+        click(cx, remove);
+        assert!(cx.debug_bounds(remove).unwrap().contains(&point));
+        crate::app::second_click(cx, point);
+        form.read_with(cx, |form, _| {
+            assert_eq!(form.forwards.len(), 1, "a double click deleted both rules");
+            assert_eq!(form.forwards[0].bind_port, 1081);
+        });
+        click(cx, remove);
+        assert!(form.read_with(cx, |form, _| form.forwards.is_empty()));
+    }
+
+    #[gpui::test]
+    fn port_rule_actions_wait_for_the_jump_host_paste(app: &mut gpui::TestAppContext) {
+        for button in ["ssh-remove-port-0", "ssh-edit-port-0", "ssh-add-port"] {
+            let (form, cx) = port_form(app);
+            let jumps = form.read_with(cx, |form, _| {
+                form.fields
+                    .field(super::i18n_key::CONNECTIONS_JUMP_HOSTS_COMMA_SEPARATED)
+                    .clone()
+            });
+            let copy = cx.update(|window, cx| {
+                jumps.read(cx).focus_handle().focus(window, cx);
+                crate::app::clipboard::SelectionBuffer::Clipboard.request(cx)
+            });
+            cx.simulate_keystrokes("ctrl-v");
+            assert!(jumps.read_with(cx, |input, _| input.is_pasting()));
+            click(cx, button);
+            cx.update(|_, cx| copy.publish("alice@gateway.test".into(), cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                assert_eq!(jumps.read(cx).value(), "alice@gateway.test", "{button}");
+                assert!(jumps.read(cx).focus_handle().is_focused(window));
+                assert!(form.read(cx).forward_editor.is_none());
+                assert_eq!(form.read(cx).forwards.len(), 1);
+            });
+            click(cx, button);
+            form.read_with(cx, |form, _| {
+                if button == "ssh-remove-port-0" {
+                    assert!(form.forwards.is_empty());
+                } else {
+                    assert!(form.forward_editor.is_some());
+                }
+            });
+        }
+    }
+
+    #[gpui::test]
     fn viewing_a_port_rule_does_not_dirty_the_connection(app: &mut gpui::TestAppContext) {
         let (form, cx) = port_form(app);
         let saved = form.read_with(cx, |form, cx| form.draft(cx));
@@ -811,6 +869,31 @@ mod tests {
         cx.run_until_parked();
         assert!(!cx.has_pending_prompt());
         form.read_with(cx, |form, _| assert!(form.forward_editor.is_none()));
+    }
+
+    #[gpui::test]
+    fn duplicate_forward_in_profile_can_be_fixed_by_typing_the_new_port(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (form, cx) = port_form(app);
+        click(cx, "ssh-add-port");
+        click(cx, "port-editor-save");
+        click(cx, "ssh-add-port");
+        cx.simulate_input("Reports");
+        click(cx, "port-editor-save");
+        form.read_with(cx, |form, _| {
+            assert!(form.forward_error.is_some());
+            assert_eq!(form.forwards.len(), 2);
+        });
+
+        cx.simulate_input("8081");
+        click(cx, "port-editor-save");
+        form.read_with(cx, |form, _| {
+            assert!(form.forward_editor.is_none());
+            assert_eq!(form.forwards.len(), 3);
+            assert_eq!(form.forwards[2].name, "Reports");
+            assert_eq!(form.forwards[2].bind_port, 8081);
+        });
     }
 
     #[gpui::test]

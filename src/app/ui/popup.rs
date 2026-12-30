@@ -7,6 +7,11 @@ use gpui::{
 pub const PADDING: f32 = 5.;
 pub const GAP: f32 = 4.;
 
+fn consume_press(_: &gpui::MouseDownEvent, window: &mut gpui::Window, cx: &mut gpui::App) {
+    window.prevent_default();
+    cx.stop_propagation();
+}
+
 /// A right click may open the menu for another row. Other presses only dismiss it.
 pub fn consume_dismiss_click(
     event: &gpui::MouseDownEvent,
@@ -14,8 +19,7 @@ pub fn consume_dismiss_click(
     cx: &mut gpui::App,
 ) {
     if event.button != gpui::MouseButton::Right {
-        window.prevent_default();
-        cx.stop_propagation();
+        consume_press(event, window, cx);
     }
 }
 
@@ -132,14 +136,23 @@ pub fn surface(rendering: super::RenderPolicy, id: impl Into<ElementId>) -> Stat
         .rounded(px(metrics::POPUP_RADIUS))
         .when(rendering.shadows(), |menu| menu.shadow_md())
         .occlude()
-        .on_any_mouse_down(|_, window, cx| {
-            window.prevent_default();
-            cx.stop_propagation();
-        })
+        .on_any_mouse_down(consume_press)
         .on_mouse_up(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(gpui::MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(gpui::MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         .on_scroll(|_, _, cx| cx.stop_propagation())
+}
+
+/// Dragging away cancels a click. Only free pointer movement should retarget Enter.
+pub fn select_on_hover<T: 'static>(
+    cx: &gpui::Context<T>,
+    select: impl Fn(&mut T, &mut gpui::Window, &mut gpui::Context<T>) + 'static,
+) -> impl Fn(&gpui::MouseMoveEvent, &mut gpui::Window, &mut gpui::App) + 'static {
+    cx.listener(move |view, event: &gpui::MouseMoveEvent, window, cx| {
+        if event.pressed_button.is_none() {
+            select(view, window, cx);
+        }
+    })
 }
 
 pub fn row(id: impl Into<ElementId>, enabled: bool, selected: bool) -> Stateful<Div> {
@@ -158,9 +171,12 @@ pub fn row(id: impl Into<ElementId>, enabled: bool, selected: bool) -> Stateful<
             colors().faint
         }))
         .when(selected && enabled, |d| d.bg(rgb(colors().selected)))
-        .when(enabled, |d| {
-            d.cursor_pointer().hover(|s| s.bg(rgb(colors().selected)))
+        .when(enabled, |d| d.cursor_pointer())
+        .when(enabled && !selected, |d| {
+            d.hover(|s| s.bg(rgb(colors().hover)))
         })
+        // A row can become enabled before release. Don't arm a click on a disabled row.
+        .when(!enabled, |d| d.capture_any_mouse_down(consume_press))
 }
 
 /// A wheel gesture can leave the keyboard selection offscreen. Reveal it and
@@ -182,6 +198,26 @@ pub fn ensure_selection_visible<T: 'static>(
     scroll.scroll_to_item(row);
     cx.notify();
     false
+}
+
+/// Scrolling, clicking or switching modifiers interrupts a held activation
+/// even if the highlighted row is still visible when the key is released.
+pub fn cancel_on_interrupt<T: 'static, E: InteractiveElement>(
+    cx: &gpui::Context<T>,
+    cancel: fn(&mut T, &gpui::Window),
+) -> impl FnOnce(E) -> E {
+    move |element| {
+        element
+            .capture_any_mouse_down(cx.listener(move |view, _, window, _| cancel(view, window)))
+            .on_scroll(cx.listener(move |view, _, window, _| cancel(view, window)))
+            .on_modifiers_changed(cx.listener(
+                move |view, event: &gpui::ModifiersChangedEvent, window, _| {
+                    if event.modifiers.modified() {
+                        cancel(view, window);
+                    }
+                },
+            ))
+    }
 }
 
 /// Menu shortcuts must not be interpreted as plain navigation or activation.

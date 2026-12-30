@@ -281,6 +281,7 @@ impl Terminal {
         let needs_marks = matching && sources.iter().any(|row| row.cached.is_none());
         let (query, unchanged) = self.selection_matches(&mut cache.matches, needs_marks);
         let marks = self.match_dirty_rows(&mut sources, query.as_deref(), unchanged);
+        let mut current_search_row = None;
         for source in sources {
             let SourceRow {
                 line,
@@ -291,6 +292,11 @@ impl Terminal {
                 overlay: row_overlay,
                 marks: range,
             } = source;
+            if current_search_row.is_none()
+                && row_overlay.search.contains(&Some(SearchHighlight::Current))
+            {
+                current_search_row = Some(lines.len());
+            }
             let matching = &marks[range];
             let overlay = |col| {
                 (
@@ -333,9 +339,8 @@ impl Terminal {
                     let point = Point::new(line, Column(col));
                     let cell = &grid[point];
                     let flags = cell.flags;
-                    let spacer =
-                        flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
-                    let text = if spacer {
+                    let width = super::content::cell_width(flags);
+                    let text = if width == 0 {
                         Default::default()
                     } else if let Some(marks) = cell.zerowidth() {
                         std::iter::once(cell.c)
@@ -360,13 +365,7 @@ impl Terminal {
                         search_highlight,
                         selection_match,
                         text,
-                        width: if spacer {
-                            0
-                        } else if flags.contains(Flags::WIDE_CHAR) {
-                            2
-                        } else {
-                            1
-                        },
+                        width,
                         foreground,
                         background,
                         bold: flags.contains(Flags::BOLD),
@@ -408,6 +407,7 @@ impl Terminal {
             shell: self.shell_snapshot(viewport.physical_extent().start),
             search: self.search_status(),
             search_viewport: self.viewport_matches(&viewport),
+            current_search_row,
             search_markers: self.search_markers(&viewport),
             has_selection: self.selection_anchor.is_some(),
             has_content: self.content_end().is_some(),

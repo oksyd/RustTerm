@@ -1,4 +1,4 @@
-use crate::session::exec::ExecClient;
+use crate::session::exec::{ExecClient, Probe};
 use anyhow::{Result, ensure};
 use http_body_util::{BodyExt, Empty};
 use hyper::{
@@ -8,8 +8,6 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use std::sync::{Arc, Mutex};
-
-const COMMAND: &str = "DOCKER_CONTEXT= DOCKER_HOST= DOCKER_TLS= DOCKER_TLS_VERIFY= DOCKER_CERT_PATH= DOCKER_API_VERSION= docker --host 'unix:///var/run/docker.sock' system dial-stdio";
 
 pub(super) struct Connection {
     send: SendRequest<Empty<Bytes>>,
@@ -23,7 +21,7 @@ impl Drop for Connection {
 }
 impl Connection {
     pub(super) async fn open(exec: &ExecClient) -> Result<Self> {
-        let io = exec.open(COMMAND.to_owned()).await?;
+        let io = exec.open(Probe::Docker).await?;
         let diagnostic = io.diagnostic();
         let (send, connection) = hyper::client::conn::http1::Builder::new()
             .max_buf_size(64 * 1024)

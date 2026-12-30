@@ -1,5 +1,8 @@
 //! A pane travels with its session. Window chrome and popups stay with their host.
-use super::{Axis, DragTarget, Menu, Modal, Pane, SessionTool, Workspace, menus, palette::Palette};
+use super::viewport::RowScroll;
+use super::{
+    Axis, Menu, Modal, Pane, SessionTool, Workspace, layout::DividerDrag, menus, palette::Palette,
+};
 use gpui::{App, Bounds, FocusHandle, Pixels, Subscription, WeakFocusHandle, Window};
 use rustterm::i18n::Message;
 
@@ -9,8 +12,8 @@ pub(super) struct MenuState {
     pub index: usize,
     pub tracked: Option<menus::MenuAction>,
     pub focus: FocusHandle,
-    pub scroll: gpui::ScrollHandle,
-    pub submenu_scroll: gpui::ScrollHandle,
+    pub scroll: RowScroll,
+    pub submenu_scroll: RowScroll,
     pub button_bounds: [Option<Bounds<Pixels>>; menus::MENU_BUTTON_COUNT],
     pub anchor: gpui::Point<Pixels>,
 }
@@ -22,7 +25,7 @@ impl MenuState {
         self.tracked = None;
     }
 
-    pub(super) fn scroll_for(&self, menu: Menu) -> &gpui::ScrollHandle {
+    pub(super) fn scroll_for(&self, menu: Menu) -> &RowScroll {
         if matches!(menu, Menu::Child(_)) {
             &self.submenu_scroll
         } else {
@@ -37,8 +40,8 @@ impl MenuState {
             index: 0,
             tracked: None,
             focus: cx.focus_handle(),
-            scroll: gpui::ScrollHandle::new(),
-            submenu_scroll: gpui::ScrollHandle::new(),
+            scroll: RowScroll::default(),
+            submenu_scroll: RowScroll::default(),
             button_bounds: [None; menus::MENU_BUTTON_COUNT],
             anchor: gpui::Point::default(),
         }
@@ -122,6 +125,8 @@ impl FocusRestore {
 }
 
 pub(super) struct WindowUi {
+    #[cfg(test)]
+    pub renders: usize,
     pub placement: Option<rustterm::config::WindowPlacement>,
     pub panels: rustterm::config::WindowPanels,
     pub dialog: DialogState,
@@ -131,7 +136,7 @@ pub(super) struct WindowUi {
     pub switcher: FocusHandle,
     pub compact: bool,
     pub area: (f32, f32),
-    pub dragging: Option<DragTarget>,
+    pub dragging: Option<DividerDrag>,
     pub split_bounds: std::collections::HashMap<usize, (Axis, Bounds<Pixels>)>,
     return_focus: Option<(usize, WeakFocusHandle)>,
     presented_pane: Option<usize>,
@@ -159,6 +164,8 @@ impl WindowUi {
         cx: &mut gpui::Context<Workspace>,
     ) -> Self {
         Self {
+            #[cfg(test)]
+            renders: 0,
             panels,
             placement: None,
             menu: MenuState::new(cx),
@@ -293,10 +300,14 @@ impl Workspace {
     }
 
     pub(super) fn remember_popup_focus(&mut self, window: &Window, cx: &App) {
-        let pane = self.window_focus(window);
-        let state = self.ui_for_mut(window);
-        if state.return_focus.is_none() {
-            state.return_focus = window.focused(cx).map(|focus| (pane, focus.downgrade()));
+        let host = self.host_mut(window);
+        // Opening a popup supersedes Ctrl+Tab. Releasing Ctrl must not switch
+        // sessions under the menu, including on buttons that occlude the root.
+        host.history.cancel();
+        if host.ui.return_focus.is_none() {
+            host.ui.return_focus = window
+                .focused(cx)
+                .map(|focus| (host.focused(), focus.downgrade()));
         }
     }
 

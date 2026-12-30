@@ -101,7 +101,7 @@ struct Active {
 
 struct GroupDrag {
     source: WindowId,
-    first: usize,
+    profile: Uuid,
     preview: WeakEntity<Label>,
 }
 
@@ -309,7 +309,7 @@ pub(super) fn group(
         let preview = cx.new(|_| label.clone());
         cx.default_global::<Targets>().group = Some(GroupDrag {
             source: window.window_handle().window_id(),
-            first,
+            profile,
             preview: preview.downgrade(),
         });
         preview
@@ -469,12 +469,9 @@ pub(in crate::app::workspace) fn strip(
                         window.set_window_cursor_style(gpui::CursorStyle::ClosedHand);
                         cx.defer(|cx| cx.default_global::<Targets>().platform.after_paint());
                     }
-                    if let Some(Marker::Strip {
-                        window: host, x, ..
-                    }) = cx
+                    if let Some(x) = cx
                         .try_global::<Targets>()
-                        .and_then(|t| t.active.as_ref()?.marker)
-                        && host == id
+                        .and_then(|t| t.insertion_line(window))
                     {
                         let x =
                             x.clamp(bounds.left(), (bounds.right() - px(2.)).max(bounds.left()));
@@ -510,26 +507,32 @@ pub(in crate::app::workspace) fn strip(
         )
 }
 
+impl Strip {
+    fn insertion(&self, x: Pixels, pinned: bool, profile: Option<Uuid>) -> (Option<usize>, Pixels) {
+        let (before, edge) = insertion(&self.slots, x.into(), self.visible_pins, pinned, profile);
+        let line = if self.slots.is_empty() {
+            self.hitbox.left()
+        } else {
+            px(edge)
+        };
+        (before.or(self.following), line)
+    }
+}
+
 impl Targets {
-    fn take_group_drop(
-        &mut self,
-        position: Point<Pixels>,
-        window: &Window,
-    ) -> Option<(WeakEntity<Workspace>, usize, usize)> {
-        // Group headers only reorder inside their own strip. Keyboard navigation
-        // can suppress GPUI hover while the pointer stays over the destination.
-        let group = self.group.take()?;
+    fn insertion_line(&self, window: &Window) -> Option<Pixels> {
         let id = window.window_handle().window_id();
-        let strip = self.strips.get(&id)?;
-        if group.source != id
-            || group.preview.upgrade().is_none()
-            || !strip.hitbox.is_hovered_at(position, window)
-        {
-            return None;
+        if let Some(active) = &self.active {
+            return match active.marker {
+                Some(Marker::Strip { window, x, .. }) if window == id => Some(x),
+                _ => None,
+            };
         }
-        let x = f32::from(position.x);
-        let slot = strip.slots.iter().find(|s| s.left <= x && x < s.right)?;
-        Some((strip.owner.clone(), group.first, slot.first))
+        let group = self.group.as_ref()?;
+        let strip = self.strips.get(&id)?;
+        let cursor = window.mouse_position();
+        (group.source == id && group.preview.upgrade().is_some() && strip.hitbox.contains(&cursor))
+            .then(|| strip.insertion(cursor.x, false, None).1)
     }
 
     fn hit(&self, active: &Active, window: WindowId, position: Point<Pixels>) -> Option<Marker> {
@@ -562,22 +565,8 @@ impl Targets {
                 edge: drop_site::edge(bounds, position)?,
             });
         }
-        let (before, edge) = insertion(
-            &strip.slots,
-            position.x.into(),
-            strip.visible_pins,
-            active.pinned,
-            active.profile,
-        );
-        Some(Marker::Strip {
-            window,
-            before: before.or(strip.following),
-            x: if strip.slots.is_empty() {
-                strip.hitbox.left()
-            } else {
-                px(edge)
-            },
-        })
+        let (before, x) = strip.insertion(position.x, active.pinned, active.profile);
+        Some(Marker::Strip { window, before, x })
     }
 
     fn hit_target(&mut self, position: Point<Pixels>, window: &Window) -> Option<Marker> {
@@ -625,12 +614,23 @@ fn release(position: Point<Pixels>, window: &mut Window, cx: &mut App) {
     let targets = cx.default_global::<Targets>();
     let marker = targets.hit_target(position, window);
     let Some(active) = targets.active.take() else {
-        if let Some((owner, from, to)) = targets.take_group_drop(position, window)
-            && cx.stop_active_drag(window)
+        // Group headers only reorder within their own strip. Recheck the
+        // release point even when a key press suppressed pointer hover.
+        if let Some(group) = targets.group.take()
+            && group.source == window.window_handle().window_id()
+            && group.preview.upgrade().is_some()
+            && let Some(strip) = targets.strips.get(&group.source)
+            && strip.hitbox.is_hovered_at(position, window)
         {
-            window.prevent_default();
-            cx.stop_propagation();
-            let _ = owner.update(cx, |ws, cx| ws.reorder_tab(from, to, true, cx));
+            let (before, _) = strip.insertion(position.x, false, None);
+            let owner = strip.owner.clone();
+            if cx.stop_active_drag(window) {
+                window.prevent_default();
+                cx.stop_propagation();
+                let _ = owner.update(cx, |ws, cx| {
+                    ws.reorder_group(group.profile, before, window, cx)
+                });
+            }
         }
         return;
     };
@@ -795,6 +795,111 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_member_drag_stays_inside_its_ssh_group_even_over_another_tab(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ws, ref mut cx) = super::super::strip_tests::grouped_workspace(app);
+        cx.simulate_resize(size(px(1480.), px(700.)));
+        cx.run_until_parked();
+        let [local, first, last] = ws.read_with(cx, |ws, _| {
+            ws.primary
+                .tabs
+                .first_chunk::<3>()
+                .unwrap()
+                .each_ref()
+                .map(|t| t.id)
+        });
+        let header = cx.debug_bounds("ssh-tab-group-expanded").unwrap();
+        let from = cx.debug_bounds("active-workspace-tab").unwrap().center();
+        let to = cx.update(|window, cx| {
+            let strip = &cx.global::<Targets>().strips[&window.window_handle().window_id()];
+            point(px(strip.slots[0].left + 3.), from.y)
+        });
+        let preview = drop_on_strip(cx, from, to);
+        ws.read_with(cx, |ws, _| {
+            assert_eq!(
+                ws.primary.tabs.iter().map(|t| t.id).collect::<Vec<_>>(),
+                [local, last, first]
+            );
+            assert_eq!(ws.primary.selected().unwrap().id, last);
+        });
+        assert_eq!(preview, header.right());
+        assert_eq!(
+            cx.debug_bounds("active-workspace-tab").unwrap().left(),
+            preview
+        );
+    }
+
+    #[gpui::test]
+    fn group_drag_uses_the_same_insertion_line_at_the_start_and_in_empty_space(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ws, ref mut cx) = super::super::strip_tests::grouped_workspace(app);
+        cx.simulate_resize(size(px(1480.), px(700.)));
+        let [local, first, last] = ws.update_in(cx, |ws, window, cx| {
+            ws.set_active(0, window, cx);
+            ws.primary
+                .tabs
+                .first_chunk::<3>()
+                .unwrap()
+                .each_ref()
+                .map(|t| t.id)
+        });
+        cx.run_until_parked();
+        let local_tab = cx.debug_bounds("active-workspace-tab").unwrap();
+        let header = cx.debug_bounds("ssh-tab-group-expanded").unwrap();
+        cx.simulate_click(header.center(), Default::default());
+        cx.run_until_parked();
+        for at_end in [false, true] {
+            let header = cx.debug_bounds("ssh-tab-group-collapsed").unwrap();
+            let to = if at_end {
+                let plus = cx.debug_bounds("new-workspace-tab").unwrap();
+                point(plus.right() + px(28.), header.center().y)
+            } else {
+                point(local_tab.left() + px(5.), header.center().y)
+            };
+            cx.simulate_mouse_down(header.center(), MouseButton::Left, Default::default());
+            cx.simulate_mouse_move(
+                header.center() + point(px(6.), px(0.)),
+                MouseButton::Left,
+                Default::default(),
+            );
+            cx.simulate_mouse_move(to, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            let local_bounds = cx.debug_bounds("active-workspace-tab").unwrap();
+            let marker = if at_end {
+                local_bounds.right()
+            } else {
+                local_bounds.left()
+            };
+            let line = cx.update(|window, _| {
+                let scale = window.scale_factor();
+                window.painted_quads().iter().any(|q| {
+                    q.background == rgb(ui::colors().accent).into()
+                        && q.bounds.left() == marker.scale(scale)
+                        && q.bounds.size.width == px(2.).scale(scale)
+                })
+            });
+            cx.simulate_mouse_up(to, MouseButton::Left, Default::default());
+            cx.run_until_parked();
+            ws.read_with(cx, |ws, _| {
+                let order = ws.primary.tabs.iter().map(|t| t.id).collect::<Vec<_>>();
+                assert_eq!(
+                    order,
+                    if at_end {
+                        [local, first, last]
+                    } else {
+                        [first, last, local]
+                    }
+                );
+                assert_eq!(ws.primary.selected().unwrap().id, local);
+            });
+            assert!(cx.debug_bounds("ssh-tab-group-collapsed").is_some());
+            assert!(line, "missing group insertion line, at_end={at_end}");
+        }
+    }
+
+    #[gpui::test]
     fn expanded_ssh_group_accepts_member_reordering_and_previews_external_drops_at_its_edges(
         app: &mut gpui::TestAppContext,
     ) {
@@ -862,6 +967,27 @@ mod tests {
         ws.read_with(cx, |ws, _| {
             assert!(ws.primary.tabs.iter().map(|tab| tab.id).eq(expected));
         });
+    }
+
+    #[gpui::test]
+    fn overflow_keeps_a_background_tab_visible_when_dragged_to_the_leading_edge(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (_dir, ws, ref mut cx) = super::super::strip_tests::overflowing_workspace(app);
+        let (active, moved) = ws.update_in(cx, |ws, window, cx| {
+            ws.set_active(0, window, cx);
+            (ws.primary.tabs[0].id, ws.primary.tabs[1].id)
+        });
+        cx.run_until_parked();
+        let first = cx.debug_bounds("active-workspace-tab").unwrap();
+        let from = first.center() + point(first.size.width, px(0.));
+        let to = point(first.left() + px(4.), first.center().y);
+        assert_eq!(drop_on_strip(cx, from, to), first.left());
+        ws.read_with(cx, |ws, _| {
+            assert_eq!(ws.primary.tabs[0].id, moved);
+            assert_eq!(ws.primary.selected().unwrap().id, active);
+        });
+        assert_eq!(first_tab(cx).0, moved);
     }
 
     #[gpui::test]

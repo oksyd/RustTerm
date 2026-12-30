@@ -22,7 +22,28 @@ fn wait_mode(session: &Session, expected: ShellInteraction) {
 }
 
 fn input(session: &Session, bytes: &[u8]) {
-    session.send(Command::Input(bytes.to_vec())).unwrap();
+    for &byte in bytes {
+        let key = match byte {
+            b'\r' => "enter".into(),
+            0x1b => "escape".into(),
+            0x7f => "backspace".into(),
+            1..=26 => char::from(b'a' + byte - 1).to_string(),
+            _ => {
+                session
+                    .send(Command::Text(char::from(byte).into()))
+                    .unwrap();
+                continue;
+            }
+        };
+        session
+            .send(Command::Key {
+                key,
+                ctrl: (1..=26).contains(&byte) && byte != b'\r',
+                alt: false,
+                shift: false,
+            })
+            .unwrap();
+    }
 }
 
 fn bash(rc: &str, remote: bool) -> (Session, tempfile::TempDir) {

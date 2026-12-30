@@ -76,6 +76,15 @@ impl russh_sftp::server::Handler for Files {
         Ok(ok(id))
     }
 
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        let mut folders = self.folders.lock().unwrap();
+        let prefix = format!("{path}/");
+        if folders.iter().any(|folder| folder.starts_with(&prefix)) || !folders.remove(&path) {
+            return Err(StatusCode::Failure);
+        }
+        Ok(ok(id))
+    }
+
     async fn rename(&mut self, id: u32, old: String, new: String) -> Result<Status, StatusCode> {
         let mut folders = self.folders.lock().unwrap();
         if new == "/data/report.txt" || folders.contains(&new) || !folders.remove(&old) {

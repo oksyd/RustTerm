@@ -1,5 +1,5 @@
 //! Presentation state stays separate from the draft that is saved and tested.
-use super::super::{column, rejected_input, row};
+use super::super::{FocusRow, column, rejected_input, row};
 use super::{ConnectionKind, ProfileForm, SshAuthentication, ssh::SSH_ADVANCED};
 use crate::app::{text_input::TextInput, ui};
 use gpui::{AnyElement, App, Context, Entity, Window, div, prelude::*, px, rgb};
@@ -222,16 +222,18 @@ impl ProfileForm {
 
     // Changing the mode can hide the active field or reset its editor.
     pub(super) fn mode_button(
+        &self,
         label: &'static str,
         selected: bool,
         cx: &Context<Self>,
         select: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
-    ) -> gpui::Stateful<gpui::Div> {
-        Self::navigation_button(
+    ) -> FocusRow {
+        let button = Self::navigation_button(
             ui::choice_button(label, label, selected, true).debug_selector(move || label.into()),
             cx,
             select,
-        )
+        );
+        FocusRow::new(label, button, self.scroll_handle())
     }
 
     pub(super) fn navigation_button(
@@ -242,9 +244,11 @@ impl ProfileForm {
         button
             .capture_any_mouse_down(cx.listener(
                 |this, event: &gpui::MouseDownEvent, window, cx| {
-                    // Protect unfinished input before blur, but let a successful switch
-                    // move focus away from the field that is about to disappear.
-                    if event.button == gpui::MouseButton::Left && this.page_navigation_blocked(cx) {
+                    // A removed row can put another button under the same pointer.
+                    // Block the second press before it steals focus from the next field.
+                    if event.button == gpui::MouseButton::Left
+                        && (event.click_count > 1 || this.page_navigation_blocked(cx))
+                    {
                         window.prevent_default();
                         cx.stop_propagation();
                     }

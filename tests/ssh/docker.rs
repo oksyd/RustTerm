@@ -144,7 +144,7 @@ async fn compose_discovery_only_reads_docker_and_refreshes_published_ports_on_ev
         publish_web(&mut requests, 18081).await;
         expect_web(&controller, 18081).await;
         session
-            .send(Command::Input(b"still connected".to_vec()))
+            .send(Command::Text("still connected".into()))
             .unwrap();
         until(|| server.handler.received.lock().unwrap().as_slice() == b"still connected").await;
     })

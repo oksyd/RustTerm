@@ -31,6 +31,12 @@ common-cancel = Cancel
 common-caps-lock = Caps
 common-caps-lock-on = Caps Lock is on
 
+common-certificate-saved-sha256 = Saved SHA-256 fingerprint
+
+common-certificate-presented-sha256 = Presented SHA-256 fingerprint
+
+common-certificate-replace = Replace saved fingerprint
+
 common-cli-help =
     RustTerm — native Ubuntu/Linux terminal
 
