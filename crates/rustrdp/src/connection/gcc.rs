@@ -189,7 +189,8 @@ fn client_core(
                 0
             }
             | if network_detection { 0x0080 } else { 0 }
-            | if config.graphics_pipeline && cfg!(feature = "graphics") {
+            // MS-RDPBCGR 2.2.1.3.2 requires network detection for RDPGFX.
+            | if network_detection && config.graphics_pipeline && cfg!(feature = "graphics") {
                 0x0100
             } else {
                 0
@@ -507,6 +508,7 @@ mod tests {
             for multitransport in [false, true] {
                 let config = ClientConfig {
                     multitransport,
+                    graphics_pipeline: true,
                     ..ClientConfig::default()
                 };
                 let data = blocks(&config, extended);
@@ -515,6 +517,7 @@ mod tests {
                 assert_eq!(&core[..4], &0x0008_0011u32.to_le_bytes());
                 assert_ne!(flags & 0x0010, 0);
                 assert_eq!(flags & 0x0080 != 0, extended);
+                assert_eq!(flags & 0x0100 != 0, extended && cfg!(feature = "graphics"));
                 let message_channels: Vec<_> =
                     data.iter().filter(|(kind, _)| *kind == 0xc006).collect();
                 assert_eq!(message_channels.len(), usize::from(extended));

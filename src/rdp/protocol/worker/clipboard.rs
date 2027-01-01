@@ -1,6 +1,15 @@
 use super::*;
 use tokio_util::bytes::Bytes;
 
+impl Clipboard {
+    fn take_publication(&mut self) -> Option<ClipboardRequest> {
+        // Until the file job submits its format list, an untagged reply
+        // still belongs to the previous publication.
+        self.request
+            .take_if(|request| !self.files.is_preparing() && !request.paste_cancelled())
+    }
+}
+
 // One sequential cursor per offer. A first read or a seek asks only for
 // the caller's range, so probing a file does not start a bulk transfer.
 pub(super) struct ReadAhead {
@@ -53,6 +62,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 {
                     return Ok(Step::Skip);
                 }
+                self.clipboard.files.cancel_preparation();
                 let prepared = match result {
                     Ok(prepared) => prepared,
                     Err(error) => return self.reject_file_offer(revision, error).await,
@@ -476,12 +486,10 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 .await
                 .map_err(|_| RdpError::Disconnected)?,
             Event::ClipboardPublished => {
-                let Some(request) = self.clipboard.request.take() else {
+                let Some(request) = self.clipboard.take_publication() else {
                     return Ok(());
                 };
-                if request.paste_cancelled() {
-                    self.clipboard.request = Some(request);
-                } else if Instant::now() >= request.deadline
+                if Instant::now() >= request.deadline
                     || (request.paste.is_some() && !self.session.clipboard_ready())
                 {
                     notify_rejection(
@@ -507,15 +515,7 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 }
             }
             Event::ClipboardPublishRejected => {
-                if self
-                    .clipboard
-                    .request
-                    .as_ref()
-                    .is_some_and(ClipboardRequest::paste_cancelled)
-                {
-                    return Ok(());
-                }
-                if let Some(request) = self.clipboard.request.take() {
+                if let Some(request) = self.clipboard.take_publication() {
                     notify_rejection(
                         RdpError::ClipboardUnavailable,
                         Some(request.revision),

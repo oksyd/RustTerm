@@ -199,10 +199,12 @@ impl DriveRequest {
         Ok(op)
     }
 
-    /// Complete a printer IRP, including the required create/write/close padding.
+    /// MS-RDPEPC 2.2.2.10–12. Close carries four reserved bytes.
     pub fn print_reply(&self, status: u32, value: u32) -> DriveCompletion {
-        let mut data = value.to_le_bytes().to_vec();
-        if matches!(self.major, 0 | 2 | 4) {
+        let mut data = if self.major == 2 { 0 } else { value }
+            .to_le_bytes()
+            .to_vec();
+        if self.major == 4 {
             data.push(0);
         }
         DriveCompletion {
@@ -218,6 +220,26 @@ impl DriveRequest {
 #[cfg(test)]
 mod printer_tests {
     use super::*;
+    #[test]
+    fn only_a_printer_write_response_has_trailing_padding() {
+        for (major, value, expected) in [
+            (0, 7, &[7, 0, 0, 0][..]),
+            (2, 7, &[0, 0, 0, 0]),
+            (4, 9, &[9, 0, 0, 0, 0]),
+        ] {
+            let request = DriveRequest {
+                generation: 1,
+                device_id: 2,
+                file_id: 0,
+                completion_id: 3,
+                major,
+                minor: 0,
+                data: Vec::new(),
+            };
+            assert_eq!(request.print_reply(0, value).data, expected);
+        }
+    }
+
     #[test]
     fn default_printer_has_terminated_unicode_fields_and_no_cached_settings() {
         let Peripheral::Printer(packet) = Peripheral::printer("Test", "Local").unwrap() else {

@@ -96,12 +96,12 @@ impl Tunnel {
                 .open(config.host.clone(), config.port)
                 .await
                 .map(NetworkStream::Ssh)
-                .map(DesktopStream::Network)
+                .map(DesktopStream::from)
                 .map_err(|(kind, message)| RdpError::Ssh { kind, message }),
             Self::Vpn(vpn) => vpn
                 .open(&config.host, config.port)
                 .await
-                .map(DesktopStream::Network)
+                .map(DesktopStream::from)
                 .map_err(RdpError::Vpn),
         }
     }
@@ -217,6 +217,7 @@ impl ClipboardRequest {
 
 #[derive(Clone)]
 pub(super) struct RedirectionState {
+    pub stop: CancellationToken,
     pub reconnect: Option<RdpReconnectTicket>,
     pub physical_layout: Option<Arc<monitors::PhysicalLayout>>,
     pub local_devices: RdpLocalDevices,
@@ -241,11 +242,14 @@ pub(super) async fn run(
     mut redirection: RedirectionState,
 ) -> Result<()> {
     let password = Arc::new(secrets.desktop);
-    redirection.tunnel = Tunnel::configured(
-        &config,
-        &password,
-        secrets.gateway,
-        redirection.tunnel.take(),
+    redirection.tunnel = while_open(
+        &redirection.stop,
+        Tunnel::configured(
+            &config,
+            &password,
+            secrets.gateway,
+            redirection.tunnel.take(),
+        ),
     )
     .await?;
     let mut password = Some(password);
@@ -293,14 +297,16 @@ pub(super) async fn run(
             .reset();
         presented.borrow_and_update();
         frames.send_replace(None);
-        events
-            .send(RdpEvent::ReconnectTicket(None))
-            .await
-            .map_err(|_| RdpError::Disconnected)?;
-        events
-            .send(RdpEvent::Connecting)
-            .await
-            .map_err(|_| RdpError::Disconnected)?;
+        while_open(&redirection.stop, async {
+            for event in [RdpEvent::ReconnectTicket(None), RdpEvent::Connecting] {
+                events
+                    .send(event)
+                    .await
+                    .map_err(|_| RdpError::Disconnected)?;
+            }
+            Ok(())
+        })
+        .await?;
     }
     Err(RdpError::Limit("server redirection count"))
 }
@@ -323,13 +329,17 @@ async fn run_connection(
 ) -> Result<Option<super::handoff::Handoff>> {
     let mut redirection = redirection;
     redirection.pointer.send_replace(None);
-    let ready = match startup::connect(
-        attempt,
-        redirection.tunnel.take(),
-        redirection.physical_layout.as_deref(),
-        redirection.local_devices,
-        &redirection.directories,
-        events,
+    let stop = redirection.stop.clone();
+    let ready = match while_open(
+        &stop,
+        startup::connect(
+            attempt,
+            redirection.tunnel.take(),
+            redirection.physical_layout.as_deref(),
+            redirection.local_devices,
+            &redirection.directories,
+            events,
+        ),
     )
     .await?
     {
@@ -343,10 +353,8 @@ async fn run_connection(
         frame_sequence,
         redirection,
     };
-    let mut worker = worker::Worker::start(*ready, commands, frontend).await?;
-    let result = worker.run().await;
-    worker.input_worker.finish(commands).await?;
-    result
+    let worker = while_open(&stop, worker::Worker::start(*ready, commands, frontend)).await?;
+    worker.run_until_stopped(&stop, commands).await
 }
 
 fn bundle_capture(outputs: Vec<Event>) -> Vec<Event> {
@@ -603,7 +611,7 @@ async fn begin_with_request(
             .set_nodelay(true)
             .map_err(|error| RdpError::io(ConnectionStage::SocketSetup, error))?;
         super::keepalive::configure(&socket, config.keepalive_secs)?;
-        DesktopStream::Network(NetworkStream::Tcp(socket))
+        DesktopStream::from(NetworkStream::Tcp(socket))
     };
     Step::Destination.passed();
     Step::Rdp(ConnectionStage::Negotiation).begin();

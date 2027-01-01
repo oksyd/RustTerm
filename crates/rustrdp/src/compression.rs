@@ -49,6 +49,7 @@ impl BulkCompression {
 struct History {
     bytes: Vec<u8>,
     position: usize,
+    retained_end: usize,
     max_output: usize,
     #[cfg(test)]
     match_copies: usize,
@@ -65,6 +66,7 @@ pub struct BulkDecoder {
     offsets: [usize; 4],
     level2: History,
     algorithm: Option<BulkCompression>,
+    freerdp_xcrush: bool,
     max_output: usize,
     failed: bool,
     #[cfg(test)]
@@ -85,10 +87,20 @@ impl BulkDecoder {
             offsets: [0; 4],
             level2: History::default(),
             algorithm: None,
+            freerdp_xcrush: false,
             max_output,
             failed: false,
             #[cfg(test)]
             owned_packets: 0,
+        }
+    }
+
+    pub(crate) fn for_session(max_output: usize, info: &crate::ConnectionInfo) -> Self {
+        // MS-RDPBCGR 3.3.1.5 fixes the server channel at 1002. FreeRDP's
+        // server instead uses the attached user's ID as its MCS source.
+        Self {
+            freerdp_xcrush: info.server_id != 1002 && info.server_id == info.user_id,
+            ..Self::new(max_output)
         }
     }
 
@@ -184,7 +196,10 @@ impl BulkDecoder {
         match algorithm {
             BulkCompression::Rdp4 | BulkCompression::Rdp5 => self.history.mppc(flags, payload),
             BulkCompression::Rdp6 => self.history.ncrush(flags, payload, &mut self.offsets),
-            BulkCompression::Rdp61 => self.history.xcrush(payload, &mut self.level2),
+            BulkCompression::Rdp61 => {
+                self.history
+                    .xcrush(payload, &mut self.level2, self.freerdp_xcrush)
+            }
         }
         .map(Some)
     }
@@ -200,22 +215,24 @@ impl History {
         }
     }
 
-    fn flush(&mut self) {
-        // XCrush never rewinds without clearing, so the unwritten tail is
-        // already zero. Avoid touching 2 MB for each short reset packet.
-        if self.bytes.len() == xcrush::HISTORY {
-            self.bytes[..self.position].fill(0);
-        } else {
-            self.bytes.fill(0);
-        }
+    fn rewind(&mut self) {
+        self.retained_end = self.retained_end.max(self.position);
         self.position = 0;
+    }
+
+    fn flush(&mut self) {
+        // Clear all written bytes, including any tail retained across rewinds.
+        // A short reset need not touch the rest of a 2 MB XCrush window.
+        self.rewind();
+        self.bytes[..self.retained_end].fill(0);
+        self.retained_end = 0;
     }
 
     fn mppc(&mut self, flags: u8, payload: &[u8]) -> Result<Range<usize>> {
         let size = self.bytes.len();
         let large = size == HISTORY_BYTES;
         if flags & AT_FRONT != 0 {
-            self.position = 0;
+            self.rewind();
         }
         let start = self.position;
         let mut bits = Bits::new(payload)?;

@@ -83,10 +83,9 @@ impl Decoder {
                         return Err(Error::Unsupported("RemoteFX tile size"));
                     }
                     let properties = body.u16_le()?;
-                    if (properties >> 3) & 3 != 1
-                        || (properties >> 5) & 15 != 1
-                        || (properties >> 13) & 3 != 1
-                    {
+                    // MS-RDPRFX 2.2.2.2.4 fixes color conversion and quantization.
+                    // Only the context's DWT selects a transform.
+                    if (properties >> 5) & 15 != 1 {
                         return Err(Error::Unsupported("RemoteFX transform"));
                     }
                     self.headers |= 8;
@@ -132,23 +131,15 @@ impl Decoder {
                     }
                     body.u16_le()?;
                     let properties = body.u16_le()?;
-                    // MS-RDPRFX 2.2.2.2.4 directs the decoder to use the
-                    // entropy method of this tileset, including in video mode.
+                    // MS-RDPRFX 2.2.2.3.4 selects entropy per tileset but
+                    // directs decoders to ignore duplicate transform and size hints.
                     let pair_mode = match (properties >> 10) & 15 {
                         1 => false,
                         4 => true,
                         _ => return Err(Error::Unsupported("RemoteFX entropy codec")),
                     };
-                    if (properties >> 4) & 3 != 1
-                        || (properties >> 6) & 15 != 1
-                        || (properties >> 14) & 3 != 1
-                    {
-                        return Err(Error::Unsupported("RemoteFX tileset transform"));
-                    }
                     let count = body.u8()?;
-                    if body.u8()? != 64 {
-                        return Err(Error::Unsupported("RemoteFX tile size"));
-                    }
+                    body.skip(1)?; // tileSize
                     let tiles = body.u16_le()?;
                     let length = body.u32_le()? as usize;
                     let mut quants = Vec::with_capacity(usize::from(count));

@@ -7,6 +7,7 @@ use crate::{
     connection::{self, ActivationFinalizer},
     graphics::{Damage, FrameMarker, Graphics, PointerKind},
     input::SessionInput,
+    remote_app::RemoteAppEvent,
     wire::{self, FrameKind, Reader},
 };
 
@@ -83,7 +84,7 @@ pub enum Event {
     #[cfg(feature = "auto-reconnect")]
     AutoReconnect(Option<crate::AutoReconnectCookie>),
     /// RemoteApp launch status or a remote window lifecycle change.
-    RemoteApp(crate::remote_app::RemoteAppEvent),
+    RemoteApp(RemoteAppEvent),
     /// Write this complete packet to the existing authenticated transport.
     Send(Vec<u8>),
     /// Establish an authenticated additional transport without blocking TCP.
@@ -274,15 +275,18 @@ impl Session {
             graphics: Graphics::new(info.width, info.height, config.limits)?,
             channels: {
                 let mut channels = Channels::new(&info.channels, &config, info.vc_chunk_size)?;
-                channels.set_rail_support(info.rail_support);
+                channels.configure_rail(&info);
                 channels
             },
             reported_touch_ready: false,
             view_only: false,
             remote_windows: crate::remote_app::Windows::default(),
-            bulk: config
-                .bulk_compression
-                .map(|maximum| (maximum, BulkDecoder::new(config.limits.max_pdu))),
+            bulk: config.bulk_compression.map(|maximum| {
+                (
+                    maximum,
+                    BulkDecoder::for_session(config.limits.max_pdu, &info),
+                )
+            }),
             config,
             info,
             state: State::Active,
@@ -926,6 +930,16 @@ impl Session {
         })
     }
 
+    /// The remote offer ID and count of file sizes still needed before
+    /// [`Event::ClipboardFiles`]. Call [`Self::cancel_remote_files`] if progress stalls.
+    /// A closed session has no outstanding queries.
+    pub fn pending_clipboard_file_sizes(&self) -> Option<(u64, usize)> {
+        match self.state {
+            State::Closed => None,
+            _ => self.channels.pending_clipboard_file_sizes(),
+        }
+    }
+
     /// Cancel remote reads and release the server's snapshot lock. Also call this
     /// after all requested file bytes have been consumed successfully.
     pub fn cancel_remote_files(&mut self, offer_id: u64) -> Result<Vec<Event>> {
@@ -1232,6 +1246,12 @@ impl Session {
                 }),
                 ChannelEvent::DriveRequest(request) => events.push(Event::DriveRequest(request)),
                 ChannelEvent::RequestRejected(error) => events.push(Event::RequestRejected(error)),
+                // MS-RDPERP 3.2.5.2.7: a late order must not affect a window
+                // created later with the same identifier.
+                ChannelEvent::RemoteApp(
+                    RemoteAppEvent::MinMax { window_id, .. }
+                    | RemoteAppEvent::LocalMoveSize { window_id, .. },
+                ) if !self.remote_windows.contains(window_id) => {}
                 ChannelEvent::RemoteApp(event) => events.push(Event::RemoteApp(event)),
                 ChannelEvent::DisplayReady => {} // Channels sends any pending latest size itself.
                 ChannelEvent::ViewportSubmitted(target) => {
@@ -1313,7 +1333,7 @@ impl Session {
                     self.persistent_bitmaps.as_mut(),
                 )?;
                 self.channels.set_chunk_size(self.info.vc_chunk_size)?;
-                self.channels.set_rail_support(self.info.rail_support);
+                self.channels.configure_rail(&self.info);
                 self.graphics.resize(self.info.width, self.info.height)?;
                 self.input.resize(self.info.width, self.info.height);
                 self.frame_acknowledgements
@@ -1401,7 +1421,12 @@ impl Session {
             }
             let mut logon = Reader::new(payload);
             match logon.u32_le()? {
-                0..=2 => events.push(Event::Logon(None)),
+                kind @ 0..=2 => {
+                    // Only a complete notification can clear the current Winlogon warning.
+                    if crate::logon::notification(kind, logon).is_ok() {
+                        events.push(Event::Logon(None));
+                    }
+                }
                 3 => {
                     let info = crate::logon::extended(logon.remaining())?;
                     if let Some(message) = info.notification {
@@ -2260,6 +2285,7 @@ mod tests {
             frame_acknowledgements: false,
             refresh_rect_supported: false,
             rail_support: 0,
+            reconnecting: false,
             suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
@@ -2347,6 +2373,7 @@ mod tests {
         config.dynamic_resolution = false;
         config.remote_app = Some(RemoteApp {
             program: "||calc".into(),
+            local_move_size: true,
             ..Default::default()
         });
         let mut info = base.info;
@@ -2375,6 +2402,34 @@ mod tests {
                 .any(|e| matches!(e, Event::RemoteApp(RemoteAppEvent::Window(w)) if w.id == 42))
         );
         assert_eq!(session.remote_windows()[0].title, "A");
+        let mut tracking = [
+            10, 0, 24, 0, 42, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 20, 0, 30, 0, 40, 0, 9, 0,
+            16, 0, 42, 0, 0, 0, 1, 0, 9, 0, 7, 0, 8, 0,
+        ];
+        assert!(matches!(
+            session
+                .process(&channel_packet(&tracking))
+                .unwrap()
+                .as_slice(),
+            [
+                Event::RemoteApp(RemoteAppEvent::MinMax {
+                    min: (10, 20),
+                    max: (30, 40),
+                    ..
+                }),
+                Event::RemoteApp(RemoteAppEvent::LocalMoveSize { .. }),
+            ]
+        ));
+        // A negative width must never become a 65535-pixel minimum.
+        tracking[16..18].copy_from_slice(&(-1i16).to_le_bytes());
+        assert!(matches!(
+            session
+                .process(&channel_packet(&tracking))
+                .unwrap()
+                .as_slice(),
+            [Event::RemoteApp(RemoteAppEvent::LocalMoveSize { .. })]
+        ));
+        tracking[16..18].copy_from_slice(&10i16.to_le_bytes());
         for command in [
             RemoteAppCommand::Activate {
                 window_id: 42,
@@ -2408,6 +2463,12 @@ mod tests {
                 .any(|e| matches!(e, Event::RemoteApp(RemoteAppEvent::Deleted(42))))
         );
         assert!(session.remote_windows().is_empty());
+        assert!(
+            session
+                .process(&channel_packet(&tracking))
+                .unwrap()
+                .is_empty()
+        );
         assert!(session.is_active());
         assert!(
             super::tests::session()
@@ -2795,8 +2856,7 @@ mod tests {
         assert!(!session.input(Input::Paste).unwrap().is_empty());
     }
 
-    #[test]
-    fn suspended_clipboard_updates_coalesce_and_peer_replies_remain_bounded() {
+    fn limited_clipboard_session() -> Session {
         let mut config = ClientConfig {
             width: 320,
             height: 200,
@@ -2811,7 +2871,63 @@ mod tests {
             id: 1004,
             name: "cliprdr".into(),
         });
-        let mut session = Session::new(config, info).unwrap();
+        Session::new(config, info).unwrap()
+    }
+
+    #[test]
+    fn unusable_clipboard_html_preserves_text_and_the_active_desktop() {
+        let mut session = limited_clipboard_session();
+        let response = |data: &[u8]| {
+            let mut bytes = vec![5, 0, 1, 0];
+            bytes.extend((data.len() as u32).to_le_bytes());
+            bytes.extend(data);
+            channel_packet(&bytes)
+        };
+        session
+            .process(&channel_packet(&[1, 0, 0, 0, 0, 0, 0, 0]))
+            .unwrap();
+        session
+            .process(&channel_packet(&[3, 0, 1, 0, 0, 0, 0, 0]))
+            .unwrap();
+        // Two short formats, CF_UNICODETEXT and a registered HTML Format.
+        let mut list = vec![2, 0, 4, 0, 72, 0, 0, 0, 13];
+        list.resize(44, 0);
+        list.extend(0xc123u32.to_le_bytes());
+        list.extend(b"HTML Format");
+        list.resize(80, 0);
+        // Both PDUs fit the channel. The second case exceeds the aggregate
+        // clipboard budget only after the text has been retained.
+        let mut full = b"Version:1.0\nStartFragment:48\nEndFragment:1592\n".to_vec();
+        full.resize(1592, b'x');
+        for html in [
+            &b"Version:1.0\nStartFragment:90\nEndFragment:100\n"[..],
+            &full,
+        ] {
+            session.process(&channel_packet(&list)).unwrap();
+            let actions = session
+                .process(&response(&[b'O', 0, b'K', 0, 0, 0]))
+                .unwrap();
+            assert!(
+                matches!(actions.as_slice(), [Event::Send(data)] if data.ends_with(&0xc123u32.to_le_bytes()))
+            );
+            let actions = session.process(&response(html)).unwrap();
+            assert!(
+                matches!(actions.as_slice(), [Event::ClipboardContent(content)]
+            if content.text.as_deref() == Some("OK") && content.html.is_none())
+            );
+        }
+        assert!(matches!(
+            session
+                .input(Input::Pointer { x: 1, y: 1 })
+                .unwrap()
+                .as_slice(),
+            [Event::Send(_)]
+        ));
+    }
+
+    #[test]
+    fn suspended_clipboard_updates_coalesce_and_peer_replies_remain_bounded() {
+        let mut session = limited_clipboard_session();
         for message in [
             &[8, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0][..], // Monitor ready.
             &[0, 0, 0, 0, 0x20, 0, 0, 0],                          // Suspend all static channels.
@@ -2893,6 +3009,58 @@ mod tests {
         assert!(session.is_active());
         data[10] = 7;
         assert!(session.process(&slow(38, &data)).is_err());
+    }
+
+    #[test]
+    fn incomplete_logon_notifications_do_not_clear_a_winlogon_warning() {
+        let mut desktop = session();
+        for kind in 0..=2u32 {
+            let mut data = kind.to_le_bytes().to_vec();
+            assert!(desktop.process(&slow(38, &data)).unwrap().is_empty());
+            match kind {
+                0 => {
+                    data.extend(2u32.to_le_bytes());
+                    data.extend([0; 52]);
+                    data.extend(4u32.to_le_bytes());
+                    data.extend([b'A', 0]);
+                    data.extend([0; 510]);
+                }
+                1 => {
+                    // MS-RDPBCGR 4.3.1 uses Size=18 and 558 padding bytes.
+                    data.extend(1u16.to_le_bytes());
+                    for n in [18u32, 7, 2, 4] {
+                        data.extend(n.to_le_bytes());
+                    }
+                    data.extend([0xaa; 558]);
+                    data.extend([0, 0, b'A', 0, 0, 0]);
+                }
+                _ => data.extend([0xaa; 576]),
+            }
+            assert!(
+                desktop
+                    .process(&slow(38, &data[..data.len() - 1]))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(
+                desktop.process(&slow(38, &data)).unwrap(),
+                [Event::Logon(None)]
+            );
+            if kind == 0 {
+                data.extend(7u32.to_le_bytes()); // optional SessionId
+                assert_eq!(
+                    desktop.process(&slow(38, &data)).unwrap(),
+                    [Event::Logon(None)]
+                );
+                data[60..64].copy_from_slice(&514u32.to_le_bytes());
+            } else if kind == 1 {
+                *data.last_mut().unwrap() = 1; // missing Unicode terminator
+            } else {
+                data.push(0);
+            }
+            assert!(desktop.process(&slow(38, &data)).unwrap().is_empty());
+        }
+        assert!(desktop.is_active());
     }
 
     #[test]
@@ -3264,6 +3432,55 @@ mod tests {
                 .unwrap_err(),
             Error::Unsupported("unnegotiated bulk compression package")
         );
+    }
+
+    #[test]
+    fn rdp61_freerdp_wrap_reuses_the_tail_only_for_the_matching_session() {
+        // Captured from FreeRDP 3.33.1 after a full 2 MB history. The first
+        // fragment after the wrap starts with one literal and then takes
+        // 16,342 bytes at absolute offset 0x1ae358 in the preceding window.
+        let wrapped = [0x15, 0, 1, 0, 0xd6, 0x3f, 1, 0, 0x58, 0xe3, 0x1a, 0, 0xf2];
+        let copy = [0x11, 0, 1, 0, 4, 0, 0, 0, 0x58, 0xe3, 0x1a, 0];
+        // After 123 full blocks, 32,000 bytes remain. For this fragment
+        // 15,649 + 16,343 + 8 fits exactly; one byte more forces a wrap.
+        for (user, server, last_len, preserved) in [
+            (1001, 1002, 16_000, false),
+            (1002, 1002, 16_000, false),
+            (1001, 1007, 16_000, false),
+            (1007, 1007, 16_000, true),
+            (1007, 1007, 15_649, false),
+            (1007, 1007, 15_650, true),
+        ] {
+            let base = bulk_session(Some(BulkCompression::Rdp61));
+            let info = ConnectionInfo {
+                user_id: user,
+                server_id: server,
+                ..base.info
+            };
+            let mut session = Session::new(base.config, info).unwrap();
+            let decoder = &mut session.bulk.as_mut().unwrap().1;
+            let mut block = vec![0x5a; 16_002];
+            block[..2].copy_from_slice(&[0x12, 0]);
+            for _ in 0..123 {
+                decoder.decode_borrowed(0x23, &block).unwrap();
+            }
+            decoder
+                .decode_borrowed(0x23, &block[..last_len + 2])
+                .unwrap();
+            let decoded = decoder.decode_borrowed(0x23, &wrapped).unwrap();
+            assert_eq!((decoded.len(), decoded[0]), (16_343, 0xf2));
+            let expected = if preserved { 0x5a } else { 0 };
+            assert!(decoded[1..].iter().all(|&byte| byte == expected));
+            assert_eq!(decoder.decode_borrowed(0x23, &copy).unwrap(), [expected; 4]);
+            assert_eq!(decoder.decode_borrowed(0xa3, &copy).unwrap(), [0; 4]);
+            // Even with a shared MCS ID, a front marker on a short block
+            // which still fits in the window is an ordinary reset.
+            for _ in 0..124 {
+                decoder.decode_borrowed(0x23, &block).unwrap();
+            }
+            decoder.decode_borrowed(0x23, &[0x16, 0, 1]).unwrap();
+            assert_eq!(decoder.decode_borrowed(0x23, &copy).unwrap(), [0; 4]);
+        }
     }
 
     #[test]

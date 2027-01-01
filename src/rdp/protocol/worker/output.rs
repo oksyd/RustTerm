@@ -362,6 +362,13 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
                 }
             }
         }
+        // File reads can only start after all sizes are known. Use the same
+        // idle timer, refreshing it only when the offer or remaining count changes.
+        let pending = self.session.pending_clipboard_file_sizes();
+        if self.clipboard.pending_sizes != pending {
+            self.clipboard.pending_sizes = pending;
+            self.clipboard.download_deadline = pending.map(|_| Instant::now() + self.duration);
+        }
         Ok(true)
     }
 }

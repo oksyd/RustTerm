@@ -13,8 +13,45 @@ const L1_PACKET_AT_FRONT: u8 = 0x04;
 const L1_INNER_COMPRESSION: u8 = 0x10;
 const TYPE_64K: u8 = 0x01;
 
+struct Block<'a> {
+    matches: &'a [[u8; 8]],
+    literals: &'a [u8],
+}
+
+impl<'a> Block<'a> {
+    fn read(flags: u8, data: &'a [u8]) -> Result<Self> {
+        let mut input = Reader::new(data);
+        let count = match flags & !(L1_PACKET_AT_FRONT | L1_INNER_COMPRESSION) {
+            L1_NO_COMPRESSION => 0,
+            L1_COMPRESSED => {
+                let count = usize::from(input.u16_le()?);
+                if count == 0 {
+                    return Err(Error::Invalid("RDP 6.1 match count"));
+                }
+                count
+            }
+            _ => return Err(Error::Invalid("RDP 6.1 compression flags")),
+        };
+        Ok(Self {
+            matches: input.take(count * 8)?.as_chunks().0,
+            literals: input.remaining(),
+        })
+    }
+
+    fn output_len(&self) -> usize {
+        self.matches.iter().fold(self.literals.len(), |n, m| {
+            n.saturating_add(usize::from(u16::from_le_bytes([m[0], m[1]])))
+        })
+    }
+}
+
 impl History {
-    pub(super) fn xcrush(&mut self, payload: &[u8], inner: &mut History) -> Result<Range<usize>> {
+    pub(super) fn xcrush(
+        &mut self,
+        payload: &[u8],
+        inner: &mut History,
+        freerdp: bool,
+    ) -> Result<Range<usize>> {
         let &[flags, level2_flags, ref data @ ..] = payload else {
             return Err(Error::Truncated);
         };
@@ -24,15 +61,22 @@ impl History {
         } else {
             data
         };
+        let block = Block::read(flags, data)?;
         if flags & L1_PACKET_AT_FRONT != 0 {
-            self.flush();
+            // MS-RDPEGDI 3.1.8.2.3 clears the window. FreeRDP 3.33.1's
+            // xcrush_compress_l1 instead rewinds when the next block plus
+            // eight bytes no longer fits, and can match the previous tail.
+            if freerdp
+                && flags & L1_INNER_COMPRESSION != 0
+                && block.output_len().saturating_add(8) > HISTORY - self.position
+            {
+                self.rewind();
+            } else {
+                self.flush();
+            }
         }
         let start = self.position;
-        match flags & !(L1_PACKET_AT_FRONT | L1_INNER_COMPRESSION) {
-            L1_NO_COMPRESSION => self.append(data, start)?,
-            L1_COMPRESSED => self.matches(data, start)?,
-            _ => return Err(Error::Invalid("RDP 6.1 compression flags")),
-        }
+        self.expand_block(block, start)?;
         Ok(start..self.position)
     }
 
@@ -57,17 +101,13 @@ impl History {
         Ok(&self.bytes[range])
     }
 
-    fn matches(&mut self, data: &[u8], start: usize) -> Result<()> {
-        let mut literals = Reader::new(data);
-        let count = usize::from(literals.u16_le()?);
-        if count == 0 {
-            return Err(Error::Invalid("RDP 6.1 match count"));
-        }
-        let mut matches = Reader::new(literals.take(count * 8)?);
-        while !matches.is_empty() {
-            let length = usize::from(matches.u16_le()?);
-            let output = usize::from(matches.u16_le()?);
-            let source = matches.u32_le()? as usize;
+    fn expand_block(&mut self, block: Block<'_>, start: usize) -> Result<()> {
+        let mut literals = Reader::new(block.literals);
+        for detail in block.matches {
+            let mut entry = Reader::new(detail);
+            let length = usize::from(entry.u16_le()?);
+            let output = usize::from(entry.u16_le()?);
+            let source = entry.u32_le()? as usize;
             if length == 0 || output < self.position - start {
                 return Err(Error::Invalid("RDP 6.1 match"));
             }

@@ -226,13 +226,13 @@ fn properties(driver: &dyn Driver, mut r: Reader<'_>, out: &mut Vec<u8>) -> Resu
     r.finish()?;
     let devmode = driver.devmode(if flags & 8 != 0 { input } else { &[] }, &[]);
     match devmode {
-        Some(data) if flags == 0 => words(out, &[data.len() as u32, 0, 0, 0]),
         Some(_) if flags & 4 != 0 => words(out, &[2, 0, 0, 0]),
-        Some(data) if size >= data.len() && flags & 2 != 0 => {
-            words(out, &[1, 0]);
+        Some(data) if size >= data.len() && (flags == 0 || flags & 2 != 0) => {
+            words(out, &[u32::from(flags != 0), 0]);
             write_blob(out, &data)?;
             word(out, 0);
         }
+        Some(data) if flags == 0 => words(out, &[data.len() as u32, INSUFFICIENT_BUFFER, 0, 0]),
         Some(_) => words(out, &[u32::MAX, INSUFFICIENT_BUFFER, 0, 0]),
         None => words(out, &[u32::MAX, 87, 0, 0]),
     }
@@ -354,7 +354,11 @@ mod tests {
         assert_eq!(&full[232..], packet(&[220, 1, 0, 0]));
         assert_eq!(
             request(&mut channel, &[0, 4, 0x105, 0, 0, 0, 0, 0]).unwrap(),
-            Some(packet(&[0, 4, 220, 0, 0, 0]))
+            Some(packet(&[0, 4, 220, 122, 0, 0]))
+        );
+        assert_eq!(
+            request(&mut channel, &[0, 5, 0x105, 0, 0, 0, 0, 220]).unwrap(),
+            Some([packet(&[0, 5, 0, 0, 220]), vec![0; 220], packet(&[0])].concat())
         );
         assert!(request(&mut channel, &[3, 5, 0x101]).is_err());
     }

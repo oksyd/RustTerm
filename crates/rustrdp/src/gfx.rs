@@ -24,6 +24,7 @@ use crate::{
     zgfx,
 };
 
+const VERSION_81: u32 = 0x0008_0105;
 // MS-RDPEGFX 2.2.3.6: AVC_THINCLIENT requests a YUV444 preference.
 // Accept the server's choice of chroma mode when AVC is enabled.
 const VERSION_105: u32 = 0x000a_0502;
@@ -38,7 +39,7 @@ const CAPABILITIES: [(u32, u32); 9] = [
     (0x000a_0301, 0),
     (0x000a_0200, 2),
     (0x000a_0002, 2),
-    (0x0008_0105, 0x12),
+    (VERSION_81, 0x12),
     (0x0008_0004, 2),
 ];
 const MAX_SURFACES: usize = 64;
@@ -489,7 +490,9 @@ impl Gfx {
     }
     fn offered_capabilities(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
         CAPABILITIES.into_iter().map(|(version, flags)| {
-            let flags = if self.cache_size == BitmapCacheSize::Standard {
+            // MS-RDPEGFX 2.2.3.2 pairs AVC420_ENABLED with SMALL_CACHE in 8.1.
+            let avc81 = version == VERSION_81 && self.allow_avc;
+            let flags = if self.cache_size == BitmapCacheSize::Standard && !avc81 {
                 flags & !SMALL_CACHE_FLAG
             } else {
                 flags
@@ -578,17 +581,24 @@ impl Gfx {
             let kind = reader.u16_le()?;
             let flags = reader.u16_le()?;
             let length = reader.u32_le()? as usize;
-            if flags != 0 || length < 8 || length > self.limits.max_bitmap_bytes {
+            if length < 8 || length > self.limits.max_bitmap_bytes {
                 return Err(Error::Invalid("graphics PDU header"));
             }
             let mut body = Reader::new(reader.take(length - 8)?);
-            // MS-RDPEGFX 2.2.1.5 and 3.1.5.1: skip unknown command IDs at
-            // their PDU boundary. Defined commands still require negotiation.
-            if !matches!(kind, 0x0001..=0x0013 | 0x0015..=0x0018) {
+            // MS-RDPEGFX 3.1.5.1: determine whether the command is expected
+            // before interpreting its flags. Keep the boundary for the next PDU.
+            let expected = match kind {
+                0x13 => self.version.is_none(),
+                0x0e => self.version.is_some(),
+                0x11 => self.version.is_some() && !self.pending_import.is_empty(),
+                1..=12 | 0x0f | 0x15 | 0x17 | 0x18 => self.reset,
+                _ => false,
+            };
+            if !expected {
                 continue;
             }
-            if self.version.is_none() && kind != 0x13 {
-                return Err(Error::Invalid("graphics before capabilities"));
+            if flags != 0 {
+                return Err(Error::Invalid("graphics PDU header"));
             }
             let wire_started = (matches!(kind, 1 | 2) && self.open_timing.is_some()).then(&mut now);
             match kind {
@@ -608,9 +618,6 @@ impl Gfx {
                         }
                         continue;
                     };
-                    if self.version.is_some() {
-                        return Err(Error::Invalid("duplicate graphics capabilities"));
-                    }
                     if length != 4 {
                         return Err(Error::Invalid("graphics capabilities size"));
                     }
@@ -671,8 +678,7 @@ impl Gfx {
                         on_frame(FrameEvent::MonitorLayout(layout), graphics)?;
                     }
                 }
-                17 => self.import_cache(&mut body)?,
-                _ if !self.reset => return Err(Error::Invalid("graphics before reset")),
+                0x11 => self.import_cache(&mut body)?,
                 1 => self.wire_to_surface(&mut body)?,
                 2 => {
                     let id = body.u16_le()?;
@@ -914,7 +920,7 @@ impl Gfx {
                         pending: true,
                     });
                 }
-                _ => return Err(Error::Unsupported("graphics PDU type")),
+                _ => continue,
             }
             body.finish()?;
             if let Some(start) = wire_started
@@ -1073,7 +1079,7 @@ impl Gfx {
             return false;
         }
         match self.version {
-            Some(0x0008_0105) => codec == 11 && self.confirmed_flags & 0x10 != 0,
+            Some(VERSION_81) => codec == 11 && self.confirmed_flags & 0x10 != 0,
             Some(version) if version >= 0x000a_0002 => {
                 self.confirmed_flags & AVC_DISABLED == 0 && (codec != 15 || version >= 0x000a_0200)
             }

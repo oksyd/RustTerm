@@ -20,19 +20,24 @@ fn connector() -> Connector {
     Connector::new(config(), security).unwrap()
 }
 
-fn frames() -> impl Iterator<Item = &'static [u8]> {
-    let mut remaining = SERVER;
+fn frames(mut remaining: &'static [u8]) -> impl Iterator<Item = &'static [u8]> {
+    let limit = rustrdp::Limits::default().max_pdu;
     std::iter::from_fn(move || {
-        let (_, length) = wire::frame_size(remaining, config().limits.max_pdu).unwrap()?;
+        if remaining.is_empty() {
+            return None;
+        }
+        let (_, length) = wire::frame_size(remaining, limit)
+            .unwrap()
+            .expect("truncated frame header");
         let (frame, rest) = remaining.split_at(length);
         remaining = rest;
         Some(frame)
     })
 }
 
-fn establish(mut connector: Connector) -> Session {
+fn establish(mut connector: Connector, transcript: impl Iterator<Item = &'static [u8]>) -> Session {
     assert!(!connector.start().unwrap().is_empty());
-    for frame in frames() {
+    for frame in transcript {
         let output = connector.advance(frame).unwrap();
         if let Some(session) = output.session {
             return session;
@@ -126,7 +131,7 @@ fn transport_chunk_boundaries_preserve_early_graphics_and_session_lifecycle() {
 
 #[test]
 fn input_errors_leave_session_usable_but_protocol_errors_close_it() {
-    let mut session = establish(connector());
+    let mut session = establish(connector(), frames(SERVER));
     assert_eq!(
         session.input(Input::Key {
             scancode: 0x1234,
@@ -157,7 +162,7 @@ fn input_errors_leave_session_usable_but_protocol_errors_close_it() {
 
 #[test]
 fn truncated_frames_fail_terminally_at_every_connection_phase() {
-    let transcript: Vec<_> = frames().collect();
+    let transcript: Vec<_> = frames(SERVER).collect();
     for (index, frame) in transcript.iter().enumerate() {
         for length in 0..frame.len() {
             let mut connector = connector();
@@ -188,9 +193,110 @@ fn truncated_frames_fail_terminally_at_every_connection_phase() {
     }
 }
 
+fn freerdp_clipboard_session() -> rustrdp::Result<(Session, impl Iterator<Item = &'static [u8]>)> {
+    use rustrdp::connection::NegotiationMode;
+
+    // FreeRDP 3.33.1 loopback. All server frames and the client's cliprdr
+    // frames in wire order, without TLS records or client login data.
+    let mut transcript = frames(include_bytes!("fixtures/freerdp-clipboard.rdp"));
+    let negotiation = NegotiationMode::TlsOnly.response(transcript.next().unwrap())?;
+    let config = ClientConfig {
+        username: "loopback".into(),
+        clipboard_files: true,
+        ..ClientConfig::default()
+    };
+    let connector = Connector::from_negotiation(config, negotiation)?;
+    Ok((establish(connector, transcript.by_ref()), transcript))
+}
+
+#[test]
+fn closed_session_has_no_pending_clipboard_sizes() -> rustrdp::Result<()> {
+    for graceful in [true, false] {
+        let (mut session, mut transcript) = freerdp_clipboard_session()?;
+        while session.pending_clipboard_file_sizes().is_none() {
+            let frame = transcript.next().expect("missing file size query");
+            for event in session.process(frame)? {
+                if let Event::Send(bytes) = event {
+                    assert_eq!(transcript.next(), Some(bytes.as_slice()));
+                }
+            }
+        }
+        if graceful {
+            session.process(&rustrdp::connection::USER_DISCONNECT)?;
+        } else {
+            assert!(session.process(&[3]).is_err());
+        }
+        assert!(!session.is_active());
+        assert!(!session.clipboard_file_streams_available());
+        assert_eq!(session.pending_clipboard_file_sizes(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn freerdp_clipboard_falls_back_and_accepts_the_next_copy() -> rustrdp::Result<()> {
+    use std::collections::VecDeque;
+
+    let (mut session, mut transcript) = freerdp_clipboard_session()?;
+    let mut offer = 0;
+    let mut released = Vec::new();
+    let mut size_queries = Vec::new();
+    let mut downloads = Vec::new();
+    let mut texts = Vec::new();
+    while let Some(frame) = transcript.next() {
+        let mut events = VecDeque::from(session.process(frame)?);
+        while let Some(event) = events.pop_front() {
+            match event {
+                // Check the exact request, including stream IDs, ranges and locks,
+                // before giving the client the corresponding server response.
+                Event::Send(bytes) => {
+                    assert_eq!(transcript.next(), Some(bytes.as_slice()), "offer {offer}")
+                }
+                Event::ClipboardOffer => offer += 1,
+                Event::ClipboardFiles { offer_id, files } => {
+                    assert_eq!(offer, 1);
+                    assert_eq!(files.len(), 1);
+                    assert_eq!(files[0].name, "demo.txt");
+                    assert!(!files[0].directory);
+                    assert_eq!(files[0].size, 5); // Descriptor omitted FD_FILESIZE.
+                    events.extend(session.request_clipboard_file(offer_id, 0, 0, 5)?);
+                }
+                Event::ClipboardFileContents { request, data } => {
+                    downloads.push((offer, data));
+                    events.extend(session.cancel_remote_files(request.offer_id)?);
+                }
+                Event::ClipboardRemoteFilesCancelled { .. } => released.push(offer),
+                Event::ClipboardText(text) => texts.push((offer, text)),
+                Event::ClipboardContent(_) => panic!("unexpected rich content on offer {offer}"),
+                Event::RequestRejected(error) => panic!("offer {offer} rejected: {error:?}"),
+                Event::Disconnected { reason } => panic!("disconnected: {reason}"),
+                _ => {}
+            }
+        }
+        if let Some((_, remaining)) = session.pending_clipboard_file_sizes() {
+            size_queries.push((offer, remaining));
+        }
+    }
+    assert_eq!(size_queries, [(1, 1), (2, 1)]);
+    assert_eq!(offer, 5);
+    assert_eq!(released, [1, 2, 3, 4]);
+    assert_eq!(downloads, [(1, Some(b"hello".to_vec()))]);
+    // Offer 4 has no alternative format. Offer 5 must still succeed.
+    assert_eq!(
+        texts,
+        [
+            (2, "size refused".into()),
+            (3, "list refused".into()),
+            (5, "still connected ✓".into()),
+        ]
+    );
+    assert!(session.is_active());
+    Ok(())
+}
+
 #[test]
 fn clipboard_publication_completes_only_after_its_own_format_response() {
-    let mut session = establish(connector());
+    let mut session = establish(connector(), frames(SERVER));
     // Fixed MCS SendDataIndication from server 1002 on cliprdr channel 1004,
     // carrying a complete eight-byte CLIPRDR message. No internal API is used.
     let message = |kind: u8, flags: u8| {
@@ -264,5 +370,5 @@ fn optional_license_client_accepts_servers_that_need_no_cal_exchange() {
             None,
         )
         .unwrap();
-    assert!(establish(connector).is_active());
+    assert!(establish(connector, frames(SERVER)).is_active());
 }

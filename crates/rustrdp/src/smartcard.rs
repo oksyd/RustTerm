@@ -240,6 +240,5 @@ pub struct Completion {
     limit: usize,
     code: u32,
     output: Buffer,
-    atr_capacity: u32,
     recv_protocol: Option<u32>,
 }

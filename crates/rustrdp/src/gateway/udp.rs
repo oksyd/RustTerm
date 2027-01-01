@@ -79,31 +79,38 @@ impl Connect {
         if kind != 2 {
             return Err(Error::Invalid("gateway UDP response"));
         }
-        let mtu = input.u16_le()?.min(input.u16_le()?);
+        // MS-TSGU 2.2.11.2: these are two independent path MTUs.
+        let up = input.u16_le()?;
+        let down = input.u16_le()?;
         let receive = input.u32_le()?;
         ensure_long(input.remaining())?;
         if input.remaining().iter().any(|&b| b != 0) {
             return Err(Error::Invalid("gateway UDP authorization"));
         }
-        if !(1132..=MTU).contains(&mtu) {
+        if !(1132..=MTU).contains(&up) || !(1132..=MTU).contains(&down) {
             return Err(Error::Invalid("gateway UDP MTU"));
         }
-        let limit = usize::from(mtu) - OVERHEAD;
+        let upstream = usize::from(up) - OVERHEAD;
+        let downstream = usize::from(down) - OVERHEAD;
         Ok((
-            Connection::relayed(self.mode, self.sequence, receive, limit),
-            Datagrams { limit },
+            Connection::relayed(self.mode, self.sequence, receive, upstream, downstream),
+            Datagrams {
+                upstream,
+                downstream,
+            },
         ))
     }
 }
 
 /// Tunnel framing for an authorized association.
 pub struct Datagrams {
-    limit: usize,
+    upstream: usize,
+    downstream: usize,
 }
 impl Datagrams {
     /// Wrap one RDP-UDP datagram for encryption with the gateway DTLS session.
     pub fn wrap(&self, data: &[u8]) -> Result<Vec<u8>> {
-        if data.is_empty() || data.len() > self.limit {
+        if data.is_empty() || data.len() > self.upstream {
             return Err(Error::Limit("gateway UDP payload"));
         }
         let mut packet = header(3, data.len())?;
@@ -114,7 +121,7 @@ impl Datagrams {
     pub fn unwrap<'a>(&self, bytes: &'a [u8]) -> Result<Option<&'a [u8]>> {
         let (kind, body) = parse(bytes)?;
         match kind {
-            3 if !body.is_empty() && body.remaining_len() <= self.limit => {
+            3 if !body.is_empty() && body.remaining_len() <= self.downstream => {
                 Ok(Some(body.remaining()))
             }
             4 => {
@@ -148,4 +155,35 @@ fn parse(bytes: &[u8]) -> Result<(u16, Reader<'_>)> {
         return Err(Error::Invalid("gateway UDP length"));
     }
     Ok((kind, input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gateway_udp_honors_each_direction_of_the_negotiated_mtu() {
+        let grant = Authorization::new(3391, &[1]).unwrap();
+        let connect = grant.connect(3389, Mode::Reliable, 55).unwrap();
+        for (up, down) in [(1132u16, 1232u16), (1232, 1132)] {
+            let mut reply = vec![2, 0, 12, 0];
+            reply.extend(up.to_le_bytes());
+            reply.extend(down.to_le_bytes());
+            reply.extend([88, 0, 0, 0, 0, 0, 0, 0]);
+            let (_, tunnel) = connect.accept(&reply).unwrap();
+            for size in [1032, 1033, 1132, 1133] {
+                let data = vec![1; size];
+                let mut packet = header(3, size).unwrap();
+                packet.extend_from_slice(&data);
+                assert_eq!(
+                    tunnel.wrap(&data).is_ok(),
+                    size + OVERHEAD <= usize::from(up)
+                );
+                assert_eq!(
+                    tunnel.unwrap(&packet).is_ok(),
+                    size + OVERHEAD <= usize::from(down)
+                );
+            }
+        }
+    }
 }

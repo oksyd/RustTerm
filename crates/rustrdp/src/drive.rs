@@ -59,6 +59,59 @@ pub struct DriveList {
 /// The upper half of the device ID space is reserved for non-filesystem devices.
 pub(crate) const PERIPHERAL_ID: u32 = 0x8000_0000;
 
+/// Keep only the response fields needed if a device disappears during I/O.
+#[derive(Clone, Copy)]
+pub(crate) struct FailureBody {
+    value: [u8; 4],
+    padded: bool,
+}
+
+impl FailureBody {
+    pub(crate) fn new(device: u32, major: u32, data: &[u8]) -> Self {
+        // MS-RDPEFS 2.2.3.4.7 and .9 require SET to echo the request length.
+        let drive = device < PERIPHERAL_ID;
+        let mut value = [0; 4];
+        if drive
+            && matches!(major, 6 | 11)
+            && let Some(length) = data.get(4..8)
+        {
+            value.copy_from_slice(length);
+        }
+        // Peripheral::id stores the device type in the low byte. Ports use
+        // DR_CREATE_RSP but printers omit Information (MS-RDPEPC 2.2.2.10).
+        let port = !drive && matches!(device & 0xff, 1 | 2);
+        let padded = match major {
+            0 => drive || port,
+            2 | 17 => drive,
+            4 => true,
+            _ => false,
+        };
+        Self { value, padded }
+    }
+
+    pub(crate) fn append(self, out: &mut Vec<u8>) {
+        out.extend(self.value);
+        if self.padded {
+            out.push(0);
+        }
+    }
+}
+
+impl DriveRequest {
+    /// Reject this I/O request after its redirected device became unavailable.
+    pub fn device_not_connected(&self) -> DriveCompletion {
+        let mut data = Vec::with_capacity(5);
+        FailureBody::new(self.device_id, self.major, &self.data).append(&mut data);
+        DriveCompletion {
+            generation: self.generation,
+            device_id: self.device_id,
+            completion_id: self.completion_id,
+            status: 0xc000009d,
+            data,
+        }
+    }
+}
+
 /// A byte range in an MS-RDPEFS lock request. Zero length never means to EOF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DriveRange {

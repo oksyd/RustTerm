@@ -129,7 +129,8 @@ pub fn frame_size(data: &[u8]) -> Result<Option<usize>> {
     if data.len() < 4 {
         return Ok(None);
     }
-    if data[0] >> 4 != 0 || data[0] & 15 > 2 || data[3] < 4 {
+    // MS-RDPEMT 3.1.5.3 fixes both create headers at four bytes.
+    if !matches!((data[0], data[3]), (0 | 1, 4) | (2, 4..)) {
         return Err(Error::Invalid("multitransport tunnel header"));
     }
     Ok(Some(
@@ -152,14 +153,11 @@ pub fn decode_pdu(data: &[u8]) -> Result<TunnelPdu<'_>> {
     let header = usize::from(data[3]);
     let payload = &data[header..];
     match data[0] {
-        1 => {
-            if header != 4 || payload.len() != 4 {
-                return Err(Error::Invalid("multitransport create response length"));
-            }
-            Ok(TunnelPdu::Created(u32::from_le_bytes(
-                payload.try_into().map_err(|_| Error::Truncated)?,
-            )))
-        }
+        1 => Ok(TunnelPdu::Created(u32::from_le_bytes(
+            payload
+                .try_into()
+                .map_err(|_| Error::Invalid("multitransport create response length"))?,
+        ))),
         2 => {
             let subheaders = &data[4..header];
             let mut reader = Reader::new(subheaders);
@@ -347,6 +345,27 @@ mod tests {
         for end in 0..packet.len() {
             assert!(decode_pdu(&packet[..end]).is_err());
         }
+    }
+
+    #[test]
+    fn only_tunnel_data_may_include_measurement_subheaders() {
+        let mut frame = [2, 4, 0, 10, 6, 0, 1, 0, 0x14, 0, 5, 0, 7, 0x80];
+        assert_eq!(
+            decode_pdu(&frame),
+            Ok(TunnelPdu::Data {
+                subheaders: &frame[4..10],
+                payload: &frame[10..]
+            })
+        );
+        frame[0] = 1;
+        assert!(decode_pdu(&frame).is_err());
+        assert!(frame_size(&frame[..4]).is_err());
+        assert!(frame_size(&[0, 24, 0, 10]).is_err());
+        assert_eq!(
+            decode_pdu(&[1, 4, 0, 4, 5, 0, 7, 0x80]),
+            Ok(TunnelPdu::Created(0x8007_0005))
+        );
+        assert!(decode_pdu(&[1, 3, 0, 4, 0, 0, 0]).is_err());
     }
 
     #[test]

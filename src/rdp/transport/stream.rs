@@ -10,7 +10,7 @@ use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio_util::either::Either;
 
 pub(in crate::rdp) enum DesktopStream {
-    Network(NetworkStream),
+    Network(Box<NetworkStream>),
     #[cfg(feature = "rdp-enterprise")]
     Gateway {
         stream: DuplexStream,
@@ -18,6 +18,12 @@ pub(in crate::rdp) enum DesktopStream {
         sideband: Option<std::sync::Arc<super::udp::GatewayUdp>>,
         _stop: tokio_util::sync::DropGuard,
     },
+}
+
+impl From<NetworkStream> for DesktopStream {
+    fn from(stream: NetworkStream) -> Self {
+        Self::Network(Box::new(stream))
+    }
 }
 
 impl DesktopStream {

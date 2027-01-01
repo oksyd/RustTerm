@@ -173,16 +173,7 @@ impl MessageChannel {
                 )))
             }
             0x0840 | 0x0880 | 0x08c0 => {
-                let mut characteristics = self.characteristics;
-                if kind & 0x0040 != 0 {
-                    characteristics.base_rtt = Some(reader.u32_le()?);
-                }
-                if kind & 0x0080 != 0 {
-                    characteristics.bandwidth = Some(reader.u32_le()?);
-                }
-                characteristics.average_rtt = Some(reader.u32_le()?);
-                reader.finish()?;
-                self.characteristics = characteristics;
+                self.characteristics = self.characteristics.updated(kind, reader)?;
                 self.reported_at = Some(Instant::now());
                 self.record_data(bytes.len());
                 Ok(Message::Accepted)

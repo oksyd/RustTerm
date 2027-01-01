@@ -612,6 +612,7 @@ pub struct ConnectionInfo {
     pub(crate) suppress_output_supported: bool,
     pub(crate) refresh_rect_supported: bool,
     pub(crate) rail_support: u32,
+    pub(crate) reconnecting: bool,
     pub(crate) message_channel_id: Option<u16>,
     pub(crate) multitransport_flags: u32,
 }

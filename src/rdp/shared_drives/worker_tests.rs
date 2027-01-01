@@ -176,6 +176,37 @@ fn directory_enumeration_rename_resize_delete_and_lock_use_pinned_handles() {
 }
 
 #[test]
+fn failed_set_requests_echo_the_wire_buffer_length() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut client = worker(directory.path(), true);
+    let id = client.open("", 1, false);
+    for (major, class) in [(6, 20), (11, 2)] {
+        let mut set = set_info(id, class, vec![0; 8]);
+        set.major = major;
+        client.drives.request(set).unwrap();
+        let reply = client.drives.completions.blocking_recv().unwrap();
+        assert_ne!(reply.status, 0);
+        assert_eq!(reply.data, 8u32.to_le_bytes());
+    }
+}
+
+#[test]
+fn empty_disposition_marks_an_authorized_file_for_deletion_on_close() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("disposition.txt");
+    std::fs::write(&path, b"keep until close").unwrap();
+    let mut client = worker(directory.path(), false);
+    let read = client.open("disposition.txt", 1, false);
+    assert_eq!(client.process(set_info(read, 13, vec![])), Err(DENIED));
+    client.process(request(2, read, vec![])).unwrap();
+    let id = client.open("disposition.txt", 1, true);
+    assert_eq!(client.process(set_info(id, 13, vec![])), Ok(vec![0; 4]));
+    assert!(path.exists());
+    client.process(request(2, id, vec![])).unwrap();
+    assert!(!path.exists());
+}
+
+#[test]
 fn rejected_root_delete_keeps_the_handle_usable_and_closable() {
     let directory = tempfile::tempdir().unwrap();
     let mut w = worker(directory.path(), false);
@@ -183,6 +214,7 @@ fn rejected_root_delete_keeps_the_handle_usable_and_closable() {
     open.data[24..28].copy_from_slice(&1u32.to_le_bytes());
     let reply = w.process(open).unwrap();
     let id = u32::from_le_bytes(reply[..4].try_into().unwrap());
+    assert_eq!(w.process(set_info(id, 13, vec![])), Err(DENIED));
     assert_eq!(w.process(set_info(id, 13, vec![1])), Err(DENIED));
     let response = w
         .process(request(5, id, 5u32.to_le_bytes().to_vec()))

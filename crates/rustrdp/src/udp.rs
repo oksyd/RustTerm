@@ -97,7 +97,8 @@ pub struct Connection {
     version: Option<Version>,
     peer_initial: Option<u32>,
     peer_window: usize,
-    mtu: usize,
+    upstream_mtu: usize,
+    downstream_mtu: usize,
     next_source: u64,
     next_coded: u64,
     highest_acked_coded: u64,
@@ -146,7 +147,13 @@ impl Connection {
     // MS-TSGU 2.2.11.2 carries the original SYN parameters. The gateway
     // finished the handshake. Repeating it would start another connection.
     #[cfg(feature = "enterprise")]
-    pub(crate) fn relayed(mode: Mode, send: u32, receive: u32, mtu: usize) -> Self {
+    pub(crate) fn relayed(
+        mode: Mode,
+        send: u32,
+        receive: u32,
+        upstream_mtu: usize,
+        downstream_mtu: usize,
+    ) -> Self {
         let mut connection = Self::initial(
             Config {
                 initial_sequence: send,
@@ -158,7 +165,8 @@ impl Connection {
         connection.establish(
             &wire::SynAck {
                 initial: receive,
-                mtu,
+                upstream_mtu,
+                downstream_mtu,
                 window: WINDOW,
                 version: Version::V1,
             },
@@ -174,7 +182,8 @@ impl Connection {
             version: None,
             peer_initial: None,
             peer_window: WINDOW,
-            mtu: MTU,
+            upstream_mtu: MTU,
+            downstream_mtu: MTU,
             next_source: initial + 1,
             next_coded: initial + 1,
             highest_acked_coded: initial,
@@ -229,7 +238,7 @@ impl Connection {
 
     /// Maximum payload bytes in one packet, with space for feedback and FEC.
     pub fn max_payload(&self) -> usize {
-        self.mtu
+        self.upstream_mtu
             - if self.version == Some(Version::V3) {
                 160
             } else {
@@ -284,7 +293,12 @@ impl Connection {
         self.peer_initial = Some(syn.initial);
         self.version = Some(syn.version);
         self.peer_window = syn.window;
-        self.mtu = syn.mtu;
+        self.upstream_mtu = if syn.version == Version::V3 {
+            syn.upstream_mtu.min(syn.downstream_mtu)
+        } else {
+            syn.upstream_mtu
+        };
+        self.downstream_mtu = syn.downstream_mtu;
         self.code_floor = u64::from(syn.initial) + 1;
         self.code_highest = u64::from(syn.initial);
         if syn.version == Version::V3 {
@@ -339,6 +353,8 @@ impl Connection {
                 self.establish(&syn, now_ms);
             }
             self.last_receive = now_ms;
+            // Windows switches to RDPEUDP2 framing immediately after a V3
+            // SYN+ACK. Only legacy peers still expect a 12-byte RDPEUDP ACK.
             if syn.version != Version::V3 && self.controls.len() < 4 {
                 self.controls.push_back(wire::final_ack(syn.initial));
             }
@@ -353,12 +369,23 @@ impl Connection {
                 self.code_highest,
             )?
         } else {
-            wire::legacy(
+            let packet = wire::legacy(
                 bytes,
                 self.next_source - 1,
                 self.receive_next,
                 self.code_highest,
-            )?
+            )?;
+            // MS-RDPEUDP 3.1.1.3 and 3.1.5.3.3: discard the entire datagram
+            // before its ACK, window or congestion flags can affect the sender.
+            if packet.exceeds_downstream_mtu(self.downstream_mtu)
+                || packet
+                    .source
+                    .as_ref()
+                    .is_some_and(|data| data.source >= self.receive_window_end())
+            {
+                return Ok(());
+            }
+            packet
         };
         if modern
             && !packet.dummy
@@ -383,23 +410,9 @@ impl Connection {
             self.reduce_congestion(now_ms);
         }
         if let Some(reset) = packet.reset {
-            if modern
-                && (!self.code_base_known
-                    || (reset > self.code_floor
-                        && reset <= self.code_highest.saturating_add(32767)))
-            {
-                self.code_floor = reset;
-                self.code_highest = if self.code_base_known {
-                    self.code_highest.max(reset.saturating_sub(1))
-                } else {
-                    reset.saturating_sub(1)
-                };
-                self.code_base_known = true;
-                self.code_cumulative_safe = true;
-                while self.code_received.contains_key(&self.code_floor) {
-                    self.code_floor += 1;
-                }
-            } else if !modern && reset <= self.receive_highest {
+            if modern {
+                self.retire_coded_before(reset);
+            } else if reset <= self.receive_highest {
                 self.ack_floor = self.ack_floor.max(reset);
             }
         }
@@ -407,14 +420,14 @@ impl Connection {
             if !packet.dummy
                 && source.source >= self.receive_next
                 && !self.received.contains_key(&source.source)
-                && (source.source >= self.receive_next.saturating_add(WINDOW as u64)
+                && (source.source >= self.receive_window_end()
                     || self.received.len() + self.queued_data >= WINDOW)
             {
                 // Never acknowledge a coded packet whose channel payload could
                 // not be retained; doing so would defeat reliable retransmission.
                 return Ok(());
             }
-            if modern {
+            if modern && source.coded >= self.ack_floor {
                 if !self.code_base_known {
                     self.code_floor = source.coded;
                     self.code_highest = source.coded;
@@ -429,13 +442,11 @@ impl Connection {
                 }
                 self.code_received.insert(source.coded, now_ms);
                 self.code_highest = self.code_highest.max(source.coded);
-                while self.code_received.contains_key(&self.code_floor) {
-                    self.code_floor += 1;
-                }
+                self.advance_code_floor();
                 while self.code_received.len() > WINDOW {
                     self.code_received.pop_first();
                 }
-            } else {
+            } else if !modern {
                 self.code_highest = self.code_highest.max(source.coded);
                 if packet.congestion_reduced {
                     self.loss_notification.acknowledge(source.coded);
@@ -535,7 +546,8 @@ impl Connection {
                 return Some(self.source_packet(source, &bytes, now_ms));
             }
         }
-        if self.inflight.len() < self.congestion_window.min(self.peer_window)
+        if self.inflight.len() < self.congestion_window
+            && self.peer_window_allows_source(version)
             && let Some(bytes) = self.pending.pop_front()
         {
             let source = self.next_source;
@@ -738,9 +750,56 @@ impl Connection {
         }
     }
 
+    // MS-RDPEUDP2 2.2.1.2.4: AOA retires coded acknowledgments, not
+    // channel bytes. It can even point past the DATA in the same packet.
+    fn retire_coded_before(&mut self, reset: u64) {
+        if reset <= self.ack_floor
+            || (self.code_base_known && reset > self.code_highest.saturating_add(32767))
+        {
+            return;
+        }
+        self.ack_floor = reset;
+        self.code_ack_override = self.code_ack_override.filter(|seq| *seq >= reset);
+        while self
+            .code_received
+            .first_key_value()
+            .is_some_and(|(&seq, _)| seq < reset)
+        {
+            self.code_received.pop_first();
+        }
+        self.code_highest = if self.code_base_known {
+            self.code_highest.max(reset - 1)
+        } else {
+            reset - 1
+        };
+        self.code_base_known = true;
+        if !self.code_cumulative_safe || reset > self.code_floor {
+            self.code_floor = reset;
+            self.advance_code_floor();
+        }
+        self.code_cumulative_safe = true;
+    }
+
+    fn advance_code_floor(&mut self) {
+        while self.code_received.contains_key(&self.code_floor) {
+            self.code_floor += 1;
+        }
+    }
+
+    fn receive_window_end(&self) -> u64 {
+        if self.version == Some(Version::V3) {
+            return self.receive_next.saturating_add(WINDOW as u64);
+        }
+        // Ordered data waiting for the user still occupies its window slots.
+        // Out-of-order data already occupies positions inside this range.
+        self.receive_next
+            .saturating_add(WINDOW.saturating_sub(self.queued_data) as u64)
+    }
+
     fn accept(&mut self, source: u64, bytes: Vec<u8>, now_ms: u64) {
+        let end = self.receive_window_end();
         if source < self.receive_next
-            || source >= self.receive_next.saturating_add(WINDOW as u64)
+            || source >= end
             || self.received.contains_key(&source)
             || self.received.len() + self.queued_data >= WINDOW
         {
@@ -754,7 +813,7 @@ impl Connection {
         }
         self.received.insert(source, bytes);
         let lossy = self.config.mode == Mode::Lossy;
-        let at_right_edge = source == self.receive_next.saturating_add(WINDOW as u64 - 1);
+        let at_right_edge = source == end - 1;
         self.release_received(lossy && at_right_edge);
         if lossy && !self.received.is_empty() {
             // MS-RDPEUDP 3.1.1.1 requires ordered delivery even without ARQ.
@@ -834,14 +893,26 @@ impl Connection {
         data
     }
 
-    fn append_aoa(&self, packet: &mut Vec<u8>) {
-        let first = self
-            .inflight
+    fn peer_window_allows_source(&self, version: Version) -> bool {
+        if version == Version::V3 {
+            return self.inflight.len() < self.peer_window;
+        }
+        // MS-RDPEUDP 3.1.1.7: a selective ACK beyond a gap cannot advance
+        // CumAcked. The window starts at the first outstanding source.
+        self.next_source - self.first_outstanding() < self.peer_window as u64
+    }
+
+    fn first_outstanding(&self) -> u64 {
+        self.inflight
             .keys()
             .next()
             .copied()
-            .unwrap_or(self.next_source);
-        packet.extend_from_slice(&(first.saturating_sub(1) as u32).to_be_bytes());
+            .unwrap_or(self.next_source)
+    }
+
+    fn append_aoa(&self, packet: &mut Vec<u8>) {
+        let cumulative = self.first_outstanding().saturating_sub(1) as u32;
+        packet.extend_from_slice(&cumulative.to_be_bytes());
     }
 
     fn modern_header(&self, coded: Option<u64>, now_ms: u64) -> Vec<u8> {
@@ -859,8 +930,10 @@ impl Connection {
             1u16
         } else if have_ack {
             8
+        } else if coded.is_some() {
+            0x200 // Windows NOACK on DATA only, never on an AOA-only keepalive.
         } else {
-            0x200
+            0
         }) | 0x10
             | if coded.is_some() { 4 } else { 0 };
         let window = self.free_window().max(1).ilog2().min(8) as u16;
@@ -971,6 +1044,10 @@ mod tests {
     }
 
     fn established_after(version: Version, rtt_ms: u64) -> Connection {
+        established_with_mtu(version, rtt_ms, 1232, 1232)
+    }
+
+    fn established_with_mtu(version: Version, rtt_ms: u64, up: u16, down: u16) -> Connection {
         let mut connection = Connection::new(
             Config {
                 initial_sequence: 42,
@@ -985,9 +1062,10 @@ mod tests {
             Version::V2 => [0, 2],
             Version::V3 => [1, 1],
         };
-        let mut ack = vec![
-            0, 0, 0, 42, 1, 0, 0x10, 5, 0, 0, 0, 100, 4, 0xd0, 4, 0xd0, 0, 1,
-        ];
+        let mut ack = vec![0, 0, 0, 42, 1, 0, 0x10, 5, 0, 0, 0, 100];
+        ack.extend(up.to_be_bytes());
+        ack.extend(down.to_be_bytes());
+        ack.extend([0, 1]);
         ack.extend_from_slice(&version_bytes);
         connection.receive(&ack, rtt_ms).unwrap();
         assert_eq!(connection.poll_event(), Some(Event::Connected));
@@ -1007,6 +1085,81 @@ mod tests {
         bytes.extend_from_slice(&sequence.to_be_bytes());
         bytes.push(byte);
         bytes
+    }
+
+    #[test]
+    fn legacy_downstream_mtu_limits_source_and_fec_independently_of_upstream() {
+        for version in [Version::V1, Version::V2] {
+            for (up, down) in [(1232, 1132), (1132, 1232)] {
+                let send_limit = established_with_mtu(version, 10, up, up).max_payload();
+                for parity in [false, true] {
+                    let mut connection = established_with_mtu(version, 10, up, down);
+                    let packet = |size| {
+                        let mut bytes = source(101, 0);
+                        bytes.pop();
+                        let payload = vec![7; size];
+                        if parity {
+                            bytes[7] |= wire::FEC as u8;
+                            bytes.extend([0, 102, 0, 0]);
+                            bytes.extend(fec::encode(&[(101, &payload)], 102));
+                        } else {
+                            bytes.extend(payload);
+                        }
+                        bytes
+                    };
+                    let limit = usize::from(down);
+                    connection.receive(&packet(limit + 1), 20).unwrap();
+                    assert!(connection.poll_event().is_none());
+                    assert!(connection.poll_transmit(20).is_none());
+                    assert_eq!(connection.max_payload(), send_limit);
+                    connection.receive(&packet(limit), 21).unwrap();
+                    assert_eq!(connection.poll_event(), Some(Event::Data(vec![7; limit])));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_out_of_window_source_cannot_acknowledge_a_pending_send() {
+        for version in [Version::V1, Version::V2] {
+            let mut connection = established(version);
+            connection.send(b"pending").unwrap();
+            connection.poll_transmit(20).unwrap();
+            // MS-RDPEUDP 3.1.5.3.3: the receive window is 101..=356.
+            // Source 357 carries an ACK for 43 that must also be ignored.
+            let mut packet = vec![0, 0, 0, 43, 1, 0, 0, 12, 0, 1, 0, 0];
+            packet.extend_from_slice(&source(357, b'x')[8..]);
+            connection.receive(&packet, 21).unwrap();
+            assert!(connection.poll_transmit(21).is_none());
+            let retry = connection.poll_transmit(520).unwrap();
+            let data = wire::legacy(&retry, 100, 43, 44).unwrap().source.unwrap();
+            assert_eq!(data.source, 43);
+            assert_eq!(data.bytes, b"pending");
+        }
+    }
+
+    #[test]
+    fn legacy_selective_ack_does_not_slide_the_peer_window_past_a_gap() {
+        for version in [Version::V1, Version::V2] {
+            let mut connection = established(version);
+            for data in [b"A", b"B", b"C"] {
+                connection.send(data).unwrap();
+            }
+            connection.poll_transmit(20).unwrap(); // 43
+            connection.poll_transmit(20).unwrap(); // 44
+            // Only 44 arrived. CumAcked is still 42, so a two-packet
+            // advertised window ends at 44 (MS-RDPEUDP 3.1.1.7).
+            connection
+                .receive(&[0, 0, 0, 44, 0, 2, 0, 4, 0, 2, 0xc0, 0], 21)
+                .unwrap();
+            assert!(connection.poll_transmit(21).is_none());
+            connection
+                .receive(&[0, 0, 0, 44, 0, 2, 0, 4, 0, 1, 1, 0], 22)
+                .unwrap();
+            let next = connection.poll_transmit(22).unwrap();
+            let data = wire::legacy(&next, 100, 45, 45).unwrap().source.unwrap();
+            assert_eq!((data.source, data.bytes.as_slice()), (45, b"C".as_slice()));
+        }
     }
 
     #[test]
@@ -1196,6 +1349,23 @@ mod tests {
     }
 
     #[test]
+    fn udp2_aoa_only_keepalive_does_not_set_the_windows_data_marker() {
+        let mut connection = established(Version::V3);
+        let keepalive = connection.poll_transmit(8000).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([keepalive[1], keepalive[2]]) & 0xfff,
+            0x10
+        );
+        let packet = wire::modern(&keepalive, 42, 1, 43).unwrap();
+        assert!(packet.source.is_none());
+        assert_eq!(packet.reset, Some(43));
+
+        connection.send(b"hello").unwrap();
+        let data = connection.poll_transmit(8001).unwrap();
+        assert_eq!(u16::from_le_bytes([data[1], data[2]]) & 0xfff, 0x214);
+    }
+
+    #[test]
     fn udp2_aoa_cannot_discard_the_channel_bytes_in_its_own_packet() {
         let mut connection = established(Version::V3);
         // Windows may announce AOA=1 while this DATA still uses coded=0.
@@ -1203,21 +1373,69 @@ mod tests {
             .receive(&[1, 0x14, 0x82, 1, 0, 0, 0, 0xe0, 0, b'A'], 20)
             .unwrap();
         assert_eq!(connection.poll_event(), Some(Event::Data(vec![b'A'])));
-        let ack = connection.poll_transmit(20).unwrap();
-        let ack = wire::modern(&ack, 65536, 1, 43).unwrap();
-        assert_eq!(ack.cumulative, None);
-        assert_eq!(ack.acknowledgements, [(65536, 65536)]);
+        // The peer retired coded 0. Sending a new ACK vector for it would
+        // reopen the old window even though channel 1 still needed delivery.
+        connection.send(b"reply").unwrap();
+        let reply = connection.poll_transmit(20).unwrap();
+        let packet = wire::modern(&reply, 65536, 1, 43).unwrap();
+        assert_eq!(packet.cumulative, None);
+        assert!(packet.acknowledgements.is_empty());
+        assert_eq!(packet.source.unwrap().bytes, b"reply");
+    }
+
+    #[test]
+    fn udp2_aoa_retires_old_receipts_and_late_copies_across_wrap() {
+        let mut connection = established(Version::V3);
+        connection
+            .receive(&[1, 0x14, 0x82, 0xff, 0xff, 0xff, 0xff, 0xe0, 0, b'A'], 20)
+            .unwrap();
+        assert_eq!(connection.poll_event(), Some(Event::Data(vec![b'A'])));
+        // The new AOA retires 0xffff before its queued ACK can be sent.
+        connection
+            .receive(&wire::wrap_modern(&[0x10, 0x80, 0, 0]), 21)
+            .unwrap();
+        for now in [21, 22] {
+            if now == 22 {
+                // A delayed duplicate still carries the old AOA.
+                connection
+                    .receive(&[1, 0x14, 0x82, 0xff, 0xff, 0xff, 0xff, 0xe0, 0, b'A'], now)
+                    .unwrap();
+                assert_eq!(connection.poll_event(), None);
+            }
+            connection.send(b"next").unwrap();
+            let reply = connection.poll_transmit(now).unwrap();
+            let packet = wire::modern(&reply, 65536, 1, 43).unwrap();
+            assert_eq!(packet.cumulative, None);
+            assert!(packet.acknowledgements.is_empty());
+        }
+        connection
+            .receive(&[2, 0x14, 0x82, 0, 0, 0, 0, 0xe0, 0, b'B'], 23)
+            .unwrap();
+        assert_eq!(connection.poll_event(), Some(Event::Data(vec![b'B'])));
+        let reply = connection.poll_transmit(23).unwrap();
+        assert_eq!(
+            wire::modern(&reply, 65536, 1, 43).unwrap().cumulative,
+            Some(65536)
+        );
     }
 
     #[test]
     fn legacy_ack_encoding_starts_with_the_oldest_run() {
-        let mut connection = established(Version::V2);
-        for sequence in [101, 104, 105] {
-            connection.receive(&source(sequence, b'A'), 20).unwrap();
+        for version in [Version::V1, Version::V2] {
+            let mut connection = established(version);
+            for sequence in [101, 104, 105] {
+                connection.receive(&source(sequence, b'A'), 20).unwrap();
+            }
+            // Reset the vector at 101. A late AOA and a reset beyond
+            // snSourceAck must not change the acknowledged interval.
+            for reset in [101, 100, 106] {
+                let aoa = [0, 0, 0, 42, 1, 0, 1, 4, 0, 1, 0, 0, 0, 0, 0, reset];
+                connection.receive(&aoa, 21).unwrap();
+            }
+            connection.send(b"reply").unwrap();
+            let ack = connection.poll_transmit(21).unwrap();
+            assert_eq!(&ack[8..16], &[0, 3, 0, 0xc1, 1, 0, 0, 0]);
         }
-        connection.ack_floor = 101;
-        let ack = connection.legacy_header(0);
-        assert_eq!(&ack[8..], &[0, 3, 0, 0xc1, 1, 0, 0, 0]);
     }
 
     #[test]

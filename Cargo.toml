@@ -195,6 +195,8 @@ gpui_renderer_wgpu = { version = "0.3.0", default-features = false, features = [
 debug = 0
 
 [profile.dev.package]
+# Keep the TLS provider's debug handshake within the default worker stack.
+graviola = { opt-level = 2 }
 rustrdp = { opt-level = 2 }
 fdk-aac-sys = { opt-level = 2 }
 openh264-sys2 = { opt-level = 2 }

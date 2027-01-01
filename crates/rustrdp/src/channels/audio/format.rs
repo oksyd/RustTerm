@@ -30,6 +30,32 @@ pub(crate) struct WaveFormat {
 }
 
 impl WaveFormat {
+    // MS-RDPEA 3.2.5.1.1.2 and MS-RDPEAI 3.2.5.1.5 require a subset of the
+    // offered AUDIO_FORMATs. Bound the local list, but parse every wire entry.
+    pub fn negotiate(
+        reader: &mut Reader<'_>,
+        count: usize,
+        accepts: impl Fn(Self) -> bool,
+    ) -> Result<(Vec<Self>, Vec<u8>)> {
+        const MAX_FORMATS: usize = 256;
+        if count > reader.remaining_len() / 18 {
+            return Err(Error::Invalid("audio format count"));
+        }
+        let mut formats = Vec::new();
+        let mut encoded = Vec::new();
+        for _ in 0..count {
+            let bytes = reader.remaining();
+            if let Some(format) = Self::read(reader)?
+                && formats.len() < MAX_FORMATS
+                && accepts(format)
+            {
+                formats.push(format);
+                encoded.extend_from_slice(&bytes[..bytes.len() - reader.remaining_len()]);
+            }
+        }
+        Ok((formats, encoded))
+    }
+
     pub fn read(reader: &mut Reader<'_>) -> Result<Option<Self>> {
         let tag = reader.u16_le()?;
         let channels = reader.u16_le()?;

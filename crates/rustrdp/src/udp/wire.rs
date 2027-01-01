@@ -16,7 +16,8 @@ pub(super) const SYNEX: u16 = 4096;
 
 pub(super) struct SynAck {
     pub initial: u32,
-    pub mtu: usize,
+    pub upstream_mtu: usize,
+    pub downstream_mtu: usize,
     pub window: usize,
     pub version: Version,
 }
@@ -82,7 +83,8 @@ pub(super) fn syn_ack(
     }
     Ok(SynAck {
         initial,
-        mtu: up.min(down),
+        upstream_mtu: up,
+        downstream_mtu: down,
         window,
         version,
     })
@@ -118,6 +120,17 @@ pub(super) struct Packet {
     pub congestion_reduced: bool,
     pub delayed_ack: bool,
     pub dummy: bool,
+}
+
+impl Packet {
+    pub(super) fn exceeds_downstream_mtu(&self, mtu: usize) -> bool {
+        // The FEC equation also encodes the two-byte source length.
+        self.source.as_ref().is_some_and(|s| s.bytes.len() > mtu)
+            || self
+                .parity
+                .as_ref()
+                .is_some_and(|p| p.bytes.len() > mtu + 2)
+    }
 }
 
 pub(super) fn legacy(bytes: &[u8], sent: u64, received: u64, coded: u64) -> Result<Packet> {
@@ -165,7 +178,6 @@ pub(super) fn legacy(bytes: &[u8], sent: u64, received: u64, coded: u64) -> Resu
             reader.take(2)?;
             if (0..count).any(|offset| (sequence + offset as u64) as u8 == index)
                 || reader.rest().len() < 2
-                || reader.rest().len() > MTU + 2
             {
                 return Err(Error::Invalid("UDP FEC payload"));
             }
@@ -176,9 +188,6 @@ pub(super) fn legacy(bytes: &[u8], sent: u64, received: u64, coded: u64) -> Resu
                 bytes: reader.rest().to_vec(),
             });
         } else {
-            if reader.rest().len() > MTU {
-                return Err(Error::Limit("UDP source payload"));
-            }
             source = Some(Source {
                 coded: code,
                 source: sequence,

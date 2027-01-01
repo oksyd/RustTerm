@@ -117,7 +117,7 @@ impl Completion {
                     out.bytes(&status.atr, self.output.query);
                 } else {
                     let n = status.atr.len();
-                    if n > 32 || n > self.atr_capacity as usize {
+                    if n > 32 {
                         return Err(TOO_SMALL);
                     }
                     let mut atr = [0; 32];
@@ -136,7 +136,11 @@ impl Completion {
                         out.word(0);
                     }
                 }
-                self.check(bytes.len(), MAX_TRANSFER)?;
+                let limit = match self.code {
+                    0x900d8 | 0x900f0 | 0x900f4 => 65536,
+                    _ => MAX_TRANSFER,
+                };
+                self.check(bytes.len(), limit)?;
                 out.bytes(&bytes, self.output.query);
             }
         }

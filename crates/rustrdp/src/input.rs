@@ -20,9 +20,9 @@ pub enum MouseButton {
     Right,
     /// Middle or wheel button.
     Middle,
-    /// Back button; requires negotiated extended mouse support.
+    /// Back button. Absolute events require extended mouse support.
     Back,
-    /// Forward button; requires negotiated extended mouse support.
+    /// Forward button. Absolute events require extended mouse support.
     Forward,
 }
 
@@ -315,7 +315,7 @@ impl InputState {
                         dy,
                     }),
                     RelativeMouse::Button { button, pressed } => {
-                        if self.set_button(button, pressed, info)? {
+                        if self.set_button(button, pressed) {
                             events.push(relative_button(button, pressed));
                         }
                     }
@@ -341,7 +341,10 @@ impl InputState {
                 x,
                 y,
             } => {
-                let changed = self.set_button(button, pressed, info)?;
+                if !absolute_button_supported(button, info) {
+                    return Err(Error::Unsupported("extended mouse buttons"));
+                }
+                let changed = self.set_button(button, pressed);
                 let previous = self.position;
                 let movement = self.move_to(x, y, info);
                 // Button events carry their own coordinates (MS-RDPBCGR
@@ -372,18 +375,29 @@ impl InputState {
             }
             Input::ReleaseAll => {
                 self.pending_locks = None;
+                // MS-RDPBCGR 2.2.8.1.1.3.1.1.1 and 2.2.8.1.2.2.1 require
+                // Pause's E1 Ctrl and Num Lock releases in that order.
+                const PAUSE: [u16; 2] = [0xe11d, 0x45];
+                if PAUSE.iter().all(|code| self.keys.contains(code)) {
+                    for code in PAUSE {
+                        self.keys.remove(&code);
+                        events.push(key(code, KeyAction::Release));
+                    }
+                }
                 events.extend(
                     std::mem::take(&mut self.keys)
                         .into_iter()
                         .map(|code| key(code, KeyAction::Release)),
                 );
-                events.extend(std::mem::take(&mut self.buttons).into_iter().map(|button| {
-                    if self.relative && info.relative_mouse {
-                        relative_button(button, false)
-                    } else {
-                        mouse_button(button, false, self.position)
+                // Pointer mode and negotiated capabilities can change while held.
+                for button in std::mem::take(&mut self.buttons) {
+                    let absolute = absolute_button_supported(button, info);
+                    if info.relative_mouse && (self.relative || !absolute) {
+                        events.push(relative_button(button, false));
+                    } else if absolute {
+                        events.push(mouse_button(button, false, self.position));
                     }
-                }));
+                }
                 self.relative = false;
             }
         }
@@ -402,20 +416,12 @@ impl InputState {
             .collect()
     }
 
-    fn set_button(
-        &mut self,
-        button: MouseButton,
-        pressed: bool,
-        info: &ConnectionInfo,
-    ) -> Result<bool> {
-        if matches!(button, MouseButton::Back | MouseButton::Forward) && !info.mouse_extended {
-            return Err(Error::Unsupported("extended mouse buttons"));
-        }
-        Ok(if pressed {
+    fn set_button(&mut self, button: MouseButton, pressed: bool) -> bool {
+        if pressed {
             self.buttons.insert(button)
         } else {
             self.buttons.remove(&button)
-        })
+        }
     }
 
     fn move_to(&mut self, x: u16, y: u16, info: &ConnectionInfo) -> Event {
@@ -522,6 +528,12 @@ fn wheel(horizontal: bool, delta: i16, events: &mut Vec<Event>) {
             y: 0,
         });
     }
+}
+
+// MS-RDPBCGR 2.2.7.1.6: MOUSEX only gates absolute extended events.
+// TS_RELPOINTER_EVENT (2.2.8.1.1.3.1.1.7) includes all five buttons.
+fn absolute_button_supported(button: MouseButton, info: &ConnectionInfo) -> bool {
+    info.mouse_extended || !matches!(button, MouseButton::Back | MouseButton::Forward)
 }
 
 fn button_flags(button: MouseButton, pressed: bool) -> (bool, u16) {
@@ -752,6 +764,7 @@ mod tests {
             frame_acknowledgements: false,
             refresh_rect_supported: false,
             rail_support: 0,
+            reconnecting: false,
             suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
@@ -762,6 +775,7 @@ mod tests {
     fn relative_mouse_preserves_signed_motion_buttons_and_wheel_without_absolute_warps() {
         for fast in [true, false] {
             let mut info = info(fast);
+            info.mouse_extended = false;
             let mut state = InputState::default();
             let movement = Input::RelativeMouse(RelativeMouse::Move {
                 dx: -32768,
@@ -806,6 +820,35 @@ mod tests {
                 expected.extend(dx.to_le_bytes());
                 expected.extend(dy.to_le_bytes());
                 assert!(packets[0].ends_with(&expected), "{:?}", packets[0]);
+            }
+        }
+    }
+
+    #[test]
+    fn relative_mouse_side_button_release_uses_only_current_capabilities() {
+        let mut peer = info(true);
+        peer.relative_mouse = true;
+        peer.mouse_extended = false;
+        for still_relative in [true, false] {
+            let controller = SessionInput::new(&peer);
+            controller.resume(&peer);
+            controller
+                .encode(Input::RelativeMouse(RelativeMouse::Button {
+                    button: MouseButton::Forward,
+                    pressed: true,
+                }))
+                .unwrap();
+            controller.encode(Input::Pointer { x: 1, y: 2 }).unwrap();
+            let release = controller.encode(Input::ReleaseAll).unwrap().unwrap();
+            assert_eq!(release.packets, [vec![4, 9, 0xa0, 2, 0, 0, 0, 0, 0]]);
+            controller.suspend();
+            let mut next = peer.clone();
+            next.relative_mouse = still_relative;
+            let replay = controller.release_after_activation(&next).unwrap();
+            if still_relative {
+                assert_eq!(replay, release.packets);
+            } else {
+                assert!(replay.is_empty());
             }
         }
     }
@@ -1574,6 +1617,31 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn interrupted_pause_releases_extended_ctrl_before_num_lock() {
+        for fast in [false, true] {
+            let info = info(fast);
+            let session = SessionInput::new(&info);
+            session.resume(&info);
+            for scancode in [0xe11d, 0x45] {
+                session
+                    .encode(Input::Key {
+                        scancode,
+                        pressed: true,
+                    })
+                    .unwrap();
+            }
+            let release = session.encode(Input::ReleaseAll).unwrap().unwrap();
+            let expected = [(0xe11d, false), (0x45, false)];
+            assert_eq!(decode_keys(&release.packets, fast), expected);
+
+            // Reactivation can discard the original release before it is written.
+            session.suspend();
+            let retry = session.release_after_activation(&info).unwrap();
+            assert_eq!(decode_keys(&retry, fast), expected);
+        }
+    }
+
     #[test]
     fn blur_releases_extended_keys_and_buttons_once() {
         let mut state = InputState::default();

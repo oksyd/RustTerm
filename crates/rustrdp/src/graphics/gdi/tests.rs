@@ -94,6 +94,22 @@ fn revision_two_persists_keyed_tiles_then_memblt_reads_the_new_contiguous_slot()
 }
 
 #[test]
+fn revision_two_waiting_list_ignores_wire_index_and_discards_persistent_key() {
+    // CBR2_DO_NOT_CACHE selects the last slot even if the sender left index 27.
+    let mut update = vec![2, 0, 3, 20, 0, 0xb2, 9, 4];
+    update.extend(123u64.to_le_bytes());
+    update.extend([2, 16, 27]);
+    update.extend([21, 31, 41, 0].repeat(4));
+    update.extend([
+        9, 13, 0xff, 1, 2, 0, 0, 0, 0, 0, 2, 0, 2, 0, 0xcc, 0, 0, 0, 0, 0xff, 0x7f,
+    ]);
+    let mut display = Graphics::new(2, 2, Limits::default()).unwrap();
+    assert!(display.orders(&update, false, 32).unwrap());
+    assert_eq!(display.pixels(), [21, 31, 41, 255].repeat(4));
+    assert!(display.take_classic_bitmaps().is_empty());
+}
+
+#[test]
 fn revision_two_compressed_mem3blt_combines_source_and_brush_and_rejects_every_truncation() {
     let mut update = vec![2, 0, 3, 8, 0, 0xa2, 5, 5];
     update.extend(0x7faa_0055_ee33_cc22u64.to_le_bytes());
@@ -182,18 +198,52 @@ fn cache_glyph_v2_fast_index_and_fragment_reuse() {
     );
 }
 
-#[test]
-fn glyph_index_uses_cached_v1_origins_and_char_deltas() {
-    let mut display = Graphics::new(7, 1, Limits::default()).unwrap();
-    let cache = [
+fn cache_one_glyph_v1(flags: u16, unicode: &[u8]) -> Vec<u8> {
+    let mut cache = vec![
         1, 0, 3, 9, 0, 0, 0, 3, 0, 1, 3, 0, 1, 0, 0, 0, 1, 0, 1, 0, 128, 0, 0, 0,
     ];
-    display.orders(&cache, false, 24).unwrap();
+    cache[3] += unicode.len() as u8;
+    cache[5..7].copy_from_slice(&flags.to_le_bytes());
+    cache.extend(unicode);
+    cache
+}
+
+#[test]
+fn glyph_index_uses_cached_v1_origins_and_char_deltas() {
     let draw = [
         1, 0, 9, 27, 0x1b, 1, 32, 0, 3, 1, 99, 0, 0, 6, 0, 6, 3, 0, 3, 128, 3, 0,
     ];
+    let mut display = Graphics::new(7, 1, Limits::default()).unwrap();
+    display
+        .orders(&cache_one_glyph_v1(0, &[]), false, 24)
+        .unwrap();
     display.orders(&draw, false, 24).unwrap();
     assert_eq!(red(&display), [0, 99, 0, 0, 99, 0, 0]);
+
+    for flags in [0x0100, 0x0010] {
+        let mut display = Graphics::new(7, 1, Limits::default()).unwrap();
+        let mut orders = cache_one_glyph_v1(flags, &[b'L', 0]);
+        orders[0] = 2;
+        orders.extend(&draw[2..]);
+        display.orders(&orders, false, 24).unwrap();
+        assert_eq!(red(&display), [0, 99, 0, 0, 99, 0, 0]);
+    }
+}
+
+#[test]
+fn glyph_unicode_count_is_scoped_to_its_cache_order_and_revision() {
+    // One revision 2 glyph. Its count occupies the high byte of extraFlags.
+    let mut display = Graphics::new(8, 2, Limits::default()).unwrap();
+    let cache = [
+        1, 0, 3, 2, 0, 0x20, 1, 3, 7, 0, 0x41, 2, 2, 0x80, 0xc0, 0, 0,
+    ];
+    assert!(!display.orders(&cache, false, 24).unwrap());
+    for flags in [0x0010, 0x0100] {
+        for bytes in [0, 1, 3] {
+            let order = cache_one_glyph_v1(flags, &[b'L', 0, 0][..bytes]);
+            assert!(display.orders(&order, false, 24).is_err());
+        }
+    }
 }
 
 #[test]
@@ -587,7 +637,12 @@ fn revision_three_waiting_list_and_memblt_draw_in_the_right_orientation() {
     assert!(g.orders(&msg, false, 32).unwrap());
     assert_eq!(g.pixels(), [7, 11, 19, 255].repeat(5));
     assert!(g.take_classic_bitmaps().is_empty());
+    // CBR3_DO_NOT_CACHE also ignores a noncanonical cacheIndex.
     msg[8] = 0;
+    msg[30] = 42;
+    assert!(g.orders(&msg, false, 32).unwrap());
+    assert_eq!(&g.pixels()[..4], &[42, 11, 19, 255]);
+    msg[6] &= !8;
     assert!(g.orders(&msg, false, 32).is_err());
 }
 #[test]

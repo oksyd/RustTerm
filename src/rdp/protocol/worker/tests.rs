@@ -158,6 +158,20 @@ async fn terminal_paste_preserves_shift_for_local_and_remote_clipboards() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pasting_a_single_image_file_offers_pixels_and_the_original_file_together() {
+    paste_image_file(None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previous_clipboard_ack_cannot_trigger_a_file_paste_during_preparation() {
+    paste_image_file(Some(1)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previous_clipboard_rejection_cannot_cancel_a_file_paste_during_preparation() {
+    paste_image_file(Some(2)).await;
+}
+
+async fn paste_image_file(previous_reply: Option<u16>) {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("clipboard-image");
     let mut png = std::io::Cursor::new(Vec::new());
@@ -205,20 +219,44 @@ async fn pasting_a_single_image_file_offers_pixels_and_the_original_file_togethe
     let mut worker = Worker::start(connection, &mut commands, frontend)
         .await
         .unwrap();
+    if previous_reply.is_some() {
+        let previous = RdpCommand::Clipboard {
+            revision: 1,
+            action: RdpClipboardAction::SendText("previous".into()),
+        };
+        let queued = QueuedCommand::new(previous, None);
+        let Step::Outputs(offer) = worker.command(queued, Some(1)).await.unwrap() else {
+            panic!("expected a text offer");
+        };
+        worker.output(offer, None, Some(1), false).await.unwrap();
+        let formats = timeout(Duration::from_secs(2), peer.read_pdu())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(formats.ends_with(&[13, 0, 0, 0, 0, 0])); // CF_UNICODETEXT
+    }
     let command = RdpCommand::Clipboard {
-        revision: 1,
+        revision: 2,
         action: RdpClipboardAction::PasteFiles(vec![path].into(), RdpPasteShortcut::CtrlV),
     };
     let queued = QueuedCommand::new(command, Some(CancellationToken::new()));
     assert!(matches!(
-        worker.command(queued, Some(1)).await.unwrap(),
+        worker.command(queued, Some(2)).await.unwrap(),
         Step::Skip
     ));
+    // Deliver the old format-list reply before handing the file job back to the worker.
+    if let Some(status) = previous_reply {
+        worker.clipboard_packet(3, status, &[]).await;
+        assert!(
+            worker.deliveries.is_empty(),
+            "pasted the previous clipboard"
+        );
+    }
     let prepared = worker.clipboard.files.next().await;
     let Step::Outputs(offer) = worker.file_completed(prepared).await.unwrap() else {
         panic!("expected a local clipboard offer");
     };
-    worker.output(offer, None, Some(1), false).await.unwrap();
+    worker.output(offer, None, Some(2), false).await.unwrap();
     let formats = timeout(Duration::from_secs(2), peer.read_pdu())
         .await
         .unwrap()
@@ -264,17 +302,34 @@ async fn pasting_a_single_image_file_offers_pixels_and_the_original_file_togethe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn declined_remote_file_list_delivers_text_to_the_ui_without_a_protocol_error() {
+    exercise_file_offer(FileOffer::DeclinedWithText).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_file_size_query_falls_back_to_text_and_ignores_late_reply() {
+    exercise_file_offer(FileOffer::SizeTimeout).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_file_stream_requests_only_the_read_ranges_in_a_seven_gib_offer() {
-    exercise_large_file_offer(false).await;
+    exercise_file_offer(FileOffer::Ranges).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "streams and verifies every byte of a 7 GiB file"]
 async fn seven_gib_clipboard_stream_matches_the_source_sha256() {
-    exercise_large_file_offer(true).await;
+    exercise_file_offer(FileOffer::Complete).await;
 }
 
-async fn exercise_large_file_offer(copy_all: bool) {
+enum FileOffer {
+    DeclinedWithText,
+    SizeTimeout,
+    Ranges,
+    Complete,
+}
+
+async fn exercise_file_offer(offer: FileOffer) {
     let fixture = include_bytes!("../../../../crates/rustrdp/examples/fixtures/server.rdp");
     let session = crate::rdp::input_worker::fixture_with_clipboard(fixture, true).0;
     let (socket, _peer) = tokio::io::duplex(65536);
@@ -293,13 +348,6 @@ async fn exercise_large_file_offer(copy_all: bool) {
     let mut worker = Worker::start(ready(session, socket), &mut commands, frontend)
         .await
         .unwrap();
-    let size = (7u64 << 30) + 3;
-    let descriptors = rustrdp::encode_clipboard_file_descriptors(&[rustrdp::ClipboardFile {
-        name: "large.iso".into(),
-        size,
-        directory: false,
-    }])
-    .unwrap();
     let mut formats = 0xc001u32.to_le_bytes().to_vec();
     formats.extend(b"FileGroupDescriptorW");
     formats.resize(36, 0);
@@ -311,15 +359,73 @@ async fn exercise_large_file_offer(copy_all: bool) {
         ),
         (1, 0, &[][..]),
         (3, 1, &[][..]),
-        (2, 4, formats.as_slice()),
-        (5, 1, descriptors.as_slice()),
     ] {
         worker.clipboard_packet(kind, flags, body).await;
     }
+    if matches!(offer, FileOffer::DeclinedWithText | FileOffer::SizeTimeout) {
+        formats.resize(72, 0);
+        formats[36] = 13; // CF_UNICODETEXT
+        worker.clipboard_packet(2, 4, &formats).await;
+        if matches!(offer, FileOffer::SizeTimeout) {
+            let mut list = rustrdp::encode_clipboard_file_descriptors(&[rustrdp::ClipboardFile {
+                name: "unknown.bin".into(),
+                size: 0,
+                directory: false,
+            }])
+            .unwrap();
+            list[4] &= !0x40; // FD_FILESIZE
+            worker.clipboard_packet(5, 1, &list).await;
+            assert!(worker.clipboard.download_deadline.is_some());
+            let Step::Outputs(outputs) = worker
+                .dispatch(Incoming::DownloadTimedOut, None)
+                .await
+                .unwrap()
+            else {
+                panic!("expected fallback request");
+            };
+            worker.output(outputs, None, None, true).await.unwrap();
+            assert!(worker.clipboard.download_deadline.is_none());
+            let mut late = 1u32.to_le_bytes().to_vec();
+            late.extend(1u64.to_le_bytes());
+            worker.clipboard_packet(9, 1, &late).await;
+            assert!(worker.clipboard.remote_files.is_none());
+        } else {
+            worker.clipboard_packet(5, 2, &[]).await;
+        }
+        while let Ok(event) = received.try_recv() {
+            assert!(
+                !matches!(
+                    event,
+                    RdpEvent::RequestRejected(_)
+                        | RdpEvent::Clipboard {
+                            event: RdpClipboardEvent::Rejected(_),
+                            ..
+                        }
+                ),
+                "declined file list reported to UI as an error"
+            );
+        }
+        worker.clipboard_packet(5, 1, b"O\0K\0\0\0").await;
+        assert!(matches!(received.try_recv(), Ok(RdpEvent::Clipboard {
+            event: RdpClipboardEvent::Text(text), ..
+        }) if text == "OK"));
+        assert!(worker.session.is_active());
+        worker.input_worker.finish(&mut commands).await.unwrap();
+        return;
+    }
+    let size = (7u64 << 30) + 3;
+    let descriptors = rustrdp::encode_clipboard_file_descriptors(&[rustrdp::ClipboardFile {
+        name: "large.iso".into(),
+        size,
+        directory: false,
+    }])
+    .unwrap();
+    worker.clipboard_packet(2, 4, &formats).await;
+    worker.clipboard_packet(5, 1, &descriptors).await;
     let reader = next_file_offer(&mut received, size);
     assert!(worker.clipboard.download_deadline.is_none());
     assert!(!worker.clipboard.downloads.is_busy());
-    if copy_all {
+    if matches!(offer, FileOffer::Complete) {
         worker.verify_complete_copy(reader, size).await;
         worker.input_worker.finish(&mut commands).await.unwrap();
         return;
@@ -715,6 +821,7 @@ fn redirection(
     pointer: watch::Sender<Option<rustrdp::graphics::PointerState>>,
 ) -> RedirectionState {
     RedirectionState {
+        stop: CancellationToken::new(),
         reconnect: None,
         physical_layout: None,
         local_devices: Default::default(),
@@ -2340,6 +2447,49 @@ async fn pending_display_layout_sends_the_new_scale_with_the_monitor_dimensions(
     worker.input_worker.finish(&mut commands).await.unwrap();
 }
 
+#[tokio::test]
+async fn local_stop_on_an_idle_desktop_sends_user_disconnect_before_eof() {
+    let (socket, mut peer) = tokio::io::duplex(8);
+    let (_source, mut commands) = commands::channel(16, 65536);
+    let (events, _received) = mpsc::channel(16);
+    let (_presenter, mut presented) = watch::channel(None);
+    let mut sequence = 0;
+    let frontend = Frontend {
+        events: &events,
+        frames: watch::channel(None).0,
+        presented: &mut presented,
+        frame_sequence: &mut sequence,
+        redirection: redirection(watch::channel(None).0),
+    };
+    let stop = frontend.redirection.stop.clone();
+    let worker = Worker::start(
+        ready(crate::rdp::input_worker::test_session(), socket),
+        &mut commands,
+        frontend,
+    )
+    .await
+    .unwrap();
+    stop.cancel();
+    let close = async {
+        assert!(
+            worker
+                .run_until_stopped(&stop, &mut commands)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    };
+    let server = async {
+        let mut data = Vec::new();
+        peer.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, [3, 0, 0, 9, 2, 0xf0, 0x80, 0x21, 0x80]);
+        // The peer can still have a final disconnect and TLS close to send.
+        peer.write_all(&data).await.unwrap();
+        peer.shutdown().await.unwrap();
+    };
+    tokio::join!(close, server);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn runtime_preserves_early_pixels_input_and_fragmented_server_disconnect() {
     for remote_disconnect in [true, false] {
@@ -2765,7 +2915,7 @@ async fn digitizer_frames_and_release_barriers_reach_the_negotiated_wire_in_orde
     };
     let drive = async {
         for (payload, prefix) in [
-            (&[0x50, 0, 1, 0][..], &[0x50, 0, 1, 0][..]),
+            (&[0x50, 0, 1, 0][..], &[0x50, 0, 3, 0][..]),
             (
                 b"\x10\x07Microsoft::Windows::RDS::Input\0",
                 &[0x10, 7, 0, 0, 0, 0],

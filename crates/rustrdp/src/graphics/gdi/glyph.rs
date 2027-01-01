@@ -174,7 +174,9 @@ impl Cache {
         let (id, count, unicode) = if rev2 {
             ((flags & 15) as u8, (flags >> 8) as u8, flags & 0x10 != 0)
         } else {
-            (body.u8()?, body.u8()?, flags & 0x100 != 0)
+            // MS-RDPEGDI 2.2.2.2.1.2.5 specifies 0x0100. Both its 4.2.4
+            // example and FreeRDP use 0x0010 for the same Unicode array.
+            (body.u8()?, body.u8()?, flags & (0x0100 | 0x0010) != 0)
         };
         for _ in 0..count {
             self.store(id, &mut body, rev2)?;

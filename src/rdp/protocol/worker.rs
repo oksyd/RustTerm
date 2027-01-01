@@ -68,7 +68,7 @@ pub(super) struct Worker<'a, R> {
     viewport_revision: u64,
     sidebands: Sidebands,
     duration: Duration,
-    pub(super) input_worker: crate::rdp::input_worker::InputWorker,
+    input_worker: crate::rdp::input_worker::InputWorker,
     input_order: Arc<tokio::sync::Mutex<()>>,
     last_rejection: Option<(Option<u64>, RdpError)>,
     touch_channel: Option<tokio_util::sync::DropGuard>,
@@ -109,6 +109,7 @@ pub(super) struct Clipboard {
     files: Transfers,
     downloads: Downloads,
     remote_files: Option<RemoteOffer>,
+    pending_sizes: Option<(u64, usize)>,
     download_deadline: Option<Instant>,
     progress: BTreeMap<(bool, u64), RdpEvent>,
     progress_deadline: Option<Instant>,
@@ -131,7 +132,25 @@ pub(super) struct Media {
     capture_transmission: Arc<Mutex<CancellationToken>>,
 }
 impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
-    pub(super) async fn run(&mut self) -> Result<Option<crate::rdp::handoff::Handoff>> {
+    pub(super) async fn run_until_stopped(
+        mut self,
+        stop: &CancellationToken,
+        commands: &mut commands::Receiver,
+    ) -> Result<Option<crate::rdp::handoff::Handoff>> {
+        let result = tokio::select! {
+            biased;
+            _ = stop.cancelled() => {
+                drop(self.input_worker);
+                self.writer.disconnect(self.framed).await;
+                return Ok(None);
+            }
+            result = self.run() => result,
+        };
+        while_open(stop, self.input_worker.finish(commands)).await?;
+        result
+    }
+
+    async fn run(&mut self) -> Result<Option<crate::rdp::handoff::Handoff>> {
         let mut yield_deadline = Instant::now() + Duration::from_millis(2);
         let mut interaction_budget = InteractionBudget::new();
         loop {
@@ -375,6 +394,11 @@ impl<R: tokio::io::AsyncRead + Unpin> Worker<'_, R> {
             Incoming::Download(value) => return self.download_completed(value).await,
             Incoming::ReadRemoteFile(read) => return Ok(self.read_remote_file(read)),
             Incoming::DownloadTimedOut => {
+                if let Some((id, _)) = self.clipboard.pending_sizes {
+                    let mut outputs = self.session.cancel_remote_files(id)?;
+                    outputs.extend(self.session.request_clipboard()?);
+                    return Ok(Step::Outputs(outputs));
+                }
                 let error = self
                     .clipboard
                     .remote_files

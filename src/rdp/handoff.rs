@@ -54,19 +54,13 @@ impl Handoff {
         data: &[u8],
         #[cfg(feature = "rdp-enterprise")] sent: Option<&[u8]>,
     ) -> Result<Option<Self>> {
-        let mut header = data;
-        take(&mut header, 2)?;
-        let length = header.len();
-        if u16(&mut header)? != 0x400 || usize::from(u16(&mut header)?) != length {
-            return Err(RdpError::Protocol("server redirection header"));
-        }
-        let session_id = u32(&mut header)?;
-        let flags = u32(&mut header)?;
+        let packet = rustrdp::connection::ServerRedirection::parse(data)?;
+        let flags = packet.flags;
         if flags & 0x80 != 0 && flags & 0x1000 == 0 {
             return Ok(None); // LB_NOREDIRECT is informational.
         }
         if flags & 0x4000 != 0 {
-            return Delegation::parse(header, session_id, flags)
+            return Delegation::parse(packet.fields, packet.session_id, flags)
                 .map(Self::RdsTls)
                 .map(Some);
         }
@@ -76,12 +70,12 @@ impl Handoff {
         ));
         #[cfg(feature = "rdp-enterprise")]
         {
-            let Some(broker) = rustrdp::connection::BrokerRedirection::parse_for_route(data, sent)?
+            let Some(broker) = rustrdp::connection::BrokerRedirection::from_packet(packet, sent)?
             else {
                 return Ok(None);
             };
             Ok(Some(Self::Broker {
-                session_id,
+                session_id: broker.session_id,
                 targets: broker.targets,
                 username: broker.username,
                 domain: broker.domain,
@@ -263,10 +257,6 @@ fn take<'a>(data: &mut &'a [u8], length: usize) -> Result<&'a [u8]> {
     *data = rest;
     Ok(value)
 }
-fn u16(data: &mut &[u8]) -> Result<u16> {
-    let bytes = take(data, 2)?;
-    Ok(u16::from_le_bytes([bytes[0], bytes[1]]))
-}
 fn u32(data: &mut &[u8]) -> Result<u32> {
     let bytes = take(data, 4)?;
     Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
@@ -437,6 +427,18 @@ mod tests {
                 assert!(handoff.authentication.ends_with(&[3, 0, 0xff, 0, 1]));
             }
         }
+    }
+
+    #[test]
+    fn enhanced_redirection_padding_is_outside_the_delegated_fields() {
+        let (mut packet, cert) = packet(true, true);
+        packet.push(0x7f);
+        let Some(Handoff::RdsTls(target)) = BrokerSession::default().parse(&packet).unwrap() else {
+            panic!("expected the delegated target");
+        };
+        assert_eq!(target.certificate_pin, tls::fingerprint(&cert));
+        packet.push(0);
+        assert!(BrokerSession::default().parse(&packet).is_err());
     }
 
     #[test]

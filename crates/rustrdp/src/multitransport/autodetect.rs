@@ -12,6 +12,21 @@ pub struct NetworkCharacteristics {
     pub bandwidth: Option<u32>,
 }
 
+impl NetworkCharacteristics {
+    pub(crate) fn updated(mut self, kind: u16, mut data: Reader<'_>) -> Result<Self> {
+        if kind & 0x0040 != 0 {
+            self.base_rtt = Some(data.u32_le()?);
+        }
+        if kind & 0x0080 != 0 {
+            self.bandwidth = Some(data.u32_le()?);
+        }
+        self.average_rtt = Some(data.u32_le()?);
+        data.finish()?;
+        Ok(self)
+    }
+}
+
+#[derive(Clone, Copy)]
 struct Measurement {
     started: u64,
     sequence: u16,
@@ -58,6 +73,9 @@ impl BandwidthDetection {
         if subheaders.len() > 251 || payload_length > u16::MAX as usize {
             return Err(Error::Limit("tunnel bandwidth measurement"));
         }
+        // One EMT packet may contain several requests. Commit them together.
+        let mut active = self.measurement;
+        let mut characteristics = self.characteristics;
         let mut reader = Reader::new(subheaders);
         let mut replies = Vec::new();
         while !reader.is_empty() {
@@ -77,7 +95,7 @@ impl BandwidthDetection {
                     if (request == 0x0114) != (self.protocol == TransportProtocol::Lossy) {
                         return Err(Error::Invalid("bandwidth start transport"));
                     }
-                    self.measurement = Some(Measurement {
+                    active = Some(Measurement {
                         started: now_ms,
                         sequence,
                         bytes: 0,
@@ -89,7 +107,7 @@ impl BandwidthDetection {
                     if (request == 0x0629) != lossy {
                         return Err(Error::Invalid("bandwidth stop transport"));
                     }
-                    let Some(measurement) = self.measurement.as_ref() else {
+                    let Some(measurement) = active.as_ref() else {
                         // A lossy tunnel may have dropped the corresponding start.
                         if lossy {
                             continue;
@@ -110,22 +128,17 @@ impl BandwidthDetection {
                     response.extend_from_slice(&measurement.bytes.to_le_bytes());
                     replies.push(response);
                     if !lossy {
-                        self.measurement = None;
+                        active = None;
                     }
                 }
                 request @ (0x0840 | 0x0880 | 0x08c0) => {
-                    if request & 0x0040 != 0 {
-                        self.characteristics.base_rtt = Some(data.u32_le()?);
-                    }
-                    if request & 0x0080 != 0 {
-                        self.characteristics.bandwidth = Some(data.u32_le()?);
-                    }
-                    self.characteristics.average_rtt = Some(data.u32_le()?);
-                    data.finish()?;
+                    characteristics = characteristics.updated(request, data)?;
                 }
                 _ => return Err(Error::Unsupported("tunnel auto-detect request")),
             }
         }
+        self.characteristics = characteristics;
+        self.measurement = active;
         if let Some(measurement) = self.measurement.as_mut() {
             // Only HigherLayerData is counted; EMT headers are excluded by
             // MS-RDPBCGR 3.2.5.14, including all optional subheaders.
@@ -175,6 +188,20 @@ mod tests {
         let replies = detection.receive(&[6, 0, 2, 0, 0x29, 6], 0, 40).unwrap();
         assert_eq!(&replies[0][10..], &[10, 0, 0, 0, 100, 0, 0, 0]);
         assert!(detection.receive(&[6, 0, 2, 0, 0x29, 6], 0, 20).is_err());
+    }
+
+    #[test]
+    fn rejected_packet_preserves_metrics_and_active_measurement() {
+        let mut detection = BandwidthDetection::new(TransportProtocol::Reliable);
+        detection.receive(&[6, 0, 4, 0, 0x14, 0], 9, 100).unwrap();
+        let result = [14, 0, 0, 0, 0x40, 8, 10, 0, 0, 0, 20, 0, 0, 0];
+        detection.receive(&result, 10, 110).unwrap();
+        let before = detection.characteristics();
+        let invalid = [6, 0, 5, 0, 0x29, 4, 10, 0, 6, 0, 0x40, 8, 99, 0, 0, 0];
+        assert!(detection.receive(&invalid, 30, 120).is_err());
+        assert_eq!(detection.characteristics(), before);
+        let replies = detection.receive(&[6, 0, 7, 0, 0x29, 4], 0, 140).unwrap();
+        assert_eq!(&replies[0][10..], &[40, 0, 0, 0, 19, 0, 0, 0]);
     }
 
     #[test]

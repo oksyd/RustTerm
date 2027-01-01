@@ -441,6 +441,9 @@ fn bandwidth_friendly_avc_offer_leaves_chroma_mode_to_the_server() {
         assert_eq!(caps.u32_le().unwrap(), 4);
         let flags = caps.u32_le().unwrap();
         assert_eq!(flags & 0x40, 0, "AVC444 preference in version {version:#x}");
+        if version == 0x0008_0105 {
+            assert_eq!(flags, 0x12, "RDP 8.1 AVC420 with SMALL_CACHE");
+        }
         let confirm = [version, 4, flags]
             .into_iter()
             .flat_map(u32::to_le_bytes)
@@ -1485,10 +1488,16 @@ fn unknown_commands_leave_negotiation_and_framing_checks_intact() {
         !gfx.receive(&message([unknown.clone()]), &mut output, |_, _| Ok(()))
             .unwrap()
     );
-    assert_eq!(
-        gfx.receive(&message([start(7)]), &mut output, |_, _| Ok(())),
-        Err(Error::Invalid("graphics before capabilities"))
+    // Neither the early frame nor the early reset may change the desktop.
+    assert!(
+        !gfx.receive(
+            &message([start(7), reset(3, 3)]),
+            &mut output,
+            |_, _| panic!("unexpected frame before negotiation")
+        )
+        .unwrap()
     );
+    assert_eq!((output.width(), output.height()), (2, 2));
 
     let (mut gfx, mut output) = setup();
     let mut truncated = unknown;
@@ -1504,6 +1513,60 @@ fn unknown_commands_leave_negotiation_and_framing_checks_intact() {
     assert_eq!(
         gfx.receive(&message([pdu(0x18, &[0; 26])]), &mut output, |_, _| Ok(())),
         Err(Error::Invalid("unnegotiated RemoteApp mapping"))
+    );
+}
+
+#[test]
+fn unexpected_commands_do_not_discard_the_rest_of_a_graphics_message() {
+    let limits = Limits::default();
+    let mut gfx = Gfx::new(limits, true, BitmapCacheSize::Small);
+    let mut output = Graphics::new(2, 2, limits).unwrap();
+    let confirm = |v: u32| {
+        pdu(
+            19,
+            &[v, 4, 2]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+        )
+    };
+    let color = [51, 73, 97, 255];
+    let flagged = |mut pdu: Vec<u8>| {
+        pdu[2..4].copy_from_slice(&0x8000u16.to_le_bytes());
+        pdu
+    };
+    gfx.receive(
+        &message([
+            flagged(reset(4, 4)), // before confirmation
+            confirm(VERSION_107),
+            flagged(start(5)), // drawing must wait for RESET_GRAPHICS
+            reset(2, 2),
+            pdu(9, &[1, 0, 2, 0, 2, 0, 0x20]),
+            pdu(15, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            flagged(confirm(VERSION_81)), // duplicate confirmation cannot renegotiate the channel
+            flagged(gfx.capabilities()),  // client-to-server only
+            flagged(pdu(0x1234, &[0xaa])),
+            Gfx::acknowledge(5, 1, 0),
+            fill(color),
+        ]),
+        &mut output,
+        |event, _| {
+            assert!(matches!(
+                event,
+                FrameEvent::Reset {
+                    width: 2,
+                    height: 2
+                }
+            ));
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(gfx.version, Some(VERSION_107));
+    assert_eq!(output.pixels(), color.repeat(4));
+    assert_eq!(
+        gfx.receive(&message([flagged(start(6))]), &mut output, |_, _| Ok(())),
+        Err(Error::Invalid("graphics PDU header"))
     );
 }
 
@@ -2095,12 +2158,13 @@ fn persistent_cache_import_reuses_only_the_slots_selected_by_a_new_session() {
     )
     .unwrap();
     assert_eq!(output.pixels(), pixel.repeat(4));
-    assert!(
-        next.receive(&message([pdu(17, &[1, 0, 8, 0])]), &mut output, |_, _| Ok(
-            ()
-        ))
-        .is_err()
-    );
+    // The offer was already consumed. A duplicate reply cannot remap it.
+    next.receive(&message([pdu(17, &[1, 0, 8, 0])]), &mut output, |_, _| {
+        Ok(())
+    })
+    .unwrap();
+    assert!(next.cache.contains_key(&7));
+    assert!(!next.cache.contains_key(&8));
 }
 
 #[test]

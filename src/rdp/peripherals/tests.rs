@@ -40,6 +40,24 @@ async fn revoked_printers_reject_new_work() {
     assert_eq!(error.generation, 3);
     assert_eq!(error.completion_id, 17);
     assert_ne!(error.status, 0);
+    assert_eq!(error.data, [0; 4]);
+}
+
+#[cfg(feature = "rdp-enterprise")]
+#[test]
+fn unavailable_port_preserves_create_and_write_padding_but_not_drive_close_padding() {
+    for (major, size) in [(0, 5), (2, 4), (4, 5), (14, 4)] {
+        let request = DriveRequest {
+            generation: 3,
+            device_id: rustrdp::Peripheral::Serial("COM2".into()).id(),
+            completion_id: 17,
+            file_id: 0,
+            major,
+            minor: 0,
+            data: Vec::new(),
+        };
+        assert_eq!(failure(&request).data, vec![0; size]);
+    }
 }
 
 #[tokio::test]

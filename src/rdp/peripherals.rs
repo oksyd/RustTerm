@@ -304,18 +304,5 @@ impl Drop for Host {
 
 #[cfg(feature = "rdp-enterprise")]
 fn failure(request: &DriveRequest) -> DriveCompletion {
-    DriveCompletion {
-        generation: request.generation,
-        device_id: request.device_id,
-        completion_id: request.completion_id,
-        status: 0xc000009d, // STATUS_DEVICE_NOT_CONNECTED
-        data: vec![
-            0;
-            if matches!(request.major, 0 | 2 | 4 | 17) {
-                5
-            } else {
-                4
-            }
-        ],
-    }
+    request.device_not_connected()
 }

@@ -26,7 +26,6 @@ pub fn decode(req: &DriveRequest) -> Result<(Call, Completion)> {
         limit,
         code,
         output: Buffer::default(),
-        atr_capacity: 0,
         recv_protocol: None,
     };
     // AccessStartedEvent has a four-byte unused field instead of a serialized type.
@@ -93,6 +92,13 @@ impl<'a> Input<'a> {
             capacity: self.word()?,
         })
     }
+
+    // Lists, State, Status and GetAttrib also support a non-NULL size probe.
+    fn sized_output(&mut self) -> Result<Buffer> {
+        let mut output = self.output()?;
+        output.query |= output.capacity == 0;
+        Ok(output)
+    }
     fn padded(&mut self, n: usize) -> Result<&'a [u8]> {
         let bytes = self.0.take(n)?;
         self.0.skip(n.next_multiple_of(4) - n)?;
@@ -153,7 +159,7 @@ impl<'a> Input<'a> {
                 } else {
                     self.array_header(65536)?
                 };
-                r.output = self.output()?;
+                r.output = self.sized_output()?;
                 let context = self.handle()?;
                 let list = text(self.bytes(filter)?, code & 4 != 0)?;
                 if !list.is_empty() && !list.ends_with('\0') {
@@ -296,9 +302,9 @@ impl<'a> Input<'a> {
                 })
             }
             0x900c4 | 0x900c8 | 0x900cc => {
-                r.output = self.output()?;
+                r.output = self.sized_output()?;
                 if r.code != 0x900c4 {
-                    r.atr_capacity = self.word()?;
+                    self.0.skip(4)?; // MS-RDPESC 2.2.2.18: cbAtrLen is unused.
                 }
                 Ok(Call::Status(self.card()?))
             }
@@ -335,12 +341,16 @@ impl<'a> Input<'a> {
                     card: self.card()?,
                     code,
                     data: self.bytes(data)?.to_vec(),
-                    capacity: (r.output.capacity as usize).min(MAX_TRANSFER),
+                    capacity: if r.output.query {
+                        MAX_TRANSFER
+                    } else {
+                        (r.output.capacity as usize).min(MAX_TRANSFER)
+                    },
                 })
             }
             0x900d8 => {
                 let id = self.word()?;
-                r.output = self.output()?;
+                r.output = self.sized_output()?;
                 Ok(Call::GetAttribute {
                     card: self.card()?,
                     id,

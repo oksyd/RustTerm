@@ -27,6 +27,13 @@ collections, parse `connection::BrokerRedirection` and validate each target.
 The `gateway` module handles MS-TSGU messages and UDP authorization. The caller
 authenticates the gateway, enforces its resource policy and owns the sockets.
 
+When a remote clipboard descriptor omits a file size, the session queries the
+server before emitting `Event::ClipboardFiles`. Track the offer ID and remaining
+count with `Session::pending_clipboard_file_sizes`. If progress stalls, call
+`Session::cancel_remote_files` for that offer, then `Session::request_clipboard`
+to try the other formats. Send the resulting packets in order. A server that
+explicitly declines a file list or size query triggers this fallback automatically.
+
 ## Protocol coverage
 
 The effective capabilities depend on the selected features, profile and server response.
@@ -52,6 +59,11 @@ The release build runs protocol tests for the shipped feature set on Ubuntu and
 Windows, and minimal/all-feature suites on Ubuntu. Regression coverage includes
 the offline server transcript, truncation at every connection phase, capability
 selection, codec fixtures, channel framing and session lifecycle.
+
+The `freerdp_clipboard` test replays a recorded FreeRDP 3.33.1 session. It
+checks outgoing clipboard requests byte for byte and verifies file reads,
+text fallback after refusals and the next copy on the same connection.
+It runs offline without a FreeRDP installation or access to the system clipboard.
 
 Run the test suites from the crate directory.
 

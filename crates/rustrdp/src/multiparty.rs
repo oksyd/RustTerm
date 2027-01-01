@@ -126,7 +126,12 @@ impl Sharing {
                 .ok_or(Error::Invalid("multiparty order length"))?;
             let mut r = Reader::new(payload.take(usize::from(size))?);
             match kind {
-                1 => self.filter = r.u8()? & 1 != 0,
+                1 => {
+                    self.filter = r.u8()? & 1 != 0;
+                    // MS-RDPEMC 3.2.5.1.3 starts a fresh list even for the same filter.
+                    self.windows.clear();
+                    self.applications.clear();
+                }
                 2 => {
                     let id = r.u32_le()?;
                     self.applications.remove(&id);
@@ -200,8 +205,11 @@ impl Sharing {
                 interact: flags & 2 != 0,
             },
         )?;
-        if flags & 4 != 0 {
-            self.own = Some(id);
+        // MS-RDPEMC 3.1.5.3 and 3.2.5.2.1: a replacement without
+        // IS_PARTICIPANT identifies someone other than this client.
+        let own = flags & 4 != 0;
+        if own || self.own == Some(id) {
+            self.own = own.then_some(id);
             self.response = None;
         }
         Ok(())
@@ -277,6 +285,45 @@ mod tests {
             .receive(&[11, 0, 4, 0, 7, 0, 16, 0, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
             .unwrap();
         assert_eq!(sharing.status(), Status::default());
+    }
+
+    #[test]
+    fn replacement_participant_does_not_inherit_local_identity_or_permissions() {
+        let mut sharing = Sharing::default();
+        let mut participant = [8, 0, 16, 0, 7, 0, 0, 0, 1, 0, 0, 0, 5, 0, 0, 0];
+        sharing.receive(&participant).unwrap();
+        sharing
+            .receive(&[13, 0, 14, 0, 3, 0, 7, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        assert!(sharing.status().interactive);
+
+        participant[12] = 3; // MAY_VIEW | MAY_INTERACT, without IS_PARTICIPANT.
+        sharing.receive(&participant).unwrap();
+        assert!(sharing.participants()[&7].interact);
+        assert!(!sharing.status().joined);
+        assert!(!sharing.status().interactive);
+        assert_eq!(sharing.status().response, None);
+        assert!(sharing.request_control(true).is_err());
+    }
+
+    #[test]
+    fn filter_refresh_replaces_windows_and_applications_even_if_unchanged() {
+        let mut sharing = Sharing::default();
+        let filter = [1, 0, 5, 0, 1];
+        sharing.receive(&filter).unwrap();
+        sharing
+            .receive(&[
+                3, 0, 12, 0, 1, 0, 7, 0, 0, 0, 0, 0, 5, 0, 16, 0, 1, 0, 7, 0, 0, 0, 9, 0, 0, 0, 0,
+                0,
+            ])
+            .unwrap();
+        assert!(sharing.show_window(9).is_ok());
+
+        sharing.receive(&filter).unwrap();
+        assert!(sharing.show_window(9).is_err());
+        assert!(sharing.windows().is_empty());
+        assert!(sharing.applications().is_empty());
+        assert!(sharing.status().filtered);
     }
 
     #[test]

@@ -211,15 +211,6 @@ impl InputController {
         let (x, y) = state.input.position();
         let position = (x.min(info.width - 1), y.min(info.height - 1));
         state.release_candidates.position = position;
-        // Capabilities and dimensions can change across reactivation.
-        if !info.mouse_extended {
-            state.release_candidates.buttons.retain(|button| {
-                !matches!(
-                    button,
-                    super::MouseButton::Back | super::MouseButton::Forward
-                )
-            });
-        }
         let packets = state.release_candidates.encode(Input::ReleaseAll, info)?;
         state.input = InputState {
             position,

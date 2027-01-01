@@ -589,7 +589,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer = listener.local_addr().unwrap();
         let socket =
-            DesktopStream::Network(NetworkStream::Tcp(TcpStream::connect(peer).await.unwrap()));
+            DesktopStream::from(NetworkStream::Tcp(TcpStream::connect(peer).await.unwrap()));
         let route = Route::from_stream(&socket).unwrap();
         assert!(matches!(route, Some(Route::Direct(addr)) if addr == peer));
         let profile = RdpConfig::default();

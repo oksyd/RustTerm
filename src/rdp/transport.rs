@@ -238,8 +238,22 @@ struct Queue {
     packets: usize,
     bulk_bytes: usize,
     bulk_packets: usize,
-    failure: Option<RdpError>,
+    stopped: Option<WriterStop>,
     latency: RdpLatency,
+}
+
+enum WriterStop {
+    User,
+    Failed(RdpError),
+}
+
+impl WriterStop {
+    fn error(&self) -> RdpError {
+        match self {
+            Self::User => RdpError::Disconnected,
+            Self::Failed(error) => error.clone(),
+        }
+    }
 }
 
 struct ChannelQueue {
@@ -283,7 +297,7 @@ impl Writer {
                 packets: 0,
                 bulk_bytes,
                 bulk_packets,
-                failure: None,
+                stopped: None,
                 latency: RdpLatency::default(),
             }),
             ready: Notify::new(),
@@ -293,11 +307,14 @@ impl Writer {
         let (errors_tx, errors) = mpsc::channel(1);
         let task = tokio::spawn(async move {
             loop {
-                let next = worker
-                    .queue
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .pop();
+                let next = {
+                    let mut queue = worker.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    match queue.stopped {
+                        None => queue.pop(),
+                        Some(WriterStop::User) => break,
+                        Some(WriterStop::Failed(_)) => return,
+                    }
+                };
                 let Some(queued) = next else {
                     worker.ready.notified().await;
                     continue;
@@ -342,20 +359,21 @@ impl Writer {
                         }
                     }
                     Err(error) => {
-                        let pending = worker
-                            .queue
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .fail(error.clone());
-                        worker.available.notify_waiters();
+                        worker.stop(WriterStop::Failed(error.clone()));
                         if let Some(receipt) = queued.receipt {
                             let _ = receipt.send(Err(error.clone()));
                         }
-                        reject_receipts(pending, error.clone());
                         let _ = errors_tx.try_send(error);
                         return;
                     }
                 }
+            }
+            if write
+                .write(&rustrdp::connection::USER_DISCONNECT)
+                .await
+                .is_ok()
+            {
+                let _ = write.stream.shutdown().await;
             }
         });
         Self {
@@ -365,6 +383,22 @@ impl Writer {
             stage,
             errors,
         }
+    }
+
+    /// User close is best effort. Only the writer can finish an in-flight
+    /// packet without interleaving the disconnect PDU or truncating a TLS record.
+    pub async fn disconnect<R: AsyncRead + Unpin>(mut self, peer: Framed<R>) {
+        self.shared.stop(WriterStop::User);
+        self.shared.ready.notify_one();
+        // Let the peer send its final PDUs and TLS close_notify without
+        // resetting the socket. Bound both directions by one close deadline.
+        let _ = timeout(Duration::from_millis(250), async {
+            if (&mut self.task).await.is_ok() {
+                let mut remaining = peer.stream.take(MAX_PDU as u64);
+                let _ = tokio::io::copy(&mut remaining, &mut tokio::io::sink()).await;
+            }
+        })
+        .await;
     }
 
     pub fn sender(&self) -> WriterSender {
@@ -457,8 +491,8 @@ impl WriterSender {
                         .queue
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
-                    if let Some(error) = &queue.failure {
-                        return Err(error.clone());
+                    if let Some(reason) = &queue.stopped {
+                        return Err(reason.error());
                     }
                     let (byte_limit, packet_limit) = queue.limits(input_generation.is_some());
                     if packet.len() > byte_limit || packet_limit == 0 {
@@ -513,14 +547,7 @@ impl WriterSender {
 impl Drop for Writer {
     fn drop(&mut self) {
         self.task.abort();
-        let pending = self
-            .shared
-            .queue
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .fail(RdpError::Disconnected);
-        self.shared.available.notify_waiters();
-        reject_receipts(pending, RdpError::Disconnected);
+        self.shared.stop(WriterStop::Failed(RdpError::Disconnected));
     }
 }
 
@@ -565,7 +592,7 @@ impl Queue {
 
     fn finished(&mut self, bytes: usize, latency: Option<std::time::Duration>) {
         // Drop can abort the task while its write completes on another thread.
-        if self.failure.is_none() {
+        if self.stopped.is_none() {
             if let Some(channel) = self.channels.pop_front()
                 && !channel.packets.is_empty()
             {
@@ -578,19 +605,26 @@ impl Queue {
             }
         }
     }
-
-    fn fail(&mut self, error: RdpError) -> VecDeque<ChannelQueue> {
-        self.failure = Some(error);
-        self.bytes = 0;
-        self.packets = 0;
-        std::mem::take(&mut self.channels)
-    }
 }
 
-fn reject_receipts(pending: VecDeque<ChannelQueue>, error: RdpError) {
-    for queued in pending.into_iter().flat_map(|channel| channel.packets) {
-        if let Some(receipt) = queued.receipt {
-            let _ = receipt.send(Err(error.clone()));
+impl Shared {
+    fn stop(&self, reason: WriterStop) {
+        let error = reason.error();
+        let pending = {
+            let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if queue.stopped.is_some() {
+                return;
+            }
+            queue.stopped = Some(reason);
+            queue.bytes = 0;
+            queue.packets = 0;
+            std::mem::take(&mut queue.channels)
+        };
+        self.available.notify_waiters();
+        for queued in pending.into_iter().flat_map(|channel| channel.packets) {
+            if let Some(receipt) = queued.receipt {
+                let _ = receipt.send(Err(error.clone()));
+            }
         }
     }
 }
@@ -696,6 +730,48 @@ mod tests {
             framed.write_packets(vec![vec![0; MAX_PDU + 1]]).await,
             Err(RdpError::Limit("outgoing transport packet"))
         ));
+    }
+
+    #[tokio::test]
+    async fn local_close_finishes_the_current_packet_then_disconnects_without_queued_data() {
+        let (client, mut server) = tokio::io::duplex(1);
+        let (input, output) = Framed::new(client).split();
+        let writer = Writer::new(output, Duration::from_secs(5));
+        let packet = channel_packet(1004, 1);
+        writer.enqueue(packet.clone(), None, None).await.unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), packet[0]);
+        let (tx, rx) = oneshot::channel();
+        writer
+            .enqueue(channel_packet(1004, 2), None, Some(tx))
+            .await
+            .unwrap();
+        let mut received = vec![packet[0]];
+        let ((), read) = tokio::join!(writer.disconnect(input), async {
+            server.read_to_end(&mut received).await?;
+            server.shutdown().await
+        },);
+        read.unwrap();
+        let disconnect = [3, 0, 0, 9, 2, 0xf0, 0x80, 0x21, 0x80];
+        assert_eq!(received, [packet.as_slice(), &disconnect].concat());
+        assert!(matches!(rx.await, Ok(Err(RdpError::Disconnected))));
+    }
+
+    #[tokio::test]
+    async fn user_disconnect_does_not_wait_for_a_stalled_peer() {
+        let (client, mut server) = tokio::io::duplex(1);
+        let (input, output) = Framed::new(client).split();
+        let writer = Writer::new(output, Duration::from_secs(5));
+        writer
+            .enqueue(channel_packet(1004, 1), None, None)
+            .await
+            .unwrap();
+        assert_eq!(server.read_u8().await.unwrap(), 3);
+        timeout(Duration::from_secs(1), writer.disconnect(input))
+            .await
+            .unwrap();
+        let mut remaining = Vec::new();
+        server.read_to_end(&mut remaining).await.unwrap();
+        assert_eq!(remaining, [0]);
     }
 
     #[tokio::test]

@@ -237,8 +237,8 @@ impl Channels {
         Ok(result)
     }
 
-    pub fn set_rail_support(&mut self, support: u32) {
-        self.rail.set_support(support);
+    pub fn configure_rail(&mut self, info: &crate::ConnectionInfo) {
+        self.rail.set_support(info.rail_support, info.reconnecting);
     }
 
     pub fn set_chunk_size(&mut self, size: usize) -> Result<()> {
@@ -374,6 +374,10 @@ impl Channels {
             .clipboard
             .request_file(offer_id, index, offset, length)?;
         self.events(id, actions)
+    }
+
+    pub fn pending_clipboard_file_sizes(&self) -> Option<(u64, usize)> {
+        self.clipboard.pending_file_sizes()
     }
 
     pub fn cancel_remote_files(&mut self, offer_id: u64) -> Result<Vec<ChannelEvent>> {
@@ -877,17 +881,22 @@ mod tests {
     }
 
     #[test]
-    fn dynamic_channel_capabilities_do_not_expose_the_channel_header() {
-        let mut channels = channels();
-        assert_eq!(
-            channels
-                .receive_parts(1005, 4, 3, &[0x50, 0, 1, 0])
-                .unwrap(),
-            [ChannelEvent::Send {
-                channel_id: 1005,
-                data: vec![4, 0, 0, 0, 3, 0, 0, 0, 0x50, 0, 1, 0],
-            }]
-        );
+    fn dynamic_channel_capabilities_report_the_client_maximum_without_show_protocol() {
+        for version in 1..=3 {
+            let mut request = vec![0x50, 0, version, 0];
+            if version >= 2 {
+                request.extend([0; 8]);
+            }
+            assert_eq!(
+                channels()
+                    .receive_parts(1005, request.len(), 3, &request)
+                    .unwrap(),
+                [ChannelEvent::Send {
+                    channel_id: 1005,
+                    data: vec![4, 0, 0, 0, 3, 0, 0, 0, 0x50, 0, 3, 0],
+                }]
+            );
+        }
     }
 
     #[test]

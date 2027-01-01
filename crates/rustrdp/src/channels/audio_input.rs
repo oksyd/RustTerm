@@ -25,7 +25,8 @@ pub enum CaptureEvent {
 #[derive(Default)]
 pub(super) struct AudioInput {
     version: Option<u32>,
-    formats: Vec<WaveFormat>,
+    // MS-RDPEAI 3.3.5.1.5: even an empty negotiated list is final for this DVC.
+    formats: Option<Vec<WaveFormat>>,
     request: Option<CaptureRequest>,
     index: u32,
     generation: u64,
@@ -54,41 +55,33 @@ impl AudioInput {
                 self.version = Some(version.min(2));
                 Ok(vec![Action::Send(packet(1, version.min(2)))])
             }
-            2 if self.version.is_some() && self.formats.is_empty() => {
+            2 if self.version.is_some() && self.formats.is_none() => {
                 let count = r.u32_le()?;
                 r.skip(4)?;
-                if count == 0 || count > 256 {
-                    return Err(Error::Limit("audio input formats"));
-                }
-                let mut encoded = Vec::new();
-                let mut formats = Vec::new();
-                for _ in 0..count {
-                    let bytes = r.remaining();
-                    if let Some(format) = WaveFormat::read(&mut r)?
-                        && format.capture_supported()
-                    {
-                        formats.push(format);
-                        encoded.extend_from_slice(&bytes[..bytes.len() - r.remaining_len()]);
-                    }
-                }
-                r.finish()?;
-                self.formats = formats;
-                let mut response = packet(2, self.formats.len() as u32);
+                let (formats, encoded) =
+                    WaveFormat::negotiate(&mut r, count as usize, WaveFormat::capture_supported)?;
+                // MS-RDPEAI 2.2.2.2: ignore ExtraData after the counted formats.
+                let mut response = packet(2, formats.len() as u32);
+                self.formats = Some(formats);
                 response.extend_from_slice(&(9 + encoded.len() as u32).to_le_bytes());
                 response.extend(encoded);
                 Ok(vec![Action::Send(vec![5]), Action::Send(response)])
             }
-            3 if !self.formats.is_empty() && self.request.is_none() => {
+            3 if self.formats.is_some() && self.request.is_none() => {
                 let frames = r.u32_le()?;
                 let index = r.u32_le()?;
-                // The optional capture hint does not override the negotiated wire format.
-                r.skip(16)?;
+                // MS-RDPEAI 2.2.2.3: validate the capture hint independently of the wire format.
+                let tag = r.u16_le()?;
+                r.skip(14)?;
                 let extra = usize::from(r.u16_le()?);
+                if tag == 0xfffe && extra != 22 {
+                    return Err(Error::Invalid("extensible capture format length"));
+                }
                 r.skip(extra)?;
                 r.finish()?;
                 self.open(index, frames, false)
             }
-            7 if self.ready && self.version == Some(2) => {
+            7 if self.ready => {
                 let index = r.u32_le()?;
                 r.finish()?;
                 let frames = self
@@ -101,11 +94,15 @@ impl AudioInput {
             _ => Ok(Vec::new()),
         }
     }
+    fn format(&self, index: u32) -> Result<WaveFormat> {
+        self.formats
+            .as_ref()
+            .and_then(|formats| formats.get(index as usize))
+            .copied()
+            .ok_or(Error::Invalid("audio input format index"))
+    }
     fn open(&mut self, index: u32, frames: u32, changing: bool) -> Result<Vec<Action>> {
-        let wire_format = *self
-            .formats
-            .get(index as usize)
-            .ok_or(Error::Invalid("audio input format index"))?;
+        let wire_format = self.format(index)?;
         let format = wire_format.pcm;
         if frames == 0
             || frames > format.sample_rate
@@ -132,7 +129,7 @@ impl AudioInput {
         ))])
     }
     pub fn confirm(&mut self, generation: u64, available: bool) -> Result<Vec<Action>> {
-        if self.request.is_none_or(|r| r.generation != generation) {
+        if self.ready || self.request.is_none_or(|r| r.generation != generation) {
             return Ok(Vec::new());
         }
         self.ready = available;
@@ -161,7 +158,7 @@ impl AudioInput {
             return Err(Error::Invalid("audio input sample count"));
         }
         if self.encoder.is_none() {
-            self.encoder = Some(CaptureEncoder::new(self.formats[self.index as usize])?);
+            self.encoder = Some(CaptureEncoder::new(self.format(self.index)?)?);
         }
         let encoded = self
             .encoder
@@ -190,7 +187,7 @@ impl AudioInput {
 
     pub fn close(&mut self) {
         self.version = None;
-        self.formats.clear();
+        self.formats = None;
         self.request = None;
         self.encoder = None;
         self.ready = false;
@@ -205,22 +202,99 @@ fn packet(kind: u8, value: u32) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn pcm_formats(rates: &[u32]) -> Vec<u8> {
+        let mut formats = packet(2, rates.len() as u32);
+        formats.extend(0u32.to_le_bytes());
+        for rate in rates {
+            formats.extend([1, 0, 1, 0]);
+            formats.extend(rate.to_le_bytes());
+            formats.extend((rate * 2).to_le_bytes());
+            formats.extend([2, 0, 16, 0, 0, 0]);
+        }
+        formats
+    }
+
     fn negotiated() -> AudioInput {
         let mut input = AudioInput::default();
         input.receive(&packet(1, 2)).unwrap();
-        let mut formats = packet(2, 1);
-        formats.extend_from_slice(&0u32.to_le_bytes());
-        formats.extend_from_slice(&1u16.to_le_bytes());
-        formats.extend_from_slice(&1u16.to_le_bytes());
-        formats.extend_from_slice(&16000u32.to_le_bytes());
-        formats.extend_from_slice(&32000u32.to_le_bytes());
-        formats.extend_from_slice(&2u16.to_le_bytes());
-        formats.extend_from_slice(&16u16.to_le_bytes());
-        formats.extend_from_slice(&0u16.to_le_bytes());
-        let actions = input.receive(&formats).unwrap();
+        let actions = input.receive(&pcm_formats(&[16000])).unwrap();
         assert!(matches!(&actions[0], Action::Send(bytes) if bytes == &[5]));
         input
     }
+    #[test]
+    fn formats_ignore_extra_data_only_after_all_declared_entries() {
+        let mut input = AudioInput::default();
+        input.receive(&packet(1, 2)).unwrap();
+        let mut formats = pcm_formats(&[16000]);
+        assert!(input.receive(&formats[..26]).unwrap().is_empty());
+        let mut expected = formats.clone();
+        expected[5..9].copy_from_slice(&27u32.to_le_bytes());
+        formats.extend([0xaa, 0xbb, 0xcc]);
+        assert!(matches!(input.receive(&formats).unwrap().as_slice(),
+            [Action::Send(incoming), Action::Send(reply)] if incoming == &[5] && reply == &expected));
+    }
+
+    #[test]
+    fn capture_bounds_the_reply_and_still_validates_every_offered_format() {
+        let mut input = AudioInput::default();
+        input.receive(&packet(1, 2)).unwrap();
+        let offered = pcm_formats(&[16000; 257]);
+        assert!(
+            input
+                .receive(&offered[..offered.len() - 1])
+                .unwrap()
+                .is_empty()
+        );
+        let mut expected = pcm_formats(&[16000; 256]);
+        let length = expected.len() as u32;
+        expected[5..9].copy_from_slice(&length.to_le_bytes());
+        assert!(matches!(input.receive(&offered).unwrap().as_slice(),
+            [Action::Send(_), Action::Send(reply)] if reply == &expected));
+    }
+
+    #[test]
+    fn an_empty_format_intersection_is_final_until_the_channel_reopens() {
+        let mut input = AudioInput::default();
+        let version = packet(1, 2);
+        let valid = pcm_formats(&[16000]);
+        input.receive(&version).unwrap();
+        let mut unsupported = valid.clone();
+        unsupported[9..11].copy_from_slice(&0x1234u16.to_le_bytes());
+        assert!(matches!(input.receive(&unsupported).unwrap().as_slice(),
+            [Action::Send(_), Action::Send(response)] if response == &[2, 0, 0, 0, 0, 9, 0, 0, 0]));
+        assert!(input.receive(&valid).unwrap().is_empty());
+        let mut open = packet(3, 320);
+        open.extend(0u32.to_le_bytes());
+        open.extend_from_slice(&valid[9..]);
+        assert!(input.receive(&open).unwrap().is_empty());
+
+        input.close();
+        assert!(input.receive(&valid).unwrap().is_empty());
+        input.receive(&version).unwrap();
+        input.receive(&valid).unwrap();
+        assert!(matches!(
+            input.receive(&open).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::Capture(CaptureEvent::Open(_)))]
+        ));
+    }
+
+    #[test]
+    fn open_checks_the_extensible_hint_before_requesting_capture() {
+        let mut input = negotiated();
+        let mut open = packet(3, 320);
+        open.extend(0u32.to_le_bytes());
+        open.extend(0xfffeu16.to_le_bytes());
+        open.extend_from_slice(&pcm_formats(&[48000])[11..]);
+        assert!(input.receive(&open).unwrap().is_empty());
+
+        open[25..27].copy_from_slice(&22u16.to_le_bytes());
+        open.extend([16, 0, 4, 0, 0, 0]);
+        open.extend([1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]);
+        assert!(matches!(input.receive(&open).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::Capture(CaptureEvent::Open(request)))]
+                if request.format.sample_rate == 16000 && request.generation == 1));
+    }
+
     #[test]
     fn capture_requires_explicit_confirmation_and_exact_sample_blocks() {
         let mut input = negotiated();
@@ -237,6 +311,9 @@ mod tests {
         let confirmed = input.confirm(request.generation, true).unwrap();
         assert!(matches!(&confirmed[0], Action::Send(bytes) if bytes == &packet(7,0)));
         assert!(matches!(&confirmed[1], Action::Send(bytes) if bytes == &packet(4,0)));
+        // A repeated device callback cannot replay OPEN_REPLY or revoke this stream.
+        assert!(input.confirm(request.generation, true).unwrap().is_empty());
+        assert!(input.confirm(request.generation, false).unwrap().is_empty());
         assert!(input.samples(request.generation, &[0; 639]).is_err());
         assert_eq!(
             input.samples(request.generation, &[0; 640]).unwrap().len(),
@@ -250,6 +327,35 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn version_one_can_switch_between_negotiated_pcm_formats() {
+        let mut input = AudioInput::default();
+        input.receive(&packet(1, 1)).unwrap();
+        input.receive(&pcm_formats(&[16000, 8000])).unwrap();
+        let initial = input.open(0, 320, false).unwrap();
+        let Action::Event(ChannelEvent::Capture(CaptureEvent::Open(first))) = initial[0] else {
+            panic!("initial capture")
+        };
+        input.confirm(first.generation, true).unwrap();
+        let change = packet(7, 1);
+        let actions = input.receive(&change).unwrap();
+        let [Action::Event(ChannelEvent::Capture(CaptureEvent::Open(next)))] = actions.as_slice()
+        else {
+            panic!("expected the new capture format")
+        };
+        assert_eq!(next.format.sample_rate, 8000);
+        assert!(
+            input
+                .samples(first.generation, &[0; 640])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            matches!(input.confirm(next.generation, true).unwrap().as_slice(),
+            [Action::Send(reply)] if *reply == change)
+        );
+    }
+
     #[test]
     fn a_format_change_cannot_replace_a_pending_open_or_bypass_its_refusal() {
         let mut input = negotiated();

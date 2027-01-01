@@ -257,7 +257,8 @@ pub enum RemoteAppEvent {
         start: bool,
         /// RAIL_WMSZ type: edges 1..8, mouse move 9, keyboard move/size 10..11.
         kind: u16,
-        /// Server-reported position, in desktop pixels.
+        /// At start, the pointer offset within the window for mouse moves (kind 9),
+        /// or the last mouse-down position otherwise. At end, the window's top-left corner.
         position: (i16, i16),
     },
     /// Server limits for interactive resizing.

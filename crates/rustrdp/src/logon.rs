@@ -1,4 +1,4 @@
-//! MS-RDPBCGR 2.2.10.1.1.4. A Winlogon notification is not a disconnect.
+//! MS-RDPBCGR 2.2.10.1.1. A Winlogon notification is not a disconnect.
 use crate::{Error, Result, wire::Reader};
 
 /// Action or dialog reported by the remote Winlogon process. The IDs on
@@ -48,6 +48,44 @@ impl LogonNotification {
             },
         })
     }
+}
+
+// Validate the two names without copying or retaining any identity data.
+fn name(field: &[u8], length: usize) -> Result<()> {
+    let bytes = field.get(..length).ok_or(Error::Truncated)?;
+    if !length.is_multiple_of(2) || !bytes.ends_with(&[0, 0]) {
+        return Err(Error::Invalid("logon name length or terminator"));
+    }
+    Ok(())
+}
+
+pub(crate) fn notification(kind: u32, mut data: Reader<'_>) -> Result<()> {
+    match kind {
+        0 => {
+            for width in [52, 512] {
+                let length = data.u32_le()? as usize;
+                name(data.take(width)?, length)?;
+            }
+            if !data.is_empty() {
+                data.skip(4)?; // Optional SessionId.
+            }
+        }
+        1 => {
+            // Section 4.3.1 excludes Pad from Size, section 2.2.10.1.1.2 includes it.
+            if data.u16_le()? != 1 || !matches!(data.u32_le()?, 18 | 576) {
+                return Err(Error::Invalid("long logon header"));
+            }
+            data.skip(4)?;
+            let lengths = [data.u32_le()?, data.u32_le()?];
+            data.skip(558)?;
+            for length in lengths {
+                name(data.take(length as usize)?, length as usize)?;
+            }
+        }
+        2 => data.skip(576)?, // Plain Notify contains only padding.
+        _ => return Err(Error::Invalid("logon information type")),
+    }
+    data.finish()
 }
 
 #[derive(Default)]

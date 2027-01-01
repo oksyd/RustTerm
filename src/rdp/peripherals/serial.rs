@@ -368,6 +368,8 @@ mod tests {
         assert_ne!(id, 0);
         let mut io = vec![0; 32];
         io[0] = 4;
+        // Ports have no file position. Both operations must ignore Offset.
+        io[4..12].fill(0xff);
         let data = b"\n\0\x03x";
         let mut write = io.clone();
         write.extend(data);

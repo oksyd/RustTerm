@@ -16,6 +16,42 @@ pub fn parse_redirection_negotiation_response(packet: &[u8]) -> Result<Negotiati
     super::NegotiationMode::RdsTls.response(packet)
 }
 
+/// Header and bounded fields of an authenticated server redirection.
+/// The fields can contain credentials. Do not log them.
+pub struct ServerRedirection<'a> {
+    /// Session identifier on the target server.
+    pub session_id: u32,
+    /// MS-RDPBCGR 2.2.13.1 RedirFlags, interpreted by the handoff mechanism.
+    pub flags: u32,
+    /// Flag-dependent fields and optional inner padding.
+    pub fields: &'a [u8],
+}
+
+impl<'a> ServerRedirection<'a> {
+    /// Parse the enhanced payload returned by a connector or active session.
+    ///
+    /// # Errors
+    /// Rejects an invalid packet identifier, truncation or inconsistent length.
+    pub fn parse(data: &'a [u8]) -> Result<Self> {
+        let mut reader = Reader::new(data);
+        // MS-RDPBCGR 2.2.13.3.1: pad2Octets and optional pad1Octet
+        // surround the packet and are both excluded from its Length.
+        reader.skip(2)?;
+        if reader.u16_le()? != 0x0400 {
+            return Err(Error::Invalid("server redirection header"));
+        }
+        let length = usize::from(reader.u16_le()?);
+        if length < 12 || !matches!(data.len().checked_sub(2 + length), Some(0 | 1)) {
+            return Err(Error::Invalid("server redirection length"));
+        }
+        Ok(Self {
+            session_id: reader.u32_le()?,
+            flags: reader.u32_le()?,
+            fields: reader.take(length - 12)?,
+        })
+    }
+}
+
 pub(crate) fn payload(
     packet: &[u8],
     io_channel: u16,

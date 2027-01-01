@@ -65,7 +65,8 @@ impl Serial {
                 self.active = None;
                 Ok(vec![0; 4])
             }
-            3 | 4 if length > LIMIT || header[4..12] != [0; 8] => Err(INVALID),
+            // MS-RDPESP 3.2.5.1.4–5. Serial I/O ignores the file offset.
+            3 | 4 if length > LIMIT => Err(INVALID),
             3 if payload.is_empty() => port.read(length),
             4 if length == payload.len() => port.write(payload),
             14 if word(header, 4)? as usize == payload.len() => {

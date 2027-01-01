@@ -42,8 +42,7 @@ impl LayoutRequest {
 
 pub(super) struct DisplayControl {
     limits: Limits,
-    max_area: Option<u128>,
-    max_monitors: u32,
+    server_limits: Option<(u32, u128)>,
     pending_layout: Option<LayoutRequest>,
     desktop_scale: u32,
 }
@@ -52,8 +51,7 @@ impl DisplayControl {
     pub(super) fn new(limits: Limits) -> Self {
         Self {
             limits,
-            max_area: None,
-            max_monitors: 0,
+            server_limits: None,
             pending_layout: None,
             desktop_scale: 100,
         }
@@ -64,12 +62,11 @@ impl DisplayControl {
         self.desktop_scale = desktop_scale;
     }
     pub(super) fn closed(&mut self) {
-        self.max_area = None;
-        self.max_monitors = 0;
+        self.server_limits = None;
     }
 
     pub(super) fn ready(&self) -> bool {
-        self.max_area.is_some()
+        self.server_limits.is_some()
     }
 
     pub(super) fn cancel_viewport(&mut self) {
@@ -105,11 +102,9 @@ impl DisplayControl {
         let factor_a = reader.u32_le()?;
         let factor_b = reader.u32_le()?;
         reader.finish()?;
-        if monitors == 0 || factor_a == 0 || factor_b == 0 {
-            return Err(Error::Invalid("display control capabilities"));
-        }
-        self.max_monitors = monitors;
-        self.max_area = Some(u128::from(monitors) * u128::from(factor_a) * u128::from(factor_b));
+        // MS-RDPEDISP 3.2.5: zero permits no layout until the next CAPS.
+        let area = u128::from(monitors) * u128::from(factor_a) * u128::from(factor_b);
+        self.server_limits = Some((monitors, area));
         let mut actions = vec![Action::Event(ChannelEvent::DisplayReady)];
         match self.send_layout() {
             Ok(update) => actions.extend(update),
@@ -119,20 +114,23 @@ impl DisplayControl {
     }
 
     fn check_server_limits(&self, monitors: &[Monitor]) -> Result<()> {
-        if self.max_monitors != 0 && monitors.len() as u32 > self.max_monitors {
+        let Some((max_monitors, max_area)) = self.server_limits else {
+            return Ok(());
+        };
+        if monitors.len() as u32 > max_monitors {
             return Err(Error::Limit("server monitor count"));
         }
         let area: u128 = monitors
             .iter()
             .map(|m| u128::from(m.width) * u128::from(m.height))
             .sum();
-        if self.max_area.is_some_and(|max| area > max) {
+        if area > max_area {
             return Err(Error::Limit("server display area"));
         }
         Ok(())
     }
     fn send_layout(&mut self) -> Result<Vec<Action>> {
-        if self.max_area.is_none() {
+        if !self.ready() {
             return Ok(Vec::new());
         }
         let Some(mut request) = self.pending_layout.take() else {
@@ -190,5 +188,42 @@ impl DisplayControl {
             )));
         }
         Ok(actions)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn caps(count: u32, a: u32, b: u32) -> Vec<u8> {
+        [5, 20, count, a, b].map(u32::to_le_bytes).concat()
+    }
+
+    #[test]
+    fn zero_display_limits_reject_only_the_layout_until_capabilities_change() {
+        let mut display = DisplayControl::new(Limits::default());
+        for limits in [caps(0, 1280, 720), caps(1, 0, 720), caps(1, 1280, 0)] {
+            display.closed();
+            assert!(!display.ready());
+            assert!(
+                display
+                    .layout(LayoutRequest::viewport(1280, 720, 100))
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(matches!(
+                display.receive(&limits).unwrap().as_slice(),
+                [
+                    Action::Event(ChannelEvent::DisplayReady),
+                    Action::Event(ChannelEvent::RequestRejected(Error::Limit(_)))
+                ]
+            ));
+            assert!(display.resize(800, 600).is_err());
+            assert!(matches!(
+                display.receive(&caps(1, 1280, 720)).unwrap().as_slice(),
+                [Action::Event(ChannelEvent::DisplayReady), Action::Send(layout), Action::Event(ChannelEvent::ViewportSubmitted(_))]
+                    if layout.len() == 56 && layout[28..32] == 1280u32.to_le_bytes()
+            ));
+        }
     }
 }

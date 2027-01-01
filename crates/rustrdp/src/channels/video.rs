@@ -74,6 +74,19 @@ impl Video {
         vec![event(Update::Reset)]
     }
 
+    pub(super) fn close(&mut self, channel: VideoChannel) -> Vec<Action> {
+        // MS-RDPEVOR 1.4, 2.1 and MS-RDPEGT 3.1.6: geometry has its own DVC.
+        // Losing its mappings hides the video without stopping its decoder.
+        // Conversely, ending video must preserve mappings on a live geometry DVC.
+        match channel {
+            VideoChannel::Geometry => vec![event(Update::Reset)],
+            VideoChannel::Control | VideoChannel::Data => std::mem::take(&mut self.presentations)
+                .into_keys()
+                .map(|id| event(Update::Stop(id)))
+                .collect(),
+        }
+    }
+
     pub(super) fn receive(&mut self, channel: VideoChannel, data: &[u8]) -> Result<Vec<Action>> {
         let mut reader = Reader::new(data);
         let size = reader.u32_le()? as usize;

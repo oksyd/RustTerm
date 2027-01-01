@@ -68,6 +68,86 @@ fn unicode_reader_lists_report_bytes_but_respect_the_character_capacity() {
 }
 
 #[test]
+fn zero_capacity_reader_and_attribute_calls_return_only_required_sizes() {
+    for (code, args, value, size) in [
+        (
+            0x24,
+            vec![4, 1, 0, 0, 4, 7],
+            Value::Names(vec!["A".into()]),
+            6,
+        ),
+        (
+            0x28,
+            vec![4, 1, 0, 0, 0, 0, 4, 7],
+            Value::Names(vec!["A".into()]),
+            3,
+        ),
+        (
+            0xd8,
+            vec![4, 1, 4, 2, 3, 0, 0, 4, 7, 4, 8],
+            Value::Bytes(vec![1, 2]),
+            2,
+        ),
+    ] {
+        let (_, reply) = decode(&request(code, &args)).unwrap();
+        let result = reply.complete(Ok(value));
+        assert_eq!(
+            &result.data[20..],
+            &[0, 0, 0, 0, size, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        );
+    }
+}
+
+#[test]
+fn control_length_queries_ignore_output_capacity_and_return_no_bytes() {
+    let args = [4, 1, 4, 2, 0x310000, 0, 0, 1, 0, 4, 7, 4, 8];
+    let (call, reply) = decode(&request(0xd4, &args)).unwrap();
+    assert!(matches!(
+        call,
+        Call::Control {
+            capacity: MAX_TRANSFER,
+            ..
+        }
+    ));
+    let result = reply.complete(Ok(Value::Bytes(vec![1, 2, 3])));
+    assert_eq!(
+        &result.data[20..32],
+        &[0, 3, 0].map(u32::to_le_bytes).concat()
+    );
+}
+
+#[test]
+fn attribute_length_queries_respect_the_ndr_range() {
+    let args = [4, 1, 4, 2, 3, 1, 0, 4, 7, 4, 8];
+    let (_, reply) = decode(&request(0xd8, &args)).unwrap();
+    let result = reply.complete(Ok(Value::Bytes(vec![0; 65537])));
+    assert_eq!(&result.data[20..24], &TOO_SMALL.to_le_bytes());
+}
+
+#[test]
+fn state_queries_atr_size_but_status_ignores_the_unused_atr_capacity() {
+    let status = || {
+        Value::Status(Status {
+            names: vec!["R".into()],
+            state: 6,
+            protocol: 2,
+            atr: vec![0x3b, 0],
+        })
+    };
+    let (_, reply) = decode(&request(0xc4, &[4, 1, 4, 2, 0, 0, 4, 7, 4, 8])).unwrap();
+    let state = reply.complete(Ok(status()));
+    assert_eq!(
+        &state.data[20..40],
+        &[0, 6, 2, 2, 0].map(u32::to_le_bytes).concat()
+    );
+    let (_, reply) = decode(&request(0xcc, &[4, 1, 4, 2, 0, 3, 0, 4, 7, 4, 8])).unwrap();
+    let status = reply.complete(Ok(status()));
+    assert_eq!(&status.data[20..24], &[0; 4]);
+    assert_eq!(&status.data[40..42], &[0x3b, 0]);
+    assert_eq!(&status.data[72..76], &2u32.to_le_bytes());
+}
+
+#[test]
 fn connection_and_transmission_decode_deferred_pointers_in_field_order() {
     let (_, reply) = decode(&request(0xb0, &[1, 4, 2, 2, 3, 2, 0, 2, 0x41, 4, 7])).unwrap();
     let handle = Card { context: 7, id: 88 };

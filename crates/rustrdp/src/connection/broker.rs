@@ -34,14 +34,20 @@ impl<'a> BrokerRedirection<'a> {
     /// server echoes the client's TSV URL, including on an informational PDU.
     /// Returns None for LB_NOREDIRECT.
     pub fn parse_for_route(data: &'a [u8], sent: Option<&[u8]>) -> Result<Option<Self>> {
-        let mut reader = Reader::new(data);
-        reader.skip(2)?;
-        let len = reader.remaining_len();
-        if reader.u16_le()? != 0x400 || usize::from(reader.u16_le()?) != len {
-            return Err(Error::Invalid("server redirection header"));
-        }
-        let session_id = reader.u32_le()?;
-        let flags = reader.u32_le()?;
+        Self::from_packet(super::ServerRedirection::parse(data)?, sent)
+    }
+
+    /// Interpret an already parsed handoff using the original X.224 route.
+    pub fn from_packet(
+        packet: super::ServerRedirection<'a>,
+        sent: Option<&[u8]>,
+    ) -> Result<Option<Self>> {
+        let super::ServerRedirection {
+            session_id,
+            flags,
+            fields,
+        } = packet;
+        let mut reader = Reader::new(fields);
         const NLA_FLAGS: u32 =
             0x1 | 0x2 | 0x4 | 0x8 | 0x20 | 0x100 | 0x200 | 0x800 | 0x80 | 0x1000 | 0x2000;
         if flags & !NLA_FLAGS != 0 || flags & 0x24 == 0x20 {
@@ -58,6 +64,11 @@ impl<'a> BrokerRedirection<'a> {
         let domain = field(8)?.map(read_name).transpose()?;
         let fqdn = field(0x100)?.map(read_name).transpose()?;
         let netbios = field(0x200)?.map(read_name).transpose()?;
+        if let Some(tsv_url) = field(0x1000)?
+            && (tsv_url.is_empty() || Some(tsv_url) != sent)
+        {
+            return Err(Error::Invalid("broker TSV URL echo"));
+        }
         let mut targets = Vec::new();
         for name in [fqdn, address, netbios].into_iter().flatten() {
             add_target(&mut targets, name)?;
@@ -72,11 +83,6 @@ impl<'a> BrokerRedirection<'a> {
                 add_target(&mut targets, read_name(read_field(&mut list)?)?)?;
             }
             list.finish()?;
-        }
-        if let Some(tsv_url) = field(0x1000)?
-            && (tsv_url.is_empty() || Some(tsv_url) != sent)
-        {
-            return Err(Error::Invalid("broker TSV URL echo"));
         }
         let informational = flags & 0x80 != 0;
         if !matches!(reader.remaining_len(), 0 | 8)
@@ -137,8 +143,10 @@ mod tests {
     #[test]
     fn broker_verifies_the_original_collection_even_for_informational_redirects() {
         let route = b"tsv://MS Terminal Services Plugin.1.Payroll";
-        let mut packet = vec![0, 0, 0, 4, 0, 0, 22, 0, 0, 0, 2, 0x30, 0, 0];
-        for field in [b"Cookie: msts=321\r\n".as_slice(), route] {
+        let mut packet = vec![0, 0, 0, 4, 0, 0, 22, 0, 0, 0, 2, 0x38, 0, 0];
+        // LB_CLIENT_TSV_URL precedes LB_TARGET_NET_ADDRESSES on the wire.
+        let addresses = b"\x01\0\0\0\x08\0\0\0:\0:\0\x31\0\0\0";
+        for field in [b"Cookie: msts=321\r\n".as_slice(), route, addresses] {
             packet.extend_from_slice(&(field.len() as u32).to_le_bytes());
             packet.extend_from_slice(field);
         }
@@ -151,6 +159,7 @@ mod tests {
             assert_eq!(next.is_none(), info);
             if let Some(next) = next {
                 assert_eq!(next.routing_token, Some(b"Cookie: msts=321\r\n".as_slice()));
+                assert_eq!(next.targets, ["::1"]);
             }
             let other = b"tsv://MS Terminal Services Plugin.1.payroll";
             assert!(BrokerRedirection::parse_for_route(&packet, Some(other)).is_err());
@@ -184,6 +193,20 @@ mod tests {
         let next = BrokerRedirection::parse(&pdu).unwrap();
         assert_eq!(next.targets, ["session.example", "192.0.2.1"]);
         assert!(next.routing_token.is_none());
+        // The one-byte outer pad in MS-RDPBCGR 4.6 is outside the inner
+        // Length. Its value, like that of the two leading bytes, is ignored.
+        let mut padded = pdu.clone();
+        padded[..2].copy_from_slice(&[0x5f, 0x59]);
+        padded.push(0xa5);
+        assert_eq!(
+            BrokerRedirection::parse(&padded).unwrap().targets,
+            next.targets
+        );
+        let mut wrong_kind = padded.clone();
+        wrong_kind[2..4].copy_from_slice(&0x0040u16.to_le_bytes());
+        assert!(BrokerRedirection::parse(&wrong_kind).is_err());
+        padded.push(0);
+        assert!(BrokerRedirection::parse(&padded).is_err());
         for end in 0..pdu.len() {
             assert!(BrokerRedirection::parse(&pdu[..end]).is_err());
         }

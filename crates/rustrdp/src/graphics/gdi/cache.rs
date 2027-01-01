@@ -132,9 +132,8 @@ impl<'a> Entry<'a> {
         };
         body.finish()?;
         if matches!(kind, 4 | 5 | 8) && flags & 0x800 != 0 {
-            if entry.index != 0x7fff {
-                return Err(Error::Invalid("cache waiting list index"));
-            }
+            // MS-RDPEGDI 2.2.2.2.1.2.3 and .8 require receivers to ignore
+            // cacheIndex for CBR2/CBR3_DO_NOT_CACHE and use the final slot.
             entry.index = last_slot(entry.cache)?;
             entry.key = None;
         }

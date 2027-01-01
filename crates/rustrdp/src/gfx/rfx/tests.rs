@@ -1,5 +1,14 @@
 use super::*;
 
+fn decode(stream: &[u8]) -> Result<Vec<u8>> {
+    let mut pixels = Vec::new();
+    Decoder::new().decode(stream, |_, _, tile, _| {
+        pixels.extend_from_slice(tile);
+        Ok(())
+    })?;
+    Ok(pixels)
+}
+
 #[test]
 fn microsoft_remotefx_tile_matches_the_decoded_reference() {
     // MS-RDPRFX 4.2.2/4.2.4 sample vectors, also carried by FreeRDP's
@@ -53,14 +62,6 @@ fn declared_block_lengths_keep_the_next_message_and_tile_payload_aligned() {
         extended.extend_from_slice(&[0xc0, 0xcc, 0xff]);
     }
 
-    let decode = |stream: &[u8]| {
-        let mut pixels = Vec::new();
-        Decoder::new().decode(stream, |_, _, tile, _| {
-            pixels.extend_from_slice(tile);
-            Ok(())
-        })?;
-        Ok::<_, Error>(pixels)
-    };
     let expected = decode(encoded).unwrap();
     assert_eq!(expected.len(), 64 * 64 * 4);
     assert_eq!(decode(&extended).unwrap(), expected);
@@ -84,13 +85,7 @@ fn declared_block_lengths_keep_the_next_message_and_tile_payload_aligned() {
 #[test]
 fn tileset_entropy_decodes_the_sample_when_the_context_names_the_other_algorithm() {
     let encoded = include_bytes!("../fixtures/rfx.bin");
-    let mut expected = Vec::new();
-    Decoder::new()
-        .decode(encoded, |_, _, pixels, _| {
-            expected.extend_from_slice(pixels);
-            Ok(())
-        })
-        .unwrap();
+    let expected = decode(encoded).unwrap();
     assert_eq!(expected.len(), 64 * 64 * 4);
     // Keep the published RLGR3 tileset and its payload intact. Only change
     // TS_RFX_CONTEXT::properties.et to the other supported value (RLGR1).
@@ -111,6 +106,24 @@ fn tileset_entropy_decodes_the_sample_when_the_context_names_the_other_algorithm
         })
         .unwrap();
     assert_eq!(count, 1);
+}
+
+#[test]
+fn ignored_transform_hints_do_not_override_the_remotefx_context() {
+    let encoded = include_bytes!("../fixtures/rfx.bin");
+    let expected = decode(encoded).unwrap();
+    assert_eq!(expected.len(), 64 * 64 * 4);
+    let mut sample = encoded.to_vec();
+    // Keep the context's DWT, and the tileset's RLGR3 entropy method.
+    sample[23..25].copy_from_slice(&0x0020u16.to_le_bytes());
+    sample[96..98].copy_from_slice(&0x1001u16.to_le_bytes());
+    sample[99] = 0;
+    assert_eq!(decode(&sample).unwrap(), expected);
+    sample[23] = 0;
+    assert_eq!(
+        decode(&sample),
+        Err(Error::Unsupported("RemoteFX transform"))
+    );
 }
 
 #[test]

@@ -17,7 +17,7 @@ const TRAINING: u8 = 6;
 const FORMATS: u8 = 7;
 const QUALITY: u8 = 12;
 const WAVE2: u8 = 13;
-const MAX_FORMATS: usize = 256;
+const CLIENT_VERSION: u16 = 8;
 const MAX_PENDING: usize = 64;
 
 /// An accepted signed 16-bit little-endian, interleaved PCM format.
@@ -63,7 +63,7 @@ pub enum AudioEvent {
         /// Right-channel setting: zero is silence and `u16::MAX` is full volume.
         right: u16,
     },
-    /// Finish queued playback and release its device. Formats remain negotiated.
+    /// Finish queued playback and release its device.
     Close,
 }
 
@@ -89,13 +89,20 @@ impl Confirmation {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaybackState {
+    Initial,
+    Active(u16),
+    Closed,
+}
+
 pub(super) struct Audio {
     playback: bool,
     max_message: usize,
     dynamic: bool,
     formats: Vec<WaveFormat>,
     decoder: Option<(usize, Decoder)>,
-    version: Option<u16>,
+    state: PlaybackState,
     wave: Option<WaveInfo>,
     next_token: u64,
     pending: BTreeMap<AudioToken, Confirmation>,
@@ -113,7 +120,7 @@ impl Audio {
             dynamic: false,
             formats: Vec::new(),
             decoder: None,
-            version: None,
+            state: PlaybackState::Initial,
             wave: None,
             next_token: 0,
             pending: BTreeMap::new(),
@@ -142,15 +149,28 @@ impl Audio {
         if data.len() > self.max_message {
             return Err(Error::Limit("audio message"));
         }
+        // MS-RDPEA 3.1.5: discard a malformed or out-of-sequence sound PDU.
+        // Resource limits and playback backpressure still reach the caller.
+        match self.receive_message(data, lossy) {
+            Err(Error::Truncated | Error::Invalid(_)) => Ok(Vec::new()),
+            result => result,
+        }
+    }
+
+    fn receive_message(&mut self, data: &[u8], lossy: bool) -> Result<Vec<Action>> {
         // SNDWAV has no SNDPROLOG: its first four bytes are zero padding and
         // replace the four samples bytes carried by the preceding SNDWAVINFO.
         // MS-RDPEA 2.1: the unreliable DVC carries samples only. A late
         // datagram must not consume state belonging to a reliable split WAVE.
-        if lossy && (data.first() != Some(&WAVE2) || self.version != Some(8)) {
+        if lossy && (data.first() != Some(&WAVE2) || self.state != PlaybackState::Active(8)) {
             return Ok(Vec::new());
         }
-        if !lossy && let Some(wave) = self.wave.take() {
-            if data.len() != wave.length || data.get(..4) != Some(&[0; 4]) {
+        // MS-RDPEA 3.2.5.2.1.1: abandon an incomplete block when a new PDU arrives.
+        if !lossy
+            && let Some(wave) = self.wave.take()
+            && data.starts_with(&[0; 4])
+        {
+            if data.len() != wave.length {
                 return Err(Error::Invalid("audio wave continuation"));
             }
             let mut pcm = data.to_vec();
@@ -166,10 +186,17 @@ impl Audio {
         }
         let mut reader = Reader::new(data);
         let kind = reader.u8()?;
+        // MS-RDPEA 3.2.5.2.1.7: CLOSE drains existing blocks. Only training
+        // and a fresh formats exchange are legal until playback restarts.
+        match self.state {
+            PlaybackState::Initial if kind != FORMATS => return Ok(Vec::new()),
+            PlaybackState::Closed if !matches!(kind, TRAINING | FORMATS) => return Ok(Vec::new()),
+            _ => {}
+        }
         reader.skip(1)?;
         let size = usize::from(reader.u16_le()?);
         if kind == WAVE {
-            if self.version.is_none() || size < 12 || data.len() != 16 {
+            if size < 12 || data.len() != 16 {
                 return Err(Error::Invalid("audio wave info"));
             }
             let timestamp = reader.u16_le()?;
@@ -194,10 +221,6 @@ impl Audio {
         if kind == FORMATS {
             return self.negotiate(reader);
         }
-        if self.version.is_none() {
-            // MS-RDPEA 3.1.5: ignore out-of-sequence messages.
-            return Ok(Vec::new());
-        }
         match kind {
             TRAINING => {
                 let fields = reader.take(4)?;
@@ -205,7 +228,7 @@ impl Audio {
                 Ok(vec![Action::Send(pdu(TRAINING, fields))])
             }
             WAVE2 => {
-                if self.version.is_none_or(|version| version < 8) {
+                if self.state != PlaybackState::Active(8) {
                     return Err(Error::Invalid("audio wave2 version"));
                 }
                 let timestamp = reader.u16_le()?;
@@ -229,6 +252,8 @@ impl Audio {
             }
             CLOSE => {
                 reader.finish()?;
+                self.state = PlaybackState::Closed;
+                self.formats.clear();
                 self.decoder = None;
                 Ok(vec![Action::Event(ChannelEvent::Audio(AudioEvent::Close))])
             }
@@ -253,25 +278,14 @@ impl Audio {
         reader.skip(1)?;
         let version = reader.u16_le()?;
         reader.skip(1)?;
-        if count > MAX_FORMATS {
-            return Err(Error::Limit("audio format count"));
-        }
         if version < 2 {
-            return Err(Error::Unsupported("audio protocol version"));
+            return Err(Error::Invalid("audio protocol version"));
         }
-        let mut formats = Vec::new();
-        let mut encoded = Vec::new();
-        for _ in 0..count {
-            let bytes = reader.remaining();
-            if let Some(format) = WaveFormat::read(&mut reader)?
-                && self.playback
-            {
-                formats.push(format);
-                encoded.extend_from_slice(&bytes[..bytes.len() - reader.remaining_len()]);
-            }
-        }
+        let (formats, encoded) = WaveFormat::negotiate(&mut reader, count, |_| self.playback)?;
         reader.finish()?;
-        let version = version.min(8);
+        // MS-RDPEA 3.1.1.1: each endpoint reports its own version. Only
+        // features supported by both endpoints can be used for this stream.
+        let version = version.min(CLIENT_VERSION);
         let mut body = Vec::with_capacity(20 + encoded.len());
         body.extend_from_slice(&(if self.playback { 3u32 } else { 0 }).to_le_bytes()); // ALIVE | VOLUME, no pitch.
         body.extend_from_slice(&u32::MAX.to_le_bytes());
@@ -279,18 +293,18 @@ impl Audio {
         body.extend_from_slice(&0u16.to_be_bytes()); // No separate legacy UDP port.
         body.extend_from_slice(&(formats.len() as u16).to_le_bytes());
         body.push(0);
-        body.extend_from_slice(&version.to_le_bytes());
+        body.extend_from_slice(&CLIENT_VERSION.to_le_bytes());
         body.push(0);
         body.extend_from_slice(&encoded);
         let mut actions = Vec::new();
-        if self.version.is_some() {
+        if matches!(self.state, PlaybackState::Active(_)) {
             actions.push(Action::Event(ChannelEvent::Audio(AudioEvent::Close)));
         }
         self.pending.clear();
         self.wave = None;
         self.formats = formats;
         self.decoder = None;
-        self.version = Some(version);
+        self.state = PlaybackState::Active(version);
         actions.push(Action::Send(pdu(FORMATS, &body)));
         if version >= 6 {
             actions.push(Action::Send(pdu(QUALITY, &[2, 0, 0, 0])));
@@ -580,7 +594,7 @@ mod tests {
                 sample_rate: 16000
             }
         );
-        assert!(audio.receive(&wave2(1, 5, 8, &[1, 2])).is_err());
+        assert!(audio.receive(&wave2(1, 5, 8, &[1, 2])).unwrap().is_empty());
     }
 
     #[test]
@@ -691,6 +705,54 @@ mod tests {
     }
 
     #[test]
+    fn close_drains_queued_audio_and_waits_for_new_formats_on_both_transports() {
+        for mut audio in [Audio::new(65539), Audio::dynamic(65539)] {
+            let list = formats(&[format(1, 2, 48000)]);
+            let wave = wave2(0, 12, 3, &[1, 2, 3, 4]);
+            audio.receive(&list).unwrap();
+            let pending = take_samples(audio.receive(&wave).unwrap());
+            assert!(matches!(
+                audio.receive(&pdu(CLOSE, &[])).unwrap().as_slice(),
+                [Action::Event(ChannelEvent::Audio(AudioEvent::Close))]
+            ));
+            assert!(audio.receive(&wave).unwrap().is_empty());
+            assert!(audio.receive_packet(&wave, true).unwrap().is_empty());
+            assert!(audio.receive(&pdu(VOLUME, &[0; 4])).unwrap().is_empty());
+            assert!(audio.receive(&pdu(CLOSE, &[])).unwrap().is_empty());
+            assert_eq!(audio.confirm(pending.token, 7).unwrap().len(), 1);
+            let training = pdu(TRAINING, &[1, 0, 0, 0]);
+            assert!(matches!(audio.receive(&training).unwrap().as_slice(),
+                [Action::Send(reply)] if reply == &training));
+            assert!(matches!(
+                audio.receive(&list).unwrap().as_slice(),
+                [Action::Send(_), Action::Send(_)]
+            ));
+            assert_eq!(
+                take_samples(audio.receive(&wave).unwrap()).data,
+                [1, 2, 3, 4]
+            );
+        }
+    }
+
+    #[test]
+    fn missing_split_wave_payload_does_not_swallow_the_next_block_or_close() {
+        let mut audio = ready();
+        let info = [WAVE, 0, 16, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 2, 3, 4];
+        audio.receive(&info).unwrap();
+        let next = wave2(0, 5, 2, &[4, 3, 2, 1]);
+        assert_eq!(
+            take_samples(audio.receive(&next).unwrap()).data,
+            [4, 3, 2, 1]
+        );
+        audio.receive(&info).unwrap();
+        assert!(matches!(
+            audio.receive(&pdu(CLOSE, &[])).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::Audio(AudioEvent::Close))]
+        ));
+        assert!(audio.receive(&[0; 8]).unwrap().is_empty());
+    }
+
+    #[test]
     fn renegotiation_does_not_acknowledge_a_new_block_with_an_old_token() {
         let mut audio = ready();
         let old = take_samples(audio.receive(&wave2(0, 5, 1, &[0; 4])).unwrap());
@@ -702,17 +764,65 @@ mod tests {
     }
 
     #[test]
-    fn malformed_audio_lengths_and_unaligned_samples_are_rejected() {
-        assert!(ready().receive(&wave2(0, 0, 0, &[1, 2])).is_err());
-        assert!(ready().receive(&[WAVE2, 0, 0, 0, 1]).is_err());
+    fn client_reports_its_own_version_without_enabling_newer_server_features() {
+        let mut audio = Audio::new(65539);
+        let mut offer = formats(&[format(1, 2, 48000)]);
+        offer[21..23].copy_from_slice(&5u16.to_le_bytes());
+        let actions = audio.receive(&offer).unwrap();
+        let [Action::Send(reply)] = actions.as_slice() else {
+            panic!("version 5 cannot receive a quality mode PDU");
+        };
+        assert_eq!(&reply[21..23], &8u16.to_le_bytes());
+        assert!(audio.receive(&wave2(0, 5, 1, &[0; 4])).unwrap().is_empty());
+    }
+
+    #[test]
+    fn playback_can_choose_a_format_beyond_the_first_256_server_entries() {
+        let mut audio = Audio::new(65539);
+        let mut offered = vec![format(0x1234, 1, 16000); 256];
+        let pcm = format(1, 1, 16000);
+        offered.push(pcm.clone());
+        assert!(
+            matches!(audio.receive(&formats(&offered)).unwrap().as_slice(),
+            [Action::Send(reply), Action::Send(_)] if reply[18..20] == [1, 0] && reply[24..] == pcm)
+        );
+        let samples = take_samples(audio.receive(&wave2(0, 1, 1, &[1, 2])).unwrap());
+        assert_eq!(samples.data, [1, 2]);
+    }
+
+    #[test]
+    fn invalid_version_and_format_count_leave_active_playback_untouched() {
         let mut audio = ready();
-        audio
-            .receive(&[WAVE, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4])
-            .unwrap();
-        assert!(audio.receive(&[0, 0, 0, 0]).is_err());
-        let mut truncated = formats(&[format(1, 2, 48000)]);
-        truncated.pop();
-        assert!(ready().receive(&truncated).is_err());
+        let mut no_version = formats(&[]);
+        no_version[21..23].fill(0);
+        let mut impossible_count = formats(&[]);
+        impossible_count[18..20].fill(0xff);
+        for malformed in [no_version, impossible_count] {
+            assert!(audio.receive(&malformed).unwrap().is_empty());
+            let wave = wave2(0, 0, 1, &[0; 4]);
+            assert_eq!(take_samples(audio.receive(&wave).unwrap()).data, [0; 4]);
+        }
+    }
+
+    #[test]
+    fn malformed_or_out_of_sequence_audio_does_not_interrupt_playback() {
+        let mut audio = Audio::new(65539);
+        let info = [WAVE, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4];
+        assert!(audio.receive(&info).unwrap().is_empty());
+        let mut list = formats(&[format(1, 2, 48000)]);
+        audio.receive(&list).unwrap();
+        list.pop();
+        for packet in [
+            &wave2(0, 0, 0, &[1, 2])[..],
+            &[WAVE2, 0, 0, 0, 1],
+            &info,
+            &[0; 4],
+            &list,
+        ] {
+            assert!(audio.receive(packet).unwrap().is_empty());
+        }
+        let samples = take_samples(audio.receive(&wave2(0, 0, 1, &[1, 2, 3, 4])).unwrap());
+        assert_eq!(samples.data, [1, 2, 3, 4]);
     }
 
     #[test]

@@ -168,7 +168,7 @@ mod tests {
             .await
             .unwrap();
             assert!(
-                Route::from_stream(&DesktopStream::Network(socket.unwrap()))
+                Route::from_stream(&DesktopStream::from(socket.unwrap()))
                     .unwrap()
                     .is_none()
             );
@@ -179,7 +179,7 @@ mod tests {
     async fn both_rdp_udp_modes_use_the_tunnels_exact_tcp_destination() {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let (stream, _tcp, server) = wireguard::tests::desktop().await;
-            let stream = DesktopStream::Network(stream);
+            let stream = DesktopStream::from(stream);
             let route = Route::from_stream(&stream).unwrap().unwrap();
             assert!(matches!(&route, Route::WireGuard(_, _)));
             for mode in [Mode::Reliable, Mode::Lossy] {

@@ -218,6 +218,7 @@ impl<'a, S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'stati
                 files,
                 downloads,
                 remote_files: None,
+                pending_sizes: None,
                 download_deadline,
                 progress,
                 progress_deadline,

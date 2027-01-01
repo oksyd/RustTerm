@@ -194,7 +194,7 @@ struct Worker {
 fn completion(request: &DriveRequest, result: IoResult<Vec<u8>>) -> DriveCompletion {
     let (status, data) = match result {
         Ok(data) => (0, data),
-        Err(status) => (status, error_body(request.major)),
+        Err(status) => (status, error_body(request)),
     };
     DriveCompletion {
         generation: request.generation,
@@ -448,7 +448,8 @@ impl Worker {
                         if handle.desired & 4 == 0 {
                             return Err(DENIED);
                         }
-                        let delete = data.u8()? != 0;
+                        // MS-RDPEFS 2.2.3.3.9 implies DeletePending for an empty buffer.
+                        let delete = length == 0 || data.u8()? != 0;
                         if delete && handle.path == "." {
                             return Err(DENIED);
                         }
@@ -753,10 +754,16 @@ fn sized(data: Vec<u8>) -> Vec<u8> {
     out.extend(data);
     out
 }
-fn error_body(major: u32) -> Vec<u8> {
+fn error_body(request: &DriveRequest) -> Vec<u8> {
+    // MS-RDPEFS 2.2.3.4.7 and 2.2.3.4.9 echo Length even for failed SETs.
+    if matches!(request.major, 6 | 11)
+        && let Some(length) = request.data.get(4..8)
+    {
+        return length.to_vec();
+    }
     vec![
         0;
-        if matches!(major, 0 | 2 | 4 | 17) {
+        if matches!(request.major, 0 | 2 | 4 | 17) {
             5
         } else {
             4

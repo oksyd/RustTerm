@@ -639,6 +639,7 @@ mod tests {
             frame_acknowledgements: false,
             refresh_rect_supported: false,
             rail_support: 0,
+            reconnecting: false,
             suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,

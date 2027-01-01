@@ -168,13 +168,11 @@ impl TouchInput {
                 let Ok(version) = input.u32_le() else {
                     return Ok(None);
                 };
-                let valid = match version {
-                    0x10000 | 0x10001 | 0x20000 => input.is_empty(),
-                    // V3 may include the optional four-byte supportedFeatures field.
-                    0x30000 => matches!(input.remaining_len(), 0 | 4),
-                    _ => false,
-                };
-                if !valid {
+                // MS-RDPEI 2.2.3.1: supportedFeatures is optional. Only V3
+                // negotiates multipen, even when an older offer includes it.
+                if !matches!(version, 0x10000 | 0x10001 | 0x20000 | 0x30000)
+                    || !matches!(input.remaining_len(), 0 | 4)
+                {
                     return Ok(None);
                 }
                 let features = if input.is_empty() { 0 } else { input.u32_le()? };
@@ -375,6 +373,24 @@ mod tests {
             assert_eq!(input.receive(sc).unwrap(), None);
         }
         assert_eq!(TouchInput::new(0).receive(SC_READY).unwrap(), None);
+    }
+
+    #[test]
+    fn optional_ready_features_cannot_upgrade_a_legacy_digitizer() {
+        let mut input = TouchInput::new(2);
+        input.pen_enabled = true;
+        for (version, pens) in [(0x10000u32, 0), (0x10001, 0), (0x20000, 1), (0x30000, 4)] {
+            input.reset();
+            let mut offer = SC_READY.to_vec();
+            offer[6..10].copy_from_slice(&version.to_le_bytes());
+            offer[2] = 13;
+            assert!(input.receive(&offer[..13]).unwrap().is_none());
+            offer[2] = 14;
+            let reply = input.receive(&offer).unwrap().unwrap();
+            assert_eq!(&reply[10..14], &version.to_le_bytes());
+            assert_eq!(reply[6], if pens == 4 { 5 } else { 1 });
+            assert_eq!(input.pen_capacity(), pens);
+        }
     }
 
     #[test]

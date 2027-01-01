@@ -132,6 +132,10 @@ impl Transfers {
         !self.jobs.is_empty()
     }
 
+    pub fn is_preparing(&self) -> bool {
+        self.preparing.is_some()
+    }
+
     pub async fn next(&mut self) -> Option<std::result::Result<Completed, JoinError>> {
         self.jobs.join_next().await
     }

@@ -18,7 +18,9 @@ mod redirection;
 #[cfg(feature = "enterprise")]
 pub use broker::{BrokerRedirection, broker_request};
 pub(crate) use redirection::payload as redirection_payload;
-pub use redirection::{parse_redirection_negotiation_response, redirection_request};
+pub use redirection::{
+    ServerRedirection, parse_redirection_negotiation_response, redirection_request,
+};
 
 pub(crate) use activation::{ActivationFinalizer, reactivate};
 pub(crate) use message_channel::{Message, MessageChannel};
@@ -28,6 +30,10 @@ use crate::{
     session::FrameCallback,
     wire::{self, Reader},
 };
+
+/// MS-RDPBCGR 3.1.5.1.1, MCS Disconnect Provider Ultimatum with
+/// rn-user-requested (3). Send once on local disconnect, then close the transport.
+pub const USER_DISCONNECT: [u8; 9] = [3, 0, 0, 9, 2, 0xf0, 0x80, 0x21, 0x80];
 
 /// Negotiated security layer for this RDP connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +278,7 @@ impl Connector {
         let packet = cookie.as_ref().map(crate::AutoReconnectCookie::packet);
         #[cfg(not(feature = "auto-reconnect"))]
         let packet = None;
+        self.info.reconnecting = packet.is_some();
         client_info(&self.config, &self.info, packet)
     }
 
@@ -379,6 +386,7 @@ impl Connector {
             frame_acknowledgements: false,
             refresh_rect_supported: false,
             rail_support: 0,
+            reconnecting: false,
             suppress_output_supported: false,
             message_channel_id: None,
             multitransport_flags: 0,
@@ -1102,20 +1110,24 @@ pub(crate) mod tests {
     }
 
     #[cfg(feature = "auto-reconnect")]
-    #[test]
-    fn reconnect_client_info_sends_only_the_derived_verifier_after_authentication() {
+    fn reconnect_cookie() -> crate::AutoReconnectCookie {
         let mut logon = Vec::from(608u16.to_le_bytes());
         for n in [1u32, 28, 28, 1, 42] {
             logon.extend_from_slice(&n.to_le_bytes());
         }
         logon.extend_from_slice(&[0x55; 16]);
         logon.extend_from_slice(&[0; 570]);
-        let cookie = crate::AutoReconnectCookie::from_logon(&logon)
+        crate::AutoReconnectCookie::from_logon(&logon)
             .unwrap()
-            .unwrap();
+            .unwrap()
+    }
+
+    #[cfg(feature = "auto-reconnect")]
+    #[test]
+    fn reconnect_client_info_sends_only_the_derived_verifier_after_authentication() {
         let mut connector = Connector::new(ClientConfig::default(), SecurityProtocol::HybridEx)
             .unwrap()
-            .with_reconnect_cookie(cookie);
+            .with_reconnect_cookie(reconnect_cookie());
         let initial = connector.start().unwrap();
         let response = connect_response_with_channels(Some(12), None);
         assert_eq!(connector.advance(&response).unwrap().packets.len(), 2);
@@ -1132,6 +1144,38 @@ pub(crate) mod tests {
         assert!(!initial.windows(16).any(|v| v == &response[14..]));
         assert!(!info.windows(16).any(|v| v == [0x55; 16]));
         assert!(connector.reconnect.is_none());
+    }
+
+    #[cfg(feature = "auto-reconnect")]
+    #[test]
+    fn rail_status_marks_only_a_connection_resumed_with_a_cookie() {
+        for resuming in [false, true] {
+            let config = ClientConfig {
+                auto_reconnect: true,
+                dynamic_resolution: false,
+                remote_app: Some(crate::remote_app::RemoteApp {
+                    program: "||calc".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let mut connector = Connector::new(config, SecurityProtocol::Hybrid).unwrap();
+            if resuming {
+                connector = connector.with_reconnect_cookie(reconnect_cookie());
+            }
+            let connector = license_connector(connector);
+            let mut session = Session::new(connector.config, connector.info).unwrap();
+            let handshake = indication_frame(
+                1002,
+                1005,
+                &[8, 0, 0, 0, 3, 0, 0, 0, 5, 0, 8, 0, 1, 0, 0, 0],
+            )
+            .unwrap();
+            let replies = session.process(&handshake).unwrap();
+            let expected = if resuming { 0x32 } else { 0x30 };
+            assert!(matches!(&replies[1], Event::Send(p)
+                if p.ends_with(&[11, 0, 8, 0, expected, 0, 0, 0])));
+        }
     }
 
     #[test]

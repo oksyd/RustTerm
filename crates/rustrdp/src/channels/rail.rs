@@ -6,6 +6,8 @@ use crate::{
     wire::Reader,
 };
 
+const EXEC_FLAGS: u16 = 0; // Literal arguments, no expansion or file translation.
+
 pub(super) struct Rail {
     application: Option<RemoteApp>,
     dimensions: (u16, u16),
@@ -14,6 +16,7 @@ pub(super) struct Rail {
     graphics: bool,
     keyboard: crate::KeyboardLayout,
     support: u32,
+    reconnecting: bool,
 }
 
 impl Rail {
@@ -25,12 +28,14 @@ impl Rail {
             result_received: false,
             graphics: config.graphics_pipeline,
             support: 1,
+            reconnecting: false,
             keyboard: config.desktop.keyboard,
         }
     }
 
-    pub fn set_support(&mut self, support: u32) {
+    pub fn set_support(&mut self, support: u32, reconnecting: bool) {
         self.support = support;
+        self.reconnecting = reconnecting;
     }
 
     fn input_profile(&self, profile: crate::remote_app::InputProfile) -> Result<Vec<Action>> {
@@ -78,7 +83,9 @@ impl Rail {
                     // The first client message MUST be a handshake. Build 0
                     // identifies a non-Windows implementation; no host data.
                     actions.push(Action::Send(pdu(5, &0u32.to_le_bytes())));
-                    let flags = 0x30u32 | u32::from(application.local_move_size);
+                    let flags = 0x30u32
+                        | u32::from(application.local_move_size)
+                        | (u32::from(self.reconnecting) << 1);
                     actions.push(Action::Send(pdu(0x0b, &flags.to_le_bytes())));
                     for (param, value) in [(0x25u32, 1), (0x100b, 1), (0x45, 0), (0x21, 0)] {
                         let mut bytes = param.to_le_bytes().to_vec();
@@ -108,14 +115,22 @@ impl Rail {
                     continue;
                 }
                 0x80 => {
-                    if self.result_received {
-                        return Err(Error::Invalid("duplicate RemoteApp launch result"));
-                    }
-                    let _flags = body.u16_le()?;
+                    let flags = body.u16_le()?;
                     let result = body.u16_le()?;
                     let status = body.u32_le()?;
                     body.skip(2)?;
-                    let _program = crate::remote_app::unicode(&mut body)?;
+                    let program = crate::remote_app::unicode(&mut body)?;
+                    body.finish()?;
+                    // MS-RDPERP 2.2.2.3.2 echoes both request fields. A missing
+                    // name remains unambiguous with a single outstanding launch.
+                    if flags != EXEC_FLAGS
+                        || (!program.is_empty() && program != application.program)
+                    {
+                        continue;
+                    }
+                    if self.result_received {
+                        return Err(Error::Invalid("duplicate RemoteApp launch result"));
+                    }
                     actions.push(Action::Event(ChannelEvent::RemoteApp(
                         RemoteAppEvent::ExecuteResult { result, status },
                     )));
@@ -125,26 +140,26 @@ impl Rail {
                     // Server system parameters are notifications, not instructions
                     // to change the local screen saver or lock policy.
                     match body.u32_le()? {
-                        0x11 | 0x77 => {
-                            if body.u8()? > 1 {
-                                return Err(Error::Invalid("RAIL boolean"));
-                            }
-                        }
+                        // MS-RDPERP 2.2.2.5.1 allows any nonzero byte for TRUE.
+                        0x11 | 0x77 => body.skip(1)?,
                         _ => return Err(Error::Unsupported("RAIL server system parameter")),
                     }
                 }
+                // MS-RDPERP 3.2.5.2.7 applies these orders only to local move/size.
+                9 | 0x0a if !application.local_move_size => continue,
                 9 => {
                     let window_id = body.u32_le()?;
-                    let start = body.u16_le()?;
+                    // MS-RDPERP 2.2.2.7.2: any nonzero UINT16 starts a move/size.
+                    let start = body.u16_le()? != 0;
                     let kind = body.u16_le()?;
                     let position = (body.u16_le()? as i16, body.u16_le()? as i16);
-                    if start > 1 || !(1..=11).contains(&kind) {
+                    if !(1..=11).contains(&kind) {
                         return Err(Error::Invalid("RAIL move/size"));
                     }
                     actions.push(Action::Event(ChannelEvent::RemoteApp(
                         RemoteAppEvent::LocalMoveSize {
                             window_id,
-                            start: start != 0,
+                            start,
                             kind,
                             position,
                         },
@@ -153,8 +168,21 @@ impl Rail {
                 0x0a => {
                     let window_id = body.u32_le()?;
                     body.skip(8)?; // maximized size/position
-                    let min = (body.u16_le()?, body.u16_le()?);
-                    let max = (body.u16_le()?, body.u16_le()?);
+                    // MS-RDPERP 2.2.2.7.1 uses signed dimensions. A negative
+                    // extent cannot be applied as a local window size.
+                    let mut extent = || body.u16_le().map(|n| n as i16);
+                    let (min_width, min_height, max_width, max_height) =
+                        (extent()?, extent()?, extent()?, extent()?);
+                    if min_width < 0
+                        || min_height < 0
+                        || max_width < min_width
+                        || max_height < min_height
+                    {
+                        body.finish()?;
+                        continue;
+                    }
+                    let min = (min_width as u16, min_height as u16);
+                    let max = (max_width as u16, max_height as u16);
                     actions.push(Action::Event(ChannelEvent::RemoteApp(
                         RemoteAppEvent::MinMax {
                             window_id,
@@ -236,7 +264,7 @@ fn execute(app: &RemoteApp) -> Result<Vec<u8>> {
         .iter()
         .map(|text| text.encode_utf16().flat_map(u16::to_le_bytes).collect())
         .collect();
-    let mut body = vec![0, 0]; // arguments are literal; no expansion or file translation
+    let mut body = EXEC_FLAGS.to_le_bytes().to_vec();
     for bytes in &strings {
         body.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
     }
@@ -315,12 +343,24 @@ mod tests {
     }
 
     #[test]
+    fn server_screen_saver_updates_accept_any_nonzero_byte_as_true() {
+        let mut rail = Rail::new(&config());
+        rail.receive(&[5, 0, 8, 0, 0, 0, 0, 0]).unwrap();
+        let updates = [
+            3, 0, 9, 0, 0x11, 0, 0, 0, 0xff, 3, 0, 9, 0, 0x77, 0, 0, 0, 2,
+        ];
+        assert!(rail.receive(&updates).unwrap().is_empty());
+        assert!(rail.receive(&[3, 0, 8, 0, 0x11, 0, 0, 0]).is_err());
+        assert!(rail.receive(&[3, 0, 10, 0, 0x77, 0, 0, 0, 1, 0]).is_err());
+    }
+
+    #[test]
     fn shell_and_ime_orders_follow_negotiation() {
         use crate::remote_app::{ImeStatus, InputProfile, TaskbarTab};
         let mut client = config();
         client.desktop.keyboard.layout = 0x10409;
         let mut rail = Rail::new(&client);
-        rail.set_support(0x1d);
+        rail.set_support(0x1d, false);
         let actions = rail.receive(&[5, 0, 8, 0, 0, 0, 0, 0]).unwrap();
         let packet = actions
             .iter()
@@ -362,7 +402,7 @@ mod tests {
             .command(RemoteAppCommand::InputProfile(profile))
             .unwrap();
         assert!(matches!(&out[..],[Action::Send(p),Action::Send(m)] if p.len()==46 && *m==message));
-        rail.set_support(1);
+        rail.set_support(1, false);
         assert!(
             rail.command(RemoteAppCommand::InputProfile(profile))
                 .unwrap()
@@ -383,6 +423,31 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(&actions[..],[Action::Send(p)] if p==&[6,0,16,0,7,0,0,0,4,0,0,0,3,2,0,0]));
+    }
+
+    #[test]
+    fn unrelated_launch_results_do_not_consume_the_requested_launch() {
+        let mut rail = Rail::new(&config());
+        rail.receive(&[5, 0, 8, 0, 0, 0, 0, 0]).unwrap();
+        let mut response = [
+            0x80, 0, 28, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 12, 0, b'|', 0, b'|', 0, b'c', 0, b'a',
+            0, b'l', 0, b'x', 0,
+        ];
+        assert!(rail.receive(&response).unwrap().is_empty());
+        response[26] = b'c';
+        response[4] = 8;
+        assert!(rail.receive(&response).unwrap().is_empty());
+        response[4] = 0;
+        response[6] = 0;
+        assert!(matches!(
+            rail.receive(&response).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::RemoteApp(
+                RemoteAppEvent::ExecuteResult {
+                    result: 0,
+                    status: 0
+                }
+            ))]
+        ));
     }
 
     #[test]
@@ -442,6 +507,66 @@ mod tests {
         let mut config = config();
         config.graphics_pipeline = true;
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn move_size_start_accepts_any_nonzero_16_bit_flag() {
+        let mut client = config();
+        client.remote_app.as_mut().unwrap().local_move_size = true;
+        let mut rail = Rail::new(&client);
+        rail.receive(&[5, 0, 8, 0, 0, 0, 0, 0]).unwrap();
+        let start = [9, 0, 16, 0, 42, 0, 0, 0, 0, 0x80, 9, 0, 7, 0, 8, 0];
+        assert!(matches!(
+            rail.receive(&start).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::RemoteApp(
+                RemoteAppEvent::LocalMoveSize {
+                    window_id: 42,
+                    start: true,
+                    kind: 9,
+                    position: (7, 8),
+                }
+            ))]
+        ));
+    }
+
+    #[test]
+    fn server_move_size_and_limits_require_local_move_size_support() {
+        let orders = [
+            9, 0, 16, 0, 42, 0, 0, 0, 1, 0, 9, 0, 0xf6, 0xff, 11, 0, 10, 0, 24, 0, 42, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 10, 0, 20, 0, 30, 0, 40, 0, 9, 0, 16, 0, 42, 0, 0, 0, 0, 0, 9, 0,
+            8, 0, 0xff, 0xff,
+        ];
+        let mut client = config();
+        let handshake = [5, 0, 8, 0, 0, 0, 0, 0];
+        let mut rail = Rail::new(&client);
+        rail.receive(&handshake).unwrap();
+        assert!(rail.receive(&orders).unwrap().is_empty());
+
+        client.remote_app.as_mut().unwrap().local_move_size = true;
+        let mut rail = Rail::new(&client);
+        rail.receive(&handshake).unwrap();
+        assert!(matches!(
+            rail.receive(&orders).unwrap().as_slice(),
+            [
+                Action::Event(ChannelEvent::RemoteApp(RemoteAppEvent::LocalMoveSize {
+                    window_id: 42,
+                    start: true,
+                    kind: 9,
+                    position: (-10, 11),
+                })),
+                Action::Event(ChannelEvent::RemoteApp(RemoteAppEvent::MinMax {
+                    window_id: 42,
+                    min: (10, 20),
+                    max: (30, 40),
+                })),
+                Action::Event(ChannelEvent::RemoteApp(RemoteAppEvent::LocalMoveSize {
+                    window_id: 42,
+                    start: false,
+                    kind: 9,
+                    position: (8, -1),
+                })),
+            ]
+        ));
     }
 
     #[test]

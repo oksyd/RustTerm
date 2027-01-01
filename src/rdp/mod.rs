@@ -1432,6 +1432,7 @@ impl RdpClient {
             }),
         };
         let mut redirection = protocol::RedirectionState {
+            stop: stop.clone(),
             reconnect,
             physical_layout: physical_layout.clone(),
             local_devices: devices,
@@ -1447,33 +1448,44 @@ impl RdpClient {
         };
         runtime.spawn(crate::connection_progress::Progress::inherit(async move {
             let _ = events_tx.send(RdpEvent::Connecting).await;
-            let result = tokio::select! {
-                biased;
-                _ = stop.cancelled() => Ok(()),
-                result = async {
-                    use crate::network::Route;
-                    let gateway = match route {
-                        Route::Ssh(ssh) => {
-                            // Stopping the desktop closes its SSH connection, never the reverse.
-                            let tunnel = open_ssh_tunnel(ssh, &events_tx, stop.child_token(), latency_tx).await?;
-                            redirection.tunnel = Some(protocol::Tunnel::Ssh(tunnel.clone()));
-                            Some(tunnel)
-                        }
-                        Route::Vpn(vpn) => {
-                            redirection.tunnel = Some(protocol::Tunnel::Vpn(vpn));
-                            None
-                        }
-                        Route::Direct => None,
-                    };
-                    let desktop = protocol::run(config, password, commands, &events_tx, frames_tx, presented, redirection);
-                    match gateway {
-                        Some(ssh) => run_over_ssh(ssh, desktop).await,
-                        None => desktop.await,
+            let result = async {
+                use crate::network::Route;
+                // Keep SSH alive until RDP has sent its final PDU.
+                let ssh_stop = CancellationToken::new();
+                let _guard = ssh_stop.clone().drop_guard();
+                let gateway = match route {
+                    Route::Ssh(ssh) => {
+                        let tunnel = while_open(
+                            &stop,
+                            open_ssh_tunnel(ssh, &events_tx, ssh_stop, latency_tx),
+                        )
+                        .await?;
+                        redirection.tunnel = Some(protocol::Tunnel::Ssh(tunnel.clone()));
+                        Some(tunnel)
                     }
-                } => result,
-            };
-            // Cancellation drops the socket even during TLS/NLA, writes, or a trust prompt.
+                    Route::Vpn(vpn) => {
+                        redirection.tunnel = Some(protocol::Tunnel::Vpn(vpn));
+                        None
+                    }
+                    Route::Direct => None,
+                };
+                let desktop = protocol::run(
+                    config,
+                    password,
+                    commands,
+                    &events_tx,
+                    frames_tx,
+                    presented,
+                    redirection,
+                );
+                match gateway {
+                    Some(ssh) => run_over_ssh(ssh, desktop).await,
+                    None => desktop.await,
+                }
+            }
+            .await;
             let event = match result {
+                _ if stop.is_cancelled() => RdpEvent::Disconnected,
                 Ok(()) => RdpEvent::Disconnected,
                 Err(error) => RdpEvent::Failed(error),
             };
@@ -1537,6 +1549,22 @@ fn create_runtime() -> std::io::Result<tokio::runtime::Runtime> {
         .thread_name("rustterm-rdp")
         .enable_all()
         .build()
+}
+
+// Pending setup, prompts and reconnects can be cancelled immediately.
+// An active desktop instead finishes the current write before disconnecting.
+fn while_open<'a, T>(
+    stop: &'a CancellationToken,
+    future: impl Future<Output = Result<T>> + 'a,
+) -> impl Future<Output = Result<T>> + 'a {
+    // The startup and activation futures carry large protocol state. Pin
+    // before wrapping so the cancellation path only moves a pointer.
+    let future = Box::pin(future);
+    async move {
+        stop.run_until_cancelled(future)
+            .await
+            .unwrap_or(Err(RdpError::Disconnected))
+    }
 }
 
 async fn run_over_ssh(
@@ -1886,7 +1914,7 @@ mod tests {
         assert!(commands.try_recv().is_err());
     }
 
-    fn microphone_connection(allowed: bool, paused: bool) -> (std::net::TcpListener, RdpHandle) {
+    fn pending_connection(allowed: bool, paused: bool) -> (std::net::TcpListener, RdpHandle) {
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let config = RdpConfig {
             host: "127.0.0.1".into(),
@@ -1909,9 +1937,36 @@ mod tests {
         (listener, handle)
     }
 
+    #[tokio::test]
+    async fn close_during_negotiation_closes_the_socket_without_an_mcs_disconnect() {
+        use tokio::io::AsyncReadExt;
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let (listener, mut handle) = pending_connection(false, false);
+            listener.set_nonblocking(true).unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            let request = rustrdp::connection::negotiation_request();
+            let mut bytes = vec![0; request.len()];
+            peer.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(bytes, request);
+            handle.close();
+            assert_eq!(peer.read(&mut bytes).await.unwrap(), 0);
+            assert!(matches!(
+                handle.events.recv().await,
+                Some(RdpEvent::Connecting)
+            ));
+            assert!(matches!(
+                handle.events.recv().await,
+                Some(RdpEvent::Disconnected)
+            ));
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn microphone_resume_cannot_override_a_disabled_profile() {
-        let (_listener, handle) = microphone_connection(false, false);
+        let (_listener, handle) = pending_connection(false, false);
         let result = handle.try_send(RdpCommand::SetMicrophoneEnabled(true));
         handle.close();
         assert_eq!(result, Err(RdpError::InvalidConfig));
@@ -1926,7 +1981,7 @@ mod tests {
 
     #[test]
     fn microphone_pause_applies_before_handshake_and_allows_explicit_resume() {
-        let (_listener, handle) = microphone_connection(true, true);
+        let (_listener, handle) = pending_connection(true, true);
         let enabled = &handle.sender.control.microphone_enabled;
         assert!(!enabled.load(Ordering::Acquire));
         handle.try_send(RdpCommand::SetLocked(true)).unwrap();

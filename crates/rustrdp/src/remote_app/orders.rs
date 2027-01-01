@@ -54,10 +54,8 @@ impl Windows {
                 0x0100_0000 => self.window(flags, &mut order, &mut events)?,
                 0x0200_0000 => self.notification(flags, &mut order, &mut events)?,
                 0x0400_0000 => {
-                    if flags & 1 != 0 {
-                        self.windows.clear();
-                        self.notifications.clear();
-                        events.push(RemoteAppEvent::Suspended);
+                    let desktop = if flags & 1 != 0 {
+                        RemoteAppEvent::Suspended
                     } else {
                         let active_window = if flags & 0x20 != 0 {
                             Some(order.u32_le()?)
@@ -74,26 +72,39 @@ impl Windows {
                         } else {
                             None
                         };
-                        events.push(RemoteAppEvent::Desktop {
+                        RemoteAppEvent::Desktop {
                             active_window,
                             z_order,
-                        });
+                        }
+                    };
+                    // MS-RDPERP 3.2.5.1.8. Retire native windows and GFX mappings
+                    // on a non-monitored desktop or HOOKED with ARC_BEGAN.
+                    if flags & 1 != 0 || flags & 0x0a == 0x0a {
+                        order.finish()?;
+                        events.extend(self.windows.keys().copied().map(RemoteAppEvent::Deleted));
+                        events.extend(
+                            self.notifications
+                                .keys()
+                                .copied()
+                                .map(RemoteAppEvent::NotificationDeleted),
+                        );
+                        self.windows.clear();
+                        self.notifications.clear();
                     }
+                    events.push(desktop);
                 }
                 _ => return Err(Error::Invalid("window order type")),
             }
             order.finish()?;
-            if events.len() > before {
-                event_bytes += match events.last() {
-                    Some(RemoteAppEvent::Window(w)) => {
+            for event in &events[before..] {
+                event_bytes += match event {
+                    RemoteAppEvent::Window(w) => {
                         256 + w.title.len()
                             + 16 * (w.window_rects.len()
                                 + w.visibility.as_ref().map_or(0, Vec::len))
                     }
-                    Some(RemoteAppEvent::Notification(n)) => n.bytes() + 128,
-                    Some(RemoteAppEvent::WindowIcon { image: Some(i), .. }) => {
-                        i.pixels().len() + 64
-                    }
+                    RemoteAppEvent::Notification(n) => n.bytes() + 128,
+                    RemoteAppEvent::WindowIcon { image: Some(i), .. } => i.pixels().len() + 64,
                     _ => 2048,
                 };
                 if event_bytes > 4 * 1024 * 1024 {
@@ -124,8 +135,10 @@ impl Windows {
             return Ok(());
         }
         if flags & 0x2000_0000 != 0 {
-            self.windows.remove(&id);
-            events.push(RemoteAppEvent::Deleted(id));
+            r.finish()?;
+            if self.windows.remove(&id).is_some() {
+                events.push(RemoteAppEvent::Deleted(id));
+            }
             return Ok(());
         }
         let known = flags & 0x1000_0000 != 0 || self.windows.contains_key(&id);
@@ -294,8 +307,9 @@ impl Windows {
         };
         if flags & 0x2000_0000 != 0 {
             r.finish()?;
-            self.notifications.remove(&id);
-            events.push(RemoteAppEvent::NotificationDeleted(id));
+            if self.notifications.remove(&id).is_some() {
+                events.push(RemoteAppEvent::NotificationDeleted(id));
+            }
             return Ok(());
         }
         let mut icon = if flags & 0x1000_0000 != 0 {
@@ -383,11 +397,15 @@ pub(crate) mod tests {
         assert_eq!(changed.visibility, initial.visibility);
         // MS-RDPERP 4.1.1.2 deletion layout.
         let deleted = order(0x2100_0000, &[42, 0, 0, 0]);
+        let malformed = order(0x2100_0000, &[42, 0, 0, 0, 1]);
+        assert!(windows.receive(&malformed, false).is_err());
+        assert!(windows.contains(42));
         assert_eq!(
             windows.receive(&deleted, false).unwrap(),
             [RemoteAppEvent::Deleted(42)]
         );
         assert!(!windows.contains(42));
+        assert!(windows.receive(&deleted, false).unwrap().is_empty());
         assert!(windows.receive(&renamed, false).unwrap().is_empty());
     }
 
@@ -477,6 +495,12 @@ pub(crate) mod tests {
                 .unwrap(),
             [NotificationDeleted(id)]
         );
+        assert!(
+            windows
+                .receive(&order(0x2200_0000, &header), false)
+                .unwrap()
+                .is_empty()
+        );
         let mut invalid = new.clone();
         invalid[20..22].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(
@@ -487,7 +511,29 @@ pub(crate) mod tests {
         assert!(!windows.has_notification(id));
         windows.receive(&created(), false).unwrap();
         windows.receive(&order(0x5200_0009, &new), false).unwrap();
-        windows.receive(&order(0x0400_0001, &[]), false).unwrap();
+        let truncated = order(0x0400_003a, &[43, 0, 0, 0, 1]);
+        assert!(windows.receive(&truncated, false).is_err());
+        assert!(windows.has_notification(id));
+        let reset = order(0x0400_003a, &[43, 0, 0, 0, 1, 43, 0, 0, 0]);
+        assert_eq!(
+            windows.receive(&reset, false).unwrap(),
+            [
+                Deleted(42),
+                NotificationDeleted(id),
+                Desktop {
+                    active_window: Some(43),
+                    z_order: Some(vec![43])
+                },
+            ]
+        );
+        assert!(!windows.has_notification(id));
+        assert!(windows.snapshot().is_empty());
+        windows.receive(&created(), false).unwrap();
+        windows.receive(&order(0x5200_0009, &new), false).unwrap();
+        assert_eq!(
+            windows.receive(&order(0x0400_0001, &[]), false).unwrap(),
+            [Deleted(42), NotificationDeleted(id), Suspended]
+        );
         assert!(!windows.has_notification(id));
         assert!(windows.snapshot().is_empty());
     }

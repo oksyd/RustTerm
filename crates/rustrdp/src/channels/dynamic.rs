@@ -233,8 +233,10 @@ impl DynamicChannels {
                 _ => return Err(Error::Unsupported("dynamic channel version")),
             }
             reader.finish()?;
+            // MS-RDPEDYC 3.2.3.1: advertise our maximum, but only use
+            // compression when the server also supports version 3.
             self.version = version;
-            return Ok(vec![control(vec![0x50, 0, version as u8, 0], origin)]);
+            return Ok(vec![control(vec![0x50, 0, 3, 0], origin)]);
         }
         if self.version == 0 {
             return Err(Error::Invalid("dynamic channel before capabilities"));
@@ -400,11 +402,9 @@ impl DynamicChannels {
         if self.channels.iter().any(|channel| channel.id == id) {
             return Err(Error::Invalid("duplicate dynamic channel ID"));
         }
-        if name.is_empty()
-            || name.len() > 256
-            || name.last() != Some(&0)
-            || name[..name.len() - 1].contains(&0)
-        {
+        // MS-RDPEDYC 2.2.2.1 bounds the remote name by the CREATE PDU.
+        // The local listener registration limit does not apply to peer names.
+        if name.last() != Some(&0) || name[..name.len() - 1].contains(&0) {
             return Err(Error::Invalid("dynamic channel name"));
         }
         let listener = self
@@ -518,9 +518,9 @@ impl DynamicChannels {
                 }
             }
             #[cfg(feature = "graphics")]
-            Kind::Video(_) => {
+            Kind::Video(kind) => {
                 if let Some(video) = &mut self.video {
-                    actions.extend(video.reset());
+                    actions.extend(video.close(kind));
                 }
             }
         }
@@ -824,13 +824,22 @@ fn control(data: Vec<u8>, protocol: Option<TransportProtocol>) -> Action {
     }
 }
 
-fn data_block(mut packet: Vec<u8>, bytes: &[u8], compress: bool) -> Vec<u8> {
-    if compress && let Some(encoded) = crate::zgfx::encode_lite(bytes) {
+fn data_block(mut packet: Vec<u8>, bytes: &mut &[u8], compress: bool) -> Vec<u8> {
+    let capacity = MAX_DVC_PDU - packet.len();
+    // MS-RDPEDYC 2.2.3.3 and 2.2.3.4 reserve two bytes for RDP8-Lite
+    // framing. A plain DATA_FIRST must still fill the PDU (2.2.3.1).
+    let candidate = bytes.len().min(capacity - 2);
+    let consumed = if compress && let Some(encoded) = crate::zgfx::encode_lite(&bytes[..candidate])
+    {
         packet[0] |= 0x40; // DATA_FIRST / DATA -> DATA_FIRST_COMPRESSED / DATA_COMPRESSED
         packet.extend_from_slice(&encoded);
+        candidate
     } else {
-        packet.extend_from_slice(bytes);
-    }
+        let length = bytes.len().min(capacity);
+        packet.extend_from_slice(&bytes[..length]);
+        length
+    };
+    *bytes = &bytes[consumed..];
     packet
 }
 
@@ -864,16 +873,16 @@ fn wrap_for(
                     return Err(Error::Limit("fragmented lossy dynamic channel message"));
                 }
                 let mut payloads = Vec::new();
+                let mut remaining = bytes.as_slice();
                 if bytes.len() <= capacity.min(MAX_STANDALONE_DATA) {
-                    payloads.push(data_block(continuation, &bytes, compress));
+                    payloads.push(data_block(continuation, &mut remaining, compress));
                 } else {
                     let mut first = header_with_id(2, id);
                     first[0] |= 2 << 2;
                     first.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    let initial = bytes.len().min(limit - first.len());
-                    payloads.push(data_block(first, &bytes[..initial], compress));
-                    for chunk in bytes[initial..].chunks(capacity) {
-                        payloads.push(data_block(continuation.clone(), chunk, compress));
+                    payloads.push(data_block(first, &mut remaining, compress));
+                    while !remaining.is_empty() {
+                        payloads.push(data_block(continuation.clone(), &mut remaining, compress));
                     }
                 }
                 if let Some(protocol) = protocol {
@@ -1197,7 +1206,7 @@ mod tests {
             [Action::Send(plain)] if plain == &single));
         assert!(
             sender
-                .receive(&[0x64, 7, 0x80, 0x0c, 0xe0, 0x06, 0])
+                .receive(&[0x64, 7, 0x7c, 0x0c, 0xe0, 0x06, 0])
                 .unwrap()
                 .is_empty()
         );
@@ -1205,23 +1214,43 @@ mod tests {
         block.resize(1592, 0);
         assert!(sender.receive(&block).unwrap().is_empty());
         assert!(sender.receive(&block).unwrap().is_empty());
-        let packets = sender
-            .receive(&[
-                0x30, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            ])
-            .unwrap();
+        let packets = sender.receive(&block[..17]).unwrap();
         let mut result = Vec::new();
+        let mut decoder = LiteDecoder::new();
         for (index, action) in packets.iter().enumerate() {
             let Action::Send(packet) = action else {
                 panic!("data")
             };
             assert_eq!(packet[0] >> 4, [6, 7, 3][index]);
+            if index < 2 {
+                let header = if index == 0 { 6 } else { 2 };
+                let block = decoder.decode(&packet[header..], 1600).unwrap();
+                assert!(block.len() + header <= 1598, "oversized block {index}");
+            }
             result.extend(peer.receive(packet).unwrap());
         }
         assert!(
             matches!(result.as_slice(), [Action::Send(first), Action::Send(second), Action::Send(last)]
-            if first[6..].iter().chain(&second[2..]).chain(&last[2..]).copied().eq([0;3200]))
+            if first[6..].iter().chain(&second[2..]).chain(&last[2..]).copied().eq([0;3196]))
         );
+    }
+
+    #[test]
+    fn negotiated_lite_keeps_full_sized_plain_first_blocks() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        channels.configure(&ClientConfig {
+            bulk_compression: Some(crate::BulkCompression::Rdp61),
+            dynamic_channels: vec!["TEST".into()],
+            ..Default::default()
+        });
+        channels
+            .receive(&[0x50, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        channels.receive(b"\x10\x07TEST\0").unwrap();
+        let bytes: Vec<_> = (0u16..797).flat_map(u16::to_le_bytes).collect();
+        let actions = channels.send_external(7, bytes.clone()).unwrap();
+        assert!(matches!(actions.as_slice(), [Action::Send(packet)]
+            if packet[..6] == [0x28, 7, 0x3a, 6, 0, 0] && packet[6..] == bytes));
     }
 
     #[test]
@@ -1248,6 +1277,61 @@ mod tests {
             matches!(channels.receive(b"\x70\x07\xe0\x06cd").unwrap().as_slice(),
             [Action::Send(reply)] if reply == b"\x30\x07abcd")
         );
+    }
+
+    #[test]
+    #[cfg(feature = "graphics")]
+    fn reopening_geometry_keeps_the_independent_video_presentation() {
+        use super::super::video::Update;
+        let mut channels = DynamicChannels::new(Limits::default());
+        channels.configure(&ClientConfig {
+            graphics_pipeline: true,
+            allow_lossy_bitmaps: true,
+            ..Default::default()
+        });
+        channels.receive(&[0x50, 0, 1, 0]).unwrap();
+        channels
+            .receive(b"\x10\x04Microsoft::Windows::RDS::Graphics\0")
+            .unwrap();
+        let geometry = b"\x10\x07Microsoft::Windows::RDS::Geometry::v08.01\0";
+        let control = b"\x10\x05Microsoft::Windows::RDS::Video::Control::v08.01\0";
+        channels.receive(geometry).unwrap();
+        channels.receive(control).unwrap();
+        channels
+            .receive(b"\x10\x06Microsoft::Windows::RDS::Video::Data::v08.01\0")
+            .unwrap();
+        let mut start = vec![0x30, 5, 68, 0, 0, 0, 1, 0, 0, 0, 3, 1, 1, 0, 0, 0, 0, 0];
+        for field in [32u32, 32, 32, 32, 0, 0, 42, 0] {
+            start.extend(field.to_le_bytes());
+        }
+        start.extend([
+            0x48, 0x32, 0x36, 0x34, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+        ]);
+        start.extend([0; 4]);
+        let accepted = |actions: &[Action]| {
+            matches!(actions,
+            [Action::Send(reply)] if reply == &[0x30, 5, 12, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0])
+        };
+        assert!(accepted(&channels.receive(&start).unwrap()));
+        assert!(matches!(
+            channels.receive(&[0x40, 7]).unwrap().as_slice(),
+            [
+                Action::Send(_),
+                Action::Event(ChannelEvent::Video(Update::Reset))
+            ]
+        ));
+        channels.receive(geometry).unwrap();
+        // Duplicate Start is ignored only if the original presentation still exists.
+        assert!(channels.receive(&start).unwrap().is_empty());
+        assert!(matches!(
+            channels.receive(&[0x40, 5]).unwrap().as_slice(),
+            [
+                Action::Send(_),
+                Action::Event(ChannelEvent::Video(Update::Stop(3)))
+            ]
+        ));
+        channels.receive(control).unwrap();
+        assert!(accepted(&channels.receive(&start).unwrap()));
     }
 
     #[test]
@@ -1513,6 +1597,21 @@ mod tests {
             panic!("missing layout")
         };
         assert_eq!(&layout[50..54], &200u32.to_le_bytes());
+    }
+
+    #[test]
+    fn an_unknown_long_listener_is_declined_and_its_id_can_be_reused() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        create(&mut channels, 7);
+        let mut request = vec![0x10, 8];
+        request.resize(2 + 256, b'x');
+        request.push(0);
+        assert!(matches!(channels.receive(&request).unwrap().as_slice(),
+            [Action::Send(reply)] if reply[2..] == CHANNEL_NOT_FOUND.to_le_bytes()));
+        assert!(
+            matches!(channels.receive(b"\x10\x08ECHO\0").unwrap().as_slice(),
+            [Action::Send(reply)] if reply[2..] == [0; 4])
+        );
     }
 
     #[test]
