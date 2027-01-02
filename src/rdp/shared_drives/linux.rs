@@ -139,6 +139,26 @@ pub(super) fn volume(root: &File) -> IoResult<Volume> {
     })
 }
 
+impl Access {
+    fn file_flags(self) -> OFlags {
+        let mut flags = match (self.any(Self::READ_DATA), self.any(Self::WRITE)) {
+            (true, true) => OFlags::RDWR,
+            (false, true) => OFlags::WRONLY,
+            (_, false) => OFlags::RDONLY,
+        };
+        flags.set(OFlags::APPEND, self.append_only());
+        flags
+    }
+
+    // MS-FSA 2.1.5.1.2 only compares sharing modes for opens that
+    // request data, execute, append or delete access on the same file.
+    fn share_mask(self) -> u32 {
+        u32::from(self.any(Self::READ_DATA | Self::EXECUTE))
+            | (u32::from(self.any(Self::WRITE)) << 1)
+            | (u32::from(self.any(Self::DELETE)) << 2)
+    }
+}
+
 impl Worker {
     pub(super) fn open_entry(
         &self,
@@ -146,76 +166,78 @@ impl Worker {
         request: &DriveRequest,
         params: &OpenEntry<'_>,
     ) -> IoResult<File> {
-        let OpenEntry {
-            path,
-            access,
-            sharing,
-            disposition,
-            options,
-            ..
-        } = *params;
-        let write = access & 2 != 0;
-        let directory = options & 1 != 0;
-        let flags = (if directory {
-            OFlags::RDONLY | OFlags::DIRECTORY
-        } else if write {
-            OFlags::RDWR
-        } else {
-            OFlags::RDONLY
-        }) | OFlags::CLOEXEC
-            | OFlags::NONBLOCK;
-        let existed = match open(&root.file, path, OFlags::PATH) {
+        let flags = params.open_flags(&root.file)?;
+        let file = open(&root.file, params.path, flags | OFlags::NONBLOCK)?;
+        let meta = entry_metadata(&file)?;
+        if params.options & 0x40 != 0 && meta.is_dir() {
+            return Err(0xc00000ba);
+        }
+        self.check_sharing(request.device_id, &meta, params)?;
+        if matches!(params.disposition, 0 | 4 | 5) {
+            file.set_len(0).map_err(status)?;
+        }
+        Ok(file)
+    }
+
+    fn check_sharing(&self, device: u32, meta: &Metadata, params: &OpenEntry<'_>) -> IoResult<()> {
+        let requested = params.access.share_mask();
+        if requested == 0 {
+            return Ok(());
+        }
+        for handle in self.handles.values().filter(|h| h.device == device) {
+            let existing = handle.access.share_mask();
+            if existing == 0
+                || (requested & !handle.sharing == 0 && existing & !params.sharing == 0)
+            {
+                continue;
+            }
+            let other = handle.file.metadata().map_err(status)?;
+            if other.ino() == meta.ino() && other.dev() == meta.dev() {
+                return Err(0xc0000043);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn entry_metadata(file: &File) -> IoResult<Metadata> {
+    let meta = file.metadata().map_err(status)?;
+    if !meta.is_file() && !meta.is_dir() {
+        return Err(DENIED);
+    }
+    Ok(meta)
+}
+
+impl OpenEntry<'_> {
+    fn open_flags(&self, root: &File) -> IoResult<OFlags> {
+        // Inspect an existing entry without opening it for I/O. Verify the
+        // actual open handle again before checking sharing or truncating.
+        let exists = match open(root, self.path, OFlags::PATH) {
             Ok(file) => {
-                let meta = file.metadata().map_err(status)?;
-                if !meta.is_file() && !meta.is_dir() {
-                    return Err(DENIED);
-                }
+                entry_metadata(&file)?;
                 true
             }
             Err(NOT_FOUND | 0xc0000034 | 0xc000003a) => false,
             Err(error) => return Err(error),
         };
-        if directory && matches!(disposition, 2 | 3) && !existed {
-            let (parent, name) = parent(&root.file, path)?;
-            fs::mkdirat(parent, name, Mode::from_bits_truncate(0o700)).map_err(os_status)?;
-        } else if directory && disposition == 2 && existed {
-            return Err(0xc0000035u32);
-        }
-        let create = if directory {
-            OFlags::empty()
-        } else {
-            match disposition {
-                0 | 3 | 5 => OFlags::CREATE,
-                2 => OFlags::CREATE | OFlags::EXCL,
-                _ => OFlags::empty(),
+        if self.options & 1 != 0 {
+            match (self.disposition, exists) {
+                (2 | 3, false) => {
+                    let (parent, name) = parent(root, self.path)?;
+                    fs::mkdirat(parent, name, Mode::from_bits_truncate(0o700))
+                        .map_err(os_status)?;
+                }
+                (2, true) => return Err(0xc0000035),
+                _ => {}
             }
+            return Ok(OFlags::RDONLY | OFlags::DIRECTORY);
+        }
+        let create = match self.disposition {
+            0 | 3 | 5 => OFlags::CREATE,
+            2 => OFlags::CREATE | OFlags::EXCL,
+            _ => OFlags::empty(),
         };
-        let file = open(&root.file, path, flags | create)?;
-        let meta = file.metadata().map_err(status)?;
-        if !meta.is_dir() && !meta.is_file() {
-            return Err(DENIED);
-        }
-        if options & 0x40 != 0 && meta.is_dir() {
-            return Err(0xc00000bau32);
-        }
-        for handle in self
-            .handles
-            .values()
-            .filter(|h| h.device == request.device_id)
-        {
-            let other = handle.file.metadata().map_err(status)?;
-            if other.ino() == meta.ino()
-                && other.dev() == meta.dev()
-                && (access & !handle.sharing != 0 || handle.desired & !sharing != 0)
-            {
-                return Err(0xc0000043u32);
-            }
-        }
-        if !directory && matches!(disposition, 0 | 4 | 5) {
-            file.set_len(0).map_err(status)?;
-        }
-
-        Ok(file)
+        Ok(self.access.file_flags() | create)
     }
 }
 fn open(root: &File, path: &str, flags: OFlags) -> IoResult<File> {
@@ -315,7 +337,68 @@ fn ofd(file: &File, range: DriveRange, kind: i32, cmd: i32) -> IoResult<i16> {
     Ok(lock.l_type)
 }
 
-pub(super) fn lock(file: &File, range: DriveRange, exclusive: Option<bool>) -> IoResult<()> {
+// Linux coalesces locks on the same open file description. Only change the
+// parts of a request that are not already covered by another lock on this open.
+fn uncovered(range: DriveRange, others: impl Iterator<Item = DriveRange>) -> Vec<DriveRange> {
+    let end = range.offset + range.length;
+    let mut cursor = range.offset;
+    let mut covered: Vec<_> = others
+        .filter(|r| r.length != 0 && r.offset < end && range.offset < r.offset + r.length)
+        .map(|r| (r.offset, r.offset + r.length))
+        .collect();
+    covered.sort_unstable();
+    let mut gaps = Vec::new();
+    for (start, stop) in covered.into_iter().chain([(end, end)]) {
+        if cursor < start {
+            gaps.push(DriveRange {
+                offset: cursor,
+                length: start - cursor,
+            });
+        }
+        cursor = cursor.max(stop);
+    }
+    gaps
+}
+
+pub(super) fn acquire_lock(h: &Handle, range: DriveRange, exclusive: bool) -> IoResult<()> {
+    if range.length == 0 {
+        return Ok(());
+    }
+    // F_OFD_SETLK requires the corresponding open mode even when the
+    // actual shared lock will only be installed on a later downgrade.
+    if exclusive {
+        h.require(Access::WRITE)?;
+        return lock(&h.file, range, Some(true));
+    }
+    h.require(Access::READ_DATA)?;
+    let gaps = uncovered(range, h.locks.iter().map(|&(r, _)| r));
+    for (i, &gap) in gaps.iter().enumerate() {
+        if let Err(error) = lock(&h.file, gap, Some(false)) {
+            for &prior in &gaps[..i] {
+                lock(&h.file, prior, None)?;
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn release_lock(h: &Handle, index: usize) -> IoResult<()> {
+    let (range, exclusive) = h.locks[index];
+    let remaining = h.locks[..index].iter().chain(&h.locks[index + 1..]);
+    let gaps = uncovered(range, remaining.map(|&(r, _)| r));
+    if exclusive && gaps.as_slice() != [range] {
+        // Downgrade before unlocking gaps so another writer cannot acquire
+        // the bytes that still have a shared lock.
+        lock(&h.file, range, Some(false))?;
+    }
+    for gap in gaps {
+        lock(&h.file, gap, None)?;
+    }
+    Ok(())
+}
+
+fn lock(file: &File, range: DriveRange, exclusive: Option<bool>) -> IoResult<()> {
     // A zero lock has no I/O effect. POSIX length zero would lock the rest of the file.
     if range.length == 0 {
         return Ok(());

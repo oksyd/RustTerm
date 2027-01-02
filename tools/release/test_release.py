@@ -99,6 +99,34 @@ class ReleaseTests(unittest.TestCase):
             fixture(self.directory, platform)
         deb_fixture(self.directory)
 
+    def test_only_bumping_the_application_version_reuses_compiled_dependencies(self):
+        def key(version=VERSION, dependency='2.0.0', feature='tls', optimization=2):
+            (self.directory / 'Cargo.toml').write_text(f'''[package]
+name = "rustterm"
+version = "{version}"
+[dependencies]
+client = {{ version = "2", features = ["{feature}"] }}
+[profile.dev.package.client]
+opt-level = {optimization}
+''', encoding='utf-8')
+            (self.directory / 'Cargo.lock').write_text(f'''version = 4
+[[package]]
+name = "client"
+version = "{dependency}"
+[[package]]
+name = "rustterm"
+version = "{version}"
+dependencies = ["client"]
+''', encoding='utf-8')
+            with patch.object(artifacts, 'ROOT', self.directory):
+                return artifacts.dependency_hash()
+
+        current = key()
+        self.assertEqual(current, key(version='1.2.4'))
+        self.assertNotEqual(current, key(dependency='2.0.1'))
+        self.assertNotEqual(current, key(feature='audio'))
+        self.assertNotEqual(current, key(optimization=3))
+
     def test_tag_must_match_manifest_and_full_toolchain(self):
         package = {'version': VERSION, 'rust-version': '1.101.0'}
         self.assertEqual(artifacts.version_info(VERSION, package)['prerelease'], 'false')
@@ -220,6 +248,10 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'build-host path'):
             artifacts.verify_binary_privacy(io.BytesIO(data))
 
+    def test_binary_digest_counts_overlapping_scan_bytes_once(self):
+        data = b'\x01' * (1024 * 1024 - 1) + b'/rustterm/src/main.rs'
+        self.assertEqual(artifacts.verify_binary_privacy(io.BytesIO(data)), hashlib.sha256(data).hexdigest())
+
     def test_msvc_upstream_paths_are_not_mistaken_for_our_checkout(self):
         upstream = r'D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl'
         for path in (upstream, upstream.replace('\\', '/')):
@@ -227,9 +259,10 @@ class ReleaseTests(unittest.TestCase):
                 with self.subTest(path=path, encoding=encoding):
                     artifacts.verify_binary_privacy(io.BytesIO(path.encode(encoding)))
 
-    def test_foreign_windows_user_and_checkout_paths_are_rejected(self):
-        for path in (r'C:\Users\Example User\source.rs', r'C:\Users\测试\source.rs',
-                     r'D:\a\ExampleProject\ExampleProject\source.rs'):
+    def test_foreign_user_and_checkout_paths_are_rejected(self):
+        for path in ('/HoMe/build/source.rs', '/Users/builder/source.rs',
+                     r'C:\Users\Example User\source.rs', r'C:\Users\测试\source.rs',
+                     r'D:\A\ExampleProject\ExampleProject\source.rs'):
             for spelling in (path, path.replace('\\', '/')):
                 for encoding in ('utf-8', 'utf-16-le'):
                     for prefix in (b'', b'\x7f'):
@@ -441,6 +474,7 @@ class ReleaseTests(unittest.TestCase):
 
     def test_windows_package_layout_is_taken_from_manifest_metadata(self):
         info = artifacts.package_info()
+        info['metadata']['rustterm']['windows']['binary'] = 'custom.exe'
         info['metadata']['rustterm']['windows']['files']['NOTICE.txt'] = 'README.md'
         with patch.object(artifacts, 'package_info', return_value=info):
             archive = self.package_windows_fixture()
@@ -719,21 +753,24 @@ jq -ce --arg path "${2%%\?*}" '.[$path]' <<< "$API_RESPONSES"
                 self.packages[42] = incomplete
                 self.assertEqual(self.find(), (41, '115,118'))
 
-    def test_active_run_requires_both_of_its_platform_jobs_to_have_succeeded(self):
+    def test_active_run_requires_all_checks_including_the_packaged_windows_update(self):
         self.run.update(status='in_progress', conclusion=None)
         for workflow, branch, caller in [('build-cache.yml', 'main', 'warm'), ('release.yml', VERSION, 'build')]:
             with self.subTest(workflow=workflow):
                 self.run.update(path=f'.github/workflows/{workflow}', head_branch=branch)
-                linux, windows = [
-                    {'name': f'{caller} / Package {platform}', 'status': 'completed', 'conclusion': 'success'}
-                    for platform in artifacts.PLATFORMS
-                ]
-                self.jobs[42] = [linux, windows]
+                required = [f'{task} {platform}' for task in ('Check', 'Package') for platform in artifacts.PLATFORMS]
+                required.append('Test packaged Windows update')
+                jobs = [{'name': f'{caller} / {name}', 'status': 'completed', 'conclusion': 'success'}
+                        for name in required]
+                self.jobs[42] = jobs
                 self.assertEqual(self.find(), (42, '15,18'))
-                for incomplete in [[dict(linux, name=linux['name'] + ' extra'), windows],
-                                   [linux], [linux, dict(windows, conclusion='failure')],
-                                   [linux, dict(windows, status='in_progress', conclusion=None)]]:
-                    self.jobs[42] = incomplete
+                for job in jobs:
+                    self.jobs[42] = [other for other in jobs if other != job]
+                    self.assertIsNone(self.find())
+                update = jobs[-1]
+                for invalid in [dict(update, name=update['name'] + ' extra'), dict(update, conclusion='failure'),
+                                dict(update, status='in_progress', conclusion=None)]:
+                    self.jobs[42] = [*jobs[:-1], invalid]
                     self.assertIsNone(self.find())
 
     def test_lookup_failure_leaves_release_free_to_build(self):

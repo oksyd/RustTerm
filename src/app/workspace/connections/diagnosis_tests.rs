@@ -31,6 +31,22 @@ fn await_result(
     }
 }
 
+fn review_failed_connection(
+    owner: &Entity<Workspace>,
+    id: usize,
+    cx: &mut gpui::VisualTestContext,
+) {
+    const REVIEW: &str = "review-connection-settings";
+    // The session can fail on its worker before the window paints the review button.
+    await_result(cx, |cx| {
+        owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
+            && cx.debug_bounds(REVIEW).is_some()
+    });
+    let review = cx.debug_bounds(REVIEW).expect("review connection settings");
+    cx.simulate_click(review.center(), Default::default());
+    cx.run_until_parked();
+}
+
 fn ssh_password_profile(port: u16, credential: Option<CredentialRef>) -> Profile {
     Profile::ssh(
         "SSH",
@@ -106,12 +122,7 @@ fn login_password_rejection_requests_fresh_input_only_for_the_rejected_reference
         );
         id
     });
-    await_result(cx, |cx| {
-        owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
-    });
-    let review = cx.debug_bounds("review-connection-settings").unwrap();
-    cx.simulate_click(review.center(), Default::default());
-    cx.run_until_parked();
+    review_failed_connection(&owner, id, cx);
     owner.update_in(cx, |ws, window, cx| {
         let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
             panic!("expected SSH settings");
@@ -482,14 +493,7 @@ fn failed_tunneled_desktop_opens_the_gateway_that_failed(app: &mut gpui::TestApp
         );
         id
     });
-    await_result(cx, |cx| {
-        owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
-    });
-    let review = cx
-        .debug_bounds("review-connection-settings")
-        .expect("link to failed SSH hop");
-    cx.simulate_click(review.center(), Default::default());
-    cx.run_until_parked();
+    review_failed_connection(&owner, id, cx);
     owner.read_with(cx, |ws, cx| {
         let Some(Modal::Profile { form, .. }) = &ws.primary.ui.dialog.modal else {
             panic!("expected gateway editor")

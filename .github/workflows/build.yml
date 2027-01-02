@@ -72,11 +72,14 @@ jobs:
           while read -r run status caller; do
             [[ -n "$run" ]] || continue
             if [[ "$status" == in_progress ]]; then
-              # A release can still be creating its draft after both packages are ready.
+              # Packages are uploaded in parallel with checks. Wait for all tests too.
               api "runs/$run/jobs?per_page=100" | jq -e --arg caller "$caller" '
                 [.jobs[] | select(.status == "completed" and .conclusion == "success") | .name]
-                | index("\($caller) / Package linux-x86_64") != null
+                | index("\($caller) / Check linux-x86_64") != null
+                  and index("\($caller) / Check windows-x86_64") != null
+                  and index("\($caller) / Package linux-x86_64") != null
                   and index("\($caller) / Package windows-x86_64") != null
+                  and index("\($caller) / Test packaged Windows update") != null
               ' >/dev/null || continue
             fi
             ids=$(api "runs/$run/artifacts?per_page=100" | jq -er '
@@ -90,10 +93,12 @@ jobs:
   build:
     needs: source
     if: needs.source.outputs.run-id == ''
-    name: Package ${{ matrix.platform }}
+    name: ${{ matrix.task }} ${{ matrix.platform }}
     strategy:
       fail-fast: false
       matrix:
+        task: [Check, Package]
+        platform: [linux-x86_64, windows-x86_64]
         include:
           - runner: ubuntu-24.04
             platform: linux-x86_64
@@ -104,6 +109,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     env:
+      BUILD_TASK: ${{ matrix.task }}
       BUILD_TARGET: ${{ matrix.target }}
       CHECK_RDP_ENTERPRISE: ${{ inputs.save-cache }}
       RUSTFLAGS: ${{ matrix.platform == 'windows-x86_64' && '-C target-feature=+crt-static' || '' }}
@@ -120,12 +126,14 @@ jobs:
         shell: bash
         run: |
           RUST_VERSION="$(python -c "from tools.release.artifacts import package_info; print(package_info()['rust-version'])")"
-          echo "rust=$RUST_VERSION" >> "$GITHUB_OUTPUT"
-          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt --component clippy --target "$BUILD_TARGET"
+          echo "cache-prefix=rust-v2-${{ matrix.runner }}-$BUILD_TARGET-$BUILD_TASK-$RUST_VERSION-" >> "$GITHUB_OUTPUT"
+          python -c "from tools.release.artifacts import dependency_hash; print('deps=' + dependency_hash())" >> "$GITHUB_OUTPUT"
+          components=()
+          if [[ "$BUILD_TASK" == Check ]]; then components=(--component rustfmt --component clippy); fi
+          rustup toolchain install "$RUST_VERSION" --profile minimal "${components[@]}" --target "$BUILD_TARGET"
           rustup override set "$RUST_VERSION"
-      # Keep registry sources with target so their modification times survive
-      # restoration. Cache the compiled Rust and native-code dependencies too.
-      - name: Restore Rust sources and build outputs
+      # Keep registry and target timestamps together. Each task restores only its own profile.
+      - name: Restore Rust sources and dependencies
         id: rust-cache
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -134,33 +142,34 @@ jobs:
             ~/.cargo/git
             target
             !target/**/incremental
-          key: rust-build-v1-${{ matrix.runner }}-${{ matrix.target }}-${{ steps.toolchain.outputs.rust }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/**/Cargo.toml', 'crates/**/Cargo.lock', 'vendor/**/Cargo.toml', '.github/workflows/build.yml', 'tools/release/artifacts.py') }}
-          restore-keys: rust-build-v1-${{ matrix.runner }}-${{ matrix.target }}-${{ steps.toolchain.outputs.rust }}-
+          key: ${{ steps.toolchain.outputs.cache-prefix }}${{ steps.toolchain.outputs.deps }}-${{ hashFiles('crates/**/Cargo.toml', 'crates/**/Cargo.lock', 'vendor/**/Cargo.toml', '.cargo/**') }}
+          restore-keys: ${{ steps.toolchain.outputs.cache-prefix }}
       - name: Install Ubuntu build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y build-essential dpkg-dev xz-utils cmake ninja-build nasm pkg-config zsh lrzsz fonts-dejavu-core libvulkan1 mesa-vulkan-drivers gstreamer1.0-plugins-base libfontconfig1-dev libfreetype6-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-composite0-dev libxcb-damage0-dev libxcb-dpms0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxcb-randr0-dev libxcb-render0-dev libxcb-shm0-dev libxcb-sync-dev libxcb-xinput-dev libxcb-xkb-dev libasound2-dev libssl-dev
       - name: Check Rust formatting
+        if: matrix.task == 'Check'
         shell: bash
         run: |
           cargo fmt --all --check
           cargo fmt --manifest-path crates/rustrdp/Cargo.toml --check
           cargo fmt --manifest-path crates/cstp/Cargo.toml --check
       - name: Test release packaging
-        if: runner.os == 'Linux'
+        if: &check-ubuntu matrix.task == 'Check' && runner.os == 'Linux'
         shell: bash
         run: python -m unittest discover -s tools/release -p test_release.py
       - name: Test shell integration
-        if: runner.os == 'Linux'
+        if: *check-ubuntu
         env:
           RUSTTERM_TEST_ZSH: zsh
         run: cargo test --locked --test pty shell_interaction
       - name: Test protected terminals against OpenSSH in Docker
-        if: runner.os == 'Linux'
+        if: *check-ubuntu
         run: bash tests/openssh/run.sh
       - name: Check production Rust safety
-        if: runner.os == 'Linux'
+        if: *check-ubuntu
         run: |
           cargo clippy --locked --lib --bins -p rustterm -p rustrdp
           if [[ "$CHECK_RDP_ENTERPRISE" == true ]]; then
@@ -168,8 +177,8 @@ jobs:
           fi
           cargo clippy --manifest-path crates/cstp/Cargo.toml --target-dir target --locked --all-targets -- -D warnings
           cargo clippy --manifest-path crates/rustrdp/Cargo.toml --target-dir target --lib --all-features
-      - name: Test and package Ubuntu
-        if: runner.os == 'Linux'
+      - name: Test Ubuntu
+        if: *check-ubuntu
         run: |
           cargo test --locked -p rustrdp
           cargo test --manifest-path crates/cstp/Cargo.toml --target-dir target --locked
@@ -186,13 +195,17 @@ jobs:
           VK_DRIVER_FILES="${drivers[0]}" LP_NUM_THREADS=2 cargo test --locked --bin rustterm -- app::ui::visual_tests:: --ignored --test-threads=1
           cargo test --locked --test startup --test ssh --test ssh_tunnel --test database
           python3 -m unittest discover -s src/update/installer -p test_install.py
+      - name: Package Ubuntu
+        if: matrix.task == 'Package' && runner.os == 'Linux'
+        run: |
           tools/release/package-linux.sh --release
           python3 tools/release/artifacts.py binary-version target/release/rustterm
           ldd target/release/rustterm > dist/linked-libraries.txt
           if grep -q 'not found' dist/linked-libraries.txt; then cat dist/linked-libraries.txt; exit 1; fi
           rm dist/linked-libraries.txt
-      - name: Package Windows with the MSVC toolchain
+      - name: ${{ matrix.task }} Windows with the MSVC toolchain
         if: runner.os == 'Windows'
+        id: windows
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -201,11 +214,18 @@ jobs:
           if (-not $vs) { throw 'MSVC x64 build tools are missing' }
           Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          if (-not (Get-Command nasm -ErrorAction SilentlyContinue)) {
+            choco install nasm --no-progress --yes
+            if ($LASTEXITCODE -ne 0) { throw 'NASM installation failed' }
+            $env:PATH = "${env:ProgramFiles}\NASM;$env:PATH"
+          }
+          if ($env:BUILD_TASK -eq 'Package') {
+            python tools/release/artifacts.py package-windows --release --output dist
+            if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
+            return
+          }
           python -m unittest discover -s tools/release -p test_release.py
           if ($LASTEXITCODE -ne 0) { throw 'Release packaging tests failed' }
-          choco install nasm --no-progress --yes
-          if ($LASTEXITCODE -ne 0) { throw 'NASM installation failed' }
-          $env:PATH = "${env:ProgramFiles}\NASM;$env:PATH"
           cargo clippy --locked --lib --bins -p rustterm -p rustrdp -- -D warnings
           if ($LASTEXITCODE -ne 0) { throw 'Rust safety checks failed' }
           if ($env:CHECK_RDP_ENTERPRISE -eq 'true') {
@@ -226,12 +246,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Library tests failed' }
           cargo test --locked --test ssh_tunnel --test database
           if ($LASTEXITCODE -ne 0) { throw 'Integration tests failed' }
-          python tools/release/artifacts.py package-windows --release --output dist
-          if ($LASTEXITCODE -ne 0) { throw 'Windows packaging failed' }
-          $env:RUSTTERM_TEST_WINDOWS_ZIP = (Get-Item dist/rustterm-*-windows-x86_64.zip).FullName
-          cargo test --locked --lib update::portable::tests::packaged_helper_updates_on_exit_without_relaunching -- --ignored --exact
-          if ($LASTEXITCODE -ne 0) { throw 'Packaged Windows update failed' }
+          # Hand the already-built test executable to the ZIP check without moving target/.
+          $tests = @(cargo test --locked --lib --no-run --message-format=json |
+            ForEach-Object { $_ | ConvertFrom-Json } |
+            Where-Object { $_.profile.test -and $_.target.kind -contains 'lib' -and $_.executable })
+          if ($LASTEXITCODE -ne 0 -or $tests.Count -ne 1) { throw 'Expected one library test executable' }
+          "test=$($tests[0].executable)" >> $env:GITHUB_OUTPUT
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.task == 'Check' && runner.os == 'Windows'
+        with:
+          name: windows-update-test
+          path: ${{ steps.windows.outputs.test }}
+          if-no-files-found: error
+          overwrite: true
+          compression-level: 1
+          retention-days: 1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.task == 'Package'
         with:
           name: release-${{ matrix.platform }}
           path: |
@@ -243,9 +274,43 @@ jobs:
           overwrite: true
           compression-level: 0
           retention-days: 7
-      - name: Save Rust sources and build outputs
-        if: inputs.save-cache && steps.rust-cache.outputs.cache-hit != 'true'
+      - name: Remove local packages from the dependency cache
+        if: &save-rust-cache inputs.save-cache && steps.rust-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          profile=()
+          if [[ "$BUILD_TASK" == Package ]]; then
+            profile=(--release)
+            if [[ "$RUNNER_OS" == Windows ]]; then profile+=(--target "$BUILD_TARGET"); fi
+          fi
+          cargo clean --locked -p rustterm -p rustrdp -p cstp "${profile[@]}"
+      - name: Save Rust sources and dependencies
+        if: *save-rust-cache
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: *rust-cache-paths
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
+  windows_update:
+    name: Test packaged Windows update
+    needs: build
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: windows-update-test
+          path: tests
+      - uses: actions/download-artifact@70fc10c6e5e1ce46ad2ea6f2b72d43f7d47b13c3 # v8.0.0
+        with:
+          name: release-windows-x86_64
+          path: dist
+      - name: Run the packaged helper against the release ZIP
+        shell: pwsh
+        run: |
+          $env:RUSTTERM_TEST_WINDOWS_ZIP = (Get-Item dist/rustterm-*-windows-x86_64.zip).FullName
+          $test = (Get-Item tests/*.exe).FullName
+          $case = 'update::portable::tests::packaged_helper_updates_on_exit_without_relaunching'
+          if ((& $test --list --ignored --exact $case) -notcontains "${case}: test") { throw 'Missing packaged update test' }
+          & $test --ignored --exact $case
+          if ($LASTEXITCODE -ne 0) { throw 'Packaged Windows update failed' }

@@ -153,6 +153,10 @@ pub trait Device {
     fn attach(&mut self) -> Option<Descriptor>;
     /// Release any claims, including on DVC shutdown.
     fn detach(&mut self);
+    /// Current USB bus frame number in 1 ms units, if the host reports it.
+    fn current_frame(&mut self) -> Option<u32> {
+        None
+    }
     /// Select an alternate setting on an interface already claimed by this adapter.
     fn set_alternate(&mut self, _interface: u8, _setting: u8) -> std::result::Result<(), Fault> {
         Err(Fault::Unsupported)
@@ -176,10 +180,83 @@ pub trait Device {
     ) -> std::result::Result<usize, Fault>;
 }
 
-#[derive(Default)]
+// MS-RDPEUSB 1.3.1.1 and 3.2.5.5.1. Every DVC negotiates separately.
+enum Phase {
+    ExchangeCapabilities,
+    ChannelCreated,
+    Ready,
+}
+
 struct Link {
     id: u32,
-    ready: bool,
+    phase: Phase,
+}
+
+enum ChannelAction<'a> {
+    Ignore,
+    Reply(Vec<u8>),
+    Announce(u32),
+    Device {
+        interface: u32,
+        message: u32,
+        function: u32,
+        body: &'a [u8],
+    },
+}
+
+impl Link {
+    fn receive<'a>(&mut self, bytes: &'a [u8]) -> Result<ChannelAction<'a>> {
+        // MS-RDPEUSB 3.1.5: ignore malformed and out-of-sequence messages.
+        if !(12..=MAX_TRANSFER + 65560).contains(&bytes.len()) {
+            return Ok(ChannelAction::Ignore);
+        }
+        let mut reader = Reader::new(bytes);
+        let interface = reader.u32_le()?;
+        let message = reader.u32_le()?;
+        let function = reader.u32_le()?;
+        let body = reader.remaining();
+        // MS-RDPEXPS 2.2.2.1.2. An unsupported QI_RSP has no body.
+        if function == 2 && interface >> 30 == 1 && body.len() == 16 {
+            return Ok(ChannelAction::Reply(words(&[
+                (interface & 0x3fff_ffff) | STUB,
+                message,
+            ])));
+        }
+        if matches!(self.phase, Phase::Ready) {
+            return Ok(ChannelAction::Device {
+                interface,
+                message,
+                function,
+                body,
+            });
+        }
+        self.negotiate(interface, message, function, body)
+    }
+
+    fn negotiate(
+        &mut self,
+        interface: u32,
+        message: u32,
+        function: u32,
+        body: &[u8],
+    ) -> Result<ChannelAction<'static>> {
+        match (&self.phase, interface, function) {
+            (Phase::ExchangeCapabilities, 0, 0x100) if body == 1u32.to_le_bytes() => {
+                self.phase = Phase::ChannelCreated;
+                Ok(ChannelAction::Reply(words(&[0, message, 1, 0])))
+            }
+            (Phase::ChannelCreated, NOTIFY_CLIENT, 0x100)
+                if body.len() == 12 && body[8..] == [0; 4] =>
+            {
+                if body[..8] != words(&[1, 0]) {
+                    return Err(Error::Unsupported("USB channel version"));
+                }
+                self.phase = Phase::Ready;
+                Ok(ChannelAction::Announce(message))
+            }
+            _ => Ok(ChannelAction::Ignore),
+        }
+    }
 }
 
 /// One shared control DVC and one isolated interface per selected physical device.
@@ -239,7 +316,7 @@ impl<D: Device> Client<D> {
         }
         self.slots.insert(index, Slot::new(index, device));
         if let Some(link) = &self.control
-            && link.ready
+            && matches!(link.phase, Phase::Ready)
         {
             self.requested.push_back(Some(index));
             return Ok(Some((link.id, words(&[SINK, 0, 0x100]))));
@@ -268,7 +345,10 @@ impl<D: Device> Client<D> {
 
     /// Accept a control channel, then one instance per ADD_VIRTUAL_CHANNEL sent.
     pub fn open(&mut self, id: u32) -> Result<()> {
-        let link = Link { id, ready: false };
+        let link = Link {
+            id,
+            phase: Phase::ExchangeCapabilities,
+        };
         let Some(control) = &self.control else {
             self.control = Some(link);
             return Ok(());
@@ -291,62 +371,42 @@ impl<D: Device> Client<D> {
     /// Process a complete PDU and reply only on its own DVC.
     pub fn receive(&mut self, id: u32, bytes: &[u8]) -> Result<Vec<Vec<u8>>> {
         let mut slot = self.slots.values_mut().find(|s| s.on(id));
-        let control = self.control.as_mut().filter(|c| c.id == id);
-        if slot.is_none() && control.is_none() {
-            return Err(Error::Invalid("unknown USB channel"));
-        }
-        // MS-RDPEUSB 3.1.5: ignore malformed and out-of-sequence messages.
-        if bytes.len() < 12 || bytes.len() > MAX_TRANSFER + 65560 {
-            return Ok(vec![]);
-        }
-        let mut reader = Reader::new(bytes);
-        let interface = reader.u32_le()?;
-        let msg = reader.u32_le()?;
-        let function = reader.u32_le()?;
-        let body = reader.remaining();
-        // MS-RDPEXPS 2.2.2.1.2. An unsupported QI_RSP has no body.
-        if function == 2 && interface >> 30 == 1 && body.len() == 16 {
-            return Ok(vec![words(&[(interface & 0x3fff_ffff) | STUB, msg])]);
-        }
-        if let Some(device) = slot.as_mut()
-            && interface == PROXY | device.interface
-        {
-            if device.active.is_none() {
-                return Ok(vec![]);
-            }
-            return device.request(msg, function, body);
-        }
         let link = match slot.as_mut() {
             Some(device) => device.channel.as_mut(),
-            None => control,
+            None => self.control.as_mut().filter(|c| c.id == id),
         }
         .ok_or(Error::Invalid("unknown USB channel"))?;
-        if link.ready {
-            return Ok(vec![]);
-        }
-        match (interface, function) {
-            (0, 0x100) if body == 1u32.to_le_bytes() => Ok(vec![words(&[0, msg, 1, 0])]),
-            (NOTIFY_CLIENT, 0x100) if body.len() == 12 => {
-                if body != words(&[1, 0, 0]) {
-                    return Err(Error::Unsupported("USB channel version"));
-                }
-                link.ready = true;
-                let mut replies = vec![
-                    words(&[NOTIFY_SERVER, msg, 0x100, 1, 0, 0]),
-                    words(&[NOTIFY_SERVER, 0, 1]),
-                ];
-                if let Some(slot) = slot {
-                    replies.push(slot.announce()?);
-                } else {
-                    for &index in self.slots.keys() {
-                        self.requested.push_back(Some(index));
-                        replies.push(words(&[SINK, 0, 0x100]));
+        let msg = match link.receive(bytes)? {
+            ChannelAction::Ignore => return Ok(Vec::new()),
+            ChannelAction::Reply(data) => return Ok(vec![data]),
+            ChannelAction::Announce(message) => message,
+            ChannelAction::Device {
+                interface,
+                message,
+                function,
+                body,
+            } => {
+                return match slot {
+                    Some(device) if interface == PROXY | device.interface => {
+                        device.request(message, function, body)
                     }
-                }
-                Ok(replies)
+                    _ => Ok(Vec::new()),
+                };
             }
-            _ => Ok(vec![]),
+        };
+        let mut replies = vec![
+            words(&[NOTIFY_SERVER, msg, 0x100, 1, 0, 0]),
+            words(&[NOTIFY_SERVER, 0, 1]),
+        ];
+        if let Some(slot) = slot {
+            replies.push(slot.announce()?);
+        } else {
+            for &index in self.slots.keys() {
+                self.requested.push_back(Some(index));
+                replies.push(words(&[SINK, 0, 0x100]));
+            }
         }
+        Ok(replies)
     }
 
     /// Closing the control DVC releases all devices. Otherwise only the paired
@@ -401,43 +461,44 @@ impl<D: Device> Slot<D> {
     }
     fn request(&mut self, msg: u32, function: u32, body: &[u8]) -> Result<Vec<Vec<u8>>> {
         let mut reader = Reader::new(body);
-        if (function == 1 && body.is_empty()) || (function == 0x107 && body.len() == 4) {
+        if matches!((function, body.len()), (1, 0) | (0x107, 4)) {
             self.close();
             return Err(Error::Unsupported("USB device retracted"));
         }
         let Some(active) = &self.active else {
             return Ok(Vec::new());
         };
-        let reply = match function {
-            0x101 => {
-                if body == [0; 4] {
-                    self.callback = None;
-                } else if body.len() == 8 && self.callback.is_none() && reader.u32_le()? != 0 {
-                    self.callback = Some(PROXY | (reader.u32_le()? & 0x3fff_ffff));
-                }
+        let reply = match (function, self.callback) {
+            (0x101, _) => {
+                self.register_callback(body)?;
                 None
             }
-            0x104 if body.len() == 8 => Some(active.text(self.interface, msg, reader.u32_le()?)),
+            (0x104, _) if body.len() == 8 => {
+                Some(active.text(self.interface, msg, reader.u32_le()?))
+            }
             // No in-flight transfer remains on this synchronous worker
             // when a CANCEL_REQUEST for an earlier message arrives.
-            0x102 | 0x103 if self.callback.is_some() => {
-                self.callback.and_then(|cb| io_control(cb, msg, body))
-            }
-            0x105 | 0x106 if self.callback.is_some() => {
-                let Some(cb) = self.callback else {
-                    return Ok(Vec::new());
-                };
-                transfer::receive(
-                    &mut self.device,
-                    active,
-                    &mut self.selection,
-                    [cb, msg, function],
-                    body,
-                )?
-            }
+            (0x102 | 0x103, Some(cb)) => io_control(&mut self.device, [cb, msg, function], body),
+            (0x105 | 0x106, Some(cb)) => transfer::receive(
+                &mut self.device,
+                active,
+                &mut self.selection,
+                [cb, msg, function],
+                body,
+            )?,
             _ => None,
         };
         Ok(reply.into_iter().collect())
+    }
+
+    fn register_callback(&mut self, body: &[u8]) -> Result<()> {
+        let mut reader = Reader::new(body);
+        if body == [0; 4] {
+            self.callback = None;
+        } else if body.len() == 8 && self.callback.is_none() && reader.u32_le()? != 0 {
+            self.callback = Some(PROXY | (reader.u32_le()? & 0x3fff_ffff));
+        }
+        Ok(())
     }
 }
 impl<D: Device> Drop for Slot<D> {
@@ -562,7 +623,11 @@ impl Descriptor {
     }
 }
 
-fn io_control(callback: u32, msg: u32, body: &[u8]) -> Option<Vec<u8>> {
+fn io_control(
+    device: &mut impl Device,
+    [callback, msg, function]: [u32; 3],
+    body: &[u8],
+) -> Option<Vec<u8>> {
     let mut r = Reader::new(body);
     let code = r.u32_le().ok()?;
     let input = r.u32_le().ok()?;
@@ -571,9 +636,14 @@ fn io_control(callback: u32, msg: u32, body: &[u8]) -> Option<Vec<u8>> {
     let request = r.u32_le().ok()?;
     r.finish().ok()?;
     let mut reply = words(&[callback, msg, 0x100, request]);
-    if code == 0x220013 && input == 0 && output == 4 {
-        // The device is claimed and the port is enabled and connected.
-        reply.extend(words(&[0, 4, 4, 3]));
+    // MS-RDPEUSB 2.2.12.2 and 2.2.13.1 use distinct request methods.
+    let value = match (function, code, input, output) {
+        (0x102, 0x220013, 0, 4) => Some(3), // Claimed, connected and enabled.
+        (0x103, 0x224000, 0, 4) => device.current_frame(),
+        _ => None,
+    };
+    if let Some(value) = value {
+        reply.extend(words(&[0, 4, 4, value]));
     } else {
         reply.extend(words(&[NOT_SUPPORTED, 0, 0]));
     }

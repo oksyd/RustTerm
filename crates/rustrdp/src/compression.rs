@@ -96,10 +96,8 @@ impl BulkDecoder {
     }
 
     pub(crate) fn for_session(max_output: usize, info: &crate::ConnectionInfo) -> Self {
-        // MS-RDPBCGR 3.3.1.5 fixes the server channel at 1002. FreeRDP's
-        // server instead uses the attached user's ID as its MCS source.
         Self {
-            freerdp_xcrush: info.server_id != 1002 && info.server_id == info.user_id,
+            freerdp_xcrush: info.uses_freerdp_framing(),
             ..Self::new(max_output)
         }
     }

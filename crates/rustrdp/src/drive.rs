@@ -67,7 +67,7 @@ pub(crate) struct FailureBody {
 }
 
 impl FailureBody {
-    pub(crate) fn new(device: u32, major: u32, data: &[u8]) -> Self {
+    pub(crate) fn new(device: u32, major: u32, minor: u32, data: &[u8]) -> Self {
         // MS-RDPEFS 2.2.3.4.7 and .9 require SET to echo the request length.
         let drive = device < PERIPHERAL_ID;
         let mut value = [0; 4];
@@ -79,11 +79,12 @@ impl FailureBody {
         }
         // Peripheral::id stores the device type in the low byte. Ports use
         // DR_CREATE_RSP but printers omit Information (MS-RDPEPC 2.2.2.10).
-        let port = !drive && matches!(device & 0xff, 1 | 2);
-        let padded = match major {
-            0 => drive || port,
-            2 | 17 => drive,
-            4 => true,
+        let padded = match (drive, major, minor) {
+            (true, 0 | 2 | 17, _) | (_, 4, _) => true,
+            (false, 0, _) => matches!(device & 0xff, 1 | 2),
+            // MS-RDPEFS 2.2.3.4.10 permits a trailing pad. FreeRDP expects
+            // it on an empty QUERY_DIRECTORY, outside the zero Length.
+            (true, 12, 1) => true,
             _ => false,
         };
         Self { value, padded }
@@ -100,13 +101,26 @@ impl FailureBody {
 impl DriveRequest {
     /// Reject this I/O request after its redirected device became unavailable.
     pub fn device_not_connected(&self) -> DriveCompletion {
-        let mut data = Vec::with_capacity(5);
-        FailureBody::new(self.device_id, self.major, &self.data).append(&mut data);
+        self.complete(Err(0xc000009d))
+    }
+
+    /// Complete an IRP with its encoded success body or a failure NTSTATUS.
+    /// The error body depends on the original request, including SET lengths.
+    pub fn complete(&self, result: Result<Vec<u8>, u32>) -> DriveCompletion {
+        let (status, data) = match result {
+            Ok(data) => (0, data),
+            Err(status) => {
+                let mut data = Vec::with_capacity(5);
+                FailureBody::new(self.device_id, self.major, self.minor, &self.data)
+                    .append(&mut data);
+                (status, data)
+            }
+        };
         DriveCompletion {
             generation: self.generation,
             device_id: self.device_id,
             completion_id: self.completion_id,
-            status: 0xc000009d,
+            status,
             data,
         }
     }

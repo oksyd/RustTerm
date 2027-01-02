@@ -41,6 +41,8 @@ const MAX_FORMATS: usize = 256;
 const MAX_LOCKS: usize = 4;
 const MAX_FILE_REQUESTS: usize = 16;
 const FILE_DESCRIPTOR_SIZE: usize = 592;
+// MS-RDPECLIP 2.2.5.2.3.1: FD_SHOWPROGRESSUI | FD_FILESIZE | FD_ATTRIBUTES.
+const FILE_DESCRIPTOR_FLAGS: u32 = 0x4044;
 
 /// Metadata for an inconsistent CLIPRDR header. Neither length includes the header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -174,6 +176,53 @@ struct RemoteFileList {
 }
 
 impl RemoteFileList {
+    fn read_descriptor(&mut self, data: &[u8], peer_flags: u32) -> Result<()> {
+        let mut descriptor = Reader::new(data);
+        let flags = descriptor.u32_le()?;
+        descriptor.skip(32)?; // CLSID, SIZEL and POINTL.
+        let attributes = descriptor.u32_le()?;
+        // Without FD_ATTRIBUTES the entire field is undefined (MS-RDPECLIP 2.2.5.2.3.1).
+        let attributes = if flags & 4 != 0 { attributes } else { 0 };
+        descriptor.skip(24)?; // Creation, access and write FILETIMEs.
+        let high = descriptor.u32_le()?;
+        let low = descriptor.u32_le()?;
+        let size = (u64::from(high) << 32) | u64::from(low);
+        let directory = attributes & 0x10 != 0;
+        // Retain list indices, including directories; only regular files have streams.
+        if flags & 0x8000 != 0 // FD_LINKUI.
+            || attributes & (0x40 | 0x400) != 0
+        {
+            return Err(Error::Unsupported("clipboard device or link"));
+        }
+        let mut units = Vec::with_capacity(260);
+        while !descriptor.is_empty() {
+            let unit = descriptor.u16_le()?;
+            if unit == 0 {
+                break;
+            }
+            units.push(unit);
+        }
+        if units.len() == 260 {
+            return Err(Error::Invalid("clipboard filename terminator"));
+        }
+        let name =
+            String::from_utf16(&units).map_err(|_| Error::Invalid("clipboard filename UTF-16"))?;
+        let index = self.entries.len() as u32;
+        self.entries.push(ClipboardFile {
+            name,
+            size: 0,
+            directory,
+        });
+        if !directory {
+            if flags & 0x40 != 0 {
+                self.set_size(index, size, peer_flags)?;
+            } else {
+                self.missing.push_back(index);
+            }
+        }
+        Ok(())
+    }
+
     fn ready(&self) -> bool {
         self.missing.is_empty() && self.queries.is_empty()
     }
@@ -1014,13 +1063,21 @@ impl Clipboard {
             }
             ContentFormat::Html => self.remote_content.html = Some(decode_html(body)?),
             ContentFormat::Rtf => self.remote_content.rtf = Some(body.trim_suffix(&[0]).to_vec()),
-            ContentFormat::Png => self.remote_content.png = Some(body.to_vec()),
-            ContentFormat::Dib => self.remote_content.dib = Some(body.to_vec()),
-        }
-        // PNG, DIBV5 and DIB are alternatives for the same image.
-        if matches!(format, ContentFormat::Png | ContentFormat::Dib) {
-            self.remaining_formats
-                .retain(|next| !matches!(next, RemoteFormat::Content(_, ContentFormat::Dib)));
+            ContentFormat::Png | ContentFormat::Dib => {
+                // Empty images cannot satisfy the paste. Only discard further
+                // DIB alternatives once we have received a representation.
+                if body.is_empty() {
+                    return Ok(());
+                }
+                let target = if matches!(format, ContentFormat::Png) {
+                    &mut self.remote_content.png
+                } else {
+                    &mut self.remote_content.dib
+                };
+                *target = Some(body.to_vec());
+                self.remaining_formats
+                    .retain(|next| !matches!(next, RemoteFormat::Content(_, ContentFormat::Dib)));
+            }
         }
         Ok(())
     }
@@ -1036,7 +1093,7 @@ impl Clipboard {
         };
         self.wanted = None;
         let result = if success {
-            parse_file_descriptors(body, self.max_message, self.peer_flags).map(Some)
+            parse_file_descriptors(body, self.max_message, self.peer_flags)
         } else {
             require_empty(body).map(|()| None)
         };
@@ -1294,17 +1351,24 @@ fn validate_files(files: &[ClipboardFile], max_message: usize) -> Result<()> {
 /// Encode a Windows Shell FileGroupDescriptorW for a clipboard file selection.
 /// The descriptor contains only relative names, attributes and 64-bit sizes.
 pub fn encode_clipboard_file_descriptors(files: &[ClipboardFile]) -> Result<Vec<u8>> {
+    const FD_UNICODE: u32 = 0x8000_0000;
     validate_files(files, usize::MAX)?;
-    Ok(file_descriptors(files))
+    Ok(encode_descriptors(
+        files,
+        FILE_DESCRIPTOR_FLAGS | FD_UNICODE,
+    ))
 }
 
 fn file_descriptors(files: &[ClipboardFile]) -> Vec<u8> {
+    encode_descriptors(files, FILE_DESCRIPTOR_FLAGS)
+}
+
+fn encode_descriptors(files: &[ClipboardFile], flags: u32) -> Vec<u8> {
     let mut data = vec![0; 4 + FILE_DESCRIPTOR_SIZE * files.len()];
     data[..4].copy_from_slice(&(files.len() as u32).to_le_bytes());
     for (index, file) in files.iter().enumerate() {
         let descriptor = &mut data[4 + index * FILE_DESCRIPTOR_SIZE..][..FILE_DESCRIPTOR_SIZE];
-        // FD_UNICODE | FD_PROGRESSUI | FD_FILESIZE | FD_ATTRIBUTES.
-        descriptor[..4].copy_from_slice(&0x8000_4044u32.to_le_bytes());
+        descriptor[..4].copy_from_slice(&flags.to_le_bytes());
         descriptor[36..40]
             .copy_from_slice(&(if file.directory { 0x10u32 } else { 0x80 }).to_le_bytes());
         descriptor[64..68].copy_from_slice(&((file.size >> 32) as u32).to_le_bytes());
@@ -1320,11 +1384,16 @@ fn parse_file_descriptors(
     data: &[u8],
     max_message: usize,
     peer_flags: u32,
-) -> Result<RemoteFileList> {
+) -> Result<Option<RemoteFileList>> {
     let mut reader = Reader::new(data);
     let count = reader.u32_le()? as usize;
-    if count == 0
-        || count > MAX_CLIPBOARD_FILES
+    // MS-RDPECLIP 2.2.5.2.3: a complete zero-entry list has no file
+    // streams. Release its lock and try another format of the same copy.
+    if count == 0 {
+        reader.finish()?;
+        return Ok(None);
+    }
+    if count > MAX_CLIPBOARD_FILES
         || data.len().saturating_add(8) > max_message
         || reader.remaining_len() != count * FILE_DESCRIPTOR_SIZE
     {
@@ -1336,52 +1405,11 @@ fn parse_file_descriptors(
         queries: BTreeMap::new(),
         total_size: 0,
     };
-    for index in 0..count as u32 {
-        let mut descriptor = Reader::new(reader.take(FILE_DESCRIPTOR_SIZE)?);
-        let flags = descriptor.u32_le()?;
-        descriptor.skip(32)?; // CLSID, SIZEL and POINTL.
-        let attributes = descriptor.u32_le()?;
-        // Without FD_ATTRIBUTES the entire field is undefined (MS-RDPECLIP 2.2.5.2.3.1).
-        let attributes = if flags & 4 != 0 { attributes } else { 0 };
-        descriptor.skip(24)?; // Creation, access and write FILETIMEs.
-        let high = descriptor.u32_le()?;
-        let low = descriptor.u32_le()?;
-        let size = (u64::from(high) << 32) | u64::from(low);
-        let directory = attributes & 0x10 != 0;
-        // Retain list indices, including directories; only regular files have streams.
-        if flags & 0x8000 != 0 // FD_LINKUI.
-            || attributes & (0x40 | 0x400) != 0
-        {
-            return Err(Error::Unsupported("clipboard device or link"));
-        }
-        let mut units = Vec::with_capacity(260);
-        while !descriptor.is_empty() {
-            let unit = descriptor.u16_le()?;
-            if unit == 0 {
-                break;
-            }
-            units.push(unit);
-        }
-        if units.len() == 260 {
-            return Err(Error::Invalid("clipboard filename terminator"));
-        }
-        let name =
-            String::from_utf16(&units).map_err(|_| Error::Invalid("clipboard filename UTF-16"))?;
-        list.entries.push(ClipboardFile {
-            name,
-            size: 0,
-            directory,
-        });
-        if !directory {
-            if flags & 0x40 != 0 {
-                list.set_size(index, size, peer_flags)?;
-            } else {
-                list.missing.push_back(index);
-            }
-        }
+    for _ in 0..count {
+        list.read_descriptor(reader.take(FILE_DESCRIPTOR_SIZE)?, peer_flags)?;
     }
     validate_files(&list.entries, max_message)?;
-    Ok(list)
+    Ok(Some(list))
 }
 
 fn file_contents_request(
@@ -1732,6 +1760,54 @@ mod tests {
     }
 
     #[test]
+    fn empty_images_do_not_discard_the_next_bitmap_format() {
+        let mut list = Vec::new();
+        for (id, name) in [(PNG, "PNG"), (DIB_V5, ""), (DIB, "")] {
+            append_format(&mut list, id, name, true);
+        }
+        let mut clipboard = file_clipboard(LONG_NAMES);
+        clipboard.receive(&pdu(FORMAT_LIST, 0, &list)).unwrap();
+        for id in [DIB_V5, DIB] {
+            let actions = clipboard.receive(&pdu(DATA_RESPONSE, OK, &[])).unwrap();
+            assert!(matches!(actions.as_slice(), [Action::Send(request)]
+                if *request == pdu(DATA_REQUEST, 0, &id.to_le_bytes())));
+        }
+        let image = b"bitmap payload";
+        let events = clipboard.receive(&pdu(DATA_RESPONSE, OK, image)).unwrap();
+        assert!(
+            matches!(events.as_slice(), [Action::Event(ChannelEvent::ClipboardContent(content))]
+            if content.png.is_none() && content.dib.as_deref() == Some(image))
+        );
+    }
+
+    #[test]
+    fn empty_file_list_releases_the_lock_and_requests_the_next_format() {
+        let mut clipboard = file_clipboard(FILE_STREAMS | CAN_LOCK);
+        clipboard
+            .receive(&remote_formats(0xd123, false, true))
+            .unwrap();
+        let actions = clipboard
+            .receive(&pdu(DATA_RESPONSE, OK, &0u32.to_le_bytes()))
+            .unwrap();
+        assert!(matches!(
+            actions.as_slice(),
+            [
+                Action::Send(unlock),
+                Action::Event(ChannelEvent::ClipboardRemoteFilesCancelled { .. }),
+                Action::Send(request)
+            ] if *unlock == pdu(UNLOCK, 0, &1u32.to_le_bytes())
+                && *request == pdu(DATA_REQUEST, 0, &UNICODE_TEXT.to_le_bytes())
+        ));
+        let text = clipboard
+            .receive(&pdu(DATA_RESPONSE, OK, &encoded("OK")))
+            .unwrap();
+        assert!(
+            matches!(text.as_slice(), [Action::Event(ChannelEvent::ClipboardText(value))] if value == "OK")
+        );
+        remote_offer(&mut clipboard, files(4));
+    }
+
+    #[test]
     fn image_refusals_fall_back_without_fetching_redundant_bitmaps() {
         let mut list = Vec::new();
         for (id, name) in [(8, ""), (PNG, "PNG"), (17, "")] {
@@ -1908,6 +1984,7 @@ mod tests {
         assert_eq!(
             parse_file_descriptors(&data, 4096, HUGE_FILES)
                 .unwrap()
+                .expect("file list")
                 .entries,
             entries
         );
@@ -2612,7 +2689,8 @@ mod tests {
         assert_eq!(bytes.len(), 8 + 4 + 592);
         assert_eq!(&bytes[8..12], &1u32.to_le_bytes());
         let descriptor = &bytes[12..];
-        assert_eq!(&descriptor[..4], &0x8000_4044u32.to_le_bytes());
+        // CLIPRDR_FILEDESCRIPTOR has a fixed UTF-16 field, without the Shell's FD_UNICODE.
+        assert_eq!(&descriptor[..4], &0x4044u32.to_le_bytes());
         assert_eq!(&descriptor[36..40], &0x80u32.to_le_bytes());
         assert_eq!(&descriptor[64..68], &7u32.to_le_bytes());
         assert_eq!(&descriptor[68..72], &19u32.to_le_bytes());
@@ -3168,9 +3246,11 @@ mod tests {
     fn shell_file_descriptors_validate_paths_and_preserve_large_sizes() {
         let selection = files((7u64 << 30) + 17);
         let bytes = crate::encode_clipboard_file_descriptors(&selection).unwrap();
+        assert_eq!(&bytes[4..8], &0x8000_4044u32.to_le_bytes());
         assert_eq!(
             parse_file_descriptors(&bytes, 4096, HUGE_FILES)
                 .unwrap()
+                .expect("file list")
                 .entries,
             selection
         );
@@ -3613,7 +3693,9 @@ mod tests {
     #[test]
     fn malformed_file_list_responses_are_rejected_without_breaking_text_clipboard() {
         let valid = file_descriptors(&files(4));
-        let mut invalid = Vec::new();
+        let mut unterminated = valid.clone();
+        unterminated[4 + 72..4 + FILE_DESCRIPTOR_SIZE].fill(1);
+        let mut invalid = vec![vec![0; 3], vec![0; 5], unterminated];
         for attributes in [0x40u32, 0x400] {
             let mut data = valid.clone();
             data[40..44].copy_from_slice(&attributes.to_le_bytes());

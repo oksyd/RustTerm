@@ -126,10 +126,40 @@ async fn gateway_https_child() {
     .await
     .unwrap();
     if trusted {
-        for (seed, chunked) in [(100, false), (10, true)] {
+        for length in [7u32, 128 * 1024 + 1] {
+            let server = async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = tokio_rustls::TlsAcceptor::from(tls.clone())
+                    .accept(stream)
+                    .await
+                    .unwrap();
+                upgrade(&mut stream).await;
+                assert_eq!(packet(&mut stream).await[0], 1);
+                // Only send the header. A bad length must fail before reading a body.
+                stream.write_all(&[130, 8, 2, 0, 0, 0]).await.unwrap();
+                stream.write_all(&length.to_le_bytes()).await.unwrap();
+                let _ = stream.read_u8().await;
+            };
+            let (result, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(client.open(&config), server)
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                Err(RdpError::Protocol("gateway packet length"))
+            ));
+        }
+        for body in [
+            HttpBody::Plain(100),
+            HttpBody::Chunked(0),
+            HttpBody::Chunked(10),
+            HttpBody::Chunked(101),
+            HttpBody::Trailers,
+        ] {
             tokio::time::timeout(
                 Duration::from_secs(5),
-                paired_gateway(&listener, tls.clone(), &client, &config, seed, chunked),
+                paired_gateway(&listener, tls.clone(), &client, &config, body),
             )
             .await
             .unwrap();
@@ -216,8 +246,15 @@ async fn exchange(stream: &mut TlsStream<TcpStream>) {
         total += buf.len() - 10;
     }
     assert_eq!(total, RECORD_LEN);
+    // Split the first DATA header across binary messages, then coalesce its
+    // tail, a KEEPALIVE and the next DATA packet in the second message.
     stream
-        .write_all(&[130, 13, 10, 0, 0, 0, 13, 0, 0, 0, 3, 0, 1, 2, 3])
+        .write_all(&[
+            130, 5, 10, 0, 0, 0, 11, // First WebSocket message, partial header.
+            130, 26, 0, 0, 0, 1, 0, 1, // Second message, remaining header and data.
+            13, 0, 0, 0, 8, 0, 0, 0, // KEEPALIVE.
+            10, 0, 0, 0, 12, 0, 0, 0, 2, 0, 2, 3, // DATA.
+        ])
         .await
         .unwrap();
 }
@@ -350,14 +387,24 @@ async fn respond(stream: &mut TlsStream<TcpStream>, chunked: bool, data: &[u8]) 
     }
 }
 
+enum HttpBody {
+    Plain(usize),
+    Chunked(usize),
+    Trailers,
+}
+
 async fn paired_gateway(
     listener: &TcpListener,
     tls: Arc<rustls::ServerConfig>,
     client: &Gateway,
     config: &RdpConfig,
-    seed: usize,
-    chunked: bool,
+    body: HttpBody,
 ) {
+    let (seed, chunked) = match body {
+        HttpBody::Plain(n) => (n, false),
+        HttpBody::Chunked(n) => (n, true),
+        HttpBody::Trailers => (0, true),
+    };
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
     let accept = async || {
         acceptor
@@ -387,7 +434,9 @@ async fn paired_gateway(
         out.write_all(format!("HTTP/1.1 200 OK\r\n{headers}\r\n").as_bytes())
             .await
             .unwrap();
-        respond(&mut out, chunked, &vec![0x42; seed]).await;
+        if seed > 0 {
+            respond(&mut out, chunked, &vec![0x42; seed]).await;
+        }
         let mut input = accept().await;
         assert_eq!(authenticate_http(&mut input, "rdg_in_data").await, id);
         input
@@ -397,6 +446,16 @@ async fn paired_gateway(
         let stream = http_head(&mut input).await;
         assert!(stream.starts_with("rdg_in_data /remotedesktopgateway/ http/1.1"));
         assert!(stream.contains("transfer-encoding: chunked") && stream.contains(&id));
+        if matches!(body, HttpBody::Trailers) {
+            assert_eq!(http_chunk(&mut input).await[0], 1);
+            out.write_all(b"0\r\nX-End: closed\r\n\r\n").await.unwrap();
+            return;
+        }
+        if seed > 100 {
+            assert_eq!(http_chunk(&mut input).await[0], 1);
+            respond(&mut out, chunked, &[2, 0, 0, 0, 18, 0, 0, 0]).await;
+            return;
+        }
         for (kind, body) in [
             (1, vec![0, 0, 0, 0, 1, 0, 0, 0, 0, 0]),
             (4, vec![0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0]),
@@ -423,7 +482,19 @@ async fn paired_gateway(
         assert!(http_chunk(&mut input).await.is_empty());
     };
     let desktop = async {
-        let mut stream = client.open(config).await.unwrap();
+        let result = client.open(config).await;
+        if matches!(body, HttpBody::Trailers) {
+            assert!(matches!(result, Err(RdpError::Connection)));
+            return;
+        }
+        if seed > 100 {
+            assert!(matches!(
+                result,
+                Err(RdpError::Protocol("gateway HTTP response prefix"))
+            ));
+            return;
+        }
+        let mut stream = result.unwrap();
         let DesktopStream::Gateway { policy, .. } = &stream else {
             panic!()
         };

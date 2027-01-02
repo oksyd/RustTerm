@@ -202,10 +202,19 @@ fn apply_volume(data: &mut [u8], channels: u16, volume: [u16; 2]) {
     if volume == [u16::MAX; 2] {
         return;
     }
+    // MS-RDPEA 2.2.2.2 specifies equal logarithmic steps and exact mute.
+    // The software mixer uses a 60 dB range for nonzero volume settings.
+    let gain = volume.map(|level| match level {
+        0 => 0.0,
+        _ => {
+            let attenuation = 60.0 * f32::from(u16::MAX - level) / f32::from(u16::MAX - 1);
+            10.0f32.powf(-attenuation / 20.0)
+        }
+    });
     for (index, bytes) in data.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let channel = if channels == 1 { 0 } else { index % 2 };
-        let sample = i32::from(i16::from_le_bytes([bytes[0], bytes[1]]));
-        let scaled = sample * i32::from(volume[channel]) / i32::from(u16::MAX);
+        let sample = f32::from(i16::from_le_bytes(*bytes));
+        let scaled = (sample * gain[channel]).round();
         bytes.copy_from_slice(&(scaled as i16).to_le_bytes());
     }
 }
@@ -213,6 +222,19 @@ fn apply_volume(data: &mut [u8], channels: u16, volume: [u16; 2]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_server_volume_steps_have_equal_decibel_steps() {
+        let amplitude = |level| {
+            let mut bytes = i16::MAX.to_le_bytes();
+            apply_volume(&mut bytes, 1, [level, 0]);
+            f64::from(i16::from_le_bytes(bytes))
+        };
+        let [low, mid, high] = [0x8000, 0xa000, 0xc000].map(amplitude);
+        assert!(0.0 < low && low < mid && mid < high && high < f64::from(i16::MAX));
+        let step = |ratio: f64| 20.0 * ratio.log10();
+        assert!((step(high / mid) - step(mid / low)).abs() < 0.02);
+    }
 
     #[test]
     fn stereo_volume_preserves_channel_order_and_signed_extremes() {

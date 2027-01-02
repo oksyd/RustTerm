@@ -4,7 +4,7 @@ use crate::{Error, Result, wire::Reader};
 
 use super::{Action, ChannelEvent};
 use crate::{DriveCompletion, DriveRequest, drive::FailureBody};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 const CORE: u16 = 0x4472;
 const SERVER_ANNOUNCE: u16 = 0x496e;
@@ -16,6 +16,60 @@ const DEVICES: u16 = 0x4441;
 const REMOVE: u16 = 0x444d;
 const LOGGED_ON: u16 = 0x554c;
 const MAX_CAPABILITIES: usize = 64;
+
+struct ServerCapabilities {
+    version: u32,
+    extended: u32,
+    drives: bool,
+    enabled: BTreeSet<u16>,
+}
+
+impl ServerCapabilities {
+    fn read(mut reader: Reader<'_>) -> Result<Self> {
+        let count = usize::from(reader.u16_le()?);
+        reader.skip(2)?;
+        if count > MAX_CAPABILITIES {
+            return Err(Error::Limit("device capabilities"));
+        }
+        let mut general = None;
+        let mut enabled = BTreeSet::new();
+        let mut drives = false;
+        for _ in 0..count {
+            let kind = reader.u16_le()?;
+            let length = usize::from(reader.u16_le()?);
+            let version = reader.u32_le()?;
+            let body = reader.take(
+                length
+                    .checked_sub(8)
+                    .ok_or(Error::Invalid("device capability length"))?,
+            )?;
+            match (kind, version, length) {
+                (1, 1, 40) | (1, 2, 44) if general.is_none() => {
+                    let mut fields = Reader::new(body);
+                    fields.skip(8)?;
+                    protocol_version(&mut fields)?;
+                    fields.skip(8)?;
+                    general = Some((version, fields.u32_le()?));
+                }
+                (1, _, _) => return Err(Error::Invalid("general device capability")),
+                (4, 1 | 2, 8) => drives = true,
+                (2 | 3 | 5, 1, 8) if cfg!(feature = "enterprise") => {
+                    enabled.insert(kind);
+                }
+                _ => {}
+            }
+        }
+        reader.finish()?;
+        let (version, extended) =
+            general.ok_or(Error::Invalid("missing general device capability"))?;
+        Ok(Self {
+            version,
+            extended,
+            drives,
+            enabled,
+        })
+    }
+}
 
 pub(super) struct Device {
     name: String,
@@ -71,273 +125,267 @@ impl Device {
         let component = reader.u16_le()?;
         #[cfg(feature = "enterprise")]
         if component == 0x5052 && self.peripherals.iter().any(|p| p.is_printer()) {
-            if reader.u16_le()? == 0x5543 {
-                let device_id = reader.u32_le()?;
-                reader.skip(4)?;
-                reader.finish()?;
-                if !self.announced
-                    || self.await_logon
-                    || !self.enabled.contains(&device_id)
-                    || !self
-                        .peripherals
-                        .iter()
-                        .any(|p| p.id() == device_id && p.printer_flags() & 0x10 != 0)
-                {
-                    return Err(Error::Invalid("unnegotiated printer XPS mode"));
-                }
-                return Ok(vec![Action::Event(ChannelEvent::PrinterXps {
-                    device_id,
-                    generation: self.generation,
-                })]);
-            }
-            // Printer cache updates are optional. Do not persist remote printer metadata.
-            return Ok(Vec::new());
+            return self.printer_message(reader);
         }
         if component != CORE {
             return Err(Error::Unsupported("device channel component"));
         }
+        self.core_message(reader)
+    }
+
+    fn core_message(&mut self, mut reader: Reader<'_>) -> Result<Vec<Action>> {
         match reader.u16_le()? {
-            SERVER_ANNOUNCE => {
-                let identity = identity(&mut reader)?;
-                reader.finish()?;
-                self.identity = Some(identity);
-                self.capabilities = false;
-                self.can_remove = false;
-                self.confirmed = false;
-                self.announced = false;
-                self.await_logon = false;
-                #[cfg(feature = "enterprise")]
-                self.printer_accepted.clear();
-                self.pending.clear();
-                self.enabled.clear();
-                self.generation = self
-                    .generation
-                    .checked_add(1)
-                    .ok_or(Error::Limit("device negotiation epoch"))?;
-                let mut reply = 1u16.to_le_bytes().to_vec();
-                reply.extend_from_slice(&identity.0.to_le_bytes());
-                reply.extend_from_slice(&identity.1.to_le_bytes());
-                let mut name = 1u32.to_le_bytes().to_vec();
-                name.extend_from_slice(&0u32.to_le_bytes());
-                append_unicode_name(&mut name, &self.name);
-                let mut actions = vec![
-                    Action::Send(pdu(CLIENT_CONFIRM, &reply)),
-                    Action::Send(pdu(CLIENT_NAME, &name)),
-                ];
-                if self.generation > 1 {
-                    actions.push(self.drive_state());
-                }
-                Ok(actions)
-            }
-            SERVER_CAPABILITY => {
-                let (minor, _) = self
-                    .identity
-                    .ok_or(Error::Invalid("device capabilities before announce"))?;
-                let count = usize::from(reader.u16_le()?);
-                reader.skip(2)?;
-                if count > MAX_CAPABILITIES {
-                    return Err(Error::Limit("device capabilities"));
-                }
-                let mut general = None;
-                let mut enabled = BTreeSet::new();
-                let mut drive_capability = false;
-                let mut extended = 0;
-                for _ in 0..count {
-                    let kind = reader.u16_le()?;
-                    let length = usize::from(reader.u16_le()?);
-                    let version = reader.u32_le()?;
-                    let body = reader.take(
-                        length
-                            .checked_sub(8)
-                            .ok_or(Error::Invalid("device capability length"))?,
-                    )?;
-                    if kind == 1 {
-                        if general.is_some() || !matches!((version, length), (1, 40) | (2, 44)) {
-                            return Err(Error::Invalid("general device capability"));
-                        }
-                        let mut fields = Reader::new(body);
-                        fields.skip(8)?;
-                        if fields.u16_le()? != 1 {
-                            return Err(Error::Invalid("device capability major version"));
-                        }
-                        fields.skip(10)?;
-                        extended = fields.u32_le()?;
-                        fields.skip(body.len() - 24)?;
-                        fields.finish()?;
-                        general = Some(version);
-                    } else if kind == 4 && length == 8 && matches!(version, 1 | 2) {
-                        drive_capability = true;
-                    } else if cfg!(feature = "enterprise")
-                        && length == 8
-                        && version == 1
-                        && matches!(kind, 2 | 3 | 5)
-                    {
-                        enabled.insert(kind);
-                    }
-                }
-                reader.finish()?;
-                let version = general.ok_or(Error::Invalid("missing general device capability"))?;
-                self.can_remove = self.hotplug && drive_capability && extended & 1 != 0;
-                // MS-RDPEFS 3.2.5.1.5: only special devices are listed
-                // before logon, even when no peripheral classes are enabled.
-                self.await_logon = extended & 4 != 0;
-                #[cfg(feature = "enterprise")]
-                {
-                    self.enabled = self
-                        .peripherals
-                        .iter()
-                        .filter(|p| enabled.contains(&p.capability()))
-                        .map(crate::Peripheral::id)
-                        .collect();
-                    enabled.retain(|kind| self.peripherals.iter().any(|p| p.capability() == *kind));
-                }
-                let redirect = self.can_remove || !self.drives.is_empty();
-                let mut response = Vec::new();
-                response.extend_from_slice(
-                    &(1u16 + u16::from(redirect) + enabled.len() as u16).to_le_bytes(),
-                );
-                response.extend_from_slice(&0u16.to_le_bytes());
-                response.extend_from_slice(&1u16.to_le_bytes());
-                response.extend_from_slice(&(if version == 2 { 44u16 } else { 40 }).to_le_bytes());
-                response.extend_from_slice(&version.to_le_bytes());
-                response.extend_from_slice(&[0; 8]); // OS type/version ignored by server.
-                response.extend_from_slice(&1u16.to_le_bytes());
-                response.extend_from_slice(&minor.to_le_bytes());
-                response.extend_from_slice(&0x3fffu32.to_le_bytes()); // Reserved mandatory I/O flags.
-                response.extend_from_slice(&0u32.to_le_bytes());
-                response.extend_from_slice(&(6 | u32::from(self.can_remove)).to_le_bytes()); // DISPLAY_NAME | USER_LOGGEDON.
-                response.extend_from_slice(&[0; 8]); // No asynchronous device I/O.
-                if version == 2 {
-                    #[cfg(feature = "enterprise")]
-                    let special = self.peripherals_for(Phase::BeforeLogon).count() as u32;
-                    #[cfg(not(feature = "enterprise"))]
-                    let special = 0u32;
-                    response.extend_from_slice(&special.to_le_bytes());
-                }
-                for kind in enabled {
-                    response.extend_from_slice(&kind.to_le_bytes());
-                    response.extend_from_slice(&[8, 0, 1, 0, 0, 0]);
-                }
-                if redirect {
-                    response.extend_from_slice(&[4, 0, 8, 0, 2, 0, 0, 0]);
-                }
-                self.capabilities = true;
-                let mut actions = vec![Action::Send(pdu(CLIENT_CAPABILITY, &response))];
-                self.announce_devices(&mut actions);
-                Ok(actions)
-            }
-            CLIENT_CONFIRM => {
-                let actual = identity(&mut reader)?;
-                reader.finish()?;
-                if Some(actual) != self.identity {
-                    return Err(Error::Invalid("device client identity confirmation"));
-                }
-                self.confirmed = true;
-                let mut actions = Vec::new();
-                self.announce_devices(&mut actions);
-                Ok(actions)
-            }
-            LOGGED_ON => {
-                reader.finish()?;
-                if self.identity.is_none() || !self.capabilities {
-                    return Err(Error::Invalid("device logon before capabilities"));
-                }
-                let mut actions = Vec::new();
-                if !self.announced {
-                    self.await_logon = false;
-                    self.announced = true;
-                    self.send_devices(&mut actions, Phase::All);
-                } else if self.await_logon {
-                    self.await_logon = false;
-                    self.send_devices(&mut actions, Phase::AfterLogon);
-                }
-                Ok(actions)
-            }
-            0x6472 => {
-                let id = reader.u32_le()?;
-                let status = reader.u32_le()?;
-                reader.finish()?;
-                #[cfg(feature = "enterprise")]
-                if self.enabled.contains(&id) {
-                    if self.is_printer(id) {
-                        if !self.announced || self.await_logon {
-                            return Err(Error::Invalid("premature printer confirmation"));
-                        }
-                        if status == 0 {
-                            self.printer_accepted.insert(id);
-                        } else {
-                            self.printer_accepted.remove(&id);
-                        }
-                    }
-                    if status != 0 {
-                        self.enabled.remove(&id);
-                        return Ok(vec![Action::Event(ChannelEvent::RequestRejected(
-                            Error::Server(status),
-                        ))]);
-                    }
-                    return Ok(Vec::new());
-                }
-                if id == 0 || id > self.last_id {
-                    return Err(Error::Invalid("device announcement response"));
-                }
-                if status != 0 && self.drives.contains_key(&id) {
-                    let mut actions = self.retire(id);
-                    actions.push(Action::Event(ChannelEvent::RequestRejected(Error::Server(
-                        status,
-                    ))));
-                    return Ok(actions);
-                }
-                Ok(Vec::new())
-            }
-            0x4952 => {
-                let device_id = reader.u32_le()?;
-                let file_id = reader.u32_le()?;
-                let completion_id = reader.u32_le()?;
-                let major = reader.u32_le()?;
-                let minor = reader.u32_le()?;
-                if !self.announced
-                    || device_id == 0
-                    || (device_id > self.last_id && !self.enabled.contains(&device_id))
-                {
-                    return Err(Error::Invalid("unannounced drive request"));
-                }
-                let failure = FailureBody::new(device_id, major, reader.remaining());
-                #[cfg(feature = "enterprise")]
-                if self.is_printer(device_id) && !self.printer_accepted.contains(&device_id) {
-                    return Ok(vec![unavailable(device_id, completion_id, failure)]);
-                }
-                if (self.await_logon && device_id < crate::drive::PERIPHERAL_ID)
-                    || (!self.drives.contains_key(&device_id) && !self.enabled.contains(&device_id))
-                {
-                    return Ok(vec![unavailable(device_id, completion_id, failure)]);
-                }
-                if reader.remaining().len() > 1024 * 1024 {
-                    return Err(Error::Limit("drive request body"));
-                }
-                if self.pending.len() >= 256 {
-                    return Err(Error::Limit("pending drive requests"));
-                }
-                if self
-                    .pending
-                    .insert(completion_id, (device_id, failure))
-                    .is_some()
-                {
-                    return Err(Error::Invalid("duplicate drive request"));
-                }
-                Ok(vec![Action::Event(ChannelEvent::DriveRequest(
-                    DriveRequest {
-                        generation: self.generation,
-                        device_id,
-                        file_id,
-                        completion_id,
-                        major,
-                        minor,
-                        data: reader.remaining().to_vec(),
-                    },
-                ))])
-            }
+            SERVER_ANNOUNCE => self.server_announce(reader),
+            SERVER_CAPABILITY => self.server_capabilities(reader),
+            CLIENT_CONFIRM => self.client_confirm(reader),
+            LOGGED_ON => self.logged_on(reader),
+            0x6472 => self.device_reply(reader),
+            0x4952 => self.io_request(reader),
             _ => Err(Error::Unsupported("device redirection request")),
         }
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn printer_message(&self, mut reader: Reader<'_>) -> Result<Vec<Action>> {
+        if reader.u16_le()? == 0x5543 {
+            let device_id = reader.u32_le()?;
+            reader.skip(4)?;
+            reader.finish()?;
+            if !self.announced
+                || self.await_logon
+                || !self.enabled.contains(&device_id)
+                || !self
+                    .peripherals
+                    .iter()
+                    .any(|p| p.id() == device_id && p.printer_flags() & 0x10 != 0)
+            {
+                return Err(Error::Invalid("unnegotiated printer XPS mode"));
+            }
+            return Ok(vec![Action::Event(ChannelEvent::PrinterXps {
+                device_id,
+                generation: self.generation,
+            })]);
+        }
+        // Redirect only user-selected queues. Server-managed printer cache
+        // persistence and local queue renames (MS-RDPEPC 3.2.5.1.3–6) are unsupported.
+        Ok(Vec::new())
+    }
+
+    fn server_announce(&mut self, mut reader: Reader<'_>) -> Result<Vec<Action>> {
+        let identity = identity(&mut reader)?;
+        reader.finish()?;
+        self.identity = Some(identity);
+        self.capabilities = false;
+        self.can_remove = false;
+        self.confirmed = false;
+        self.announced = false;
+        self.await_logon = false;
+        #[cfg(feature = "enterprise")]
+        self.printer_accepted.clear();
+        self.pending.clear();
+        self.enabled.clear();
+        self.generation = self
+            .generation
+            .checked_add(1)
+            .ok_or(Error::Limit("device negotiation epoch"))?;
+        let mut reply = 1u16.to_le_bytes().to_vec();
+        reply.extend_from_slice(&identity.0.to_le_bytes());
+        reply.extend_from_slice(&identity.1.to_le_bytes());
+        let mut name = 1u32.to_le_bytes().to_vec();
+        name.extend_from_slice(&0u32.to_le_bytes());
+        append_unicode_name(&mut name, &self.name);
+        let mut actions = vec![
+            Action::Send(pdu(CLIENT_CONFIRM, &reply)),
+            Action::Send(pdu(CLIENT_NAME, &name)),
+        ];
+        if self.generation > 1 {
+            actions.push(self.drive_state());
+        }
+        Ok(actions)
+    }
+
+    fn server_capabilities(&mut self, reader: Reader<'_>) -> Result<Vec<Action>> {
+        let (minor, _) = self
+            .identity
+            .ok_or(Error::Invalid("device capabilities before announce"))?;
+        let caps = ServerCapabilities::read(reader)?;
+        self.can_remove = self.hotplug && caps.drives && caps.extended & 1 != 0;
+        // MS-RDPEFS 3.2.5.1.5: only special devices are listed
+        // before logon, even when no peripheral classes are enabled.
+        self.await_logon = caps.extended & 4 != 0;
+        #[cfg(not(feature = "enterprise"))]
+        let enabled = caps.enabled;
+        #[cfg(feature = "enterprise")]
+        let enabled = {
+            self.enabled.clear();
+            let mut classes = BTreeSet::new();
+            for device in &self.peripherals {
+                if caps.enabled.contains(&device.capability()) {
+                    self.enabled.insert(device.id());
+                    classes.insert(device.capability());
+                }
+            }
+            classes
+        };
+        let response = self.capability_response(minor, caps.version, enabled);
+        self.capabilities = true;
+        let mut actions = vec![Action::Send(pdu(CLIENT_CAPABILITY, &response))];
+        self.announce_devices(&mut actions);
+        Ok(actions)
+    }
+
+    fn capability_response(&self, minor: u16, version: u32, enabled: BTreeSet<u16>) -> Vec<u8> {
+        let redirect = self.can_remove || !self.drives.is_empty();
+        let mut response = Vec::new();
+        response
+            .extend_from_slice(&(1u16 + u16::from(redirect) + enabled.len() as u16).to_le_bytes());
+        response.extend_from_slice(&0u16.to_le_bytes());
+        response.extend_from_slice(&1u16.to_le_bytes());
+        response.extend_from_slice(&(if version == 2 { 44u16 } else { 40 }).to_le_bytes());
+        response.extend_from_slice(&version.to_le_bytes());
+        response.extend_from_slice(&[0; 8]); // OS type/version ignored by server.
+        response.extend_from_slice(&1u16.to_le_bytes());
+        response.extend_from_slice(&minor.to_le_bytes());
+        response.extend_from_slice(&0x3fffu32.to_le_bytes()); // Reserved mandatory I/O flags.
+        response.extend_from_slice(&0u32.to_le_bytes());
+        response.extend_from_slice(&(6 | u32::from(self.can_remove)).to_le_bytes()); // DISPLAY_NAME | USER_LOGGEDON.
+        response.extend_from_slice(&[0; 8]); // No asynchronous device I/O.
+        if version == 2 {
+            #[cfg(feature = "enterprise")]
+            let special = self.peripherals_for(Phase::BeforeLogon).count() as u32;
+            #[cfg(not(feature = "enterprise"))]
+            let special = 0u32;
+            response.extend_from_slice(&special.to_le_bytes());
+        }
+        for kind in enabled {
+            response.extend_from_slice(&kind.to_le_bytes());
+            response.extend_from_slice(&[8, 0, 1, 0, 0, 0]);
+        }
+        if redirect {
+            response.extend_from_slice(&[4, 0, 8, 0, 2, 0, 0, 0]);
+        }
+        response
+    }
+
+    fn client_confirm(&mut self, mut reader: Reader<'_>) -> Result<Vec<Action>> {
+        let actual = identity(&mut reader)?;
+        reader.finish()?;
+        if Some(actual) != self.identity {
+            return Err(Error::Invalid("device client identity confirmation"));
+        }
+        self.confirmed = true;
+        let mut actions = Vec::new();
+        self.announce_devices(&mut actions);
+        Ok(actions)
+    }
+
+    fn logged_on(&mut self, reader: Reader<'_>) -> Result<Vec<Action>> {
+        reader.finish()?;
+        if self.identity.is_none() || !self.capabilities {
+            return Err(Error::Invalid("device logon before capabilities"));
+        }
+        let mut actions = Vec::new();
+        if !self.announced {
+            self.await_logon = false;
+            self.announced = true;
+            self.send_devices(&mut actions, Phase::All);
+        } else if self.await_logon {
+            self.await_logon = false;
+            self.send_devices(&mut actions, Phase::AfterLogon);
+        }
+        Ok(actions)
+    }
+
+    fn device_reply(&mut self, mut reader: Reader<'_>) -> Result<Vec<Action>> {
+        let id = reader.u32_le()?;
+        let status = reader.u32_le()?;
+        reader.finish()?;
+        #[cfg(feature = "enterprise")]
+        if self.enabled.contains(&id) {
+            return self.peripheral_reply(id, status);
+        }
+        if id == 0 || id > self.last_id {
+            return Err(Error::Invalid("device announcement response"));
+        }
+        if status != 0 && self.drives.contains_key(&id) {
+            let mut actions = self.retire(id);
+            actions.push(Action::Event(ChannelEvent::RequestRejected(Error::Server(
+                status,
+            ))));
+            return Ok(actions);
+        }
+        Ok(Vec::new())
+    }
+
+    #[cfg(feature = "enterprise")]
+    fn peripheral_reply(&mut self, id: u32, status: u32) -> Result<Vec<Action>> {
+        if self.is_printer(id) {
+            if !self.announced || self.await_logon {
+                return Err(Error::Invalid("premature printer confirmation"));
+            }
+            if status == 0 {
+                self.printer_accepted.insert(id);
+            } else {
+                self.printer_accepted.remove(&id);
+            }
+        }
+        if status != 0 {
+            self.enabled.remove(&id);
+            return Ok(vec![Action::Event(ChannelEvent::RequestRejected(
+                Error::Server(status),
+            ))]);
+        }
+        Ok(Vec::new())
+    }
+
+    fn io_request(&mut self, mut reader: Reader<'_>) -> Result<Vec<Action>> {
+        let device_id = reader.u32_le()?;
+        let file_id = reader.u32_le()?;
+        let completion_id = reader.u32_le()?;
+        let major = reader.u32_le()?;
+        let minor = reader.u32_le()?;
+        if !self.announced
+            || device_id == 0
+            || (device_id > self.last_id && !self.enabled.contains(&device_id))
+        {
+            return Err(Error::Invalid("unannounced drive request"));
+        }
+        let failure = FailureBody::new(device_id, major, minor, reader.remaining());
+        if !self.device_ready(device_id) {
+            return Ok(vec![unavailable(device_id, completion_id, failure)]);
+        }
+        if reader.remaining().len() > 1024 * 1024 {
+            return Err(Error::Limit("drive request body"));
+        }
+        if self.pending.len() >= 256 {
+            return Err(Error::Limit("pending drive requests"));
+        }
+        let Entry::Vacant(slot) = self.pending.entry(completion_id) else {
+            return Err(Error::Invalid("duplicate drive request"));
+        };
+        slot.insert((device_id, failure));
+        Ok(vec![Action::Event(ChannelEvent::DriveRequest(
+            DriveRequest {
+                generation: self.generation,
+                device_id,
+                file_id,
+                completion_id,
+                major,
+                minor,
+                data: reader.remaining().to_vec(),
+            },
+        ))])
+    }
+
+    fn device_ready(&self, id: u32) -> bool {
+        if id < crate::drive::PERIPHERAL_ID {
+            return !self.await_logon && self.drives.contains_key(&id);
+        }
+        #[cfg(feature = "enterprise")]
+        if self.is_printer(id) {
+            return self.printer_accepted.contains(&id) && self.enabled.contains(&id);
+        }
+        self.enabled.contains(&id)
     }
 
     pub fn complete(&mut self, completion: DriveCompletion) -> Result<Vec<Action>> {
@@ -535,12 +583,20 @@ fn device_list<'a>(drives: impl ExactSizeIterator<Item = (u32, &'a String)>) -> 
     pdu(DEVICES, &body)
 }
 
-fn identity(reader: &mut Reader<'_>) -> Result<(u16, u32)> {
+// MS-RDPEFS 2.2.2.6 and 2.2.2.7.1 use the same protocol version values.
+fn protocol_version(reader: &mut Reader<'_>) -> Result<u16> {
     if reader.u16_le()? != 1 {
         return Err(Error::Invalid("device protocol major version"));
     }
-    let minor = reader.u16_le()?;
-    if !matches!(minor, 12 | 13) {
+    match reader.u16_le()? {
+        minor @ (2 | 5 | 10 | 12 | 13) => Ok(minor),
+        _ => Err(Error::Invalid("device protocol minor version")),
+    }
+}
+
+fn identity(reader: &mut Reader<'_>) -> Result<(u16, u32)> {
+    let minor = protocol_version(reader)?;
+    if minor < 12 {
         // Pre-v12 requires caller-supplied randomness for the client ID. Modern
         // Windows supplies an identity that this transport-free engine echoes.
         return Err(Error::Unsupported("legacy device protocol version"));
@@ -646,6 +702,8 @@ mod tests {
         device.receive(&caps).unwrap();
         let before = device.receive(&identity_pdu(CLIENT_CONFIRM, 42)).unwrap();
         assert!(matches!(&before[..], [Action::Send(data)] if data[4..12]==[1,0,0,0,32,0,0,0]));
+        let confirmation = pdu(0x6472, &[id.to_le_bytes(), [0; 4]].concat());
+        assert!(device.receive(&confirmation).is_err());
         let after = device.receive(&pdu(LOGGED_ON, &[])).unwrap();
         assert!(matches!(&after[..], [Action::Send(data)] if data[4..12]==[1,0,0,0,4,0,0,0]));
         let body: Vec<_> = [id, 0, 34, 0, 0]
@@ -664,7 +722,7 @@ mod tests {
             assert_eq!(&data[8..12], &34u32.to_le_bytes());
             assert_eq!(&data[12..16], &0xc000009du32.to_le_bytes());
         }
-        device.receive(&pdu(0x6472, &body[..8])).unwrap();
+        device.receive(&confirmation).unwrap();
         assert!(matches!(
             device.receive(&pdu(0x4952, &body)).unwrap().as_slice(),
             [Action::Event(ChannelEvent::DriveRequest(_))]
@@ -728,6 +786,24 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert!(device.receive(&xps(b)).is_err());
+        let rejected = pdu(
+            0x6472,
+            &[b.to_le_bytes(), 0xc0000022u32.to_le_bytes()].concat(),
+        );
+        assert!(matches!(
+            device.receive(&rejected).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::RequestRejected(Error::Server(
+                0xc0000022
+            )))]
+        ));
+        assert!(device.receive(&pdu(0x4952, &msg(b))).is_err());
+        // Printer cache metadata must not affect the accepted queue.
+        assert!(
+            device
+                .receive(&[0x52, 0x50, 0x43, 0x50, 3, 0, 0, 0, 0, 0, 0, 0])
+                .unwrap()
+                .is_empty()
+        );
         assert!(
             matches!(&device.receive(&xps(a)).unwrap()[..],[Action::Event(ChannelEvent::PrinterXps{device_id,..})] if *device_id==a)
         );
@@ -825,6 +901,27 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn failed_directory_query_includes_padding_even_before_logon() {
+        let mut device = Device::new("PC", vec!["DATA".into()], false);
+        device.receive(&identity_pdu(SERVER_ANNOUNCE, 42)).unwrap();
+        let mut caps = capabilities();
+        caps[36] = 4;
+        device.receive(&caps).unwrap();
+        device.receive(&identity_pdu(CLIENT_CONFIRM, 42)).unwrap();
+        let mut body: Vec<_> = [1u32, 2, 23, 12, 1, 1]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        body.resize(52, 0);
+        let actions = device.receive(&pdu(0x4952, &body)).unwrap();
+        let [Action::Send(reply)] = actions.as_slice() else {
+            panic!("expected a failed directory completion")
+        };
+        assert_eq!(&reply[12..16], &0xc000009du32.to_le_bytes());
+        assert_eq!(&reply[16..], &[0; 5]);
     }
 
     #[test]
@@ -942,6 +1039,39 @@ mod tests {
     }
 
     #[test]
+    fn invalid_general_capabilities_do_not_advance_negotiation() {
+        let mut device = Device::new("PC", vec!["C".into()], false);
+        device.receive(&identity_pdu(SERVER_ANNOUNCE, 42)).unwrap();
+        for (offset, value) in [(26, 99), (24, 2), (12, 3), (4, 65)] {
+            let mut invalid = capabilities();
+            invalid[offset] = value;
+            assert!(device.receive(&invalid).is_err(), "offset {offset}");
+            assert!(device.receive(&pdu(LOGGED_ON, &[])).is_err());
+        }
+        let mut duplicate = capabilities();
+        duplicate[4] = 2;
+        duplicate.extend_from_within(8..);
+        assert!(device.receive(&duplicate).is_err());
+        let mut v1 = capabilities();
+        v1[10] = 40;
+        v1[12] = 1;
+        v1.truncate(48);
+        let out = device.receive(&v1).unwrap();
+        assert!(matches!(out.as_slice(), [Action::Send(caps)]
+            if caps[8..16] == [1, 0, 40, 0, 1, 0, 0, 0] && caps[48..] == [4, 0, 8, 0, 2, 0, 0, 0]));
+        assert!(
+            matches!(device.receive(&pdu(LOGGED_ON, &[])).unwrap().as_slice(),
+            [Action::Send(list)] if list[4..8] == 1u32.to_le_bytes())
+        );
+        assert!(
+            device
+                .receive(&identity_pdu(CLIENT_CONFIRM, 42))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn rejects_mismatched_confirmation_and_truncated_capabilities() {
         let mut device = Device::new("Linux", Vec::new(), false);
         device.receive(&identity_pdu(SERVER_ANNOUNCE, 42)).unwrap();
@@ -967,6 +1097,62 @@ mod tests {
         assert_eq!(device.receive(&capabilities()).unwrap().len(), 2);
     }
     #[test]
+    fn saturated_drive_queue_accepts_a_retry_after_completion() {
+        let mut device = Device::new("PC", vec!["C".into()], false);
+        device.receive(&identity_pdu(SERVER_ANNOUNCE, 42)).unwrap();
+        device.receive(&capabilities()).unwrap();
+        device.receive(&identity_pdu(CLIENT_CONFIRM, 42)).unwrap();
+        assert!(device.receive(&pdu(0x6472, &[0; 8])).is_err());
+        let accepted = pdu(0x6472, &[1, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(device.receive(&accepted).unwrap().is_empty());
+        let read = |id: u32| {
+            let mut body = [0; 52];
+            body[0] = 1;
+            body[8..12].copy_from_slice(&id.to_le_bytes());
+            body[12] = 3;
+            pdu(0x4952, &body)
+        };
+        let mut oversized = read(0);
+        oversized.resize(24 + 1024 * 1024 + 1, 0);
+        assert!(matches!(device.receive(&oversized), Err(Error::Limit(_))));
+        let first = device.receive(&read(0)).unwrap();
+        let [Action::Event(ChannelEvent::DriveRequest(request))] = &first[..] else {
+            panic!("read request");
+        };
+        for id in 1..256 {
+            device.receive(&read(id)).unwrap();
+        }
+        assert!(matches!(device.receive(&read(256)), Err(Error::Limit(_))));
+        device.complete(request.device_not_connected()).unwrap();
+        assert!(matches!(device.receive(&read(256)).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DriveRequest(req))] if req.completion_id == 256));
+    }
+
+    #[test]
+    fn a_duplicate_completion_id_does_not_replace_the_outstanding_request() {
+        let mut device = Device::new("PC", vec!["C".into(), "D".into()], false);
+        device.receive(&identity_pdu(SERVER_ANNOUNCE, 42)).unwrap();
+        device.receive(&capabilities()).unwrap();
+        device.receive(&identity_pdu(CLIENT_CONFIRM, 42)).unwrap();
+        let mut body = [0; 20];
+        body[0] = 1;
+        body[8] = 7;
+        let out = device.receive(&pdu(0x4952, &body)).unwrap();
+        let [Action::Event(ChannelEvent::DriveRequest(first))] = &out[..] else {
+            panic!("first request");
+        };
+        body[0] = 2;
+        assert!(device.receive(&pdu(0x4952, &body)).is_err());
+        let replies = device.complete(first.device_not_connected()).unwrap();
+        assert!(matches!(&replies[..], [Action::Send(b)]
+            if b[4..12] == [1, 0, 0, 0, 7, 0, 0, 0]));
+        assert!(
+            matches!(device.receive(&pdu(0x4952, &body)).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DriveRequest(req))] if req.device_id == 2)
+        );
+    }
+
+    #[test]
     fn shared_drive_requests_require_announcement_and_matching_completion_epoch() {
         let mut device = Device::new("Linux", vec!["Local1".into()], false);
         device.receive(&identity_pdu(SERVER_ANNOUNCE, 42)).unwrap();
@@ -985,25 +1171,22 @@ mod tests {
         let Action::Event(ChannelEvent::DriveRequest(request)) = &actions[0] else {
             panic!("drive request")
         };
-        let generation = request.generation;
-        let completion = DriveCompletion {
-            generation,
-            device_id: 1,
-            completion_id: 23,
-            status: 0xc000000d,
-            data: vec![0; 5],
-        };
-        assert_eq!(device.complete(completion).unwrap().len(), 1);
+        let completion = request.device_not_connected();
+        assert_eq!(completion.status, 0xc000009d);
+        assert_eq!(completion.data, [0; 5]);
+        let responses = device.complete(completion).unwrap();
+        assert!(matches!(responses.as_slice(), [Action::Send(bytes)]
+            if bytes[4..16] == [1, 0, 0, 0, 23, 0, 0, 0, 0x9d, 0, 0, 0xc0]));
+        // A completed ID can be reused within the same device epoch.
+        device.receive(&pdu(0x4952, &body)).unwrap();
+        let created = request.complete(Ok(vec![3, 0, 0, 0, 1]));
+        let responses = device.complete(created).unwrap();
+        assert!(matches!(responses.as_slice(), [Action::Send(bytes)]
+            if bytes[12..] == [0, 0, 0, 0, 3, 0, 0, 0, 1]));
         device.receive(&identity_pdu(SERVER_ANNOUNCE, 43)).unwrap();
         assert!(
             device
-                .complete(DriveCompletion {
-                    generation,
-                    device_id: 1,
-                    completion_id: 23,
-                    status: 0,
-                    data: Vec::new()
-                })
+                .complete(request.device_not_connected())
                 .unwrap()
                 .is_empty()
         );

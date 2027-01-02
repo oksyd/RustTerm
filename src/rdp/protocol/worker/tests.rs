@@ -307,6 +307,11 @@ async fn declined_remote_file_list_delivers_text_to_the_ui_without_a_protocol_er
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_item_file_list_delivers_text_to_the_ui_without_a_protocol_error() {
+    exercise_file_offer(FileOffer::EmptyWithText).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stalled_file_size_query_falls_back_to_text_and_ignores_late_reply() {
     exercise_file_offer(FileOffer::SizeTimeout).await;
 }
@@ -324,6 +329,7 @@ async fn seven_gib_clipboard_stream_matches_the_source_sha256() {
 
 enum FileOffer {
     DeclinedWithText,
+    EmptyWithText,
     SizeTimeout,
     Ranges,
     Complete,
@@ -362,7 +368,10 @@ async fn exercise_file_offer(offer: FileOffer) {
     ] {
         worker.clipboard_packet(kind, flags, body).await;
     }
-    if matches!(offer, FileOffer::DeclinedWithText | FileOffer::SizeTimeout) {
+    if matches!(
+        offer,
+        FileOffer::DeclinedWithText | FileOffer::EmptyWithText | FileOffer::SizeTimeout
+    ) {
         formats.resize(72, 0);
         formats[36] = 13; // CF_UNICODETEXT
         worker.clipboard_packet(2, 4, &formats).await;
@@ -389,6 +398,8 @@ async fn exercise_file_offer(offer: FileOffer) {
             late.extend(1u64.to_le_bytes());
             worker.clipboard_packet(9, 1, &late).await;
             assert!(worker.clipboard.remote_files.is_none());
+        } else if matches!(offer, FileOffer::EmptyWithText) {
+            worker.clipboard_packet(5, 1, &0u32.to_le_bytes()).await;
         } else {
             worker.clipboard_packet(5, 2, &[]).await;
         }

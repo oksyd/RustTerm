@@ -275,7 +275,7 @@ impl Session {
             graphics: Graphics::new(info.width, info.height, config.limits)?,
             channels: {
                 let mut channels = Channels::new(&info.channels, &config, info.vc_chunk_size)?;
-                channels.configure_rail(&info);
+                channels.configure_activation(&info);
                 channels
             },
             reported_touch_ready: false,
@@ -1307,9 +1307,9 @@ impl Session {
         Ok(())
     }
 
-    fn share_control(&mut self, packet: &[u8], events: &mut Vec<Event>) -> Result<bool> {
-        let mut reader = Reader::new(packet);
-        if usize::from(reader.u16_le()?) != packet.len() {
+    fn share_control_kind(&self, reader: &mut Reader<'_>) -> Result<u16> {
+        let length = reader.remaining_len();
+        if usize::from(reader.u16_le()?) != length {
             return Err(Error::Invalid("Share Control length"));
         }
         let kind = reader.u16_le()?;
@@ -1321,7 +1321,12 @@ impl Session {
         if source != 0 && source != self.info.server_id && kind & 15 != 1 {
             return Err(Error::Invalid("Share Control source"));
         }
-        match kind & 15 {
+        Ok(kind & 15)
+    }
+
+    fn share_control(&mut self, packet: &[u8], events: &mut Vec<Event>) -> Result<bool> {
+        let mut reader = Reader::new(packet);
+        match self.share_control_kind(&mut reader)? {
             1 => {
                 if !matches!(self.state, State::Deactivated) {
                     return Err(Error::Invalid("unexpected Demand Active"));
@@ -1333,7 +1338,7 @@ impl Session {
                     self.persistent_bitmaps.as_mut(),
                 )?;
                 self.channels.set_chunk_size(self.info.vc_chunk_size)?;
-                self.channels.configure_rail(&self.info);
+                self.channels.configure_activation(&self.info);
                 self.graphics.resize(self.info.width, self.info.height)?;
                 self.input.resize(self.info.width, self.info.height);
                 self.frame_acknowledgements
@@ -1822,6 +1827,57 @@ mod tests {
         let mut packet = wire::mcs_send_data(1002, 1004, &body).unwrap();
         packet[7] = 0x68;
         packet
+    }
+
+    #[test]
+    fn freerdp_v1_reads_a_continuation_even_when_the_first_block_is_complete() {
+        for (server_id, version, needs_data) in
+            [(1009, 1, true), (1002, 1, false), (1009, 3, false)]
+        {
+            let base = session();
+            let mut info = base.info;
+            info.user_id = 1009;
+            info.server_id = server_id;
+            info.channels.push(crate::Channel {
+                id: 1004,
+                name: "drdynvc".into(),
+            });
+            let mut channels = Session::new(base.config, info).unwrap().channels;
+            let mut caps = vec![0x50, 0, version, 0];
+            if version == 3 {
+                caps.extend_from_slice(&[0; 8]);
+            }
+            for pdu in [caps.as_slice(), b"\x10\x07ECHO\0"] {
+                channels.receive_parts(1004, pdu.len(), 3, pdu).unwrap();
+            }
+            for length in 1590..=1595 {
+                let mut request = vec![0x30, 7];
+                request.resize(2 + length, 0xac);
+                let events = channels
+                    .receive_parts(1004, request.len(), 3, &request)
+                    .unwrap();
+                let mut packets = events.iter().map(|event| {
+                    let ChannelEvent::Send { data, .. } = event else {
+                        panic!("expected DVC response")
+                    };
+                    &data[8..]
+                });
+                let first = packets.next().unwrap();
+                if length == 1590 {
+                    assert_eq!(first, request);
+                } else {
+                    assert_eq!(&first[..2], &[0x28, 7]);
+                    assert_eq!(&first[2..6], &(length as u32).to_le_bytes());
+                    assert_eq!(&first[6..], &request[2..2 + length.min(1594)]);
+                    if length > 1594 {
+                        assert_eq!(packets.next(), Some([0x30, 7, 0xac].as_slice()));
+                    } else if needs_data {
+                        assert_eq!(packets.next(), Some([0x30, 7].as_slice()));
+                    }
+                }
+                assert_eq!(packets.next(), None);
+            }
+        }
     }
 
     #[test]

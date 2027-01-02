@@ -618,6 +618,12 @@ pub struct ConnectionInfo {
 }
 
 impl ConnectionInfo {
+    pub(crate) fn uses_freerdp_framing(&self) -> bool {
+        // MS-RDPBCGR 3.3.1.5 fixes the server channel at 1002. FreeRDP's
+        // server instead uses the attached user's ID as its MCS source.
+        self.server_id != 1002 && self.server_id == self.user_id
+    }
+
     /// Whether the server accepts explicit requests to repaint screen regions.
     pub fn refresh_rect_supported(&self) -> bool {
         self.refresh_rect_supported

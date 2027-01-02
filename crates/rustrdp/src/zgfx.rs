@@ -20,6 +20,24 @@ pub(super) struct BulkDecoder<const HISTORY: usize, const TYPE: u8> {
     history: VecDeque<u8>,
 }
 
+impl LiteDecoder {
+    pub(super) fn decode_continuation<'a>(
+        &mut self,
+        data: &'a [u8],
+        remaining: usize,
+    ) -> Result<Cow<'a, [u8]>> {
+        // MS-RDPEDYC 4.3.4 omits the 0xe0 descriptor on the final raw
+        // block. Accept only the exact remainder, preserving Lite history.
+        if let [0x06, raw @ ..] = data
+            && raw.len() == remaining
+        {
+            self.remember(raw)?;
+            return Ok(Cow::Borrowed(raw));
+        }
+        self.decode(data, remaining)
+    }
+}
+
 impl<const HISTORY: usize, const TYPE: u8> BulkDecoder<HISTORY, TYPE> {
     pub(super) fn new() -> Self {
         Self {

@@ -100,9 +100,37 @@ pub(crate) struct Channels {
     rail: rail::Rail,
     limits: Limits,
     chunk_size: usize,
-    suspended: bool,
-    queued: Vec<ChannelEvent>,
-    queued_bytes: usize,
+    suspended: Option<SuspendedWrites>,
+}
+
+#[derive(Default)]
+struct SuspendedWrites {
+    events: Vec<ChannelEvent>,
+    bytes: usize,
+    sync_pending: bool,
+}
+
+impl SuspendedWrites {
+    fn defer(&mut self, event: &ChannelEvent, prior: bool, limit: usize) -> Result<bool> {
+        let packets = match event {
+            ChannelEvent::Send { data, .. } => std::slice::from_ref(data),
+            ChannelEvent::TunnelSynchronized { fragments, .. } => {
+                self.sync_pending = true;
+                fragments.as_slice()
+            }
+            // MS-RDPEDYC 3.2.5.3.2: a tunnel write must not overtake the
+            // Soft-Sync response on TCP, even when static writes are paused.
+            ChannelEvent::SendTunnel { payloads, .. } if self.sync_pending => payloads,
+            ChannelEvent::ViewportSubmitted(_) => return Ok(prior),
+            _ => return Ok(false),
+        };
+        self.bytes = packets
+            .iter()
+            .try_fold(self.bytes, |total, packet| total.checked_add(packet.len()))
+            .filter(|&bytes| bytes <= limit)
+            .ok_or(Error::Backpressure)?;
+        Ok(true)
+    }
 }
 
 struct StaticChannel {
@@ -228,17 +256,16 @@ impl Channels {
             rail: rail::Rail::new(config),
             limits,
             chunk_size: 0,
-            suspended: false,
-            queued: Vec::new(),
-            queued_bytes: 0,
+            suspended: None,
         };
         result.dynamic.configure(config);
         result.set_chunk_size(chunk_size)?;
         Ok(result)
     }
 
-    pub fn configure_rail(&mut self, info: &crate::ConnectionInfo) {
+    pub fn configure_activation(&mut self, info: &crate::ConnectionInfo) {
         self.rail.set_support(info.rail_support, info.reconnecting);
+        self.dynamic.freerdp_framing = info.uses_freerdp_framing();
     }
 
     pub fn set_chunk_size(&mut self, size: usize) -> Result<()> {
@@ -266,20 +293,7 @@ impl Channels {
             return Err(Error::Invalid("static channel flags"));
         }
         if flags & (SUSPEND | RESUME) != 0 {
-            if length != 0
-                || !payload.is_empty()
-                || flags & (FIRST | LAST) != 0
-                || flags & (SUSPEND | RESUME) == (SUSPEND | RESUME)
-            {
-                return Err(Error::Invalid("virtual channel flow control"));
-            }
-            self.suspended = flags & SUSPEND != 0;
-            return if self.suspended {
-                Ok(Vec::new())
-            } else {
-                self.queued_bytes = 0;
-                Ok(std::mem::take(&mut self.queued))
-            };
+            return self.flow_control(flags, length, payload);
         }
         if length > self.limits.max_channel_message {
             return Err(Error::Limit("static channel message"));
@@ -291,7 +305,17 @@ impl Channels {
         let Some(message) = reassemble(&mut channel.fragment, length, flags, payload)? else {
             return Ok(Vec::new());
         };
-        let actions = match channel.kind {
+        let kind = channel.kind;
+        self.dispatch(channel_id, kind, message)
+    }
+
+    fn dispatch(
+        &mut self,
+        channel_id: u16,
+        kind: Kind,
+        message: Cow<'_, [u8]>,
+    ) -> Result<Vec<ChannelEvent>> {
+        let actions = match kind {
             Kind::Clipboard => self.clipboard.receive(&message)?,
             Kind::Dynamic => self.dynamic.receive(&message)?,
             Kind::Audio => self.audio.receive(&message)?,
@@ -305,6 +329,28 @@ impl Channels {
             }
         };
         self.events(channel_id, actions)
+    }
+
+    fn flow_control(
+        &mut self,
+        flags: u32,
+        length: usize,
+        payload: &[u8],
+    ) -> Result<Vec<ChannelEvent>> {
+        if length != 0 || !payload.is_empty() || !standalone_flags(flags) {
+            return Err(Error::Invalid("virtual channel flow control"));
+        }
+        match flags & (SUSPEND | RESUME) {
+            SUSPEND => {
+                self.suspended.get_or_insert_default();
+                Ok(Vec::new())
+            }
+            RESUME => Ok(self
+                .suspended
+                .take()
+                .map_or_else(Vec::new, |queue| queue.events)),
+            _ => Err(Error::Invalid("virtual channel flow control")),
+        }
     }
 
     /// Publishes only text explicitly supplied by the caller; never reads a system clipboard.
@@ -423,13 +469,13 @@ impl Channels {
         self.dynamic.cancel_viewport();
     }
     pub fn display_ready(&self) -> bool {
-        !self.suspended && self.dynamic.display_ready()
+        self.suspended.is_none() && self.dynamic.display_ready()
     }
     pub fn touch_ready(&self) -> bool {
-        !self.suspended && self.dynamic.touch_ready()
+        self.suspended.is_none() && self.dynamic.touch_ready()
     }
     pub fn pen_devices(&self) -> u8 {
-        if self.suspended {
+        if self.suspended.is_some() {
             0
         } else {
             self.dynamic.pen_devices()
@@ -483,7 +529,12 @@ impl Channels {
     }
 
     pub(crate) fn tunnel_active(&self, protocol: crate::multitransport::TransportProtocol) -> bool {
+        // Keep arrivals in the same FIFO as packets received before Soft-Sync.
         self.dynamic.tunnel_active(protocol)
+            && !self
+                .suspended
+                .as_ref()
+                .is_some_and(|queue| queue.sync_pending)
     }
 
     pub(crate) fn tunnel_closed(
@@ -578,76 +629,94 @@ impl Channels {
         // Clipboard and RAIL (MS-RDPERP 1.5) require visible headers even for a single PDU.
         let endpoint_needs_header = matches!(channel.kind, Kind::Clipboard | Kind::Rail);
         let mut events = Vec::new();
-        let mut queued_fragment = false;
+        // Stage the entire batch. A late size or queue error must not leave
+        // an incomplete message or a pending Soft-Sync barrier on RESUME.
+        let mut batch = self.suspended.as_ref().map(|queue| SuspendedWrites {
+            events: Vec::new(),
+            ..*queue
+        });
+        let mut deferred = false;
+        let mut emit = |event| -> Result<()> {
+            if let Some(queue) = &mut batch
+                && queue.defer(&event, deferred, self.limits.max_channel_message)?
+            {
+                queue.events.push(event);
+                deferred = true;
+            } else {
+                events.push(event);
+                deferred = false;
+            }
+            Ok(())
+        };
         for action in actions {
             let synchronize = matches!(action, Action::Synchronize(_));
             match action {
-                // Only static writes are queued during SUSPEND. A tunneled
-                // viewport and its receipt stay together in the current batch.
-                Action::Event(event @ ChannelEvent::ViewportSubmitted(_)) if queued_fragment => {
-                    self.queued.push(event);
-                }
-                Action::Event(event) => {
-                    queued_fragment = false;
-                    events.push(event);
-                }
+                Action::Event(event) => emit(event)?,
                 Action::Send(message) | Action::Synchronize(message) => {
-                    queued_fragment = self.suspended;
-                    if message.len() > self.limits.max_channel_message
-                        || message.len() > u32::MAX as usize
-                    {
-                        return Err(Error::Limit("outgoing virtual channel message"));
-                    }
-                    let length = message.len() as u32;
-                    let count = message.len().max(1).div_ceil(self.chunk_size);
-                    // MS-RDPBCGR 3.1.5.2.1 requires a visible header on every fragment.
-                    let protocol_flag = if count > 1 || endpoint_needs_header {
-                        SHOW_PROTOCOL
-                    } else {
-                        0
-                    };
-                    let mut fragments = Vec::new();
-                    for index in 0..count {
-                        let start = index * self.chunk_size;
-                        let end = (start + self.chunk_size).min(message.len());
-                        let flags = if index == 0 { FIRST } else { 0 }
-                            | if index + 1 == count { LAST } else { 0 }
-                            | protocol_flag;
-                        let mut data = Vec::with_capacity(8 + end - start);
-                        data.extend_from_slice(&length.to_le_bytes());
-                        data.extend_from_slice(&flags.to_le_bytes());
-                        data.extend_from_slice(&message[start..end]);
-                        if self.suspended {
-                            self.queued_bytes = self
-                                .queued_bytes
-                                .checked_add(data.len())
-                                .filter(|length| *length <= self.limits.max_channel_message)
-                                .ok_or(Error::Backpressure)?;
-                        }
-                        if synchronize {
-                            fragments.push(data);
-                        } else if self.suspended {
-                            self.queued.push(ChannelEvent::Send { channel_id, data });
-                        } else {
-                            events.push(ChannelEvent::Send { channel_id, data });
-                        }
-                    }
+                    let fragments = channel_fragments(
+                        &message,
+                        self.chunk_size,
+                        self.limits.max_channel_message,
+                        endpoint_needs_header,
+                    )?;
                     if synchronize {
-                        let event = ChannelEvent::TunnelSynchronized {
+                        emit(ChannelEvent::TunnelSynchronized {
                             channel_id,
-                            fragments,
-                        };
-                        if self.suspended {
-                            self.queued.push(event);
-                        } else {
-                            events.push(event);
+                            fragments: fragments.collect(),
+                        })?;
+                    } else {
+                        for data in fragments {
+                            emit(ChannelEvent::Send { channel_id, data })?;
                         }
                     }
                 }
             }
         }
+        if let (Some(queue), Some(batch)) = (&mut self.suspended, batch) {
+            queue.events.extend(batch.events);
+            queue.bytes = batch.bytes;
+            queue.sync_pending = batch.sync_pending;
+        }
         Ok(events)
     }
+}
+
+// MS-RDPBCGR 3.1.5.2.1 requires a visible header on every fragment.
+fn channel_fragments(
+    message: &[u8],
+    chunk_size: usize,
+    limit: usize,
+    show_protocol: bool,
+) -> Result<impl Iterator<Item = Vec<u8>> + '_> {
+    if message.len() > limit || message.len() > u32::MAX as usize {
+        return Err(Error::Limit("outgoing virtual channel message"));
+    }
+    let length = message.len() as u32;
+    let count = message.len().max(1).div_ceil(chunk_size);
+    let protocol = if count > 1 || show_protocol {
+        SHOW_PROTOCOL
+    } else {
+        0
+    };
+    Ok((0..count).map(move |index| {
+        let start = index * chunk_size;
+        let end = (start + chunk_size).min(message.len());
+        let flags = if index == 0 { FIRST } else { 0 }
+            | if index + 1 == count { LAST } else { 0 }
+            | protocol;
+        let mut data = Vec::with_capacity(8 + end - start);
+        data.extend_from_slice(&length.to_le_bytes());
+        data.extend_from_slice(&flags.to_le_bytes());
+        data.extend_from_slice(&message[start..end]);
+        data
+    }))
+}
+
+// MS-RDPBCGR 3.1.5.2.1–2: single chunks carry both boundaries.
+// The receiver also accepts an unmarked standalone message.
+fn standalone_flags(flags: u32) -> bool {
+    let boundaries = flags & (FIRST | LAST);
+    boundaries == (FIRST | LAST) || boundaries == 0
 }
 
 fn reassemble<'a>(
@@ -656,9 +725,7 @@ fn reassemble<'a>(
     flags: u32,
     data: &'a [u8],
 ) -> Result<Option<Cow<'a, [u8]>>> {
-    // MS-RDPBCGR 3.1.5.2.2 also permits an unmarked standalone chunk.
-    let boundaries = flags & (FIRST | LAST);
-    if fragment.is_none() && (boundaries == (FIRST | LAST) || boundaries == 0) {
+    if fragment.is_none() && standalone_flags(flags) {
         if length != data.len() {
             return Err(Error::Invalid("static channel message length"));
         }
@@ -677,6 +744,15 @@ fn reassemble<'a>(
         });
         return Ok(None);
     }
+    continue_fragment(fragment, length, flags, data).map(|message| message.map(Cow::Owned))
+}
+
+fn continue_fragment(
+    fragment: &mut Option<Fragment>,
+    length: usize,
+    flags: u32,
+    data: &[u8],
+) -> Result<Option<Vec<u8>>> {
     let current = fragment
         .as_mut()
         .ok_or(Error::Invalid("static channel fragment without first"))?;
@@ -688,7 +764,7 @@ fn reassemble<'a>(
         if current.data.len() != length {
             return Err(Error::Invalid("incomplete static channel message"));
         }
-        return Ok(fragment.take().map(|fragment| Cow::Owned(fragment.data)));
+        return Ok(fragment.take().map(|fragment| fragment.data));
     }
     if current.data.len() == length {
         return Err(Error::Invalid("missing static channel last flag"));
@@ -746,6 +822,39 @@ mod tests {
                 if data[8..10] == [0x10, 7] && data[10..] == status.to_le_bytes()),
                 "unexpected CREATE response for digitizer capacity {capacity}: {events:?}"
             );
+        }
+    }
+
+    #[test]
+    fn channel_flow_control_pauses_and_restores_negotiated_pen_capacity() {
+        let config = ClientConfig {
+            pen_input: true,
+            ..ClientConfig::default()
+        };
+        let mut channels = Channels::new(
+            &[Channel {
+                id: 1005,
+                name: "drdynvc".into(),
+            }],
+            &config,
+            1600,
+        )
+        .unwrap();
+        for pdu in [
+            b"\x50\x00\x01\x00".as_slice(),
+            b"\x10\x07Microsoft::Windows::RDS::Input\0",
+            &[0x30, 7, 1, 0, 14, 0, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0],
+        ] {
+            channels
+                .receive_parts(1005, pdu.len(), FIRST | LAST, pdu)
+                .unwrap();
+        }
+        assert_eq!(channels.pen_devices(), 4);
+        for (flow, expected) in [(SUSPEND, 0), (RESUME, 4)] {
+            channels
+                .receive_parts(1005, 0, flow | FIRST | LAST, &[])
+                .unwrap();
+            assert_eq!(channels.pen_devices(), expected);
         }
     }
 
@@ -824,6 +933,71 @@ mod tests {
     }
 
     #[test]
+    fn empty_flow_control_can_use_single_chunk_flags_and_resumes_all_channels_once() {
+        for flags in [0, FIRST | LAST, FIRST | LAST | SHOW_PROTOCOL] {
+            let mut channels = channels();
+            let flow = |channels: &mut Channels, flag| {
+                channels.receive_parts(1004, 0, flag | flags, &[]).unwrap()
+            };
+            assert!(flow(&mut channels, SUSPEND).is_empty());
+            let responses = channels
+                .receive_parts(1005, 4, 3, &[0x50, 0, 1, 0])
+                .unwrap();
+            assert!(responses.is_empty());
+            assert_eq!(
+                flow(&mut channels, RESUME),
+                [ChannelEvent::Send {
+                    channel_id: 1005,
+                    data: vec![4, 0, 0, 0, 3, 0, 0, 0, 0x50, 0, 3, 0],
+                }]
+            );
+            assert!(flow(&mut channels, RESUME).is_empty());
+        }
+        for flags in [SUSPEND | FIRST, RESUME | LAST, SUSPEND | RESUME] {
+            assert!(channels().receive_parts(1004, 0, flags, &[]).is_err());
+        }
+        assert!(channels().receive_parts(1004, 1, SUSPEND, &[1]).is_err());
+    }
+
+    #[test]
+    fn a_suspended_send_queues_all_fragments_or_none() {
+        let name = StaticChannelName::new("test").unwrap();
+        let config = ClientConfig {
+            static_channels: vec![name],
+            limits: Limits {
+                max_channel_message: 1624,
+                ..Limits::default()
+            },
+            ..ClientConfig::default()
+        };
+        let mut channels = Channels::new(
+            &[Channel {
+                id: 1004,
+                name: "test".into(),
+            }],
+            &config,
+            1600,
+        )
+        .unwrap();
+        channels.receive_parts(1004, 0, SUSPEND, &[]).unwrap();
+        assert!(channels.send_static(name, vec![1]).unwrap().is_empty());
+        assert!(matches!(
+            channels.send_static(name, vec![2; 1625]),
+            Err(Error::Limit(_))
+        ));
+        // The first fragment fits the remaining budget, but the last does not.
+        assert!(matches!(
+            channels.send_static(name, vec![2; 1601]),
+            Err(Error::Backpressure)
+        ));
+        assert!(channels.send_static(name, vec![3]).unwrap().is_empty());
+        let events = channels.receive_parts(1004, 0, RESUME, &[]).unwrap();
+        assert!(matches!(events.as_slice(),
+            [ChannelEvent::Send { data: a, .. }, ChannelEvent::Send { data: b, .. }]
+            if a[8..] == [1] && b[8..] == [3]));
+    }
+
+    #[test]
     fn every_static_channel_fragment_exposes_its_reassembly_header() {
         let mut channels = channels();
         for channel_id in [1004, 1005] {
@@ -868,7 +1042,7 @@ mod tests {
         assert_eq!(fragments.len(), 3);
         assert_eq!(fragments[0][4], 0x11);
         assert_eq!(fragments[2][4], 0x12);
-        channels.suspended = true;
+        channels.receive_parts(1005, 0, SUSPEND, &[]).unwrap();
         assert!(
             channels
                 .events(1005, vec![Action::Synchronize(vec![0x90; 3201])])
@@ -876,7 +1050,7 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            matches!(channels.queued.as_slice(), [ChannelEvent::TunnelSynchronized { fragments, .. }] if fragments.len() == 3)
+            matches!(channels.receive_parts(1005, 0, RESUME, &[]).unwrap().as_slice(), [ChannelEvent::TunnelSynchronized { fragments, .. }] if fragments.len() == 3)
         );
     }
 

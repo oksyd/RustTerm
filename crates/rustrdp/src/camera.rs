@@ -97,6 +97,70 @@ enum Stream {
     Streaming,
 }
 
+impl Stream {
+    fn request(&mut self, data: &[u8], modes: &[MediaType], current: MediaType) -> Request {
+        match data {
+            [1, 9] => Request::Reply(vec![1, 10, 1, 0, 1, 1, 0]),
+            [1, 11, 0] => {
+                let mut msg = vec![1, 12];
+                for mode in modes {
+                    msg.extend(mode.descriptor());
+                }
+                Request::Reply(msg)
+            }
+            [1, 13, 0] => {
+                let mut msg = vec![1, 14];
+                msg.extend(current.descriptor());
+                Request::Reply(msg)
+            }
+            [1, 15, entries @ ..] => self.start(entries, modes),
+            [1, 16] => self.stop(),
+            [1, 17, index] => self.sample(*index, current),
+            [1, 11 | 13, _] => Request::Reply(error(5)),
+            _ => Request::Reply(error(2)),
+        }
+    }
+
+    fn stop(&mut self) -> Request {
+        match self {
+            // MS-RDPECAM 3.1.1 permits STOP throughout activation, even before START.
+            Self::Ready => Request::Reply(Response::Success.encode()),
+            Self::Starting(_) => Request::Reply(error(4)),
+            Self::Streaming => {
+                *self = Self::Ready;
+                Request::Stop
+            }
+        }
+    }
+
+    fn sample(&self, index: u8, current: MediaType) -> Request {
+        match (self, index) {
+            (Self::Streaming, 0) => Request::Frame(current),
+            (Self::Streaming, _) => Request::Reply(sample_error(index, 5)),
+            _ => Request::Reply(error(4)),
+        }
+    }
+    fn start(&mut self, data: &[u8], modes: &[MediaType]) -> Request {
+        // MS-RDPECAM 2.2.3.11. Each entry is a stream index and a 26-byte mode.
+        let (entries, tail) = data.as_chunks::<27>();
+        if !tail.is_empty() || !(1..=255).contains(&entries.len()) {
+            return Request::Reply(error(2));
+        }
+        // Our stream list advertises exactly one stream, at index zero.
+        if entries.iter().any(|entry| entry[0] != 0) {
+            return Request::Reply(error(5));
+        }
+        let [entry] = entries else {
+            return Request::Reply(error(2));
+        };
+        let Some(mode) = modes.iter().find(|mode| entry[1..] == mode.descriptor()) else {
+            return Request::Reply(Response::InvalidMediaType.encode());
+        };
+        *self = Self::Starting(*mode);
+        Request::Start(*mode)
+    }
+}
+
 #[derive(Default, Debug, PartialEq, Eq)]
 enum State {
     #[default]
@@ -259,37 +323,7 @@ impl Camera {
                 self.release();
                 Request::Deactivate
             }
-            [1, 9] => Request::Reply(vec![1, 10, 1, 0, 1, 1, 0]),
-            [1, 11, 0] => {
-                let mut msg = vec![1, 12];
-                for mode in modes {
-                    msg.extend(mode.descriptor());
-                }
-                Request::Reply(msg)
-            }
-            [1, 13, 0] => {
-                let mut msg = vec![1, 14];
-                msg.extend(current.descriptor());
-                Request::Reply(msg)
-            }
-            [1, 15, 0, rest @ ..] => {
-                let Some(mode) = modes.iter().find(|mode| rest == mode.descriptor()) else {
-                    return Ok(Request::Reply(Response::InvalidMediaType.encode()));
-                };
-                *stream = Stream::Starting(*mode);
-                Request::Start(*mode)
-            }
-            [1, 16] if *stream == Stream::Streaming => {
-                *stream = Stream::Ready;
-                Request::Stop
-            }
-            [1, 17, 0] if *stream == Stream::Streaming => Request::Frame(*current),
-            [1, 17, index] if *stream == Stream::Streaming => {
-                Request::Reply(sample_error(*index, 5))
-            }
-            [1, 17, _] | [1, 16] => Request::Reply(error(4)),
-            [1, 11 | 13, _] | [1, 15, _, ..] => Request::Reply(error(5)),
-            _ => Request::Reply(error(2)),
+            _ => stream.request(data, modes, *current),
         })
     }
     /// Form a Sample Response on stream zero.
@@ -376,14 +410,19 @@ mod tests {
         }
     }
 
-    #[test]
-    fn activation_lasts_until_the_matching_deactivation() {
+    fn activated_camera() -> (Camera, MediaType) {
         let mut camera = Camera::default();
         camera.begin();
         camera.enumerate(&[1, 4]).unwrap();
         assert_eq!(camera.device(&[1, 7]).unwrap(), Request::Activate);
         let mode = MediaType::new(VideoFormat::Mjpeg, (640, 480), (30, 1)).unwrap();
         camera.activated(vec![mode]).unwrap();
+        (camera, mode)
+    }
+
+    #[test]
+    fn activation_lasts_until_the_matching_deactivation() {
+        let (mut camera, _) = activated_camera();
         assert_eq!(camera.device(&[1, 7]).unwrap(), Request::Reply(vec![1, 1]));
         assert_eq!(camera.device(&[1, 8]).unwrap(), Request::Reply(vec![1, 1]));
         assert!(
@@ -414,6 +453,53 @@ mod tests {
     }
 
     #[test]
+    fn start_streams_checks_the_whole_array_before_selecting_a_mode() {
+        let (mut camera, mode) = activated_camera();
+        let start = [&[1, 15, 0][..], &mode.descriptor()].concat();
+        let second = [&[1][..], &mode.descriptor()].concat();
+        for (pdu, code) in [
+            (vec![1, 11, 1], 5),
+            (vec![1, 13, 1], 5),
+            (vec![1, 20], 2), // Property requests require version 2.
+            (vec![1, 15], 2),
+            (start[..start.len() - 1].to_vec(), 2),
+            ([start.as_slice(), &[0]].concat(), 2),
+            ([start.as_slice(), &start[2..]].concat(), 2),
+            ([start.as_slice(), &second].concat(), 5),
+        ] {
+            assert_eq!(
+                camera.device(&pdu).unwrap(),
+                Request::Reply(vec![1, 2, code, 0, 0, 0])
+            );
+            assert_eq!(camera.device(&[1, 16]).unwrap(), Request::Reply(vec![1, 1]));
+        }
+        assert_eq!(camera.device(&start).unwrap(), Request::Start(mode));
+        assert_eq!(
+            camera.device(&[1, 16]).unwrap(),
+            Request::Reply(vec![1, 2, 4, 0, 0, 0])
+        );
+        assert_eq!(camera.complete_start(mode, true).unwrap().encode(), [1, 1]);
+    }
+
+    #[test]
+    fn stopping_an_activated_camera_is_idempotent_and_keeps_it_available() {
+        let (mut camera, mode) = activated_camera();
+        let stop = [1, 16];
+        let start = [&[1, 15, 0][..], &mode.descriptor()].concat();
+        for _ in 0..2 {
+            assert_eq!(camera.device(&stop).unwrap(), Request::Reply(vec![1, 1]));
+            assert_eq!(
+                camera.device(&[1, 17, 0]).unwrap(),
+                Request::Reply(vec![1, 2, 4, 0, 0, 0])
+            );
+            assert_eq!(camera.device(&start).unwrap(), Request::Start(mode));
+            camera.complete_start(mode, true).unwrap();
+            assert_eq!(camera.device(&[1, 17, 0]).unwrap(), Request::Frame(mode));
+            assert_eq!(camera.device(&stop).unwrap(), Request::Stop);
+        }
+    }
+
+    #[test]
     fn video_requires_enumeration_activation_and_an_offered_format() {
         let mut camera = Camera::default();
         assert!(camera.device(&[1, 7]).is_err());
@@ -421,6 +507,10 @@ mod tests {
         let packet = camera.enumerate(&[1, 4]).unwrap();
         assert!(packet.starts_with(&[1, 5, b'R', 0]));
         assert!(packet.ends_with(b"RDCamera_RustTerm_0\0"));
+        assert_eq!(
+            camera.device(&[1, 16]).unwrap(),
+            Request::Reply(vec![1, 2, 3, 0, 0, 0])
+        );
         assert_eq!(camera.device(&[1, 7]).unwrap(), Request::Activate);
         let mode = MediaType::new(VideoFormat::Mjpeg, (640, 480), (30, 1)).unwrap();
         camera.activated(vec![mode]).unwrap();

@@ -22,52 +22,74 @@ pub(super) fn apply(
         .get_mut(&request.file_id)
         .filter(|h| h.device == request.device_id)
         .ok_or(0xc0000008u32)?;
-    if h.desired & 3 == 0 || !h.file.metadata().map_err(status)?.is_file() {
-        return Err(DENIED);
+    // MS-FSA 2.1.5.8 and 2.1.5.9 reject both operations on directories.
+    if h.file.metadata().map_err(status)?.is_dir() {
+        return Err(INVALID);
     }
+    h.require(Access::READ_DATA | Access::WRITE_DATA)?;
     match lock {
         DriveLock::Acquire {
             exclusive, ranges, ..
-        } => {
-            if h.locks.len() + ranges.len() > 1024 {
-                return Err(0xc000009a);
+        } => acquire(h, ranges, *exclusive),
+        DriveLock::Release(ranges) => release(h, ranges),
+    }
+}
+
+fn validate_ranges(h: &Handle, ranges: &[DriveRange], exclusive: bool) -> IoResult<()> {
+    if h.locks.len() + ranges.len() > 1024 {
+        return Err(0xc000009a);
+    }
+    // MS-FSA 2.1.4.10 allows shared locks over locks held by this open.
+    if exclusive {
+        for (i, &range) in ranges.iter().enumerate() {
+            if ranges[..i].iter().any(|&r| overlaps(r, range)) {
+                return Err(INVALID);
             }
-            for (i, &range) in ranges.iter().enumerate() {
-                if ranges[..i]
-                    .iter()
-                    .any(|&r| r == range || overlaps(r, range))
-                {
-                    return Err(INVALID);
-                }
-                if h.locks
-                    .iter()
-                    .any(|&(r, _)| r == range || overlaps(r, range))
-                {
-                    return Err(BUSY);
-                }
-            }
-            for (i, &range) in ranges.iter().enumerate() {
-                if let Err(error) = platform::lock(&h.file, range, Some(*exclusive)) {
-                    for &r in &ranges[..i] {
-                        platform::lock(&h.file, r, None)?;
-                    }
-                    return Err(error);
-                }
-            }
-            h.locks.extend(ranges.iter().map(|&r| (r, *exclusive)));
-        }
-        DriveLock::Release(ranges) => {
-            for (i, &r) in ranges.iter().enumerate() {
-                if ranges[..i].contains(&r) || !h.locks.iter().any(|&(held, _)| held == r) {
-                    return Err(NOT_LOCKED);
-                }
-            }
-            for &r in ranges {
-                platform::lock(&h.file, r, None)?;
-                h.locks.retain(|&(held, _)| held != r);
+            if h.locks.iter().any(|&(r, _)| overlaps(r, range)) {
+                return Err(BUSY);
             }
         }
     }
+    Ok(())
+}
+
+fn acquire(h: &mut Handle, ranges: &[DriveRange], exclusive: bool) -> IoResult<()> {
+    validate_ranges(h, ranges, exclusive)?;
+    let start = h.locks.len();
+    for &range in ranges {
+        if let Err(error) = platform::acquire_lock(h, range, exclusive) {
+            for index in (start..h.locks.len()).rev() {
+                release_one(h, index)?;
+            }
+            return Err(error);
+        }
+        h.locks.push((range, exclusive));
+    }
+    Ok(())
+}
+
+fn release(h: &mut Handle, ranges: &[DriveRange]) -> IoResult<()> {
+    // Validate the entire batch before unlocking. An exclusive lock must
+    // precede any shared lock covering the same bytes (MS-FSA 2.1.5.9).
+    let mut remaining = h.locks.clone();
+    let mut indices = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let index = remaining
+            .iter()
+            .position(|(r, _)| r == range)
+            .ok_or(NOT_LOCKED)?;
+        remaining.remove(index);
+        indices.push(index);
+    }
+    for index in indices {
+        release_one(h, index)?;
+    }
+    Ok(())
+}
+
+fn release_one(h: &mut Handle, index: usize) -> IoResult<()> {
+    platform::release_lock(h, index)?;
+    h.locks.remove(index);
     Ok(())
 }
 
@@ -79,15 +101,15 @@ impl Worker {
         length: usize,
         write: bool,
     ) -> IoResult<()> {
-        if length == 0 {
-            return Ok(());
-        }
         let range = DriveRange {
             offset,
             length: length as u64,
         };
         if offset > i64::MAX as u64 - range.length {
             return Err(INVALID);
+        }
+        if length == 0 {
+            return Ok(());
         }
         if write
             && h.locks

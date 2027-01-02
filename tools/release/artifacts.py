@@ -31,10 +31,32 @@ USER_DIRECTORY = re.compile(rb'/(?:home|Users)/[^/\x00\r\n]+/|[a-z]:[/\\]users[/
 HOSTED_WORKSPACE = re.compile(rb'[a-z]:[/\\]a[/\\]([^/\\\s\x00]+)[/\\]\1(?:[/\\]|$)', re.I)
 PATH_PATTERNS = [('user directory', USER_DIRECTORY), ('GitHub workspace', HOSTED_WORKSPACE)]
 WIDE_PATH_PATTERNS = [(kind, re.compile(pattern.pattern.decode('ascii'), re.I)) for kind, pattern in PATH_PATTERNS]
+# Necessary substrings of the patterns above, never sufficient to reject a file.
+# Use only the start of a wide path so Unicode case folding still happens in re.
+PATH_MARKERS = (b'/home/', b'users', b':/a', b':\\a')
+WIDE_PATH_MARKERS = tuple(prefix.encode('utf-16-le') for prefix in ('/h', '/u', ':/', ':\\'))
+
+
+def read_toml(name):
+    with (ROOT / name).open('rb') as source:
+        return tomllib.load(source)
 
 
 def package_info():
-    return tomllib.loads((ROOT / 'Cargo.toml').read_text(encoding='utf-8'))['package']
+    return read_toml('Cargo.toml')['package']
+
+
+def dependency_hash():
+    """Exclude the app's own version from both files, keeping resolved dependencies and profiles."""
+    manifest = read_toml('Cargo.toml')
+    lock = read_toml('Cargo.lock')
+    root = manifest['package']
+    version = root.pop('version')
+    for package in lock['package']:
+        if 'source' not in package and package['name'] == root['name'] and package['version'] == version:
+            del package['version']
+    inputs = json.dumps([manifest, lock], sort_keys=True).encode()
+    return hashlib.sha256(inputs).hexdigest()
 
 
 def windows_layout():
@@ -112,8 +134,28 @@ def build_release(target=None):
     subprocess.run(command, cwd=ROOT, env=release_environment(target), check=True)
 
 
+def foreign_build_path(data, lower):
+    """A draft may be verified on a different host. Skip expensive scans of unrelated chunks."""
+    if any(marker in lower for marker in PATH_MARKERS):
+        for kind, pattern in PATH_PATTERNS:
+            if match := pattern.search(data):
+                return kind, match.start()
+    if not any(marker in lower for marker in WIDE_PATH_MARKERS):
+        return None
+    # Decode both UTF-16LE alignments. Stripping NULs would join unrelated strings.
+    for alignment in (0, 1):
+        end = len(data) - (len(data) - alignment) % 2
+        wide = data[alignment:end].decode('utf-16-le', errors='replace')
+        for kind, pattern in WIDE_PATH_PATTERNS:
+            if match := pattern.search(wide):
+                offset = alignment + len(wide[:match.start()].encode('utf-16-le'))
+                return kind + ', UTF-16LE', offset
+    return None
+
+
 def verify_binary_privacy(source):
-    """Reject build-host paths, including wide-character PE debug records."""
+    """Reject build-host paths and return the SHA-256 of the checked bytes in one pass."""
+    checksum = hashlib.sha256()
     needles = {}
     for path, alias in build_paths():
         # A filesystem root is not an identifying path.
@@ -128,6 +170,7 @@ def verify_binary_privacy(source):
     tail = b''
     position = 0
     while chunk := source.read(1024 * 1024):
+        checksum.update(chunk)
         data = tail + chunk
         lower = data.lower()
         def reject(kind, offset):
@@ -139,21 +182,11 @@ def verify_binary_privacy(source):
             if (offset := lower.find(needle)) >= 0:
                 alias, encoding = needles[needle]
                 reject(f'configured build directory {alias}, {encoding}', offset)
-        # The draft job may run on a different host than the build job.
-        for kind, pattern in PATH_PATTERNS:
-            if match := pattern.search(data):
-                reject(kind, match.start())
-        # Decode both possible UTF-16LE alignments, preserving NUL separators
-        # and non-ASCII user names. Stripping NULs joins unrelated strings.
-        for alignment in (0, 1):
-            end = len(data) - (len(data) - alignment) % 2
-            wide = data[alignment:end].decode('utf-16-le', errors='replace')
-            for kind, pattern in WIDE_PATH_PATTERNS:
-                if match := pattern.search(wide):
-                    offset = alignment + len(wide[:match.start()].encode('utf-16-le'))
-                    reject(kind + ', UTF-16LE', offset)
+        if match := foreign_build_path(data, lower):
+            reject(*match)
         tail = data[-overlap:]
         position += len(chunk)
+    return checksum.hexdigest()
 
 
 def version_info(tag, manifest=None):
@@ -209,7 +242,7 @@ def package_windows(options):
         source.seek(struct.unpack('<I', source.read(4))[0])
         if source.read(6) != b'PE\0\0\x64\x86': raise ValueError('Expected an x86_64 PE executable')
         source.seek(0)
-        verify_binary_privacy(source)
+        binary_hash = verify_binary_privacy(source)
     if variant == 'dev': version += '-dev'
     name = f'rustterm-{version}-windows-x86_64'
     output = Path(options.output).resolve()
@@ -223,7 +256,7 @@ def package_windows(options):
         for name_in_archive, name_in_repo in layout['files'].items():
             shutil.copyfile(ROOT / name_in_repo, root / name_in_archive)
         manifest = {'version': version, 'platform': 'windows-x86_64', 'target': target,
-                    'variant': variant, 'binary_sha256': digest(binary), 'lock_sha256': digest(ROOT / 'Cargo.lock')}
+                    'variant': variant, 'binary_sha256': binary_hash, 'lock_sha256': digest(ROOT / 'Cargo.lock')}
         (root / layout['manifest']).write_text(json.dumps(manifest, indent=2)+'\n', encoding='utf-8')
         archive = staging / f'{name}.zip'
         with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=9) as package:
@@ -366,10 +399,8 @@ def verify_deb(archive, version, variant='release'):
             }.items()):
                 raise ValueError('Debian package manifest mismatch')
             with package.extractfile(seen['usr/bin/rustterm']) as source:
-                if hashlib.file_digest(source, 'sha256').hexdigest() != manifest.get('binary_sha256'):
+                if verify_binary_privacy(source) != manifest.get('binary_sha256'):
                     raise ValueError('Executable checksum mismatch')
-            with package.extractfile(seen['usr/bin/rustterm']) as source:
-                verify_binary_privacy(source)
     return manifest
 
 
@@ -402,10 +433,8 @@ def verify_archive(archive, version, platform_name):
         if any(manifest.get(k) != v for k,v in {'version': version,'platform':platform_name,'variant':'release'}.items()):
             raise ValueError('Release manifest version/platform/variant mismatch')
         with read(layout['binary'] if windows else 'bin/rustterm') as source:
-            if hashlib.file_digest(source, 'sha256').hexdigest() != manifest.get('binary_sha256'):
+            if verify_binary_privacy(source) != manifest.get('binary_sha256'):
                 raise ValueError('Executable checksum mismatch')
-        with read('rustterm.exe' if windows else 'bin/rustterm') as source:
-            verify_binary_privacy(source)
     return manifest
 
 

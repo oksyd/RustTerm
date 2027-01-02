@@ -4,7 +4,7 @@ use crate::{
     wire::Reader,
     zgfx::LiteDecoder,
 };
-use std::{borrow::Cow, collections::BTreeSet};
+use std::{borrow::Cow, collections::BTreeMap};
 
 #[cfg(feature = "graphics")]
 use super::video::{Video, VideoChannel};
@@ -111,10 +111,84 @@ struct Channel {
     outgoing: Option<TransportProtocol>,
 }
 
+struct DataBlock<'a> {
+    first: Option<usize>,
+    compressed: bool,
+    data: &'a [u8],
+}
+
+impl DataBlock<'_> {
+    fn validate(&self, maximum: usize) -> Result<()> {
+        let Self {
+            first,
+            compressed,
+            data,
+        } = *self;
+        if first.is_some_and(|length| length > maximum) || (!compressed && data.len() > maximum) {
+            return Err(Error::Limit("dynamic channel message"));
+        }
+        if first.is_some_and(|length| data.is_empty() || (!compressed && length < data.len())) {
+            return Err(Error::Invalid("dynamic channel first fragment"));
+        }
+        Ok(())
+    }
+}
+
+impl Channel {
+    fn assemble<'a>(
+        &mut self,
+        block: DataBlock<'a>,
+        origin: Option<TransportProtocol>,
+        maximum: usize,
+    ) -> Result<Option<Cow<'a, [u8]>>> {
+        let DataBlock {
+            first,
+            compressed,
+            data,
+        } = block;
+        if self.incoming != origin {
+            return Err(self.kind.unexpected_transport(origin));
+        }
+        // MS-RDPEDYC 2.2.3: the length covers the original bytes. Only
+        // compressed PDUs participate in this channel's RDP8-Lite history.
+        let data = if compressed {
+            if first.is_some() && self.fragment.is_some() {
+                return Err(Error::Invalid("dynamic channel first fragment"));
+            }
+            match &self.fragment {
+                Some(part) => self
+                    .decoder
+                    .decode_continuation(data, part.length - part.data.len())?,
+                None => self
+                    .decoder
+                    .decode(data, first.unwrap_or(MAX_STANDALONE_DATA.min(maximum)))?,
+            }
+        } else {
+            Cow::Borrowed(data)
+        };
+        reassemble(&mut self.fragment, first, data)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TunnelState {
+    Direct,
+    WaitingForSync,
+    Synchronized,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Framing {
+    Plain,
+    Lite,
+    FreeRdpV1,
+}
+
 pub(super) struct DynamicChannels {
     limits: Limits,
     version: u16,
     compress: bool,
+    pub(super) freerdp_framing: bool,
     channels: Vec<Channel>,
     listeners: Vec<String>,
     display: DisplayControl,
@@ -126,8 +200,7 @@ pub(super) struct DynamicChannels {
     display_enabled: bool,
     audio_enabled: bool,
     graphics_enabled: bool,
-    ready: BTreeSet<TransportProtocol>,
-    migrated: BTreeSet<TransportProtocol>,
+    tunnels: BTreeMap<TransportProtocol, TunnelState>,
 }
 
 impl DynamicChannels {
@@ -136,6 +209,7 @@ impl DynamicChannels {
             limits,
             version: 0,
             compress: false,
+            freerdp_framing: false,
             channels: Vec::new(),
             listeners: Vec::new(),
             display: DisplayControl::new(limits),
@@ -147,8 +221,7 @@ impl DynamicChannels {
             display_enabled: true,
             audio_enabled: false,
             graphics_enabled: false,
-            ready: BTreeSet::new(),
-            migrated: BTreeSet::new(),
+            tunnels: BTreeMap::new(),
         }
     }
 
@@ -192,7 +265,7 @@ impl DynamicChannels {
         protocol: TransportProtocol,
         data: &[u8],
     ) -> Result<Vec<Action>> {
-        if !self.ready.contains(&protocol) {
+        if !self.tunnels.contains_key(&protocol) {
             return Err(Error::Invalid("dynamic channel on unavailable tunnel"));
         }
         self.receive_from(data, Some(protocol))
@@ -216,32 +289,50 @@ impl DynamicChannels {
         let header = reader.u8()?;
         let command = header >> 4;
         let selector = header & 3;
-        let auxiliary = header >> 2 & 3;
         if origin == Some(TransportProtocol::Lossy) && !matches!(command, 1 | 3 | 4) {
             return Err(Error::Invalid(
                 "fragment or compression on lossy dynamic channel",
             ));
         }
         if command == 5 {
-            if self.version != 0 || selector != 0 || reader.u8()? != 0 {
-                return Err(Error::Invalid("dynamic channel capabilities"));
-            }
-            let version = reader.u16_le()?;
-            match version {
-                1 => {}
-                2 | 3 => reader.skip(8)?,
-                _ => return Err(Error::Unsupported("dynamic channel version")),
-            }
-            reader.finish()?;
-            // MS-RDPEDYC 3.2.3.1: advertise our maximum, but only use
-            // compression when the server also supports version 3.
-            self.version = version;
-            return Ok(vec![control(vec![0x50, 0, 3, 0], origin)]);
+            return self.capabilities(selector, reader, origin);
         }
         if self.version == 0 {
             return Err(Error::Invalid("dynamic channel before capabilities"));
         }
-        let id = variable(&mut reader, selector)?;
+        self.channel_pdu(header, reader, origin)
+    }
+
+    fn capabilities(
+        &mut self,
+        selector: u8,
+        mut reader: Reader<'_>,
+        origin: Option<TransportProtocol>,
+    ) -> Result<Vec<Action>> {
+        if self.version != 0 || selector != 0 || reader.u8()? != 0 {
+            return Err(Error::Invalid("dynamic channel capabilities"));
+        }
+        let version = reader.u16_le()?;
+        match version {
+            1 => {}
+            2 | 3 => reader.skip(8)?,
+            _ => return Err(Error::Unsupported("dynamic channel version")),
+        }
+        reader.finish()?;
+        // MS-RDPEDYC 3.2.3.1: advertise our maximum, but only use
+        // compression when the server also supports version 3.
+        self.version = version;
+        Ok(vec![control(vec![0x50, 0, 3, 0], origin)])
+    }
+
+    fn channel_pdu(
+        &mut self,
+        header: u8,
+        mut reader: Reader<'_>,
+        origin: Option<TransportProtocol>,
+    ) -> Result<Vec<Action>> {
+        let command = header >> 4;
+        let id = variable(&mut reader, header & 3)?;
         if command == 1 {
             return self.create(id, reader.remaining(), origin);
         }
@@ -253,6 +344,29 @@ impl DynamicChannels {
         if !matches!(command, 2 | 3) && !compressed {
             return Err(Error::Unsupported("dynamic channel command"));
         }
+        let first = if matches!(command, 2 | 6) {
+            Some(variable(&mut reader, header >> 2 & 3)? as usize)
+        } else {
+            None
+        };
+        let data = reader.remaining();
+        self.receive_block(
+            id,
+            DataBlock {
+                first,
+                compressed,
+                data,
+            },
+            origin,
+        )
+    }
+
+    fn receive_block(
+        &mut self,
+        id: u32,
+        block: DataBlock<'_>,
+        origin: Option<TransportProtocol>,
+    ) -> Result<Vec<Action>> {
         let index = self.channels.iter().position(|channel| channel.id == id);
         let maximum = match index.map(|i| self.channels[i].kind) {
             Some(Kind::Display) => 64 * 1024,
@@ -261,26 +375,24 @@ impl DynamicChannels {
             _ => self.limits.max_channel_message,
         }
         .min(self.limits.max_channel_message);
-        let first = if matches!(command, 2 | 6) {
-            Some(variable(&mut reader, auxiliary)? as usize)
-        } else {
-            None
-        };
-        let data = reader.remaining();
-        if first.is_some_and(|length| length > maximum) || (!compressed && data.len() > maximum) {
-            return Err(Error::Limit("dynamic channel message"));
-        }
-        if first.is_some_and(|length| data.is_empty() || (!compressed && length < data.len())) {
-            return Err(Error::Invalid("dynamic channel first fragment"));
-        }
+        block.validate(maximum)?;
         // Some servers send DATA for optional listeners even after CREATE was
         // declined. With no recipient there is nothing to buffer or acknowledge.
         let Some(index) = index else {
             return Ok(Vec::new());
         };
+        let kind = self.channels[index].kind;
+        self.check_fragment_budget(kind, block.first)?;
+        let Some(message) = self.channels[index].assemble(block, origin, maximum)? else {
+            return Ok(Vec::new());
+        };
+        self.dispatch(kind, id, message, maximum)
+    }
+
+    fn check_fragment_budget(&self, kind: Kind, first: Option<usize>) -> Result<()> {
         // Adding listeners must not multiply the budget for pending external PDUs.
         if let Some(length) = first
-            && self.channels[index].kind == Kind::External
+            && kind == Kind::External
             && self.channels.len() > 32
         {
             let pending = self
@@ -293,33 +405,17 @@ impl DynamicChannels {
                 return Err(Error::Limit("application DVC fragment budget"));
             }
         }
-        let channel = &mut self.channels[index];
-        if channel.incoming != origin {
-            return Err(channel.kind.unexpected_transport(origin));
-        }
-        if origin == Some(TransportProtocol::Lossy) && channel.fragment.is_some() {
-            return Err(Error::Invalid(
-                "fragment migration to lossy dynamic channel",
-            ));
-        }
-        // MS-RDPEDYC 2.2.3: the length covers the original bytes. Only
-        // compressed PDUs participate in this channel's RDP8-Lite history.
-        let data = if compressed {
-            if first.is_some() && channel.fragment.is_some() {
-                return Err(Error::Invalid("dynamic channel first fragment"));
-            }
-            let remaining = match &channel.fragment {
-                Some(part) => part.length - part.data.len(),
-                None => first.unwrap_or(MAX_STANDALONE_DATA.min(maximum)),
-            };
-            channel.decoder.decode(data, remaining)?
-        } else {
-            Cow::Borrowed(data)
-        };
-        let Some(message) = reassemble(&mut channel.fragment, first, data)? else {
-            return Ok(Vec::new());
-        };
-        let actions = match channel.kind {
+        Ok(())
+    }
+
+    fn dispatch(
+        &mut self,
+        kind: Kind,
+        id: u32,
+        message: Cow<'_, [u8]>,
+        maximum: usize,
+    ) -> Result<Vec<Action>> {
+        let actions = match kind {
             Kind::External => {
                 return Ok(vec![Action::Event(ChannelEvent::DynamicChannel(
                     DynamicChannelEvent::Data {
@@ -332,45 +428,14 @@ impl DynamicChannels {
             Kind::Echo => vec![Action::Send(message.into_owned())],
             Kind::Display => self.display.receive(&message)?,
             #[cfg(feature = "graphics")]
-            Kind::Video(kind) => {
-                let received = self
-                    .video
-                    .as_mut()
-                    .ok_or(Error::Invalid("video channel"))?
-                    .receive(kind, &message);
-                let actions = match received {
-                    Ok(actions) => actions,
-                    Err(error) => {
-                        // MS-RDPEVOR 3.1.5.1 ends malformed video communication.
-                        // Other channels continue, including desktop graphics.
-                        let mut actions = self.close(id);
-                        actions.push(Action::Event(ChannelEvent::RequestRejected(error)));
-                        return Ok(actions);
-                    }
-                };
-                // Notifications always travel over Control, even for lost UDP-L data.
-                let control = self
-                    .channel_id(Kind::Video(VideoChannel::Control))
-                    .unwrap_or(id);
-                return self.send(control, actions, maximum);
-            }
+            Kind::Video(kind) => return self.receive_video(id, kind, &message, maximum),
             Kind::Audio => self.audio.receive(&message)?,
             Kind::Playback | Kind::LossyPlayback => self
                 .playback
                 .as_mut()
                 .ok_or(Error::Invalid("audio playback channel"))?
-                .receive_packet(&message, channel.kind == Kind::LossyPlayback)?,
-            Kind::Touch => {
-                let touch = self.touch.as_mut().ok_or(Error::Invalid("touch channel"))?;
-                let running = touch.ready();
-                let reply = touch.receive(&message)?;
-                let pens = if !running && touch.ready() {
-                    touch.cancel_pen()
-                } else {
-                    None
-                };
-                reply.into_iter().chain(pens).map(Action::Send).collect()
-            }
+                .receive_packet(&message, kind == Kind::LossyPlayback)?,
+            Kind::Touch => self.receive_touch(&message)?,
             Kind::Graphics => {
                 #[cfg(feature = "graphics")]
                 return Ok(vec![Action::Event(ChannelEvent::GraphicsData(
@@ -383,13 +448,59 @@ impl DynamicChannels {
         self.send(id, actions, maximum)
     }
 
+    #[cfg(feature = "graphics")]
+    fn receive_video(
+        &mut self,
+        id: u32,
+        kind: VideoChannel,
+        message: &[u8],
+        maximum: usize,
+    ) -> Result<Vec<Action>> {
+        let received = self
+            .video
+            .as_mut()
+            .ok_or(Error::Invalid("video channel"))?
+            .receive(kind, message);
+        let actions = match received {
+            Ok(actions) => actions,
+            Err(error) => {
+                // MS-RDPEVOR 3.1.5.1 ends malformed video communication.
+                // Other channels continue, including desktop graphics.
+                let mut actions = self.close(id);
+                actions.push(Action::Event(ChannelEvent::RequestRejected(error)));
+                return Ok(actions);
+            }
+        };
+        // Notifications always travel over Control, even for lost UDP-L data.
+        let control = self
+            .channel_id(Kind::Video(VideoChannel::Control))
+            .unwrap_or(id);
+        self.send(control, actions, maximum)
+    }
+
+    fn receive_touch(&mut self, message: &[u8]) -> Result<Vec<Action>> {
+        let touch = self.touch.as_mut().ok_or(Error::Invalid("touch channel"))?;
+        let running = touch.ready();
+        let reply = touch.receive(message)?;
+        let pens = if !running && touch.ready() {
+            touch.cancel_pen()
+        } else {
+            None
+        };
+        Ok(reply.into_iter().chain(pens).map(Action::Send).collect())
+    }
+
     fn send(&self, id: u32, actions: Vec<Action>, maximum: usize) -> Result<Vec<Action>> {
         wrap_for(
             id,
             actions,
             maximum,
             self.outgoing(id),
-            self.version == 3 && self.compress,
+            match self.version {
+                1 if self.freerdp_framing => Framing::FreeRdpV1,
+                3 if self.compress => Framing::Lite,
+                _ => Framing::Plain,
+            },
         )
     }
 
@@ -616,44 +727,71 @@ impl DynamicChannels {
         protocol: TransportProtocol,
         soft_sync: bool,
     ) -> Result<()> {
-        if !self.ready.insert(protocol) {
+        let std::collections::btree_map::Entry::Vacant(entry) = self.tunnels.entry(protocol) else {
             return Err(Error::Invalid("duplicate ready tunnel"));
-        }
-        if !soft_sync && protocol == TransportProtocol::Reliable {
-            self.migrated.insert(protocol);
-            for channel in &mut self.channels {
-                channel.incoming = Some(protocol);
-                channel.outgoing = Some(protocol);
-            }
-        }
+        };
+        // MS-RDPEDYC 1.3.3.1: CREATE selects a transport per channel.
+        // Establishing a tunnel alone never moves an existing TCP channel.
+        entry.insert(if soft_sync {
+            TunnelState::WaitingForSync
+        } else {
+            TunnelState::Direct
+        });
         Ok(())
     }
 
     pub(super) fn tunnel_closed(&mut self, protocol: TransportProtocol) -> bool {
-        self.ready.remove(&protocol);
-        self.migrated.contains(&protocol)
+        match self.tunnels.remove(&protocol) {
+            Some(TunnelState::Synchronized) => true,
+            Some(TunnelState::Direct) => self.channels.iter().any(|channel| {
+                channel.incoming == Some(protocol) || channel.outgoing == Some(protocol)
+            }),
+            _ => false,
+        }
     }
 
     pub(super) fn tunnel_active(&self, protocol: TransportProtocol) -> bool {
-        self.migrated.contains(&protocol)
+        matches!(
+            self.tunnels.get(&protocol),
+            Some(TunnelState::Direct | TunnelState::Synchronized)
+        )
     }
 
     fn soft_sync(&mut self, data: &[u8]) -> Result<Vec<Action>> {
-        if self.version == 0 || self.ready.is_empty() {
+        if self.version == 0 || self.tunnels.is_empty() {
             return Err(Error::Invalid("soft-sync before tunnel creation"));
         }
-        let sync = SoftSync::decode(data)?;
+        if self
+            .tunnels
+            .values()
+            .any(|state| *state == TunnelState::Direct)
+        {
+            return Err(Error::Invalid("unnegotiated dynamic channel soft-sync"));
+        }
+        let (count, sync) = SoftSync::decode_with_count(data)?;
+        if count == 0 {
+            return Ok(vec![Action::Synchronize(SoftSync::response(&[])?)]);
+        }
+        self.validate_switch(count, &sync)?;
         // Client messages include audio blocks and must be delivered whole.
         // Keep TCP when reliable UDP is unavailable; UDP-L cannot carry fragments.
         let outgoing = self
-            .ready
-            .contains(&TransportProtocol::Reliable)
+            .tunnels
+            .contains_key(&TransportProtocol::Reliable)
             .then_some(TransportProtocol::Reliable);
-        // MS-RDPEDYC 2.2.5.1.1 lists the server's send routes. An optional
-        // channel may have been declined or closed. Only live channels have
-        // local state to migrate, and a later CREATE can reuse any retired ID.
+        self.switch_routes(sync, outgoing);
+        // This TCP response precedes every following outbound tunnel event.
+        Ok(vec![Action::Synchronize(SoftSync::response(
+            outgoing.as_slice(),
+        )?)])
+    }
+
+    fn validate_switch(&self, count: usize, sync: &SoftSync) -> Result<()> {
+        if sync.channels.is_empty() && count > self.tunnels.len() {
+            return Err(Error::Invalid("unavailable soft-sync tunnels"));
+        }
         for (protocol, ids) in &sync.channels {
-            if !self.ready.contains(protocol) {
+            if !self.tunnels.contains_key(protocol) {
                 return Err(Error::Invalid(match protocol {
                     TransportProtocol::Reliable => "soft-sync on unavailable reliable UDP tunnel",
                     TransportProtocol::Lossy => "soft-sync on unavailable lossy UDP tunnel",
@@ -670,6 +808,13 @@ impl DynamicChannels {
                 ));
             }
         }
+        Ok(())
+    }
+
+    fn switch_routes(&mut self, sync: SoftSync, outgoing: Option<TransportProtocol>) {
+        // MS-RDPEDYC 2.2.5.1.1 lists the server's send routes. An optional
+        // channel may have been declined or closed. Only live channels have
+        // local state to migrate, and a later CREATE can reuse any retired ID.
         if sync.channels.is_empty() {
             for channel in &mut self.channels {
                 channel.incoming = outgoing;
@@ -683,14 +828,12 @@ impl DynamicChannels {
                         channel.outgoing = outgoing;
                     }
                 }
-                self.migrated.insert(protocol);
+                self.tunnels.insert(protocol, TunnelState::Synchronized);
             }
         }
-        self.migrated.extend(outgoing);
-        // This TCP response precedes every following outbound tunnel event.
-        Ok(vec![Action::Synchronize(SoftSync::response(
-            outgoing.as_slice(),
-        )?)])
+        if let Some(protocol) = outgoing {
+            self.tunnels.insert(protocol, TunnelState::Synchronized);
+        }
     }
 
     pub(super) fn display_ready(&self) -> bool {
@@ -843,20 +986,43 @@ fn data_block(mut packet: Vec<u8>, bytes: &mut &[u8], compress: bool) -> Vec<u8>
     packet
 }
 
+impl Framing {
+    fn data_pdus(self, id: u32, mut bytes: &[u8], lossy: bool) -> Result<Vec<Vec<u8>>> {
+        let continuation = header_with_id(3, id);
+        if lossy && bytes.len() > 768 - continuation.len() {
+            return Err(Error::Limit("fragmented lossy dynamic channel message"));
+        }
+        let compress = self == Self::Lite && !lossy;
+        if bytes.len() <= MAX_STANDALONE_DATA {
+            return Ok(vec![data_block(continuation, &mut bytes, compress)]);
+        }
+
+        let mut first = header_with_id(2, id);
+        first[0] |= 2 << 2;
+        first.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let mut payloads = vec![data_block(first, &mut bytes, compress)];
+        // FreeRDP's v1 WTS reader queues a DATA_FIRST only on DATA
+        // (MS-RDPEDYC 3.1.5.2.1). Keep the full first block required
+        // by 2.2.3.1 and complete it without extra bytes.
+        if bytes.is_empty() && self == Self::FreeRdpV1 {
+            payloads.push(continuation);
+        } else {
+            while !bytes.is_empty() {
+                payloads.push(data_block(continuation.clone(), &mut bytes, compress));
+            }
+        }
+        Ok(payloads)
+    }
+}
+
 fn wrap_for(
     id: u32,
     actions: Vec<Action>,
     maximum: usize,
     protocol: Option<TransportProtocol>,
-    compress: bool,
+    framing: Framing,
 ) -> Result<Vec<Action>> {
-    let compress = compress && protocol != Some(TransportProtocol::Lossy);
     let mut output = Vec::new();
-    let limit = if protocol == Some(TransportProtocol::Lossy) {
-        768
-    } else {
-        MAX_DVC_PDU
-    };
     for action in actions {
         match action {
             Action::Event(event) => output.push(Action::Event(event)),
@@ -867,24 +1033,8 @@ fn wrap_for(
                 if bytes.len() > maximum {
                     return Err(Error::Limit("outgoing dynamic channel message"));
                 }
-                let continuation = header_with_id(3, id);
-                let capacity = limit - continuation.len();
-                if protocol == Some(TransportProtocol::Lossy) && bytes.len() > capacity {
-                    return Err(Error::Limit("fragmented lossy dynamic channel message"));
-                }
-                let mut payloads = Vec::new();
-                let mut remaining = bytes.as_slice();
-                if bytes.len() <= capacity.min(MAX_STANDALONE_DATA) {
-                    payloads.push(data_block(continuation, &mut remaining, compress));
-                } else {
-                    let mut first = header_with_id(2, id);
-                    first[0] |= 2 << 2;
-                    first.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                    payloads.push(data_block(first, &mut remaining, compress));
-                    while !remaining.is_empty() {
-                        payloads.push(data_block(continuation.clone(), &mut remaining, compress));
-                    }
-                }
+                let payloads =
+                    framing.data_pdus(id, &bytes, protocol == Some(TransportProtocol::Lossy))?;
                 if let Some(protocol) = protocol {
                     output.push(Action::Event(ChannelEvent::SendTunnel {
                         protocol,
@@ -994,6 +1144,47 @@ mod tests {
     }
 
     #[test]
+    fn zero_server_tunnels_leave_tcp_assignments_unchanged() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        create(&mut channels, 7);
+        channels
+            .tunnel_ready(TransportProtocol::Reliable, true)
+            .unwrap();
+        let actions = channels
+            .receive(&[0x80, 0, 8, 0, 0, 0, 1, 0, 0, 0])
+            .unwrap();
+        assert!(matches!(actions.as_slice(), [Action::Synchronize(bytes)]
+            if bytes == &[0x90, 0, 0, 0, 0, 0]));
+        assert!(matches!(
+            channels.receive(&caps(7)).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::DisplayReady)]
+        ));
+        assert_eq!(channels.outgoing(7), None);
+    }
+
+    #[test]
+    fn soft_sync_cannot_advertise_missing_lists_or_unavailable_tunnels() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        create(&mut channels, 7);
+        channels
+            .tunnel_ready(TransportProtocol::Reliable, true)
+            .unwrap();
+        for request in [
+            sync_lists(&[]),
+            sync_lists(&[(TransportProtocol::Reliable, &[])]),
+            sync_lists(&[
+                (TransportProtocol::Reliable, &[7]),
+                (TransportProtocol::Reliable, &[8]),
+            ]),
+            sync_lists(&[(TransportProtocol::Reliable, &(1..=257).collect::<Vec<_>>())]),
+            vec![0x80, 0, 8, 0, 0, 0, 1, 0, 2, 0],
+        ] {
+            assert!(channels.receive(&request).is_err(), "{request:?}");
+            assert_eq!(channels.outgoing(7), None);
+        }
+    }
+
+    #[test]
     fn soft_sync_rejects_an_unavailable_tunnel_before_moving_any_live_channel() {
         use TransportProtocol::{Lossy, Reliable};
         let mut channels = DynamicChannels::new(Limits::default());
@@ -1021,11 +1212,13 @@ mod tests {
                     .receive(&[0x80, 0, 8, 0, 0, 0, 1, 0, 1, 0])
                     .unwrap();
             }
+            let actions = if soft_sync {
+                channels.receive_tunnel(Reliable, &caps(7))
+            } else {
+                channels.receive(&caps(7))
+            };
             assert!(matches!(
-                channels
-                    .receive_tunnel(Reliable, &caps(7))
-                    .unwrap()
-                    .as_slice(),
+                actions.unwrap().as_slice(),
                 [Action::Event(ChannelEvent::DisplayReady)]
             ));
             // A new DVC may still be opened over the main connection.
@@ -1131,14 +1324,17 @@ mod tests {
     #[test]
     fn v3_mixes_lite_and_plain_fragments_and_resets_history_on_close() {
         let mut channels = DynamicChannels::new(Limits::default());
+        assert!(channels.receive(&[0x50, 0, 4, 0]).is_err());
         let caps = [0x50, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         assert!(matches!(channels.receive(&caps).unwrap().as_slice(),
             [Action::Send(reply)] if reply == &caps[..4]));
+        assert!(channels.receive(&caps).is_err());
         let open = b"\x10\x07ECHO\0";
         channels.receive(open).unwrap();
         // 1,596 original bytes. The middle block is outside the RDP8-Lite history.
         let first = b"\x64\x07\x3c\x06\xe0\x06ABC";
         assert!(channels.receive(first).unwrap().is_empty());
+        assert!(channels.receive(first).is_err());
         let mut middle = vec![0x30, 7];
         middle.resize(1592, b'-');
         assert!(channels.receive(&middle).unwrap().is_empty());
@@ -1173,11 +1369,31 @@ mod tests {
         let next = [0x70, 3, 0xe0, 0x26, 0x88, 0x7f, 0xe8, 0xf4, 2];
         assert!(channels.receive(&first).unwrap().is_empty());
         assert!(channels.receive(&next).unwrap().is_empty());
-        let echo = channels.receive(b"\x30\x03end").unwrap();
+        // The last packet in 4.3.4 has a type byte but no segment descriptor.
+        assert!(channels.receive(b"\x70\x03\x06qq").is_err());
+        assert!(channels.receive(b"\x70\x03\x06qqqq").is_err());
+        let tail = b"\x70\x03\x06qqq";
+        let echo = channels.receive(tail).unwrap();
         assert!(
             matches!(echo.as_slice(), [Action::Send(a), Action::Send(b), Action::Send(end)]
-            if a[6..].iter().chain(&b[2..]).copied().eq([b'q';3192]) && end == b"\x30\x03end")
+            if a[6..].iter().chain(&b[2..]).copied().eq([b'q';3192]) && end == b"\x30\x03qqq")
         );
+        assert!(channels.receive(tail).is_err());
+    }
+
+    #[test]
+    fn v3_raw_tail_updates_the_same_history_as_framed_lite_data() {
+        let mut channels = DynamicChannels::new(Limits::default());
+        channels
+            .receive(&[0x50, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+            .unwrap();
+        channels.receive(b"\x10\x07ECHO\0").unwrap();
+        channels.receive(b"\x60\x07\x06\xe0\x06abc").unwrap();
+        let echoed = channels.receive(b"\x70\x07\x06XYZ").unwrap();
+        assert!(matches!(&echoed[..], [Action::Send(b)] if b == b"\x30\x07abcXYZ"));
+        let repeat = [0x70, 7, 0xe0, 0x26, 0x88, 0xc0, 5];
+        assert!(matches!(channels.receive(&repeat).unwrap().as_slice(),
+            [Action::Send(b)] if b == b"\x30\x07XYZ"));
     }
 
     #[test]
@@ -1478,7 +1694,7 @@ mod tests {
             vec![Action::Send(vec![9; 3000])],
             4096,
             channels.outgoing(7),
-            false,
+            Framing::Plain,
         )
         .unwrap();
         assert_eq!(actions.len(), 2);
@@ -1539,7 +1755,7 @@ mod tests {
                 vec![Action::Send(vec![0; 767])],
                 4096,
                 Some(TransportProtocol::Lossy),
-                true
+                Framing::Lite
             )
             .is_err()
         );

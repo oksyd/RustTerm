@@ -2,7 +2,6 @@
 //! one chunked request carries client packets. HTTP chunks do not delimit PDUs.
 use super::*;
 use hyper::body::Incoming;
-use tokio_util::bytes::{Buf, BytesMut};
 
 type Driver = http1::Connection<TokioIo<Secure>, Empty<Bytes>>;
 
@@ -79,8 +78,6 @@ pub(super) async fn connect(peer: &Peer, gateway: &Gateway) -> Result<(Outbound,
     let inbound = Reader {
         stream: out.response,
         driver: tokio::spawn(out.driver),
-        buffer: BytesMut::new(),
-        seed: Some(0),
     };
     let input = authenticate(peer, gateway, &id, "RDG_IN_DATA").await?;
     if input.extended != out.extended {
@@ -99,7 +96,7 @@ pub(super) async fn connect(peer: &Peer, gateway: &Gateway) -> Result<(Outbound,
         .map_err(|_| RdpError::Connection)?;
     Ok((
         Outbound::Http(Box::new(stream)),
-        Inbound::Http(inbound),
+        Inbound::new(Source::Http(inbound)),
         out.extended,
     ))
 }
@@ -107,8 +104,6 @@ pub(super) async fn connect(peer: &Peer, gateway: &Gateway) -> Result<(Outbound,
 pub(super) struct Reader {
     stream: Incoming,
     driver: tokio::task::JoinHandle<hyper::Result<()>>,
-    buffer: BytesMut,
-    seed: Option<usize>,
 }
 
 impl Drop for Reader {
@@ -118,41 +113,14 @@ impl Drop for Reader {
 }
 
 impl Reader {
-    async fn fill(&mut self, size: usize) -> Result<()> {
-        while self.buffer.len() < size {
-            let frame = self
-                .stream
-                .frame()
-                .await
-                .ok_or(RdpError::Connection)?
-                .map_err(|_| RdpError::Connection)?;
-            let data = frame.data_ref().ok_or(RdpError::Connection)?;
-            self.buffer.extend_from_slice(data);
-        }
-        Ok(())
-    }
-    pub(super) async fn packet(&mut self) -> Result<Bytes> {
-        // A proxy-flushing random prefix of at most 100 bytes can precede the
-        // fixed handshake response. Never resynchronize within the data stream.
-        self.fill(8).await?;
-        while let Some(skipped) = self.seed {
-            if self.buffer[..2] == [2, 0] && self.buffer[4..8] == 18u32.to_le_bytes() {
-                self.seed = None;
-                break;
-            }
-            if skipped >= 100 {
-                return Err(RdpError::Protocol("gateway HTTP response prefix"));
-            }
-            self.buffer.advance(1);
-            self.seed = Some(skipped + 1);
-            self.fill(8).await?;
-        }
-        let size = (&self.buffer[4..]).get_u32_le() as usize;
-        if !(8..=MAX_MESSAGE).contains(&size) {
-            return Err(RdpError::Protocol("gateway HTTP packet length"));
-        }
-        self.fill(size).await?;
-        Ok(self.buffer.split_to(size).freeze())
+    pub(super) async fn read(&mut self) -> Result<Bytes> {
+        self.stream
+            .frame()
+            .await
+            .ok_or(RdpError::Connection)?
+            .map_err(|_| RdpError::Connection)?
+            .into_data()
+            .map_err(|_| RdpError::Connection)
     }
 }
 

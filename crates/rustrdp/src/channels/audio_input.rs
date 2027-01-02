@@ -45,17 +45,17 @@ impl AudioInput {
     }
     fn receive_message(&mut self, data: &[u8]) -> Result<Vec<Action>> {
         let mut r = Reader::new(data);
-        match r.u8()? {
-            1 if self.version.is_none() => {
-                let version = r.u32_le()?;
+        match (r.u8()?, self.version, self.formats.is_some()) {
+            (1, None, _) => {
+                let version = r.u32_le()?.min(2);
                 r.finish()?;
                 if version == 0 {
                     return Err(Error::Invalid("audio input version"));
                 }
-                self.version = Some(version.min(2));
-                Ok(vec![Action::Send(packet(1, version.min(2)))])
+                self.version = Some(version);
+                Ok(vec![Action::Send(packet(1, version))])
             }
-            2 if self.version.is_some() && self.formats.is_none() => {
+            (2, Some(_), false) => {
                 let count = r.u32_le()?;
                 r.skip(4)?;
                 let (formats, encoded) =
@@ -67,21 +67,8 @@ impl AudioInput {
                 response.extend(encoded);
                 Ok(vec![Action::Send(vec![5]), Action::Send(response)])
             }
-            3 if self.formats.is_some() && self.request.is_none() => {
-                let frames = r.u32_le()?;
-                let index = r.u32_le()?;
-                // MS-RDPEAI 2.2.2.3: validate the capture hint independently of the wire format.
-                let tag = r.u16_le()?;
-                r.skip(14)?;
-                let extra = usize::from(r.u16_le()?);
-                if tag == 0xfffe && extra != 22 {
-                    return Err(Error::Invalid("extensible capture format length"));
-                }
-                r.skip(extra)?;
-                r.finish()?;
-                self.open(index, frames, false)
-            }
-            7 if self.ready => {
+            (3, _, true) if self.request.is_none() => self.receive_open(r),
+            (7, _, _) if self.ready => {
                 let index = r.u32_le()?;
                 r.finish()?;
                 let frames = self
@@ -94,6 +81,19 @@ impl AudioInput {
             _ => Ok(Vec::new()),
         }
     }
+
+    fn receive_open(&mut self, mut r: Reader<'_>) -> Result<Vec<Action>> {
+        let frames = r.u32_le()?;
+        let index = r.u32_le()?;
+        validate_capture_hint(r)?;
+        match self.open(index, frames, false) {
+            // The request is well formed, but local capture cannot honor it.
+            // MS-RDPEAI 3.3.5.1.8 permits another OPEN after a failure.
+            Err(Error::Limit(_) | Error::Unsupported(_)) => Ok(open_reply(index, false)),
+            result => result,
+        }
+    }
+
     fn format(&self, index: u32) -> Result<WaveFormat> {
         self.formats
             .as_ref()
@@ -104,12 +104,22 @@ impl AudioInput {
     fn open(&mut self, index: u32, frames: u32, changing: bool) -> Result<Vec<Action>> {
         let wire_format = self.format(index)?;
         let format = wire_format.pcm;
-        if frames == 0
-            || frames > format.sample_rate
-            || u64::from(frames) * u64::from(format.channels) * 2 > 256 * 1024
+        if frames == 0 {
+            return Err(Error::Invalid("audio input packet frames"));
+        }
+        // MS-RDPEAI 3.2.5.3.2: FORMAT_CHANGE must succeed and cannot
+        // renegotiate FramesPerPacket. Check every wire format at OPEN.
+        if !changing
+            && (frames > format.sample_rate
+                || self
+                    .formats
+                    .iter()
+                    .flatten()
+                    .any(|f| u64::from(frames) * u64::from(f.pcm.channels) * 2 > 256 * 1024))
         {
             return Err(Error::Limit("audio input packet frames"));
         }
+        let encoder = CaptureEncoder::new(wire_format)?;
         self.generation = self
             .generation
             .checked_add(1)
@@ -119,7 +129,7 @@ impl AudioInput {
             format,
             frames,
         };
-        self.encoder = Some(CaptureEncoder::new(wire_format)?);
+        self.encoder = Some(encoder);
         self.request = Some(request);
         self.index = index;
         self.ready = false;
@@ -133,13 +143,11 @@ impl AudioInput {
             return Ok(Vec::new());
         }
         self.ready = available;
-        let mut actions = vec![Action::Send(packet(7, self.index))];
-        if !self.changing {
-            actions.push(Action::Send(packet(
-                4,
-                if available { 0 } else { 0x80004005 },
-            )));
-        }
+        let actions = if self.changing {
+            vec![Action::Send(packet(7, self.index))]
+        } else {
+            open_reply(self.index, available)
+        };
         if !available {
             self.request = None;
             self.encoder = None;
@@ -193,6 +201,38 @@ impl AudioInput {
         self.ready = false;
     }
 }
+
+// MS-RDPEAI 2.2.2.3: this is a device hint, independent of the negotiated wire format.
+fn validate_capture_hint(mut r: Reader<'_>) -> Result<()> {
+    let tag = r.u16_le()?;
+    r.skip(12)?; // Channels, sample rate, byte rate and block alignment.
+    let bits = r.u16_le()?;
+    let size = usize::from(r.u16_le()?);
+    let mut extra = Reader::new(r.take(size)?);
+    r.finish()?;
+    if tag == 0xfffe {
+        // WAVEFORMAT_EXTENSIBLE permits only PCM and the 18 defined speaker positions.
+        const PCM: [u8; 16] = [
+            1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+        ];
+        if size != 22
+            || extra.u16_le()? > bits
+            || extra.u32_le()? & !0x3_ffff != 0
+            || extra.remaining() != PCM
+        {
+            return Err(Error::Invalid("extensible capture format"));
+        }
+    }
+    Ok(())
+}
+
+fn open_reply(index: u32, available: bool) -> Vec<Action> {
+    vec![
+        Action::Send(packet(7, index)),
+        Action::Send(packet(4, if available { 0 } else { 0x80004005 })),
+    ]
+}
+
 fn packet(kind: u8, value: u32) -> Vec<u8> {
     let mut p = vec![kind];
     p.extend_from_slice(&value.to_le_bytes());
@@ -290,6 +330,19 @@ mod tests {
         open[25..27].copy_from_slice(&22u16.to_le_bytes());
         open.extend([16, 0, 4, 0, 0, 0]);
         open.extend([1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113]);
+        let mut trailing = open.clone();
+        trailing.push(0); // OPEN has no trailing ExtraData field like FORMATS.
+        assert!(input.receive(&trailing).unwrap().is_empty());
+        for (offset, value) in [
+            (27, 17), // More valid bits than the 16-bit container.
+            (31, 4),  // Undefined speaker position 0x40000.
+            (33, 3),  // IEEE float instead of the required PCM subtype.
+            (48, 0),  // Corrupt final byte of the subtype GUID.
+        ] {
+            let mut invalid = open.clone();
+            invalid[offset] = value;
+            assert!(input.receive(&invalid).unwrap().is_empty(), "byte {offset}");
+        }
         assert!(matches!(input.receive(&open).unwrap().as_slice(),
             [Action::Event(ChannelEvent::Capture(CaptureEvent::Open(request)))]
                 if request.format.sample_rate == 16000 && request.generation == 1));
@@ -369,6 +422,77 @@ mod tests {
             Some(Action::Send(reply)) if reply == &packet(4, 0x80004005)
         ));
         assert!(input.receive(&packet(7, 0)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn valid_open_exceeding_capture_capacity_is_refused_and_can_be_retried() {
+        let mut input = negotiated();
+        let mut open = packet(3, 16001);
+        open.extend(0u32.to_le_bytes());
+        open.extend_from_slice(&pcm_formats(&[16000])[9..]);
+        assert!(matches!(
+            input.receive(&open).unwrap().as_slice(),
+            [Action::Send(format), Action::Send(result)]
+                if *format == packet(7, 0) && *result == packet(4, 0x80004005)
+        ));
+        open[1..5].copy_from_slice(&320u32.to_le_bytes());
+        assert!(matches!(input.receive(&open).unwrap().as_slice(),
+            [Action::Event(ChannelEvent::Capture(CaptureEvent::Open(request)))]
+                if request.frames == 320 && request.generation == 1));
+    }
+
+    #[test]
+    fn changing_to_a_lower_rate_keeps_the_servers_frame_count() {
+        let mut input = AudioInput::default();
+        input.receive(&packet(1, 2)).unwrap();
+        let formats = pcm_formats(&[16000, 8000]);
+        input.receive(&formats).unwrap();
+        let mut open = packet(3, 9600);
+        open.extend(0u32.to_le_bytes());
+        open.extend_from_slice(&formats[9..27]);
+        let actions = input.receive(&open).unwrap();
+        let [Action::Event(ChannelEvent::Capture(CaptureEvent::Open(first)))] = actions.as_slice()
+        else {
+            panic!("expected capture request")
+        };
+        input.confirm(first.generation, true).unwrap();
+        let actions = input.receive(&packet(7, 1)).unwrap();
+        let [Action::Event(ChannelEvent::Capture(CaptureEvent::Open(next)))] = actions.as_slice()
+        else {
+            panic!("expected format change")
+        };
+        assert_eq!(next.frames, 9600);
+        assert_eq!(next.format.sample_rate, 8000);
+        assert!(
+            matches!(input.confirm(next.generation, true).unwrap().as_slice(),
+            [Action::Send(reply)] if *reply == packet(7,1))
+        );
+        assert!(
+            matches!(input.samples(next.generation, &vec![0; 19200]).unwrap().as_slice(),
+            [Action::Send(incoming), Action::Send(data)] if incoming == &[5] && data.len() == 19201)
+        );
+    }
+
+    #[test]
+    fn open_must_leave_room_for_every_negotiated_format() {
+        let mut input = AudioInput::default();
+        input.receive(&packet(1, 2)).unwrap();
+        let mut formats = pcm_formats(&[96000, 96000]);
+        let stereo = &mut formats[27..];
+        stereo[2..4].copy_from_slice(&2u16.to_le_bytes());
+        stereo[8..12].copy_from_slice(&384000u32.to_le_bytes());
+        stereo[12..14].copy_from_slice(&4u16.to_le_bytes());
+        input.receive(&formats).unwrap();
+        // 72,000 frames fit in a mono packet but the same count in stereo
+        // would exceed the capture device's 256 KiB limit.
+        let mut open = packet(3, 72000);
+        open.extend(0u32.to_le_bytes());
+        open.extend_from_slice(&formats[9..27]);
+        assert!(matches!(
+            input.receive(&open).unwrap().as_slice(),
+            [Action::Send(format), Action::Send(result)]
+                if *format == packet(7, 0) && *result == packet(4, 0x80004005)
+        ));
     }
 
     #[test]

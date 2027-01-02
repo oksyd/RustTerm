@@ -204,6 +204,12 @@ impl SoftSync {
     /// # Errors
     /// Rejects duplicate tunnels/channels, invalid lengths or unflushed TCP data.
     pub fn decode(data: &[u8]) -> Result<Self> {
+        Self::decode_with_count(data).map(|(_, sync)| sync)
+    }
+
+    // Without explicit lists, the count still distinguishes a request to
+    // keep the current routes from a switch to an established transport.
+    pub(crate) fn decode_with_count(data: &[u8]) -> Result<(usize, Self)> {
         let mut reader = Reader::new(data);
         if reader.u8()? != 0x80 || reader.u8()? != 0 {
             return Err(Error::Invalid("soft-sync header"));
@@ -221,30 +227,45 @@ impl SoftSync {
         if count > 2 {
             return Err(Error::Limit("soft-sync tunnel count"));
         }
-        let mut channels = Vec::with_capacity(count);
-        if flags & 2 != 0 {
-            let mut seen = std::collections::BTreeSet::new();
-            for _ in 0..count {
-                let tunnel = TransportProtocol::from_tunnel_type(reader.u32_le()?)?;
-                if channels.iter().any(|(prior, _)| *prior == tunnel) {
-                    return Err(Error::Invalid("duplicate soft-sync tunnel"));
-                }
-                let channel_count = usize::from(reader.u16_le()?);
-                if channel_count > 256 {
-                    return Err(Error::Limit("soft-sync channel count"));
-                }
-                let mut ids = Vec::with_capacity(channel_count);
-                for _ in 0..channel_count {
-                    let id = reader.u32_le()?;
-                    if !seen.insert(id) {
-                        return Err(Error::Invalid("duplicate soft-sync channel"));
-                    }
-                    ids.push(id);
-                }
-                channels.push((tunnel, ids));
+        let sync = if flags & 2 != 0 {
+            Self::read_lists(&mut reader, count)?
+        } else {
+            Self {
+                channels: Vec::new(),
             }
-        }
+        };
         reader.finish()?;
+        Ok((count, sync))
+    }
+
+    fn read_lists(reader: &mut Reader<'_>, count: usize) -> Result<Self> {
+        let mut channels = Vec::with_capacity(count);
+        if count == 0 {
+            return Err(Error::Invalid("missing soft-sync channel lists"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..count {
+            let tunnel = TransportProtocol::from_tunnel_type(reader.u32_le()?)?;
+            if channels.iter().any(|(prior, _)| *prior == tunnel) {
+                return Err(Error::Invalid("duplicate soft-sync tunnel"));
+            }
+            let channel_count = usize::from(reader.u16_le()?);
+            if channel_count == 0 {
+                return Err(Error::Invalid("empty soft-sync channel list"));
+            }
+            if channel_count > 256 {
+                return Err(Error::Limit("soft-sync channel count"));
+            }
+            let mut ids = Vec::with_capacity(channel_count);
+            for _ in 0..channel_count {
+                let id = reader.u32_le()?;
+                if !seen.insert(id) {
+                    return Err(Error::Invalid("duplicate soft-sync channel"));
+                }
+                ids.push(id);
+            }
+            channels.push((tunnel, ids));
+        }
         Ok(Self { channels })
     }
 

@@ -21,9 +21,11 @@ use std::{
 use tokio::sync::{mpsc, watch};
 
 const DENIED: u32 = 0xc0000022;
+const INFO_LENGTH_MISMATCH: u32 = 0xc0000004;
 const INVALID: u32 = 0xc000000d;
 const NOT_SUPPORTED: u32 = 0xc00000bb;
 const NOT_FOUND: u32 = 0xc000000f;
+const END_OF_FILE: u32 = 0xc0000011;
 const NOTIFY_ENUM_DIR: u32 = 0x10c;
 const NO_MORE: u32 = 0x80000006;
 const MAX_IO: usize = 1024 * 1024 - 64;
@@ -144,14 +146,55 @@ impl Root {
         Ok(Self { file, folder })
     }
 }
+// MS-RDPEFS 2.2.1.4.1 uses the MS-SMB2 access mask, not FILE_SHARE_*.
+// Map generic requests once and keep only rights used by this worker.
+#[derive(Clone, Copy)]
+struct Access(u32);
+
+impl Access {
+    const READ_DATA: u32 = 1; // FILE_LIST_DIRECTORY for directory handles
+    const WRITE_DATA: u32 = 2;
+    const APPEND_DATA: u32 = 4;
+    const WRITE_EA: u32 = 0x10;
+    const EXECUTE: u32 = 0x20;
+    const WRITE_ATTRIBUTES: u32 = 0x100;
+    const DELETE: u32 = 0x10000;
+    const WRITE: u32 = Self::WRITE_DATA | Self::APPEND_DATA;
+    const MODIFY: u32 = Self::WRITE | Self::WRITE_EA | Self::WRITE_ATTRIBUTES | Self::DELETE;
+
+    fn new(desired: u32) -> Self {
+        let mut rights = desired & (Self::READ_DATA | Self::EXECUTE | Self::MODIFY);
+        for (generic, bits) in [
+            (0x80000000, Self::READ_DATA),
+            (
+                0x40000000,
+                Self::WRITE | Self::WRITE_EA | Self::WRITE_ATTRIBUTES,
+            ),
+            (0x20000000, Self::EXECUTE),
+            (0x10000000, Self::READ_DATA | Self::EXECUTE | Self::MODIFY),
+        ] {
+            if desired & generic != 0 {
+                rights |= bits;
+            }
+        }
+        Self(rights)
+    }
+
+    fn any(self, mask: u32) -> bool {
+        self.0 & mask != 0
+    }
+
+    fn append_only(self) -> bool {
+        self.0 & Self::WRITE == Self::APPEND_DATA
+    }
+}
+
 struct Handle {
     file: File,
     path: String,
     device: u32,
     delete: bool,
-    write: bool,
-    list_directory: bool,
-    desired: u32,
+    access: Access,
     #[cfg(target_os = "linux")]
     sharing: u32,
     locks: Vec<(DriveRange, bool)>,
@@ -159,12 +202,10 @@ struct Handle {
 }
 struct OpenEntry<'a> {
     path: &'a str,
-    access: u32,
+    access: Access,
     sharing: u32,
     disposition: u32,
     options: u32,
-    #[cfg(windows)]
-    desired: u32,
 }
 struct Volume {
     total: u64,
@@ -185,24 +226,34 @@ enum Pending {
     Lock(DriveLock),
 }
 
+impl Pending {
+    fn poll(
+        &mut self,
+        handles: &mut HashMap<u32, Handle>,
+        request: &DriveRequest,
+        close: Option<(u32, u32)>,
+        locked: &AtomicBool,
+    ) -> Option<IoResult<Vec<u8>>> {
+        if let Some(id) = close {
+            return (id == (request.device_id, request.file_id)).then_some(Err(0xc0000120));
+        }
+        if locked.load(Ordering::Acquire) {
+            return Some(Err(DENIED));
+        }
+        match self {
+            Self::Watch(watch) => watch.poll().map(|result| result.map(sized)),
+            Self::Lock(lock) => match locks::apply(handles, request, lock) {
+                Err(locks::BUSY) => None,
+                result => Some(result.map(|()| vec![0; 5])),
+            },
+        }
+    }
+}
+
 struct Worker {
     mounts: Mounts,
     handles: HashMap<u32, Handle>,
     pending: Vec<(DriveRequest, Pending)>,
-}
-
-fn completion(request: &DriveRequest, result: IoResult<Vec<u8>>) -> DriveCompletion {
-    let (status, data) = match result {
-        Ok(data) => (0, data),
-        Err(status) => (status, error_body(request)),
-    };
-    DriveCompletion {
-        generation: request.generation,
-        device_id: request.device_id,
-        completion_id: request.completion_id,
-        status,
-        data,
-    }
 }
 
 impl Worker {
@@ -258,7 +309,7 @@ impl Worker {
                         }
                         worker.process(&request)
                     };
-                    if tx.send(completion(&request, result)).await.is_err() { break; }
+                    if tx.send(request.complete(result)).await.is_err() { break; }
                 }
             }
         }
@@ -309,7 +360,9 @@ impl Worker {
             .get(&request.file_id)
             .filter(|h| h.device == request.device_id)
             .ok_or(0xc0000008u32)?;
-        if !handle.list_directory || !handle.file.metadata().map_err(status)?.is_dir() {
+        if !handle.access.any(Access::READ_DATA)
+            || !handle.file.metadata().map_err(status)?.is_dir()
+        {
             return Err(DENIED);
         }
         let mut r = Reader::new(&request.data);
@@ -331,237 +384,118 @@ impl Worker {
     ) {
         let mut index = 0;
         while let Some((request, pending)) = self.pending.get_mut(index) {
-            let result = match close {
-                Some(id) if id == (request.device_id, request.file_id) => Some(Err(0xc0000120)),
-                Some(_) => None,
-                None if locked.load(Ordering::Acquire) => Some(Err(DENIED)),
-                None => match pending {
-                    Pending::Watch(watch) => watch.poll().map(|r| r.map(sized)),
-                    Pending::Lock(lock) => match locks::apply(&mut self.handles, request, lock) {
-                        Err(locks::BUSY) => None,
-                        result => Some(result.map(|()| vec![0; 5])),
-                    },
-                },
-            };
-            if let Some(result) = result {
-                let data = if result.is_ok() && locked.load(Ordering::Acquire) {
-                    Err(DENIED)
-                } else {
-                    result
-                };
-                let response = completion(request, data);
-                self.pending.remove(index);
-                if tx.send(response).await.is_err() {
-                    break;
-                }
-            } else {
+            let Some(result) = pending.poll(&mut self.handles, request, close, locked) else {
                 index += 1;
+                continue;
+            };
+            let data = if result.is_ok() && locked.load(Ordering::Acquire) {
+                Err(DENIED)
+            } else {
+                result
+            };
+            let response = request.complete(data);
+            self.pending.remove(index);
+            if tx.send(response).await.is_err() {
+                break;
             }
         }
     }
 
     fn process(&mut self, request: &DriveRequest) -> IoResult<Vec<u8>> {
-        let root = self.mounts.roots.get(&request.device_id).ok_or(INVALID)?;
         let mut r = Reader::new(&request.data);
         if request.major == 0 {
             return self.create(request, &mut r);
         }
+        let root = self.mounts.roots.get(&request.device_id).ok_or(INVALID)?;
         let handle = self
             .handles
             .get(&request.file_id)
             .filter(|h| h.device == request.device_id)
             .ok_or(0xc0000008u32)?;
         match request.major {
-            2 => {
-                let handle = self.handles.remove(&request.file_id).ok_or(INVALID)?;
-                if handle.delete {
-                    platform::remove(root, &handle)?;
-                }
-                Ok(vec![0; 5])
-            }
-            3 => {
-                let length = r.u32()? as usize;
-                let offset = r.u64()?;
-                r.take(20)?;
-                if length > MAX_IO || offset > i64::MAX as u64 {
-                    return Err(INVALID);
-                }
-                self.check_io(handle, offset, length, false)?;
-                let mut data = vec![0; length];
-                let n = platform::read_at(&handle.file, &mut data, offset).map_err(status)?;
-                data.truncate(n);
-                Ok(sized(data))
-            }
-            4 => {
-                if root.folder.read_only || !handle.write {
-                    return Err(DENIED);
-                }
-                let length = r.u32()? as usize;
-                let offset = r.u64()?;
-                r.take(20)?;
-                if length > MAX_IO
-                    || offset
-                        .checked_add(length as u64)
-                        .is_none_or(|end| end > i64::MAX as u64)
-                {
-                    return Err(INVALID);
-                }
-                let data = r.take(length)?;
-                r.end()?;
-                self.check_io(handle, offset, length, true)?;
-                platform::write_at(&handle.file, data, offset).map_err(status)?;
-                let mut reply = (length as u32).to_le_bytes().to_vec();
-                reply.push(0);
-                Ok(reply)
-            }
-            5 => {
-                let class = r.u32()?;
-                let meta = platform::metadata(&handle.file)?;
-                let data = match class {
-                    4 => basic_info(&meta),
-                    5 => standard_info(&meta, handle.delete),
-                    35 => {
-                        let mut b = meta.attributes.to_le_bytes().to_vec();
-                        b.extend_from_slice(&0u32.to_le_bytes());
-                        b
-                    }
-                    _ => return Err(NOT_SUPPORTED),
-                };
-                Ok(sized(data))
-            }
-            6 => {
-                let handle = self.handles.get_mut(&request.file_id).ok_or(INVALID)?;
-                if root.folder.read_only {
-                    return Err(DENIED);
-                }
-                let class = r.u32()?;
-                let length = r.u32()? as usize;
-                r.take(24)?;
-                let mut data = Reader::new(r.take(length)?);
-                r.end()?;
-                match class {
-                    4 => {
-                        let times = [data.u64()?, data.u64()?, data.u64()?, data.u64()?];
-                        platform::set_basic(&handle.file, times, data.u32()?)?;
-                    }
-                    13 => {
-                        if handle.desired & 4 == 0 {
-                            return Err(DENIED);
-                        }
-                        // MS-RDPEFS 2.2.3.3.9 implies DeletePending for an empty buffer.
-                        let delete = length == 0 || data.u8()? != 0;
-                        if delete && handle.path == "." {
-                            return Err(DENIED);
-                        }
-                        handle.delete = delete;
-                    }
-                    19 | 20 => {
-                        if !handle.write {
-                            return Err(DENIED);
-                        }
-                        let size = data.u64()?;
-                        if size > i64::MAX as u64 {
-                            return Err(INVALID);
-                        }
-                        if class == 20 || size < handle.file.metadata().map_err(status)?.len() {
-                            handle.file.set_len(size).map_err(status)?;
-                        }
-                    }
-                    10 => {
-                        if handle.desired & 4 == 0 {
-                            return Err(DENIED);
-                        }
-                        let replace = data.u8()? != 0;
-                        if data.u8()? != 0 || handle.path == "." {
-                            return Err(DENIED);
-                        }
-                        let size = data.u32()? as usize;
-                        let path = remote_path(data.take(size)?)?;
-                        if path == "." {
-                            return Err(DENIED);
-                        }
-                        platform::rename(root, handle, &path, replace)?;
-                        handle.path = path;
-                    }
-                    _ => return Err(NOT_SUPPORTED),
-                }
-                Ok((length as u32).to_le_bytes().to_vec())
-            }
+            2 => self
+                .handles
+                .remove(&request.file_id)
+                .ok_or(INVALID)?
+                .close(root),
+            3 | 4 => self.transfer(root, handle, request.major == 4, r),
+            5 => handle.query_information(r.u32()?),
+            6 => self
+                .handles
+                .get_mut(&request.file_id)
+                .ok_or(INVALID)?
+                .set_information(root, r),
             9 => {
                 handle.file.sync_all().map_err(status)?;
                 Ok(vec![0; 4])
             }
-            12 if request.minor == 1 && !handle.list_directory => Err(DENIED),
-            12 if request.minor == 1 => {
-                let handle = self.handles.get_mut(&request.file_id).ok_or(INVALID)?;
-                let class = r.u32()?;
-                let initial = r.u8()? != 0;
-                let length = r.u32()? as usize;
-                r.take(23)?;
-                if initial {
-                    let pattern = remote_pattern(r.take(length)?)?;
-                    handle.enumeration = Some((Enumeration::new(&handle.file)?, pattern));
-                }
-                let Some((directory, pattern)) = &mut handle.enumeration else {
-                    return Err(INVALID);
-                };
-                if let Some((name, meta)) = directory.next(&handle.file, pattern)? {
-                    return Ok(sized(directory_info(class, &name, &meta)?));
-                }
-                Err(if initial { NOT_FOUND } else { NO_MORE })
-            }
-            12 | 14 | 17 => Err(NOT_SUPPORTED),
-            10 => {
-                let class = r.u32()?;
-                let mut out = Vec::new();
-                match class {
-                    1 => {
-                        out.extend_from_slice(&0u64.to_le_bytes());
-                        out.extend_from_slice(&1u32.to_le_bytes());
-                        let name = utf16(&root.folder.name);
-                        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                        out.push(0);
-                        out.extend(name);
-                    }
-                    3 | 7 => {
-                        let volume = platform::volume(&root.file)?;
-                        out.extend_from_slice(&volume.total.to_le_bytes());
-                        out.extend_from_slice(&volume.available.to_le_bytes());
-                        if class == 7 {
-                            out.extend_from_slice(&volume.free.to_le_bytes());
-                        }
-                        out.extend_from_slice(&volume.sectors.to_le_bytes());
-                        out.extend_from_slice(&volume.bytes.to_le_bytes());
-                    }
-                    4 => {
-                        out.extend_from_slice(&7u32.to_le_bytes());
-                        out.extend_from_slice(&0x20u32.to_le_bytes());
-                    }
-                    5 => {
-                        out.extend_from_slice(
-                            &(platform::VOLUME_FLAGS
-                                | if root.folder.read_only { 0x00080000 } else { 0 })
-                            .to_le_bytes(),
-                        );
-                        out.extend_from_slice(&255u32.to_le_bytes());
-                        let name = utf16("RustTerm");
-                        out.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                        out.extend(name);
-                    }
-                    _ => return Err(NOT_SUPPORTED),
-                }
-                Ok(sized(out))
-            }
+            10 => root.query_volume(r.u32()?),
+            12 => self
+                .handles
+                .get_mut(&request.file_id)
+                .ok_or(INVALID)?
+                .query_directory(request.minor, r),
             _ => Err(NOT_SUPPORTED),
         }
     }
+
+    fn transfer(
+        &self,
+        root: &Root,
+        handle: &Handle,
+        write: bool,
+        mut r: Reader<'_>,
+    ) -> IoResult<Vec<u8>> {
+        if write && root.folder.read_only {
+            return Err(DENIED);
+        }
+        handle.require(if write {
+            Access::WRITE
+        } else {
+            Access::READ_DATA
+        })?;
+        let length = r.u32()? as usize;
+        let offset = r.u64()?;
+        r.take(20)?;
+        if length > MAX_IO {
+            return Err(INVALID);
+        }
+        if !write {
+            self.check_io(handle, offset, length, false)?;
+            let mut data = vec![0; length];
+            let n = platform::read_at(&handle.file, &mut data, offset).map_err(status)?;
+            // MS-RDPEFS 2.2.3.4.3 and MS-FSA 2.1.5.3 distinguish a
+            // short successful read from an attempt to read past EOF.
+            if n == 0 && length != 0 {
+                return Err(END_OF_FILE);
+            }
+            data.truncate(n);
+            return Ok(sized(data));
+        }
+        let data = r.take(length)?;
+        r.end()?;
+        if handle.access.append_only() {
+            // Check locks at EOF. The OS append handle also prevents
+            // overwrites if another writer extends the file meanwhile.
+            let end = handle.file.metadata().map_err(status)?.len();
+            self.check_io(handle, end, length, true)?;
+            std::io::Write::write_all(&mut &handle.file, data).map_err(status)?;
+        } else {
+            self.check_io(handle, offset, length, true)?;
+            platform::write_at(&handle.file, data, offset).map_err(status)?;
+        }
+        let mut reply = (length as u32).to_le_bytes().to_vec();
+        reply.push(0);
+        Ok(reply)
+    }
+
     fn create(&mut self, request: &DriveRequest, r: &mut Reader<'_>) -> IoResult<Vec<u8>> {
         // MS-RDPEFS 2.2.1.5.1 requires IDs to be reusable after close.
         let id = (1..=MAX_OPEN_FILES)
             .find(|id| !self.handles.contains_key(id))
             .ok_or(0xc000009au32)?;
         let root = self.mounts.roots.get(&request.device_id).ok_or(INVALID)?;
-        let desired = r.u32()?;
+        let access = Access::new(r.u32()?);
         r.u64()?;
         let _attrs = r.u32()?;
         let sharing = r.u32()?;
@@ -570,37 +504,16 @@ impl Worker {
         let length = r.u32()? as usize;
         let path = remote_path(r.take(length)?)?;
         r.end()?;
-        // FILE_DIRECTORY_FILE permits OPEN, CREATE or OPEN_IF only, and
-        // excludes FILE_NON_DIRECTORY_FILE. Validate before touching the disk.
-        if disposition > 5
-            || sharing & !7 != 0
-            || (options & 1 != 0 && (options & 0x40 != 0 || !matches!(disposition, 1..=3)))
-        {
-            return Err(INVALID);
-        }
-        let access = u32::from(desired & (0x80000000 | 0x10000000 | 1 | 8 | 0x80) != 0)
-            | (u32::from(desired & (0x40000000 | 0x10000000 | 2 | 4 | 0x10 | 0x100) != 0) << 1)
-            | (u32::from(desired & (0x10000 | 0x10000000) != 0) << 2);
-        let write = access & 2 != 0;
-        let delete = options & 0x1000 != 0;
-        if delete && access & 4 == 0 {
-            return Err(DENIED);
-        }
-        if root.folder.read_only && (access & 6 != 0 || disposition != 1 || delete) {
-            return Err(DENIED);
-        }
-        if (!write && matches!(disposition, 0 | 4 | 5)) || (delete && path == ".") {
-            return Err(DENIED);
-        }
         let params = OpenEntry {
             path: &path,
             access,
             sharing,
             disposition,
             options,
-            #[cfg(windows)]
-            desired,
         };
+        params.validate()?;
+        let delete = options & 0x1000 != 0;
+        params.check_access(root, delete)?;
         let file = self.open_entry(root, request, &params)?;
         self.handles.insert(
             id,
@@ -609,9 +522,7 @@ impl Worker {
                 path,
                 device: request.device_id,
                 delete,
-                write,
-                list_directory: desired & (0x80000000 | 0x10000000 | 1) != 0,
-                desired: access,
+                access,
                 #[cfg(target_os = "linux")]
                 sharing,
                 enumeration: None,
@@ -629,6 +540,200 @@ impl Worker {
         Ok(result)
     }
 }
+
+impl OpenEntry<'_> {
+    fn validate(&self) -> IoResult<()> {
+        let Self {
+            disposition,
+            sharing,
+            options,
+            ..
+        } = *self;
+        // FILE_DIRECTORY_FILE permits OPEN, CREATE or OPEN_IF only, and
+        // excludes FILE_NON_DIRECTORY_FILE. Validate before touching the disk.
+        if disposition > 5
+            || sharing & !7 != 0
+            || (options & 1 != 0 && (options & 0x40 != 0 || !matches!(disposition, 1..=3)))
+        {
+            return Err(INVALID);
+        }
+        Ok(())
+    }
+
+    fn check_access(&self, root: &Root, delete: bool) -> IoResult<()> {
+        let Self {
+            disposition,
+            path,
+            access,
+            ..
+        } = *self;
+        if delete && (!access.any(Access::DELETE) || path == ".") {
+            return Err(DENIED);
+        }
+        if root.folder.read_only && (access.any(Access::MODIFY) || disposition != 1) {
+            return Err(DENIED);
+        }
+        if !access.any(Access::WRITE_DATA) && matches!(disposition, 0 | 4 | 5) {
+            return Err(DENIED);
+        }
+        Ok(())
+    }
+}
+
+impl Handle {
+    fn require(&self, mask: u32) -> IoResult<()> {
+        self.access.any(mask).then_some(()).ok_or(DENIED)
+    }
+
+    fn close(self, root: &Root) -> IoResult<Vec<u8>> {
+        if self.delete {
+            platform::remove(root, &self)?;
+        }
+        Ok(vec![0; 5])
+    }
+
+    fn query_information(&self, class: u32) -> IoResult<Vec<u8>> {
+        let meta = platform::metadata(&self.file)?;
+        let data = match class {
+            4 => basic_info(&meta),
+            5 => standard_info(&meta, self.delete),
+            35 => {
+                let mut b = meta.attributes.to_le_bytes().to_vec();
+                b.extend_from_slice(&0u32.to_le_bytes());
+                b
+            }
+            _ => return Err(NOT_SUPPORTED),
+        };
+        Ok(sized(data))
+    }
+
+    fn set_information(&mut self, root: &Root, mut r: Reader<'_>) -> IoResult<Vec<u8>> {
+        if root.folder.read_only {
+            return Err(DENIED);
+        }
+        let class = r.u32()?;
+        let length = r.u32()? as usize;
+        r.take(24)?;
+        let mut data = Reader::new(r.take(length)?);
+        r.end()?;
+        match class {
+            4 => {
+                self.require(Access::WRITE_ATTRIBUTES)?;
+                let times = [data.u64()?, data.u64()?, data.u64()?, data.u64()?];
+                platform::set_basic(&self.file, times, data.u32()?)?;
+            }
+            13 => {
+                self.require(Access::DELETE)?;
+                // MS-RDPEFS 2.2.3.3.9 implies DeletePending for an empty buffer.
+                let delete = length == 0 || data.u8()? != 0;
+                if delete && self.path == "." {
+                    return Err(DENIED);
+                }
+                self.delete = delete;
+            }
+            19 | 20 => self.set_size(class, data)?,
+            10 => self.rename(root, data)?,
+            _ => return Err(NOT_SUPPORTED),
+        }
+        Ok((length as u32).to_le_bytes().to_vec())
+    }
+
+    fn set_size(&self, class: u32, mut data: Reader<'_>) -> IoResult<()> {
+        // MS-FSA 2.1.5.15.1 and 2.1.5.15.5 validate size and object type first.
+        let size = data.u64().map_err(|_| INFO_LENGTH_MISMATCH)?;
+        let metadata = self.file.metadata().map_err(status)?;
+        if metadata.is_dir() || size > i64::MAX as u64 {
+            return Err(INVALID);
+        }
+        self.require(Access::WRITE_DATA)?;
+        if class == 20 || size < metadata.len() {
+            self.file.set_len(size).map_err(status)?;
+        }
+        Ok(())
+    }
+
+    fn rename(&mut self, root: &Root, mut data: Reader<'_>) -> IoResult<()> {
+        self.require(Access::DELETE)?;
+        let replace = data.u8()? != 0;
+        if data.u8()? != 0 || self.path == "." {
+            return Err(DENIED);
+        }
+        let size = data.u32()? as usize;
+        let path = remote_path(data.take(size)?)?;
+        if path == "." {
+            return Err(DENIED);
+        }
+        platform::rename(root, self, &path, replace)?;
+        self.path = path;
+        Ok(())
+    }
+
+    fn query_directory(&mut self, minor: u32, mut r: Reader<'_>) -> IoResult<Vec<u8>> {
+        if minor != 1 {
+            return Err(NOT_SUPPORTED);
+        }
+        self.require(Access::READ_DATA)?;
+        let class = r.u32()?;
+        let initial = r.u8()? != 0;
+        let length = r.u32()? as usize;
+        r.take(23)?;
+        if initial {
+            let pattern = remote_pattern(r.take(length)?)?;
+            self.enumeration = Some((Enumeration::new(&self.file)?, pattern));
+        }
+        let Some((directory, pattern)) = &mut self.enumeration else {
+            return Err(INVALID);
+        };
+        if let Some((name, meta)) = directory.next(&self.file, pattern)? {
+            return Ok(sized(directory_info(class, &name, &meta)?));
+        }
+        Err(if initial { NOT_FOUND } else { NO_MORE })
+    }
+}
+
+impl Root {
+    fn query_volume(&self, class: u32) -> IoResult<Vec<u8>> {
+        let mut out = Vec::new();
+        match class {
+            1 => {
+                out.extend_from_slice(&0u64.to_le_bytes());
+                out.extend_from_slice(&1u32.to_le_bytes());
+                let name = utf16(&self.folder.name);
+                out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                out.push(0);
+                out.extend(name);
+            }
+            3 | 7 => {
+                let volume = platform::volume(&self.file)?;
+                out.extend_from_slice(&volume.total.to_le_bytes());
+                out.extend_from_slice(&volume.available.to_le_bytes());
+                if class == 7 {
+                    out.extend_from_slice(&volume.free.to_le_bytes());
+                }
+                out.extend_from_slice(&volume.sectors.to_le_bytes());
+                out.extend_from_slice(&volume.bytes.to_le_bytes());
+            }
+            4 => {
+                // MS-FSCC 2.5.10: FILE_DEVICE_IS_MOUNTED and FILE_READ_ONLY_DEVICE.
+                let characteristics: u32 = 0x20 | if self.folder.read_only { 2 } else { 0 };
+                out.extend_from_slice(&7u32.to_le_bytes());
+                out.extend_from_slice(&characteristics.to_le_bytes());
+            }
+            5 => {
+                out.extend_from_slice(
+                    &(platform::VOLUME_FLAGS | if self.folder.read_only { 0x00080000 } else { 0 })
+                        .to_le_bytes(),
+                );
+                out.extend_from_slice(&255u32.to_le_bytes());
+                let name = utf16("RustTerm");
+                out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                out.extend(name);
+            }
+            _ => return Err(NOT_SUPPORTED),
+        }
+        Ok(sized(out))
+    }
+}
 fn remote_path(bytes: &[u8]) -> IoResult<String> {
     let text = decode_path(bytes)?;
     let path = text.trim_start_matches(['\\', '/']);
@@ -638,13 +743,14 @@ fn remote_path(bytes: &[u8]) -> IoResult<String> {
     if path.len() > 4096 {
         return Err(INVALID);
     }
+    // MS-RDPEFS 3.2.5.2.3 reserves these device names on every host.
+    // Apply the same rule to rename targets so the new path remains openable.
+    if path.eq_ignore_ascii_case("CLOCK$") || crate::windows_filename::is_device_name(path) {
+        return Err(DENIED);
+    }
     let parts: Vec<_> = path.split(['\\', '/']).collect();
     if parts.iter().any(|p| {
-        p.is_empty()
-            || *p == "."
-            || *p == ".."
-            || p.contains(':')
-            || p.chars().any(char::is_control)
+        matches!(*p, "" | "." | "..") || p.contains(':') || p.chars().any(char::is_control)
     }) {
         return Err(DENIED);
     }
@@ -653,7 +759,7 @@ fn remote_path(bytes: &[u8]) -> IoResult<String> {
 fn remote_pattern(bytes: &[u8]) -> IoResult<String> {
     let text = decode_path(bytes)?;
     let pattern = text.rsplit(['\\', '/']).next().unwrap_or("*");
-    if pattern.len() > 255 {
+    if pattern.encode_utf16().count() > 255 {
         return Err(INVALID);
     }
     Ok(if pattern == "*.*" || pattern.is_empty() {
@@ -680,30 +786,62 @@ fn decode_path(bytes: &[u8]) -> IoResult<String> {
     }
     String::from_utf16(&units).map_err(|_| INVALID)
 }
+// MS-FSA 2.1.4.4. Windows can send translated DOS wildcard characters
+// in a directory search. Match UTF-16 code units, including surrogate pairs.
 fn matches_name(pattern: &str, name: &str) -> bool {
-    let pattern: Vec<_> = pattern.chars().collect();
-    let name: Vec<_> = name.to_lowercase().chars().collect();
-    let (mut p, mut n, mut star, mut checkpoint) = (0, 0, None, 0);
-    while n < name.len() {
-        if p < pattern.len() && (pattern[p] == '?' || pattern[p] == name[n]) {
-            p += 1;
-            n += 1;
-        } else if p < pattern.len() && pattern[p] == '*' {
-            star = Some(p);
-            p += 1;
-            checkpoint = n;
-        } else if let Some(s) = star {
-            checkpoint += 1;
-            n = checkpoint;
-            p = s + 1;
+    if pattern == "*" {
+        return true;
+    }
+    let name = name.to_lowercase();
+    let suffix = pattern.strip_prefix('*').unwrap_or(pattern);
+    if !suffix.contains(['*', '?', '<', '>', '"']) {
+        return if pattern == suffix {
+            name == pattern
         } else {
-            return false;
+            name.ends_with(suffix)
+        };
+    }
+
+    matches_expression(pattern, &name)
+}
+
+fn matches_expression(pattern: &str, name: &str) -> bool {
+    const STAR: u16 = b'*' as u16;
+    const DOS_STAR: u16 = b'<' as u16;
+    let name: Vec<_> = name.encode_utf16().collect();
+    let pattern: Vec<_> = pattern.encode_utf16().collect();
+    let last_dot = name.iter().rposition(|&unit| unit == u16::from(b'.'));
+    // matched[i] tracks whether the remaining expression matches name[i..].
+    // One extra false entry prevents a star consuming past the end.
+    let mut matched = vec![false; name.len() + 2];
+    matched[name.len()] = true;
+    for token in pattern.into_iter().rev() {
+        let mut consume = false;
+        for i in (0..=name.len()).rev() {
+            let rest = matched[i];
+            matched[i] = match token {
+                STAR => rest || matched[i + 1],
+                DOS_STAR => rest || (last_dot != Some(i) && matched[i + 1]),
+                _ => match_unit(token, name.get(i).copied(), rest, consume),
+            };
+            consume = rest;
         }
     }
-    while p < pattern.len() && pattern[p] == '*' {
-        p += 1;
+    matched[0]
+}
+
+fn match_unit(token: u16, unit: Option<u16>, skip: bool, consume: bool) -> bool {
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    const DOS_QM: u16 = b'>' as u16;
+    const DOS_DOT: u16 = b'"' as u16;
+
+    match (token, unit) {
+        (DOS_QM, None | Some(DOT)) | (DOS_DOT, None) => skip,
+        (QUESTION | DOS_QM, _) | (DOS_DOT, Some(DOT)) => consume,
+        (DOS_DOT, _) => false,
+        _ => unit == Some(token) && consume,
     }
-    p == pattern.len()
 }
 fn basic_info(meta: &FileInfo) -> Vec<u8> {
     let mut out = Vec::with_capacity(36);
@@ -753,22 +891,6 @@ fn sized(data: Vec<u8>) -> Vec<u8> {
     let mut out = (data.len() as u32).to_le_bytes().to_vec();
     out.extend(data);
     out
-}
-fn error_body(request: &DriveRequest) -> Vec<u8> {
-    // MS-RDPEFS 2.2.3.4.7 and 2.2.3.4.9 echo Length even for failed SETs.
-    if matches!(request.major, 6 | 11)
-        && let Some(length) = request.data.get(4..8)
-    {
-        return length.to_vec();
-    }
-    vec![
-        0;
-        if matches!(request.major, 0 | 2 | 4 | 17) {
-            5
-        } else {
-            4
-        }
-    ]
 }
 struct Reader<'a> {
     data: &'a [u8],

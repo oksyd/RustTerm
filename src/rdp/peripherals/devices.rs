@@ -1,6 +1,13 @@
 use super::{DriveRequest, RdpConfig, Reply, failure, mpsc};
 use rustrdp::Peripheral;
 
+// MS-RDPEFS 2.2.1.5.1 and MS-RDPEPC 2.2.2.10 reuse FileId after
+// CLOSE. Each port and print queue allows only one live open. Its
+// negotiated DeviceId is unique and outside the shared-drive handle range.
+pub(super) fn exclusive_file_id(request: &DriveRequest) -> u32 {
+    request.device_id
+}
+
 #[derive(Default)]
 pub(super) struct Devices {
     printers: Vec<super::printer::Printer>,
@@ -115,7 +122,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_selected_queue_receives_one_complete_job() {
+    fn only_the_selected_queue_receives_the_job_and_reuses_its_id_after_close() {
         let directory = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let mut printer = super::super::printer::Printer::to_directory(directory.path());
@@ -154,7 +161,12 @@ mod tests {
         let created = request(id, 0, 0, vec![0; 32]);
         assert_eq!(created.status, 0);
         let file = u32::from_le_bytes(created.data[..4].try_into().unwrap());
+        let other_job = request(first_id, 0, 0, vec![0; 32]);
+        assert_eq!(other_job.status, 0);
+        let other_file = u32::from_le_bytes(other_job.data.try_into().unwrap());
+        assert_ne!(file, other_file);
         assert_ne!(request(first_id, 2, file, vec![0; 32]).status, 0);
+        assert_eq!(request(first_id, 2, other_file, vec![0; 32]).status, 0);
         assert!(std::fs::read_dir(other.path()).unwrap().next().is_none());
         let payload = b"%!PS-Adobe-3.0\nshowpage\n";
         let mut write = vec![0; 32];
@@ -173,5 +185,10 @@ mod tests {
             payload
         );
         assert_ne!(request(id, 2, file, vec![0; 32]).status, 0);
+        let next = request(id, 0, 0, vec![0; 32]);
+        assert_eq!(next.status, 0);
+        assert_eq!(next.data, created.data);
+        assert_ne!(request(id, 2, file + 1, vec![0; 32]).status, 0);
+        assert_eq!(request(id, 2, file, vec![0; 32]).status, 0);
     }
 }

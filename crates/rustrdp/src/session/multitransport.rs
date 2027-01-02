@@ -163,7 +163,15 @@ mod tests {
     use super::*;
     use crate::session::tests::{channel_packet, session};
 
-    fn session_with_reliable_tunnel() -> Session {
+    const SYNC_CHANNELS_1_AND_2: &[u8] = &[
+        0x80, 0, 22, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 2, 0, 0, 0,
+    ];
+
+    const SYNC_CHANNEL_2: &[u8] = &[
+        0x80, 0, 18, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 1, 0, 2, 0, 0, 0,
+    ];
+
+    fn multitransport_session(flags: u32) -> Session {
         let base = session();
         let mut info = base.info;
         info.channels.push(crate::Channel {
@@ -171,16 +179,25 @@ mod tests {
             name: "drdynvc".into(),
         });
         info.message_channel_id = Some(1005);
-        info.multitransport_flags = multitransport::CLIENT_FLAGS;
+        info.multitransport_flags = flags;
         info.suppress_output_supported = true;
         let mut session = Session::new(base.config, info).unwrap();
+        session.process(&channel_packet(b"\x50\0\x01\0")).unwrap();
+        session
+    }
+
+    fn open_tunnel(session: &mut Session, requested_protocol: u8) {
         let mut request = [0; 28];
         request[0] = 2; // SEC_TRANSPORT_REQ
         request[4] = 5; // RequestId
-        request[8] = 1; // UDP-R
+        request[8] = requested_protocol;
         session.receive_message_channel(&request).unwrap();
         session.complete_multitransport(5, 0).unwrap();
-        session.process(&channel_packet(b"\x50\0\x01\0")).unwrap();
+    }
+
+    fn session_with_reliable_tunnel() -> Session {
+        let mut session = multitransport_session(multitransport::CLIENT_FLAGS);
+        open_tunnel(&mut session, 1);
         session
     }
 
@@ -188,6 +205,141 @@ mod tests {
         let mut packet = wire::mcs_send_data(1002, 1004, &[0, 0, 0, 0, flags, 0, 0, 0]).unwrap();
         packet[7] = 0x68;
         packet
+    }
+
+    #[test]
+    fn direct_udp_keeps_existing_tcp_channels_on_their_create_transport() {
+        let mut session = multitransport_session(1); // UDP-R without Soft-Sync
+        session.process(&channel_packet(b"\x10\x02ECHO\0")).unwrap();
+        open_tunnel(&mut session, 1);
+        let echo = b"\x30\x02still tcp";
+        assert!(matches!(
+            session.process(&channel_packet(echo)).unwrap().as_slice(),
+            [Event::Send(reply)] if reply.ends_with(echo)
+        ));
+        session
+            .close_multitransport(TransportProtocol::Reliable)
+            .unwrap();
+        assert!(session.is_active());
+    }
+
+    #[test]
+    fn direct_lossy_tunnel_replies_to_create_without_waiting_for_soft_sync() {
+        let mut session = multitransport_session(4); // UDP-L without Soft-Sync
+        open_tunnel(&mut session, 2);
+        let udp = TransportProtocol::Lossy;
+        let create = multitransport::data_pdu(b"\x10\x03OPTIONAL\0").unwrap();
+        let events = session
+            .process_tunnel_with_frames(udp, &create, |_| {})
+            .unwrap();
+        assert!(matches!(
+            events.as_slice(), [Event::SendTunnel { protocol, payloads }]
+                if *protocol == udp && payloads == &[vec![0x10, 3, 0x90, 4, 7, 0x80]]
+        ));
+    }
+
+    #[test]
+    fn tunnel_loss_preserves_tcp_until_a_channel_depends_on_the_tunnel() {
+        let udp = TransportProtocol::Reliable;
+        let create = b"\x10\x02ECHO\0";
+        let mut pending = session_with_reliable_tunnel();
+        pending.process(&channel_packet(create)).unwrap();
+        pending.close_multitransport(udp).unwrap();
+        assert!(pending.is_active());
+
+        let mut direct = multitransport_session(1);
+        open_tunnel(&mut direct, 1);
+        direct
+            .process_tunnel_with_frames(udp, &multitransport::data_pdu(create).unwrap(), |_| {})
+            .unwrap();
+        let mut migrated = session_with_reliable_tunnel();
+        migrated.process(&channel_packet(create)).unwrap();
+        migrated.process(&channel_packet(SYNC_CHANNEL_2)).unwrap();
+        for mut session in [direct, migrated] {
+            assert!(session.close_multitransport(udp).is_err());
+            assert!(!session.is_active());
+        }
+    }
+
+    #[test]
+    fn unnegotiated_soft_sync_cannot_switch_a_tcp_channel() {
+        let mut session = multitransport_session(1);
+        open_tunnel(&mut session, 1);
+        session.process(&channel_packet(b"\x10\x02ECHO\0")).unwrap();
+        assert!(session.process(&channel_packet(SYNC_CHANNEL_2)).is_err());
+        assert!(!session.is_active());
+    }
+
+    #[test]
+    fn suspended_soft_sync_preserves_the_order_of_early_and_later_udp_data() {
+        let mut session = session_with_reliable_tunnel();
+        session.process(&channel_packet(b"\x10\x02ECHO\0")).unwrap();
+        let udp = TransportProtocol::Reliable;
+        let send = |session: &mut Session, data: &[u8]| {
+            let packet = multitransport::data_pdu(data).unwrap();
+            session
+                .process_tunnel_with_frames(udp, &packet, |_| {})
+                .unwrap()
+        };
+        let first = b"\x30\x02first";
+        let next = b"\x30\x02next";
+        assert!(send(&mut session, first).is_empty());
+        session.process(&flow_control(0x23)).unwrap();
+        assert!(
+            session
+                .process(&channel_packet(SYNC_CHANNEL_2))
+                .unwrap()
+                .is_empty()
+        );
+        session.process(&flow_control(0x20)).unwrap();
+        assert!(send(&mut session, next).is_empty());
+        let resumed = session.process(&flow_control(0x43)).unwrap();
+        assert!(matches!(
+            resumed.as_slice(),
+            [Event::MultitransportSynchronized { .. },
+             Event::SendTunnel { payloads: a, .. }, Event::SendTunnel { payloads: b, .. }]
+                if a == &[first] && b == &[next]
+        ));
+    }
+
+    #[test]
+    fn viewport_cannot_overtake_a_suspended_soft_sync_response() {
+        let mut session = session_with_reliable_tunnel();
+        session
+            .process(&channel_packet(
+                b"\x10\x02Microsoft::Windows::RDS::DisplayControl\0",
+            ))
+            .unwrap();
+        let mut caps = vec![0x30, 2];
+        for field in [5_u32, 20, 1, 3840, 2160] {
+            caps.extend(field.to_le_bytes());
+        }
+        session.process(&channel_packet(&caps)).unwrap();
+        session.process(&flow_control(0x20)).unwrap();
+        assert!(
+            session
+                .process(&channel_packet(SYNC_CHANNEL_2))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(session.set_viewport(1280, 720, 125).unwrap().is_empty());
+        assert!(session.take_viewport_submission().is_none());
+        let resumed = session.process(&flow_control(0x40)).unwrap();
+        assert!(matches!(
+            resumed.as_slice(),
+            [
+                Event::MultitransportSynchronized { .. },
+                Event::SendTunnel {
+                    protocol: TransportProtocol::Reliable,
+                    ..
+                }
+            ]
+        ));
+        let (index, target) = session.take_viewport_submission().unwrap();
+        assert_eq!(
+            (index, target.width, target.height, target.scale),
+            (1, 1280, 720, 125)
+        );
     }
 
     #[test]
@@ -206,10 +358,9 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let sync = [
-            0x80, 0, 22, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 2, 0, 0, 0,
-        ];
-        let events = session.process(&channel_packet(&sync)).unwrap();
+        let events = session
+            .process(&channel_packet(SYNC_CHANNELS_1_AND_2))
+            .unwrap();
         assert!(matches!(events.as_slice(), [
             Event::MultitransportSynchronized { packets },
             Event::SendTunnel { protocol, payloads }
@@ -225,10 +376,9 @@ mod tests {
                 b"\x10\x02Microsoft::Windows::RDS::DisplayControl\0",
             ))
             .unwrap();
-        let sync = [
-            0x80, 0, 22, 0, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 2, 0, 0, 0,
-        ];
-        session.process(&channel_packet(&sync)).unwrap();
+        session
+            .process(&channel_packet(SYNC_CHANNELS_1_AND_2))
+            .unwrap();
         assert!(session.set_viewport(1920, 1080, 150).unwrap().is_empty());
         assert!(session.take_viewport_submission().is_none());
         let mut caps = vec![0x30, 2];

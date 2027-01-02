@@ -1,5 +1,6 @@
 //! Each job goes to a private anonymous spool file. Only a valid close commits
 //! it. Revocation, connection loss and incomplete writes discard the job.
+use super::devices::exclusive_file_id;
 use rustrdp::{DriveCompletion, DriveRequest, Peripheral, PrintRequest};
 use std::{
     fs::File,
@@ -12,8 +13,7 @@ const MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub(super) struct Printer {
     pub(super) device: Peripheral,
     output: Output,
-    job: Option<(u32, File, u64)>,
-    counter: u32,
+    job: Option<(File, u64)>,
     xps: Option<u64>,
     driver: Option<xps::Document>,
 }
@@ -107,7 +107,6 @@ impl Printer {
             .ok()?,
             output,
             job: None,
-            counter: 0,
             xps: None,
         })
     }
@@ -137,7 +136,6 @@ impl Printer {
             driver: None,
             xps: None,
             job: None,
-            counter: 0,
         }
     }
 
@@ -151,7 +149,7 @@ impl Printer {
         let value = match self.process(req) {
             Some(value) => value,
             None => {
-                if self.job.as_ref().is_some_and(|(id, ..)| *id == req.file_id) {
+                if req.file_id == exclusive_file_id(req) {
                     self.job = None;
                 }
                 return req.print_reply(0xc000000d, 0);
@@ -163,31 +161,27 @@ impl Printer {
     fn process(&mut self, req: &DriveRequest) -> Option<u32> {
         match req.print_request().ok()? {
             PrintRequest::Create if self.job.is_none() => {
-                self.counter = self.counter.checked_add(1)?;
-                self.job = Some((self.counter, tempfile::tempfile().ok()?, 0));
-                Some(self.counter)
+                self.job = Some((tempfile::tempfile().ok()?, 0));
+                Some(exclusive_file_id(req))
             }
-            PrintRequest::Create => None,
             PrintRequest::Control => Some(0),
-            PrintRequest::Write(data) => {
-                let (_, file, size) = self.job.as_mut().filter(|(id, ..)| *id == req.file_id)?;
+            PrintRequest::Write(data) if req.file_id == exclusive_file_id(req) => {
+                let (file, size) = self.job.as_mut()?;
                 *size = size
                     .checked_add(data.len() as u64)
                     .filter(|n| *n <= MAX_BYTES)?;
                 file.write_all(data).ok()?;
                 Some(data.len() as u32)
             }
-            PrintRequest::Close => {
-                if self.job.as_ref()?.0 != req.file_id {
-                    return None;
-                }
-                let (_, mut file, size) = self.job.take()?;
+            PrintRequest::Close if req.file_id == exclusive_file_id(req) => {
+                let (mut file, size) = self.job.take()?;
                 if size != 0 {
                     file.rewind().ok()?;
                     self.output.submit(file, self.xps.is_some())?;
                 }
                 Some(0)
             }
+            _ => None,
         }
     }
 }
@@ -442,12 +436,17 @@ mod tests {
             })
         };
         assert_ne!(send(1, 0, 0).status, 0);
-        assert_eq!(send(2, 0, 0).status, 0);
-        assert_eq!(send(2, 4, 1).status, 0);
-        assert_ne!(send(1, 2, 1).status, 0);
-        assert_ne!(send(2, 2, 1).status, 0);
-        assert_eq!(send(2, 0, 0).status, 0);
-        assert_eq!(send(2, 4, 2).status, 0);
+        let opened = send(2, 0, 0);
+        assert_eq!(opened.status, 0);
+        let file = u32::from_le_bytes(opened.data.try_into().unwrap());
+        assert_eq!(send(2, 4, file).status, 0);
+        assert_ne!(send(1, 2, file).status, 0);
+        assert_ne!(send(2, 2, file).status, 0);
+        let next = send(2, 0, 0);
+        assert_eq!(next.status, 0);
+        assert_eq!(next.data, file.to_le_bytes());
+        assert_ne!(send(2, 4, file + 1).status, 0);
+        assert_eq!(send(2, 4, file).status, 0);
         drop(printer);
         assert_eq!(path.path().read_dir().unwrap().count(), 0);
     }

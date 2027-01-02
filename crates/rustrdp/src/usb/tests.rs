@@ -3,6 +3,7 @@ use super::*;
 #[derive(Default)]
 struct Mock {
     active: bool,
+    frame: Option<u32>,
     writes: Vec<u8>,
     alternate: u8,
     fail_iso: bool,
@@ -57,6 +58,9 @@ impl Device for Mock {
     }
     fn detach(&mut self) {
         self.active = false
+    }
+    fn current_frame(&mut self) -> Option<u32> {
+        self.frame.take()
     }
     fn set_alternate(&mut self, number: u8, alternate: u8) -> std::result::Result<(), Fault> {
         assert_eq!(number, 0);
@@ -132,14 +136,49 @@ fn packet(values: &[u32]) -> Vec<u8> {
 fn hello() -> Vec<u8> {
     packet(&[0x40000002, 0, 0x100, 1, 0, 0])
 }
+fn exchange(c: &mut Client<Mock>, id: u32) {
+    assert_eq!(
+        c.receive(id, &packet(&[0, 75, 256, 1])).unwrap(),
+        [packet(&[0, 75, 1, 0])]
+    );
+}
+
+#[test]
+fn each_usb_channel_waits_for_its_own_capability_exchange() {
+    let mut c = Client::new(Mock::default());
+    for id in [11, 12] {
+        c.open(id).unwrap();
+        assert!(c.receive(id, &hello()).unwrap().is_empty());
+        assert!(c.receive(id, &packet(&[0, 75, 256, 0])).unwrap().is_empty());
+        assert!(c.receive(id, &hello()).unwrap().is_empty());
+        exchange(&mut c, id);
+        let replies = c.receive(id, &hello()).unwrap();
+        assert_eq!(replies[0], packet(&[0x40000003, 0, 0x100, 1, 0, 0]));
+        assert!(c.receive(id, &hello()).unwrap().is_empty());
+    }
+}
+
+#[test]
+fn invalid_channel_capabilities_do_not_discard_a_negotiated_version() {
+    let mut c = Client::new(Mock::default());
+    c.open(11).unwrap();
+    exchange(&mut c, 11);
+    let invalid = packet(&[0x40000002, 7, 0x100, 1, 0, 1]);
+    assert!(c.receive(11, &invalid).unwrap().is_empty());
+    assert!(c.open(12).is_err());
+    assert!(
+        c.receive(11, &hello())
+            .unwrap()
+            .contains(&packet(&[SINK, 0, 0x100]))
+    );
+    c.open(12).unwrap();
+}
+
 fn ready() -> Client<Mock> {
     let mut c = Client::new(Mock::default());
     c.open(11).unwrap();
     assert!(c.open(12).is_err());
-    assert_eq!(
-        c.receive(11, &packet(&[0, 75, 256, 1])).unwrap(),
-        [packet(&[0, 75, 1, 0])]
-    );
+    exchange(&mut c, 11);
     let messages = c.receive(11, &hello()).unwrap();
     assert_eq!(messages[0], packet(&[0x40000003, 0, 0x100, 1, 0, 0]));
     assert!(
@@ -149,6 +188,7 @@ fn ready() -> Client<Mock> {
     );
     assert!(!c.slots.get_mut(&0).unwrap().device.active);
     c.open(12).unwrap();
+    exchange(&mut c, 12);
     let messages = c.receive(12, &hello()).unwrap();
     assert!(
         messages
@@ -157,6 +197,46 @@ fn ready() -> Client<Mock> {
     );
     assert!(c.slots.get_mut(&0).unwrap().device.active);
     c
+}
+
+#[test]
+fn usb_io_control_distinguishes_port_status_from_internal_bus_time() {
+    let mut c = ready();
+    c.receive(12, &packet(&[DEVICE_REQUEST, 0, 0x101, 1, 9]))
+        .unwrap();
+    c.slots.get_mut(&0).unwrap().device.frame = Some(0x1a5f4b53);
+    let mut query = |function, code, size| {
+        let request = packet(&[DEVICE_REQUEST, 5, function, code, 0, size, 17]);
+        c.receive(12, &request).unwrap()
+    };
+    let reply = |fields: &[u32]| packet(&[&[0x40000009, 5, 0x100, 17][..], fields].concat());
+    assert_eq!(query(0x102, 0x220013, 4), [reply(&[0, 4, 4, 3])]);
+    for (function, code, size) in [
+        (0x103, 0x220013, 4),
+        (0x102, 0x224000, 4),
+        (0x103, 0x224000, 3),
+    ] {
+        assert_eq!(query(function, code, size), [reply(&[NOT_SUPPORTED, 0, 0])]);
+    }
+    assert_eq!(query(0x103, 0x224000, 4), [reply(&[0, 4, 4, 0x1a5f4b53])]);
+    assert_eq!(query(0x103, 0x224000, 4), [reply(&[NOT_SUPPORTED, 0, 0])]);
+    c.receive(12, &packet(&[DEVICE_REQUEST, 6, 0x101, 0]))
+        .unwrap();
+    let request = packet(&[DEVICE_REQUEST, 7, 0x102, 0x220013, 0, 4, 18]);
+    assert!(c.receive(12, &request).unwrap().is_empty());
+}
+
+#[test]
+fn an_unsupported_interface_query_keeps_the_device_and_message_ids() {
+    let mut c = ready();
+    let query = packet(&[PROXY | DEVICE, 57, 2, 1, 2, 3, 4]);
+    assert!(c.receive(12, &query[..27]).unwrap().is_empty());
+    assert_eq!(
+        c.receive(12, &query).unwrap(),
+        [packet(&[STUB | DEVICE, 57])]
+    );
+    let text = packet(&[PROXY | DEVICE, 58, 0x104, 0, 0]);
+    assert!(c.receive(12, &text).unwrap()[0].starts_with(&packet(&[STUB | DEVICE, 58])));
 }
 
 #[test]
@@ -169,6 +249,7 @@ fn exchange_and_claim_lifetime_follow_ms_rdpeusb_4_1_1() {
     assert!(c.receive(12, &hello()).is_err());
     c.close(11);
     c.open(22).unwrap();
+    exchange(&mut c, 22);
     assert!(
         c.receive(22, &packet(&[0x40000002, 0, 0x100, 2, 0, 0]))
             .is_err()
@@ -396,6 +477,7 @@ fn alternate_setting_requires_one_default_and_unique_endpoints() {
 fn every_usb_device_gets_a_distinct_dvc_interface_and_release_lifetime() {
     let mut client = Client::multiple(vec![Mock::default(), Mock::default()]).unwrap();
     client.open(1).unwrap();
+    exchange(&mut client, 1);
     let replies = client.receive(1, &hello()).unwrap();
     assert_eq!(
         replies
@@ -406,6 +488,8 @@ fn every_usb_device_gets_a_distinct_dvc_interface_and_release_lifetime() {
     );
     client.open(2).unwrap();
     client.open(3).unwrap();
+    exchange(&mut client, 3);
+    exchange(&mut client, 2);
     assert!(client.open(4).is_err());
     let second = client.receive(3, &hello()).unwrap();
     let first = client.receive(2, &hello()).unwrap();
@@ -442,6 +526,7 @@ fn hotplug_requires_a_new_channel_and_never_reuses_an_old_handle() {
         Some((11, packet(&[SINK, 0, 0x100])))
     );
     client.open(13).unwrap();
+    exchange(&mut client, 13);
     assert!(client.receive(13, &hello()).is_ok());
     assert_eq!(client.remove(0), Some(13));
     assert_eq!(client.remove(0), None);
@@ -450,6 +535,7 @@ fn hotplug_requires_a_new_channel_and_never_reuses_an_old_handle() {
     assert!(client.open(14).is_err());
     client.insert(3, Mock::default()).unwrap();
     client.open(15).unwrap();
+    exchange(&mut client, 15);
     let replies = client.receive(15, &hello()).unwrap();
     assert!(replies[2].starts_with(&packet(&[SINK, 0, 0x101, 1, 7])));
 }

@@ -15,13 +15,11 @@ pub(super) struct Serial {
     path: String,
     parallel: bool,
     active: Option<Port>,
-    next_handle: u32,
 }
 
 struct Port {
     file: File,
     generation: u64,
-    handle: u32,
     parallel: bool,
 }
 
@@ -60,10 +58,9 @@ impl Serial {
             path: format!(r"\\.\{name}"),
             parallel,
             active: None,
-            next_handle: 0,
         })
     }
-    fn open(&mut self, generation: u64, disposition: u32) -> Result<Vec<u8>> {
+    fn open(&mut self, generation: u64) -> Result<()> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -80,21 +77,12 @@ impl Serial {
         if !self.parallel && unsafe { SetCommTimeouts(file.as_raw_handle(), &timeout) } == 0 {
             return Err(IO_ERROR);
         }
-        self.next_handle = self.next_handle.checked_add(1).ok_or(IO_ERROR)?;
         self.active = Some(Port {
             file,
             generation,
-            handle: self.next_handle,
             parallel: self.parallel,
         });
-        Ok(count(
-            self.next_handle,
-            match disposition {
-                3 => 1,
-                5 => 3,
-                _ => 0,
-            },
-        ))
+        Ok(())
     }
 }
 impl Port {
@@ -105,10 +93,10 @@ impl Port {
         data.truncate(4 + n);
         Ok(data)
     }
-    fn write(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+    fn write(&mut self, payload: &[u8]) -> Result<u32> {
         self.file
             .write(payload)
-            .map(|n| count(n as u32, 0))
+            .map(|n| n as u32)
             .map_err(|_| IO_ERROR)
     }
     fn control(&mut self, code: u32, input: &[u8]) -> Result<Vec<u8>> {

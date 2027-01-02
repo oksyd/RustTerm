@@ -21,13 +21,11 @@ pub(super) struct Serial {
     path: PathBuf,
     identity: (u64, u64, u64),
     parallel: bool,
-    next_handle: u32,
     active: Option<Port>,
 }
 
 struct Port {
     generation: u64,
-    handle: u32,
     file: File,
     original: Option<Termios>,
     timeouts: [u8; 20],
@@ -75,12 +73,11 @@ impl Serial {
             path: path.into(),
             identity,
             parallel,
-            next_handle: 0,
             active: None,
         })
     }
 
-    fn open(&mut self, generation: u64, disposition: u32) -> Result<Vec<u8>> {
+    fn open(&mut self, generation: u64) -> Result<()> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -90,10 +87,8 @@ impl Serial {
         if identity(&file.metadata().map_err(|_| DENIED)?) != Some(self.identity) {
             return Err(DENIED);
         }
-        self.next_handle = self.next_handle.checked_add(1).ok_or(IO_ERROR)?;
         let mut port = Port {
             generation,
-            handle: self.next_handle,
             file,
             original: None,
             timeouts: [0; 20],
@@ -104,14 +99,7 @@ impl Serial {
             port.configure_serial()?;
         }
         self.active = Some(port);
-        Ok(count(
-            self.next_handle,
-            match disposition {
-                3 => 1,
-                5 => 3,
-                _ => 0,
-            },
-        ))
+        Ok(())
     }
 }
 
@@ -201,15 +189,15 @@ impl Port {
         Ok(response)
     }
 
-    fn write(&mut self, payload: &[u8]) -> Result<Vec<u8>> {
+    fn write(&mut self, payload: &[u8]) -> Result<u32> {
         if payload.is_empty() {
-            return Ok(count(0, 0));
+            return Ok(0);
         }
         if !self.ready(PollFlags::OUT, payload.len())? {
             return Err(0xc000_00b5);
         }
         let n = self.file.write(payload).map_err(|_| IO_ERROR)?;
-        Ok(count(n as u32, 0))
+        Ok(n as u32)
     }
 
     fn control(&mut self, code: u32, input: &[u8]) -> Result<Vec<u8>> {
@@ -357,6 +345,31 @@ mod tests {
     }
 
     #[test]
+    fn exclusive_port_reuses_the_closed_id_and_returns_zero_information() {
+        let (_master, mut port) = pair();
+        let mut first = None;
+        for disposition in [3u32, 5, 1] {
+            let mut data = vec![0; 32];
+            data[20..24].copy_from_slice(&disposition.to_le_bytes());
+            let create = request(0, 0, data);
+            let opened = port.handle(&create);
+            assert_eq!(opened.status, 0);
+            assert_eq!(opened.data.len(), 5);
+            let id = word(&opened.data, 0).unwrap();
+            assert_ne!(id, 0);
+            assert_eq!(*first.get_or_insert(id), id);
+            assert_eq!(opened.data[4], 0, "CreateDisposition {disposition}");
+            let busy = port.handle(&create);
+            assert_eq!((busy.status, busy.data), (BUSY, vec![0; 5]));
+            let mut stale = request(2, id, vec![0; 32]);
+            stale.generation = 0;
+            assert_eq!(port.handle(&stale).status, INVALID_HANDLE);
+            let closed = port.handle(&request(2, id, vec![0; 32]));
+            assert_eq!((closed.status, closed.data), (0, vec![0; 4]));
+        }
+    }
+
+    #[test]
     fn server_drives_a_real_raw_port_using_only_the_granted_handle() {
         let (mut master, mut port) = pair();
         let mut invalid = vec![0; 32];
@@ -385,6 +398,25 @@ mod tests {
         assert_eq!(result.data, [&[4, 0, 0, 0][..], data].concat());
         assert_eq!(port.handle(&request(2, id, vec![0; 32])).status, 0);
         assert_ne!(port.handle(&request(3, id, io)).status, 0);
+    }
+
+    #[test]
+    fn a_bad_port_length_leaves_the_handle_usable_for_empty_transfers() {
+        let (_master, mut port) = pair();
+        let opened = port.handle(&request(0, 0, vec![0; 32]));
+        let id = word(&opened.data, 0).unwrap();
+        for major in [2, 3, 4, 14] {
+            let bad = port.handle(&request(major, id, vec![0; 33]));
+            assert_eq!(bad.status, INVALID);
+        }
+        for major in [3, 4] {
+            let mut data = vec![0; 32];
+            data[..4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert_eq!(port.handle(&request(major, id, data)).status, INVALID);
+            let empty = port.handle(&request(major, id, vec![0; 32]));
+            assert_eq!(empty.status, 0);
+            assert_eq!(empty.data, vec![0; if major == 3 { 4 } else { 5 }]);
+        }
     }
 
     #[test]

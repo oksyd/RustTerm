@@ -25,7 +25,10 @@ use tokio_tungstenite::{
         protocol::{Role, WebSocketConfig},
     },
 };
-use tokio_util::sync::CancellationToken;
+use tokio_util::{
+    bytes::{Buf, BytesMut},
+    sync::CancellationToken,
+};
 
 type Socket = WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 const MAX_MESSAGE: usize = 128 * 1024;
@@ -67,7 +70,12 @@ enum Outbound {
     WebSocket(futures_util::stream::SplitSink<Socket, Message>),
     Http(Box<Secure>),
 }
-enum Inbound {
+struct Inbound {
+    source: Source,
+    buffer: BytesMut,
+    seed: Option<usize>,
+}
+enum Source {
     WebSocket(futures_util::stream::SplitStream<Socket>),
     Http(http::Reader),
 }
@@ -88,10 +96,10 @@ impl Outbound {
         }
     }
 }
-impl Inbound {
-    async fn receive(&mut self) -> Result<Bytes> {
+impl Source {
+    async fn read(&mut self) -> Result<Bytes> {
         match self {
-            Self::Http(reader) => reader.packet().await,
+            Self::Http(reader) => reader.read().await,
             Self::WebSocket(s) => loop {
                 match s.next().await {
                     Some(Ok(Message::Binary(bytes))) => return Ok(bytes),
@@ -100,6 +108,53 @@ impl Inbound {
                 }
             },
         }
+    }
+}
+
+impl Inbound {
+    fn new(source: Source) -> Self {
+        Self {
+            seed: matches!(source, Source::Http(_)).then_some(0),
+            source,
+            buffer: BytesMut::new(),
+        }
+    }
+
+    async fn fill(&mut self, size: usize) -> Result<()> {
+        while self.buffer.len() < size {
+            let bytes = self.source.read().await?;
+            if self.buffer.is_empty() {
+                self.buffer = bytes.into();
+            } else {
+                self.buffer.extend_from_slice(&bytes);
+            }
+        }
+        Ok(())
+    }
+
+    // MS-TSGU 2.2.10.9. Only packetLength delimits packets in the stream.
+    async fn receive(&mut self) -> Result<Bytes> {
+        // A proxy-flushing random prefix of at most 100 bytes can precede the
+        // fixed handshake response. Never resynchronize within the data stream.
+        self.fill(8).await?;
+        while let Some(skipped) = self.seed {
+            if self.buffer[..2] == [2, 0] && self.buffer[4..8] == 18u32.to_le_bytes() {
+                self.seed = None;
+                break;
+            }
+            if skipped >= 100 {
+                return Err(RdpError::Protocol("gateway HTTP response prefix"));
+            }
+            self.buffer.advance(1);
+            self.seed = Some(skipped + 1);
+            self.fill(8).await?;
+        }
+        let size = (&self.buffer[4..]).get_u32_le() as usize;
+        if !(8..=MAX_MESSAGE).contains(&size) {
+            return Err(RdpError::Protocol("gateway packet length"));
+        }
+        self.fill(size).await?;
+        Ok(self.buffer.split_to(size).freeze())
     }
 }
 
@@ -143,7 +198,7 @@ pub(super) async fn connect(gateway: &Gateway, config: &RdpConfig) -> Result<Des
             let (send, receive) = socket.split();
             (
                 Outbound::WebSocket(send),
-                Inbound::WebSocket(receive),
+                Inbound::new(Source::WebSocket(receive)),
                 extended,
             )
         }

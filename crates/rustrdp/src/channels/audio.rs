@@ -93,7 +93,7 @@ impl Confirmation {
 enum PlaybackState {
     Initial,
     Active(u16),
-    Closed,
+    Idle,
 }
 
 pub(super) struct Audio {
@@ -184,44 +184,60 @@ impl Audio {
                 pcm,
             );
         }
+        self.receive_pdu(data, lossy)
+    }
+
+    fn receive_pdu(&mut self, data: &[u8], lossy: bool) -> Result<Vec<Action>> {
         let mut reader = Reader::new(data);
         let kind = reader.u8()?;
-        // MS-RDPEA 3.2.5.2.1.7: CLOSE drains existing blocks. Only training
-        // and a fresh formats exchange are legal until playback restarts.
+        // After CLOSE or a formats reply without ALIVE, only training and
+        // a fresh formats exchange can proceed (MS-RDPEA 3.2.5 and 3.3.5.2).
         match self.state {
             PlaybackState::Initial if kind != FORMATS => return Ok(Vec::new()),
-            PlaybackState::Closed if !matches!(kind, TRAINING | FORMATS) => return Ok(Vec::new()),
+            PlaybackState::Idle if !matches!(kind, TRAINING | FORMATS) => return Ok(Vec::new()),
             _ => {}
         }
         reader.skip(1)?;
         let size = usize::from(reader.u16_le()?);
         if kind == WAVE {
-            if size < 12 || data.len() != 16 {
-                return Err(Error::Invalid("audio wave info"));
-            }
-            let timestamp = reader.u16_le()?;
-            let format = self.format(reader.u16_le()?)?;
-            let block = reader.u8()?;
-            reader.skip(3)?;
-            let first = reader.take(4)?.try_into().map_err(|_| Error::Truncated)?;
-            let length = size - 8;
-            self.validate_samples(format, length)?;
-            self.wave = Some(WaveInfo {
-                format,
-                timestamp,
-                block,
-                length,
-                first,
-            });
+            self.wave_info(reader, size)?;
             return Ok(Vec::new());
         }
         if size != reader.remaining_len() {
             return Err(Error::Invalid("audio PDU length"));
         }
-        if kind == FORMATS {
-            return self.negotiate(reader);
+        self.receive_body(kind, reader, lossy)
+    }
+
+    fn wave_info(&mut self, mut reader: Reader<'_>, size: usize) -> Result<()> {
+        if size < 12 || reader.remaining_len() != 12 {
+            return Err(Error::Invalid("audio wave info"));
         }
+        let timestamp = reader.u16_le()?;
+        let format = self.format(reader.u16_le()?)?;
+        let block = reader.u8()?;
+        reader.skip(3)?;
+        let first = reader.take(4)?.try_into().map_err(|_| Error::Truncated)?;
+        let length = size - 8;
+        self.validate_samples(format, length)?;
+        self.wave = Some(WaveInfo {
+            format,
+            timestamp,
+            block,
+            length,
+            first,
+        });
+        Ok(())
+    }
+
+    fn receive_body(
+        &mut self,
+        kind: u8,
+        mut reader: Reader<'_>,
+        lossy: bool,
+    ) -> Result<Vec<Action>> {
         match kind {
+            FORMATS => self.negotiate(reader),
             TRAINING => {
                 let fields = reader.take(4)?;
                 // wPackSize is echoed, not used as an allocation size.
@@ -252,7 +268,7 @@ impl Audio {
             }
             CLOSE => {
                 reader.finish()?;
-                self.state = PlaybackState::Closed;
+                self.state = PlaybackState::Idle;
                 self.formats.clear();
                 self.decoder = None;
                 Ok(vec![Action::Event(ChannelEvent::Audio(AudioEvent::Close))])
@@ -281,14 +297,19 @@ impl Audio {
         if version < 2 {
             return Err(Error::Invalid("audio protocol version"));
         }
-        let (formats, encoded) = WaveFormat::negotiate(&mut reader, count, |_| self.playback)?;
+        let (formats, encoded) = WaveFormat::negotiate(&mut reader, count, |_| true)?;
         reader.finish()?;
         // MS-RDPEA 3.1.1.1: each endpoint reports its own version. Only
         // features supported by both endpoints can be used for this stream.
         let version = version.min(CLIENT_VERSION);
         let mut body = Vec::with_capacity(20 + encoded.len());
-        body.extend_from_slice(&(if self.playback { 3u32 } else { 0 }).to_le_bytes()); // ALIVE | VOLUME, no pitch.
-        body.extend_from_slice(&u32::MAX.to_le_bytes());
+        // MS-RDPEA 2.2.2.2: formats describe codec support. ALIVE controls
+        // delivery, including when RDPDR requires RDPSND on a muted session.
+        let alive = self.playback && !formats.is_empty();
+        let flags = 2 | u32::from(alive); // VOLUME and optionally ALIVE
+        let volume = if alive { u32::MAX } else { 0 };
+        body.extend_from_slice(&flags.to_le_bytes());
+        body.extend_from_slice(&volume.to_le_bytes());
         body.extend_from_slice(&0u32.to_le_bytes());
         body.extend_from_slice(&0u16.to_be_bytes()); // No separate legacy UDP port.
         body.extend_from_slice(&(formats.len() as u16).to_le_bytes());
@@ -304,7 +325,11 @@ impl Audio {
         self.wave = None;
         self.formats = formats;
         self.decoder = None;
-        self.state = PlaybackState::Active(version);
+        self.state = if alive {
+            PlaybackState::Active(version)
+        } else {
+            PlaybackState::Idle
+        };
         actions.push(Action::Send(pdu(FORMATS, &body)));
         if version >= 6 {
             actions.push(Action::Send(pdu(QUALITY, &[2, 0, 0, 0])));
@@ -475,16 +500,61 @@ mod tests {
             1600,
         )
         .unwrap();
-        let offer = formats(&[format(1, 2, 48000)]);
+        let pcm = format(1, 2, 48000);
+        let offer = formats(&[format(1, 6, 48000), pcm.clone()]);
         let events = channels
             .receive_parts(1004, offer.len(), 3, &offer)
             .unwrap();
-        assert!(matches!(&events[0],ChannelEvent::Send{data,..} if data[26..28]==[0,0]));
+        let [
+            ChannelEvent::Send { data, .. },
+            ChannelEvent::Send { data: quality, .. },
+        ] = &events[..]
+        else {
+            panic!("expected formats and quality");
+        };
+        assert_eq!(&data[26..28], &1u16.to_le_bytes());
+        assert_eq!(&data[32..], pcm);
+        assert_eq!(&data[12..16], &2u32.to_le_bytes()); // VOLUME, no ALIVE
+        assert_eq!(&data[16..20], &[0; 4]);
+        assert_eq!(quality[8], QUALITY);
+        for message in [
+            wave2(0, 1, 1, &[1; 4]),
+            pdu(VOLUME, &[255; 4]),
+            pdu(CLOSE, &[]),
+        ] {
+            assert!(
+                channels
+                    .receive_parts(1004, message.len(), 3, &message)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let training = pdu(TRAINING, &[1, 0, 8, 0]);
         assert!(
-            events
-                .iter()
-                .all(|event| matches!(event, ChannelEvent::Send { .. }))
+            matches!(channels.receive_parts(1004, training.len(), 3, &training).unwrap().as_slice(),
+            [ChannelEvent::Send {data,..}] if data[8..] == training)
         );
+    }
+
+    #[test]
+    fn no_common_audio_format_does_not_advertise_a_live_stream() {
+        let mut audio = Audio::new(65539);
+        let actions = audio.receive(&formats(&[format(1, 6, 48000)])).unwrap();
+        let [
+            Action::Send(reply),
+            Action::Send(_),
+            Action::Event(ChannelEvent::RequestRejected(_)),
+        ] = &actions[..]
+        else {
+            panic!("expected a refusal after formats and quality");
+        };
+        assert_eq!(reply[4] & 1, 0);
+        assert_eq!(&reply[18..20], &[0; 2]);
+        assert_eq!(reply.len(), 24);
+        let actions = audio.receive(&formats(&[format(1, 2, 48000)])).unwrap();
+        assert!(matches!(&actions[..], [Action::Send(reply), Action::Send(_)] if reply[4]==3));
+        let wave = wave2(0, 10, 1, &[2; 4]);
+        assert_eq!(take_samples(audio.receive(&wave).unwrap()).data, [2; 4]);
     }
 
     #[test]
@@ -815,6 +885,8 @@ mod tests {
         for packet in [
             &wave2(0, 0, 0, &[1, 2])[..],
             &[WAVE2, 0, 0, 0, 1],
+            &info[..15],
+            &[WAVE, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4],
             &info,
             &[0; 4],
             &list,

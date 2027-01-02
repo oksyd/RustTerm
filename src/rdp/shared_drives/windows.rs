@@ -31,8 +31,7 @@ use windows_sys::{
         Foundation::{
             ERROR_ALREADY_EXISTS, ERROR_DIR_NOT_EMPTY, ERROR_DIRECTORY, ERROR_DISK_FULL,
             ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_HANDLE_DISK_FULL, ERROR_INVALID_HANDLE,
-            ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, GENERIC_ALL, GENERIC_READ,
-            GENERIC_WRITE, STATUS_NO_MORE_FILES, UNICODE_STRING,
+            ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, STATUS_NO_MORE_FILES, UNICODE_STRING,
         },
         Storage::FileSystem::{
             DELETE, FILE_APPEND_DATA, FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_HIDDEN,
@@ -132,31 +131,21 @@ fn reopen_root(root: &File, params: &OpenEntry<'_>) -> IoResult<File> {
     }
     reopen_directory(
         root,
-        SYNCHRONIZE | FILE_READ_ATTRIBUTES | (rights(params.desired) & FILE_LIST_DIRECTORY),
+        SYNCHRONIZE | FILE_READ_ATTRIBUTES | (rights(params.access) & FILE_LIST_DIRECTORY),
         params.sharing,
         FILE_SYNCHRONOUS_IO_NONALERT,
     )
 }
 
-fn rights(desired: u32) -> u32 {
+fn rights(access: Access) -> u32 {
     // Never pass through WRITE_OWNER, WRITE_DAC, or other administrative access.
-    let mut rights = FILE_READ_ATTRIBUTES
-        | (desired
+    FILE_READ_ATTRIBUTES
+        | (access.0
             & (FILE_READ_DATA
                 | FILE_WRITE_DATA
                 | FILE_APPEND_DATA
                 | FILE_WRITE_ATTRIBUTES
-                | DELETE));
-    if desired & (GENERIC_READ | GENERIC_ALL) != 0 {
-        rights |= FILE_READ_DATA;
-    }
-    if desired & (GENERIC_WRITE | GENERIC_ALL) != 0 {
-        rights |= FILE_WRITE_DATA | FILE_WRITE_ATTRIBUTES;
-    }
-    if desired & GENERIC_ALL != 0 {
-        rights |= DELETE;
-    }
-    rights
+                | DELETE))
 }
 
 impl Worker {
@@ -181,7 +170,7 @@ impl Worker {
         let file = Directory::open_relative(
             &dir,
             name,
-            rights(params.desired),
+            rights(params.access),
             kind,
             params.sharing,
             disposition,
@@ -195,7 +184,7 @@ impl Worker {
             params.disposition,
             FILE_OVERWRITE | FILE_OVERWRITE_IF | FILE_SUPERSEDE
         ) {
-            if info.Directory || params.access & 2 == 0 {
+            if info.Directory {
                 return Err(DENIED);
             }
             file.set_len(0).map_err(status)?;
@@ -447,8 +436,7 @@ fn attributes_only_root_open_does_not_grant_directory_listing() {
     let root = open_root(directory.path()).unwrap();
     let params = OpenEntry {
         path: ".",
-        access: 1,
-        desired: FILE_READ_ATTRIBUTES,
+        access: Access::new(FILE_READ_ATTRIBUTES),
         options: FILE_DIRECTORY_FILE,
         disposition: FILE_OPEN,
         sharing: SHARE_ALL,
@@ -472,7 +460,15 @@ fn attributes_only_root_open_does_not_grant_directory_listing() {
     );
 }
 
-pub(super) fn lock(file: &File, range: DriveRange, exclusive: Option<bool>) -> IoResult<()> {
+pub(super) fn acquire_lock(h: &Handle, range: DriveRange, exclusive: bool) -> IoResult<()> {
+    lock(&h.file, range, Some(exclusive))
+}
+
+pub(super) fn release_lock(h: &Handle, index: usize) -> IoResult<()> {
+    lock(&h.file, h.locks[index].0, None)
+}
+
+fn lock(file: &File, range: DriveRange, exclusive: Option<bool>) -> IoResult<()> {
     use windows_sys::Win32::{
         Storage::FileSystem::{
             LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, UnlockFileEx,
