@@ -206,10 +206,13 @@ impl Render for RedisView {
                 cx.listener(|this, _, _, _| this.workspace.resizing = None),
             )
             .child(self.render_keys(window, cx));
-        if let Some(error) = &self.error {
+        if let Some(error) = &self.error
+            && !self.failure_card_visible
+        {
             panel = panel.child(
                 ui::feedback(error.render(), true)
                     .id("redis-error")
+                    .debug_selector(|| "service-error".into())
                     .max_h(px(80.))
                     .overflow_y_scroll()
                     .map(ui::preserve_scroll_axes)

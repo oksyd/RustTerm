@@ -1,13 +1,15 @@
 use super::{Modal, Workspace};
 use crate::app::{
     connection_progress::{Note, gateway_step},
-    pane::PaneEvent,
+    pane::{Pane, PaneEvent},
 };
 use gpui::{App, Context, Window};
 use rustterm::{
     config::{Profile, Uuid},
     connection_progress::Step,
 };
+
+mod card;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ReviewedAttempt {
@@ -18,23 +20,40 @@ pub(super) struct ReviewedAttempt {
 }
 
 impl Workspace {
-    pub(super) fn connection_note(&self, id: usize, cx: &App) -> Option<Note> {
-        let attempt = self.panes.mounted(id)?.ui.attempt.as_ref()?;
+    pub(super) fn pending_connection_note(&self, id: usize, cx: &App) -> Option<Note> {
+        let note = self
+            .panes
+            .mounted(id)?
+            .ui
+            .attempt
+            .as_ref()?
+            .note(false, cx)?;
         let pane = self.panes.get(&id)?;
-        let failed = pane.connection_failed(cx);
-        if !failed && !pane.is_connecting(cx) {
-            return None;
+        // Authentication and tunnel setup can outlive a startup scheduler slot.
+        let pending = match pane {
+            Pane::Pve(view) => view.read(cx).opening_connection(),
+            Pane::Terminal(view) => {
+                view.read(cx).is_connecting() || view.read(cx).is_authenticating()
+            }
+            _ => pane.is_connecting(cx),
+        };
+        pending.then_some(note)
+    }
+
+    pub(super) fn connection_note(&self, id: usize, cx: &App) -> Option<Note> {
+        if !self.panes.get(&id)?.connection_failed(cx) {
+            return self.pending_connection_note(id, cx);
         }
-        let mut note = attempt.note(failed, cx)?;
-        note.can_review = failed
-            && self.review_target(id, note.current).is_some()
-            && !self.grouped_gateway(id, cx);
+        let attempt = self.panes.mounted(id)?.ui.attempt.as_ref()?;
+        let mut note = attempt.note(true, cx)?;
+        note.can_review =
+            self.review_target(id, note.current).is_some() && !self.grouped_gateway(id, cx);
         Some(note)
     }
 
     fn review_target(&self, id: usize, step: Step) -> Option<&Profile> {
         let saved = &self.config.profiles;
-        if self.pane_profiles.change(id, saved).is_some() {
+        if !self.target_unchanged(id) {
             return None;
         }
         let profile = self.pane_profiles.current(&id)?;

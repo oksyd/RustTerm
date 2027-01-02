@@ -49,7 +49,9 @@ impl RedisView {
                         this.fail(error, cx);
                     }
                 }
-                cx.emit(PaneEvent::Activity);
+                cx.emit(PaneEvent::connection_result(
+                    this.state == ConnectionState::Connected,
+                ));
                 cx.notify();
             });
         }));

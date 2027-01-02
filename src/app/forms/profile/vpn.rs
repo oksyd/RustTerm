@@ -1,30 +1,15 @@
 use super::super::{column, field_error, row};
 use super::{ProfileForm, TextInput};
+pub(super) use crate::app::connection_kind::VpnKind;
 use crate::app::forms::ProbeScope;
 use gpui::{AnyElement, App, Context, Entity, EventEmitter, div, prelude::*};
 
-impl EventEmitter<ProbeScope> for ProfileForm {}
 use rustterm::{
-    config::{CstpGateway, Profile, ProxyGateway, ProxyProtocol, Secret, VpnGateway},
+    config::{CstpGateway, Profile, ProxyGateway, Secret, VpnGateway},
     i18n::messages as key,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum VpnKind {
-    AnyConnect,
-    WireGuard,
-    Proxy(ProxyProtocol),
-}
-
-impl From<&VpnGateway> for VpnKind {
-    fn from(gateway: &VpnGateway) -> Self {
-        match gateway {
-            VpnGateway::AnyConnect(_) => Self::AnyConnect,
-            VpnGateway::WireGuard(_) => Self::WireGuard,
-            VpnGateway::Proxy(proxy) => Self::Proxy(proxy.protocol),
-        }
-    }
-}
+impl EventEmitter<ProbeScope> for ProfileForm {}
 
 const GATEWAY_FIELDS: [&str; 2] = [
     key::CONNECTIONS_CSTP_GATEWAY_URL,

@@ -1,6 +1,8 @@
 use super::super::test_support::workspace;
 use super::*;
-use rustterm::config::{KnownHosts, RdpConfig, TelnetConfig};
+use rustterm::config::{
+    KnownHosts, ProxyGateway, ProxyProtocol, RdpConfig, TelnetConfig, VpnGateway,
+};
 use rustterm::connection_progress::Step;
 
 fn unavailable_port() -> (tokio::net::TcpSocket, u16) {
@@ -11,8 +13,18 @@ fn unavailable_port() -> (tokio::net::TcpSocket, u16) {
     (socket, port)
 }
 
+#[track_caller]
 fn await_result(
     cx: &mut gpui::VisualTestContext,
+    done: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+) {
+    await_with_step(cx, Duration::from_millis(30), done);
+}
+
+#[track_caller]
+fn await_with_step(
+    cx: &mut gpui::VisualTestContext,
+    step: Duration,
     mut done: impl FnMut(&mut gpui::VisualTestContext) -> bool,
 ) {
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -26,9 +38,18 @@ fn await_result(
             "connection failed to settle"
         );
         std::thread::sleep(Duration::from_millis(5));
-        cx.background_executor
-            .advance_clock(Duration::from_millis(30));
+        cx.background_executor.advance_clock(step);
     }
+}
+
+#[track_caller]
+fn await_quick_feedback(cx: &mut gpui::VisualTestContext) {
+    // Pump terminal frames without charging real worker scheduling time to
+    // the virtual deadline. The test controls when the animation advances.
+    await_with_step(cx, Duration::ZERO, |cx| {
+        cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.debug_bounds("connection-ready").is_some()
+    });
 }
 
 fn review_failed_connection(
@@ -68,9 +89,14 @@ fn login_password_rejection_requests_fresh_input_only_for_the_rejected_reference
         keys::{Algorithm, PrivateKey},
         server,
     };
-    struct Reject;
+    struct Reject(tokio::sync::oneshot::Receiver<()>);
     impl server::Handler for Reject {
         type Error = russh::Error;
+
+        async fn auth_password(&mut self, _: &str, _: &str) -> Result<server::Auth, Self::Error> {
+            let _ = (&mut self.0).await;
+            Ok(server::Auth::reject())
+        }
     }
 
     let (_dir, owner, ref mut cx) = workspace(app, Default::default());
@@ -91,13 +117,14 @@ fn login_password_rejection_requests_fresh_input_only_for_the_rejected_reference
         .build()
         .unwrap();
     let listener = runtime.block_on(async { socket.listen(1).unwrap() });
+    let (reject, pending) = tokio::sync::oneshot::channel();
     runtime.spawn(async move {
         let mut config = server::Config::default();
         config.keys.push(key);
         config.auth_rejection_time = Duration::ZERO;
         config.auth_rejection_time_initial = Some(Duration::ZERO);
         let (stream, _) = listener.accept().await.unwrap();
-        let session = server::run_stream(config.into(), stream, Reject)
+        let session = server::run_stream(config.into(), stream, Reject(pending))
             .await
             .unwrap();
         let _ = session.await;
@@ -122,7 +149,37 @@ fn login_password_rejection_requests_fresh_input_only_for_the_rejected_reference
         );
         id
     });
-    review_failed_connection(&owner, id, cx);
+    await_result(cx, |cx| {
+        owner.read_with(cx, |ws, cx| {
+            ws.panes[&id].diagnostic_state(cx) == "waiting_authentication"
+        })
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(350));
+    cx.run_until_parked();
+    let authentication = cx
+        .debug_bounds("connection-flow-auth")
+        .expect("SSH authentication");
+    assert!(authentication.contains(&cx.debug_bounds("connection-step-active").unwrap().center()));
+    assert!(cx.debug_bounds("connection-flow-target").unwrap().right() <= authentication.left());
+    assert!(authentication.right() <= cx.debug_bounds("connection-flow-shell").unwrap().left());
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(
+            ws.connection_note(id, cx).unwrap().current,
+            Step::SshAuthentication
+        );
+    });
+    reject.send(()).unwrap();
+    await_result(cx, |cx| cx.debug_bounds("connection-flow-review").is_some());
+    let failed = cx.debug_bounds("connection-step-failed").unwrap();
+    assert!(
+        cx.debug_bounds("connection-flow-auth")
+            .unwrap()
+            .contains(&failed.center())
+    );
+    let review = cx.debug_bounds("connection-flow-review").unwrap();
+    cx.simulate_click(review.center(), Default::default());
+    cx.run_until_parked();
     owner.update_in(cx, |ws, window, cx| {
         let Some(Modal::Profile { form, .. }) = ws.modal_in(window) else {
             panic!("expected SSH settings");
@@ -209,7 +266,6 @@ fn login_password_redis_service_change_cannot_receive_an_earlier_login() {
 
 #[gpui::test]
 fn login_password_desktop_cancel_ignores_a_late_ready_event(app: &mut gpui::TestAppContext) {
-    use crate::app::connection_progress::Attempt;
     use crate::app::pane::Pane;
     use rustterm::connection_progress::Progress;
     let (_dir, owner, ref mut cx) = workspace(app, Default::default());
@@ -238,7 +294,7 @@ fn login_password_desktop_cancel_ignores_a_late_ready_event(app: &mut gpui::Test
             window,
             cx,
         );
-        let (progress, attempt) = Attempt::start(cx);
+        let (progress, attempt) = Attempt::start(Route::to(&target, None), cx);
         ws.panes.mounted_mut(slot.id).unwrap().ui.attempt = Some(attempt);
         ws.remember_after_login(slot.id, target, Secret::new("test".into()), cx);
         let Pane::Rdp(desktop) = &ws.panes[&slot.id] else {
@@ -251,13 +307,81 @@ fn login_password_desktop_cancel_ignores_a_late_ready_event(app: &mut gpui::Test
     cx.background_executor.spawn(ready).detach();
     cx.run_until_parked();
     owner.read_with(cx, |ws, _| assert!(!login_write_requested(ws)));
+    assert!(cx.debug_bounds("connection-ready").is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[gpui::test]
+fn quick_connection_waits_for_the_first_live_desktop_frame(app: &mut gpui::TestAppContext) {
+    use crate::app::pane::PaneEvent;
+    use rustterm::connection_progress::Progress;
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    let desktop = |cx: &mut gpui::VisualTestContext| {
+        owner.update_in(cx, |ws, window, cx| {
+            let slot = ws.reserve_pane(None, None);
+            let profile = Profile::rdp("Desktop", RdpConfig::default());
+            let (progress, attempt) = Attempt::start(Route::to(&profile, None), cx);
+            ws.launch_connection(
+                profile,
+                slot,
+                Login::empty(),
+                LaunchMode::Interactive(None),
+                window,
+                cx,
+            );
+            ws.panes.mounted_mut(slot.id).unwrap().ui.attempt = Some(attempt);
+            let crate::app::pane::Pane::Rdp(view) = &ws.panes[&slot.id] else {
+                panic!("expected desktop");
+            };
+            (
+                view.clone(),
+                view.update(cx, |view, _| view.simulate_desktop()),
+                progress.enter(|| Progress::connecting(async { Ok::<_, ()>(()) })),
+            )
+        })
+    };
+    let (view, publish, login) = desktop(cx);
+    // A delayed notification from a previous run cannot confirm a new attempt.
+    view.update(cx, |_, cx| cx.emit(PaneEvent::ConnectionReady));
+    cx.run_until_parked();
+    assert!(
+        cx.debug_bounds("connection-ready").is_none(),
+        "stale ready event"
+    );
+    cx.background_executor.spawn(login).detach();
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-ready").is_none());
+    cx.background_executor
+        .advance_clock(Duration::from_millis(260));
+    publish(1, 255);
+    view.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-ready").is_some());
+    cx.background_executor
+        .advance_clock(Duration::from_millis(250));
+    publish(2, 80);
+    view.update(cx, |_, cx| cx.notify());
+    owner.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-ready").is_none());
+
+    let (slow, publish, login) = desktop(cx);
+    cx.background_executor.spawn(login).detach();
+    cx.run_until_parked();
+    cx.background_executor
+        .advance_clock(Duration::from_millis(350));
+    publish(1, 255);
+    slow.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-ready").is_none());
 }
 
 #[gpui::test]
 fn login_password_server_confirmation_respects_cancel_and_concurrent_profile_updates(
     app: &mut gpui::TestAppContext,
 ) {
-    use crate::app::connection_progress::Attempt;
     use rustterm::connection_progress::Progress;
     let (_dir, owner, ref mut cx) = workspace(app, Default::default());
     let original = CredentialRef::new();
@@ -277,7 +401,7 @@ fn login_password_server_confirmation_respects_cancel_and_concurrent_profile_upd
     for action in ["cancel", "replace", "remove", "rename"] {
         let ready = owner.update_in(cx, |ws, _, cx| {
             let pane = ws.primary.focused();
-            let (progress, attempt) = Attempt::start(cx);
+            let (progress, attempt) = Attempt::start(Route::to(&target, None), cx);
             *ws.config
                 .profiles
                 .iter_mut()
@@ -397,21 +521,22 @@ fn login_password_remember_waits_for_each_successful_authentication(
     }
 }
 
-#[gpui::test]
-fn slow_handshakes_show_the_active_step_without_a_failure_action(app: &mut gpui::TestAppContext) {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let profile = Profile::ssh(
-        "Slow",
-        SshConfig {
-            host: "127.0.0.1".into(),
-            port: listener.local_addr().unwrap().port(),
-            username: "user".into(),
-            ..Default::default()
-        },
-    );
-    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+fn launch_slow_connection(
+    profile: Profile,
+    owner: &Entity<Workspace>,
+    cx: &mut gpui::VisualTestContext,
+) -> usize {
     let id = owner.update_in(cx, |ws, window, cx| {
         window.activate_window();
+        if matches!(profile.connection, Connection::Rdp(_)) {
+            ws.config.rdp_views.insert(
+                profile.id,
+                rustterm::config::RdpViewState {
+                    mode: rustterm::config::RdpViewMode::Fit,
+                    ..Default::default()
+                },
+            );
+        }
         ws.config.profiles.push(profile.clone());
         let slot = ws.reserve_pane(None, None);
         let id = slot.id;
@@ -430,17 +555,191 @@ fn slow_handshakes_show_the_active_step_without_a_failure_action(app: &mut gpui:
         assert!(ws.connection_note(id, cx).is_none());
         id
     });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-flow").is_none());
     cx.background_executor
-        .advance_clock(Duration::from_millis(750));
+        .advance_clock(Duration::from_millis(350));
     await_result(cx, |cx| {
         owner.read_with(cx, |ws, cx| ws.connection_note(id, cx).is_some())
+    });
+    id
+}
+
+#[gpui::test]
+fn direct_desktop_only_shows_port_and_rdp_and_keeps_cancel(app: &mut gpui::TestAppContext) {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let profile = Profile::rdp(
+        "Direct",
+        RdpConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            username: "user".into(),
+            ..Default::default()
+        },
+    );
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    launch_slow_connection(profile, &owner, cx);
+    await_result(cx, |cx| {
+        cx.debug_bounds("connection-step-complete").is_some()
+    });
+    assert!(cx.debug_bounds("connection-flow-gateway").is_none());
+    assert!(cx.debug_bounds("connection-flow-ssh-tunnel").is_none());
+    let port = cx.debug_bounds("connection-flow-port").unwrap();
+    let desktop = cx.debug_bounds("connection-flow-target").unwrap();
+    assert!(
+        port.right() <= desktop.left(),
+        "port {port:?}, desktop {desktop:?}"
+    );
+    assert!(desktop.contains(&cx.debug_bounds("connection-step-active").unwrap().center()));
+    let cancel = cx.debug_bounds("rdp-cancel-connection").unwrap();
+    cx.simulate_click(cancel.center(), Default::default());
+    await_result(cx, |cx| cx.debug_bounds("rdp-reconnect").is_some());
+    assert!(cx.debug_bounds("connection-flow").is_none());
+    assert!(cx.debug_bounds("connection-ready").is_none());
+}
+
+fn http_proxy(endpoint: std::net::SocketAddr) -> VpnGateway {
+    VpnGateway::Proxy(ProxyGateway {
+        protocol: ProxyProtocol::Http,
+        endpoint: endpoint.to_string(),
+        username: String::new(),
+        credential: None,
+    })
+}
+
+fn accept_http_connect(
+    listener: std::net::TcpListener,
+    cx: &mut gpui::VisualTestContext,
+) -> std::net::TcpStream {
+    use std::io::{BufRead, BufReader};
+    listener.set_nonblocking(true).unwrap();
+    let mut accepted = None;
+    await_result(cx, |_| {
+        accepted = listener.accept().ok();
+        accepted.is_some()
+    });
+    // An unsolicited reply before CONNECT can be rejected by the HTTP client.
+    let (stream, _) = accepted.unwrap();
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut request = String::new();
+    while !request.ends_with("\r\n\r\n") {
+        assert_ne!(reader.read_line(&mut request).unwrap(), 0);
+    }
+    assert!(request.starts_with("CONNECT "));
+    reader.into_inner()
+}
+
+#[gpui::test]
+fn an_unreachable_jump_host_does_not_mark_the_final_ssh_server_as_failed(
+    app: &mut gpui::TestAppContext,
+) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let profile = Profile::ssh(
+        "Remote",
+        SshConfig {
+            host: "destination.invalid".into(),
+            username: "user".into(),
+            jump_hosts: rustterm::config::ssh::parse_jump_hosts("jump.invalid", "tester").unwrap(),
+            vpn: Some(http_proxy(listener.local_addr().unwrap())),
+            ..Default::default()
+        },
+    );
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    let id = launch_slow_connection(profile, &owner, cx);
+    accept_http_connect(listener, cx)
+        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
+        .unwrap();
+    await_result(cx, |cx| cx.debug_bounds("connection-step-failed").is_some());
+    owner.read_with(cx, |ws, cx| {
+        let note = ws.connection_note(id, cx).unwrap();
+        assert_eq!(note.current, Step::Jump(1));
+        assert!(note.detail().contains("HTTP CONNECT"));
+        assert!(!note.detail().contains("jump.invalid"));
+    });
+    let jump = cx.debug_bounds("connection-flow-jump").expect("jump host");
+    assert!(jump.contains(&cx.debug_bounds("connection-step-failed").unwrap().center()));
+    assert!(jump.right() <= cx.debug_bounds("connection-flow-target").unwrap().left());
+}
+
+#[gpui::test]
+fn proxy_handshake_advances_to_ssh_and_respects_render_policy(app: &mut gpui::TestAppContext) {
+    use std::io::Write;
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let profile = Profile::ssh(
+        "Slow",
+        SshConfig {
+            host: "destination.invalid".into(),
+            username: "user".into(),
+            vpn: Some(http_proxy(listener.local_addr().unwrap())),
+            ..Default::default()
+        },
+    );
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    let id = launch_slow_connection(profile, &owner, cx);
+    owner.read_with(cx, |ws, cx| {
+        let note = ws.connection_note(id, cx).unwrap();
+        assert_eq!(note.current, Step::Proxy);
+        assert!(note.label().contains("HTTP CONNECT"));
+    });
+    assert!(cx.debug_bounds("connection-step-complete").is_none());
+    let mut stream = accept_http_connect(listener, cx);
+    stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+    await_result(cx, |cx| {
+        cx.debug_bounds("connection-step-complete").is_some()
     });
     owner.read_with(cx, |ws, cx| {
         let note = ws.connection_note(id, cx).unwrap();
         assert_eq!(note.current, Step::Ssh);
         assert!(!note.failed && !note.can_review);
         assert!(note.detail().contains(tr(i18n_key::CONNECTIONS_STEP_SSH)));
+        assert!(note.detail().starts_with("HTTP CONNECT → "));
+        assert!(!note.detail().contains("destination.invalid"));
     });
+    assert!(cx.debug_bounds("connection-flow-ssh-tunnel").is_none());
+    assert!(cx.debug_bounds("connection-step-pulse").is_some());
+    assert!(cx.debug_bounds("review-connection-settings").is_none());
+    owner.update(cx, |_, cx| {
+        cx.set_reduce_motion(true);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-step-active").is_some());
+    assert!(cx.debug_bounds("connection-step-pulse").is_none());
+    owner.update_in(cx, |_, window, cx| {
+        cx.set_reduce_motion(false);
+        crate::app::ui::RenderPolicy::mark_software(window, cx);
+        cx.notify();
+    });
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-step-active").is_some());
+    assert!(cx.debug_bounds("connection-step-pulse").is_none());
+    drop(stream);
+    await_result(cx, |cx| {
+        cx.debug_bounds("review-connection-settings").is_some()
+    });
+    assert!(cx.debug_bounds("connection-step-active").is_none());
+    assert!(cx.debug_bounds("connection-step-complete").is_some());
+    let failed = cx
+        .debug_bounds("connection-step-failed")
+        .expect("failed SSH handshake");
+    assert!(
+        cx.debug_bounds("connection-flow-target")
+            .unwrap()
+            .contains(&failed.center())
+    );
+    assert!(cx.debug_bounds("connection-flow-retry").is_some());
+    assert!(cx.debug_bounds("ssh-retry").is_none());
+    let dismiss = cx.debug_bounds("connection-flow-dismiss").unwrap();
+    cx.simulate_click(dismiss.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-flow").is_none());
+    assert!(cx.debug_bounds("review-connection-settings").is_some());
+    assert!(cx.debug_bounds("ssh-retry").is_some());
 }
 
 #[gpui::test]
@@ -492,6 +791,20 @@ fn failed_tunneled_desktop_opens_the_gateway_that_failed(app: &mut gpui::TestApp
             cx,
         );
         id
+    });
+    await_result(cx, |cx| {
+        cx.debug_bounds("review-connection-settings").is_some()
+    });
+    let tunnel = cx
+        .debug_bounds("connection-flow-ssh-tunnel")
+        .expect("SSH tunnel");
+    assert!(tunnel.contains(&cx.debug_bounds("connection-step-failed").unwrap().center()));
+    assert!(cx.debug_bounds("connection-step-active").is_none());
+    assert!(cx.debug_bounds("connection-step-pulse").is_none());
+    owner.read_with(cx, |ws, cx| {
+        let path = ws.connection_note(id, cx).unwrap().detail();
+        assert!(path.contains(tr(i18n_key::RDP_STAGE_SSH_TUNNEL)));
+        assert!(!path.contains("gateway-user"));
     });
     review_failed_connection(&owner, id, cx);
     owner.read_with(cx, |ws, cx| {
@@ -606,6 +919,7 @@ fn same_ssh_gateway_failure_is_actionable_once_across_a_desktop_and_database(
     let pause = cx
         .debug_bounds("gateway-pause")
         .expect("one outage for both connections");
+    assert!(cx.debug_bounds("connection-flow-retry").is_none());
     cx.simulate_click(pause.center(), Default::default());
     cx.run_until_parked();
     owner.read_with(cx, |ws, _| {
@@ -668,7 +982,6 @@ fn same_ssh_gateway_failure_is_actionable_once_across_a_desktop_and_database(
 #[gpui::test]
 fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::TestAppContext) {
     use crate::app::forms::ProbeScope;
-    use rustterm::config::{ProxyGateway, ProxyProtocol, VpnGateway};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -684,15 +997,11 @@ fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::Tes
         SshConfig {
             host: "saved.invalid".into(),
             port: 2323,
-            vpn: Some(VpnGateway::Proxy(ProxyGateway {
-                protocol: ProxyProtocol::Http,
-                endpoint: listener.local_addr().unwrap().to_string(),
-                username: String::new(),
-                credential: None,
-            })),
+            vpn: Some(http_proxy(listener.local_addr().unwrap())),
             ..Default::default()
         },
     );
+    let (resume, paused) = tokio::sync::oneshot::channel();
     let server = runtime.spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
         let mut stream = BufReader::new(stream);
@@ -700,6 +1009,7 @@ fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::Tes
         while !request.ends_with("\r\n\r\n") {
             assert_ne!(stream.read_line(&mut request).await.unwrap(), 0);
         }
+        paused.await.unwrap();
         stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.unwrap();
         request
     });
@@ -720,6 +1030,17 @@ fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::Tes
     owner.update_in(cx, |ws, window, cx| {
         ws.test_profile(ProbeScope::Gateway, window, cx)
     });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(350));
+    await_result(cx, |cx| {
+        cx.debug_bounds("connection-flow-gateway").is_some()
+    });
+    assert!(cx.debug_bounds("connection-flow-target").is_none());
+    editor.read_with(cx, |form, cx| {
+        let note = form.test.as_ref().unwrap().note(cx).unwrap();
+        assert!(note.label().contains("HTTP CONNECT"));
+    });
+    resume.send(()).unwrap();
     await_result(cx, |cx| {
         editor.read_with(cx, |form, _| {
             form.test.as_ref().is_some_and(|test| !test.is_running())
@@ -734,6 +1055,7 @@ fn proxy_probe_uses_the_draft_destination_without_logging_in(app: &mut gpui::Tes
                 .contains(tr(i18n_key::CONNECTIONS_PROXY_TEST_SUCCEEDED))
         );
     });
+    assert!(cx.debug_bounds("connection-step-active").is_none());
     let request = runtime.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
@@ -778,6 +1100,24 @@ fn failed_profile_test_returns_to_the_same_draft_and_endpoint(app: &mut gpui::Te
             form.test.as_ref().is_some_and(|test| test.failed())
         })
     });
+    assert!(cx.debug_bounds("connection-step-failed").is_some());
+    assert!(cx.debug_bounds("connection-step-pulse").is_none());
+    let expected = editor.read_with(cx, |form, cx| {
+        let test = form.test.as_ref().unwrap();
+        format!("{}\n{}", test.note(cx).unwrap().detail(), test.message())
+    });
+    let copy = cx
+        .debug_bounds(i18n_key::COMMON_COPY_ERROR)
+        .expect("copy probe error");
+    let feedback = cx.debug_bounds("profile-test-result").unwrap();
+    assert!(
+        crate::app::ui::fully_visible(copy, feedback),
+        "{copy:?} in {feedback:?}"
+    );
+    cx.simulate_click(copy.center(), Default::default());
+    cx.run_until_parked();
+    let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied, Some(expected));
     let review = cx
         .debug_bounds("review-probe-settings")
         .expect("review failed probe");
@@ -795,24 +1135,314 @@ fn failed_profile_test_returns_to_the_same_draft_and_endpoint(app: &mut gpui::Te
     });
 }
 
-fn failed_telnet(
+#[gpui::test]
+fn a_pve_tunnel_shows_progress_before_the_server_sends_its_host_key(
     app: &mut gpui::TestAppContext,
-) -> (
+) {
+    use rustterm::config::{PveAuth, PveConfig};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let gateway = ssh_password_profile(listener.local_addr().unwrap().port(), None);
+    let profile = Profile::pve(
+        "Cluster",
+        PveConfig {
+            auth: PveAuth::Password("tester@pam".into()),
+            ssh_profile: Some(gateway.id),
+            ..Default::default()
+        },
+    );
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    let id = owner.update_in(cx, |ws, window, cx| {
+        window.activate_window();
+        ws.config
+            .profiles
+            .extend([gateway.clone(), profile.clone()]);
+        let slot = ws.reserve_pane(None, None);
+        ws.launch_connection(
+            profile,
+            slot,
+            Login {
+                secret: Secret::new("test".into()),
+                secondary: None,
+                tunnel: Some((gateway, Secret::new("test".into()))),
+            },
+            LaunchMode::Interactive(None),
+            window,
+            cx,
+        );
+        slot.id
+    });
+    await_result(cx, |cx| {
+        owner.read_with(cx, |ws, _| {
+            ws.panes
+                .mounted(id)
+                .unwrap()
+                .ui
+                .attempt
+                .as_ref()
+                .unwrap()
+                .current()
+                == Some(Step::Ssh)
+        })
+    });
+    cx.background_executor
+        .advance_clock(Duration::from_millis(350));
+    cx.run_until_parked();
+    let tunnel = cx
+        .debug_bounds("connection-flow-ssh-tunnel")
+        .expect("show the pending Proxmox tunnel");
+    assert!(tunnel.contains(&cx.debug_bounds("connection-step-active").unwrap().center()));
+    assert!(cx.debug_bounds("connection-flow-target").is_some());
+}
+
+#[gpui::test]
+fn service_failures_keep_the_failed_step_and_recovery_actions(app: &mut gpui::TestAppContext) {
+    use rustterm::config::{
+        ElasticsearchConfig, PveAuth, PveConfig, RedisConfig, SqlConfig, SqliteConfig,
+    };
+    let (_socket, port) = unavailable_port();
+    let (dir, owner, ref mut cx) = workspace(app, Default::default());
+    for profile in [
+        Profile::sqlite(
+            "SQLite",
+            SqliteConfig {
+                path: dir.path().join("absent.sqlite"),
+                read_only: true,
+                ..Default::default()
+            },
+        ),
+        Profile::mysql(
+            "MySQL",
+            SqlConfig {
+                port,
+                ..SqlConfig::mysql()
+            },
+        ),
+        Profile::postgres(
+            "Postgres",
+            SqlConfig {
+                port,
+                ..SqlConfig::postgres()
+            },
+        ),
+        Profile::clickhouse(
+            "ClickHouse",
+            SqlConfig {
+                port,
+                ..SqlConfig::clickhouse()
+            },
+        ),
+        Profile::elasticsearch(
+            "Search",
+            ElasticsearchConfig {
+                endpoint: format!("http://127.0.0.1:{port}"),
+                ..Default::default()
+            },
+        ),
+        Profile::pve(
+            "Proxmox VE",
+            PveConfig {
+                endpoint: format!("https://127.0.0.1:{port}"),
+                auth: PveAuth::Password("tester@pam".into()),
+                ..Default::default()
+            },
+        ),
+        Profile::redis(
+            "Redis",
+            RedisConfig {
+                host: "127.0.0.1".into(),
+                port,
+                ..Default::default()
+            },
+        ),
+    ] {
+        let name = profile.name.clone();
+        let stage = if matches!(profile.connection, Connection::Sqlite(_)) {
+            Step::DatabaseFile
+        } else {
+            Step::Service
+        };
+        let id = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            ws.config.settings.auto_reconnect = false;
+            ws.config.profiles.push(profile.clone());
+            let slot = ws.reserve_pane(None, None);
+            let secret = if matches!(&profile.connection, Connection::Pve(_)) {
+                "test"
+            } else {
+                ""
+            };
+            ws.launch_connection(
+                profile,
+                slot,
+                Login {
+                    secret: Secret::new(secret.into()),
+                    secondary: None,
+                    tunnel: None,
+                },
+                LaunchMode::Interactive(None),
+                window,
+                cx,
+            );
+            slot.id
+        });
+        await_result(cx, |cx| {
+            owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
+        });
+        cx.run_until_parked();
+        owner.read_with(cx, |ws, cx| {
+            let note = ws
+                .connection_note(id, cx)
+                .unwrap_or_else(|| panic!("no progress for {name}"));
+            assert_eq!(note.current, stage, "{name}");
+            assert!(note.failed && note.can_review, "{name}");
+        });
+        for selector in [
+            "connection-step-failed",
+            "connection-flow-review",
+            "connection-flow-retry",
+            "connection-flow-error",
+        ] {
+            assert!(cx.debug_bounds(selector).is_some(), "{name}: {selector}");
+        }
+        assert!(
+            cx.debug_bounds("service-error").is_none(),
+            "{name} duplicate alert"
+        );
+        if stage == Step::DatabaseFile {
+            std::fs::File::create(dir.path().join("absent.sqlite")).unwrap();
+            let retry = cx.debug_bounds("connection-flow-retry").unwrap();
+            cx.simulate_click(retry.center(), Default::default());
+            await_quick_feedback(cx);
+            owner.read_with(cx, |ws, cx| {
+                assert_eq!(ws.panes[&id].diagnostic_state(cx), "connected")
+            });
+        } else {
+            let dismiss = cx.debug_bounds("connection-flow-dismiss").unwrap();
+            cx.simulate_click(dismiss.center(), Default::default());
+            cx.run_until_parked();
+            assert!(
+                cx.debug_bounds("service-error").is_some(),
+                "{name} original alert"
+            );
+        }
+        assert!(cx.debug_bounds("connection-flow").is_none(), "{name}");
+    }
+}
+
+#[gpui::test]
+fn a_compact_failure_keeps_the_countdown_visible_and_copies_the_full_error(
+    app: &mut gpui::TestAppContext,
+) {
+    use gpui::{px, size};
+    let (_dir, owner, ref mut cx, id, _socket) = failed_telnet(app);
+    cx.simulate_resize(size(px(576.), px(270.)));
+    cx.background_executor.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    let status = cx
+        .debug_bounds("connection-flow-progress")
+        .expect("retry countdown");
+    let actions = cx.debug_bounds("retry-now").unwrap();
+    let error = cx.debug_bounds("connection-flow-error").unwrap();
+    let copy = cx.debug_bounds(i18n_key::COMMON_COPY_ERROR).unwrap();
+    assert!(status.bottom() <= actions.top(), "{status:?} {actions:?}");
+    assert!(error.bottom() <= actions.top(), "{error:?} {actions:?}");
+    assert!(error.contains(&copy.center()));
+    cx.simulate_click(copy.center(), Default::default());
+    cx.run_until_parked();
+    let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    owner.read_with(cx, |ws, cx| {
+        let crate::app::pane::Pane::Terminal(view) = &ws.panes[&id] else {
+            panic!("expected a terminal");
+        };
+        let step = ws.connection_note(id, cx).unwrap().detail();
+        let message = view.read(cx).connection_error().unwrap();
+        assert_eq!(copied, Some(format!("{step}\n{message}")));
+    });
+}
+
+#[gpui::test]
+fn a_scheduled_retry_keeps_the_failed_route_and_can_be_stopped(app: &mut gpui::TestAppContext) {
+    let (_dir, owner, ref mut cx, id, _socket) = failed_telnet(app);
+    cx.background_executor.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(owner.read_with(cx, |ws, _| {
+        ws.recovery
+            .progress(id, std::time::Instant::now())
+            .is_some()
+    }));
+    assert!(cx.debug_bounds("connection-step-failed").is_some());
+    let stop = cx.debug_bounds("retry-stop").expect("stop countdown");
+    cx.simulate_click(stop.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("retry-stop").is_none());
+    assert!(cx.debug_bounds("connection-step-failed").is_some());
+    assert!(cx.debug_bounds("connection-flow-retry").is_some());
+}
+
+#[gpui::test]
+fn dismissing_the_ssh_card_keeps_stop_and_retry_available_in_the_header(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx, id, _socket) = failed_terminal(app, |port| {
+        Profile::ssh(
+            "SSH",
+            SshConfig {
+                host: "127.0.0.1".into(),
+                port,
+                username: "demo".into(),
+                auth: AuthMethod::Agent { socket: None },
+                ..Default::default()
+            },
+        )
+    });
+    cx.background_executor.advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("retry-stop").is_some());
+    assert!(cx.debug_bounds("ssh-stop-retry").is_none());
+    let dismiss = cx.debug_bounds("connection-flow-dismiss").unwrap();
+    cx.simulate_click(dismiss.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("connection-flow").is_none());
+    let stop = cx
+        .debug_bounds("ssh-stop-retry")
+        .expect("stop in SSH header");
+    cx.simulate_click(stop.center(), Default::default());
+    cx.run_until_parked();
+    assert!(cx.debug_bounds("ssh-stop-retry").is_none());
+    let retry = cx.debug_bounds("ssh-retry").expect("retry in SSH header");
+    cx.simulate_click(retry.center(), Default::default());
+    await_result(cx, |cx| cx.debug_bounds("connection-step-failed").is_some());
+    assert!(cx.debug_bounds("ssh-retry").is_none());
+    owner.read_with(cx, |ws, _| assert_eq!(ws.primary.focused(), id));
+}
+
+type FailedTerminal = (
     tempfile::TempDir,
     Entity<Workspace>,
     gpui::VisualTestContext,
     usize,
     tokio::net::TcpSocket,
-) {
+);
+
+fn failed_telnet(app: &mut gpui::TestAppContext) -> FailedTerminal {
+    failed_terminal(app, |port| {
+        Profile::telnet(
+            "Server",
+            TelnetConfig {
+                host: "127.0.0.1".into(),
+                port,
+                ..Default::default()
+            },
+        )
+    })
+}
+
+fn failed_terminal(
+    app: &mut gpui::TestAppContext,
+    profile: impl FnOnce(u16) -> Profile,
+) -> FailedTerminal {
     let (socket, port) = unavailable_port();
-    let profile = Profile::telnet(
-        "Server",
-        TelnetConfig {
-            host: "127.0.0.1".into(),
-            port,
-            ..Default::default()
-        },
-    );
+    let profile = profile(port);
     let (_dir, owner, mut cx) = workspace(app, Default::default());
     let id = owner.update_in(&mut cx, |ws, window, cx| {
         window.activate_window();
@@ -824,6 +1454,162 @@ fn failed_telnet(
         owner.read_with(cx, |ws, cx| ws.panes[&id].connection_failed(cx))
     });
     (_dir, owner, cx, id, socket)
+}
+
+#[gpui::test]
+fn quick_connection_never_replays_when_switching_tabs_or_enabling_motion(
+    app: &mut gpui::TestAppContext,
+) {
+    let (dir, owner, ref mut cx) = workspace(app, Default::default());
+    for background in [true, false] {
+        let path = dir.path().join(format!("notes-{background}.sqlite"));
+        std::fs::File::create(&path).unwrap();
+        let profile = Profile::sqlite(
+            "Notes",
+            rustterm::config::SqliteConfig {
+                path,
+                ..Default::default()
+            },
+        );
+        let id = owner.update_in(cx, |ws, window, cx| {
+            window.activate_window();
+            cx.set_reduce_motion(!background);
+            ws.open_profile(profile, None, window, cx);
+            let id = ws.primary.focused();
+            if background {
+                ws.set_active(0, window, cx);
+            }
+            id
+        });
+        await_with_step(cx, Duration::ZERO, |cx| {
+            owner.read_with(cx, |ws, cx| {
+                ws.panes[&id].diagnostic_state(cx) == "connected"
+            })
+        });
+        assert!(cx.debug_bounds("connection-ready").is_none());
+        owner.update_in(cx, |ws, window, cx| {
+            cx.set_reduce_motion(false);
+            ws.switch_session(id, window, cx).unwrap();
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("connection-ready").is_none());
+    }
+}
+
+#[gpui::test]
+fn quick_connection_lights_the_active_tab_once_without_delaying_input(
+    app: &mut gpui::TestAppContext,
+) {
+    use std::io::{BufRead, BufReader};
+
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let profile = Profile::telnet(
+        "Console",
+        TelnetConfig {
+            host: "127.0.0.1".into(),
+            port: listener.local_addr().unwrap().port(),
+            ..Default::default()
+        },
+    );
+    let (_dir, owner, ref mut cx) = workspace(app, Default::default());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    owner.update_in(cx, |ws, window, cx| {
+        ws.open_profile(profile, None, window, cx);
+    });
+    await_quick_feedback(cx);
+    let tab = cx.debug_bounds("active-workspace-tab").unwrap();
+    let ready = cx.debug_bounds("connection-ready").expect("quick feedback");
+    let glint = cx.debug_bounds("connection-ready-glint").unwrap();
+    assert!(tab.contains(&ready.center()));
+    assert_eq!(glint.bottom(), tab.bottom());
+    assert!(cx.debug_bounds("connection-flow").is_none());
+    cx.simulate_input("quick");
+    let (peer, _) = listener.accept().unwrap();
+    peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut received = Vec::new();
+    BufReader::new(&peer)
+        .read_until(b'k', &mut received)
+        .unwrap();
+    assert!(received.ends_with(b"quick"));
+
+    cx.background_executor
+        .advance_clock(Duration::from_millis(90));
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    let later = cx.debug_bounds("connection-ready-glint").unwrap();
+    assert!(later.left() > glint.left() && later.right() < tab.right());
+    cx.background_executor
+        .advance_clock(Duration::from_millis(160));
+    cx.update(|window, cx| window.simulate_next_frame(cx));
+    cx.run_until_parked();
+    assert_eq!(cx.debug_bounds("active-workspace-tab"), Some(tab));
+    assert!(cx.debug_bounds("connection-ready").is_none());
+    assert!(cx.debug_bounds("connection-ready-glint").is_none());
+}
+
+#[gpui::test]
+fn failed_route_retries_in_place_and_a_new_attempt_can_show_its_own_failure(
+    app: &mut gpui::TestAppContext,
+) {
+    let (_dir, owner, ref mut cx, id, socket) = failed_telnet(app);
+    await_result(cx, |cx| {
+        cx.debug_bounds("review-connection-settings").is_some()
+    });
+    let first = owner.read_with(cx, |ws, _| {
+        ws.panes
+            .mounted(id)
+            .unwrap()
+            .ui
+            .attempt
+            .as_ref()
+            .unwrap()
+            .id
+    });
+    let retry = cx
+        .debug_bounds("connection-flow-retry")
+        .expect("retry the failed Telnet route");
+    assert!(cx.debug_bounds("connection-ready").is_none());
+    assert!(cx.debug_bounds("terminal-header-reconnect").is_none());
+    cx.simulate_click(retry.center(), Default::default());
+    await_result(cx, |cx| {
+        owner.read_with(cx, |ws, cx| {
+            ws.panes
+                .mounted(id)
+                .unwrap()
+                .ui
+                .attempt
+                .as_ref()
+                .unwrap()
+                .id
+                != first
+                && ws.panes[&id].connection_failed(cx)
+        }) && cx.debug_bounds("connection-flow-retry").is_some()
+    });
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .unwrap();
+    let _listener = {
+        let _entered = runtime.enter();
+        socket.listen(1).unwrap()
+    };
+    let retry = cx.debug_bounds("connection-flow-retry").unwrap();
+    cx.simulate_click(retry.center(), Default::default());
+    await_quick_feedback(cx);
+    assert!(cx.debug_bounds("connection-flow").is_none());
+    owner.read_with(cx, |ws, cx| {
+        assert_eq!(ws.panes[&id].diagnostic_state(cx), "connected");
+        assert_eq!(ws.primary.focused(), id);
+        assert_eq!(ws.primary.tabs.len(), 2);
+    });
+    // Leave and return inside the pulse interval. An old confirmation must
+    // not reappear while looking at another session or returning to this one.
+    for tab in [0, 1] {
+        owner.update_in(cx, |ws, window, cx| ws.set_active(tab, window, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("connection-ready").is_none(), "tab {tab}");
+    }
 }
 
 fn evict_failed_history(owner: &Entity<Workspace>, id: usize, cx: &mut gpui::VisualTestContext) {

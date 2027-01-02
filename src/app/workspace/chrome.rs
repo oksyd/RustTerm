@@ -146,6 +146,84 @@ enum TabAppearance {
     Preview,
 }
 
+#[derive(Clone, Copy)]
+struct ReadyPulse {
+    progress: f32,
+    intensity: f32,
+}
+
+impl ReadyPulse {
+    fn new(progress: f32) -> Self {
+        // A short rise and a soft return, both with zero velocity at the peak.
+        let t = (progress * 5.).min((1. - progress) * 1.25);
+        Self {
+            progress,
+            intensity: t * t * (3. - 2. * t),
+        }
+    }
+
+    fn underline(self) -> Div {
+        let shine = rgb(0xffffff);
+        let glint = div()
+            .debug_selector(|| "connection-ready-glint".into())
+            .absolute()
+            .left(gpui::relative(0.6 * self.progress))
+            .w(gpui::relative(0.4))
+            .h_full()
+            .flex()
+            .children([90., 270.].map(|angle| {
+                div().flex_1().h_full().bg(gpui::linear_gradient(
+                    angle,
+                    gpui::linear_color_stop(shine.opacity(0.), 0.),
+                    gpui::linear_color_stop(shine.opacity(0.8 * self.intensity), 1.),
+                ))
+            }));
+        // GPUI paints borders over children. Keep the reserved border space
+        // and paint the moving underline there only while the pulse is visible.
+        div()
+            .absolute()
+            .bottom(px(-2.))
+            .left_0()
+            .right_0()
+            .h(px(2.))
+            .bg(rgb(ui::colors().accent))
+            .child(glint)
+    }
+}
+
+fn tab_icon(glyph: Icon, active: bool, pulse: Option<ReadyPulse>) -> AnyElement {
+    let icon = icon(glyph)
+        .when(matches!(glyph, Icon::Shield), |icon| {
+            icon.text_color(rgb(ui::colors().warning))
+        })
+        .when(
+            active && matches!(glyph, Icon::Terminal | Icon::Ssh | Icon::SplitHorizontal),
+            |icon| icon.text_color(rgb(ui::colors().accent)),
+        );
+    let Some(pulse) = pulse else {
+        return icon.into_any_element();
+    };
+    // Keep the glyph's original layout and the production shield's warning color.
+    let scale = 1. + 0.09 * pulse.intensity;
+    div()
+        .relative()
+        .size(px(14.))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .debug_selector(|| "connection-ready".into())
+                .absolute()
+                .size(px(22. + 4. * pulse.progress))
+                .rounded_full()
+                .bg(rgb(ui::colors().success).opacity(0.26 * pulse.intensity)),
+        )
+        .child(icon.with_transformation(gpui::Transformation::scale(gpui::size(scale, scale))))
+        .into_any_element()
+}
+
 #[derive(Default)]
 enum StripPress {
     #[default]
@@ -837,15 +915,37 @@ impl Workspace {
         }
     }
 
+    fn ready_pulse(&self, pane: usize, window: &Window, cx: &App) -> Option<ReadyPulse> {
+        let entry = self.panes.mounted(pane)?;
+        let t = entry
+            .ui
+            .attempt
+            .as_ref()?
+            .quick_progress(cx.background_executor().now())?;
+        if !entry.pane.is_running(cx)
+            || !crate::app::connection_progress::animations_allowed(window, cx)
+        {
+            return None;
+        }
+        window.request_animation_frame();
+        Some(ReadyPulse::new(t))
+    }
+
     fn render_workspace_tab(
         &self,
         tab: &Tab,
         appearance: TabAppearance,
         group: Option<(Uuid, u32)>,
+        window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
         let id = tab.id;
         let active = appearance == TabAppearance::Active;
+        let pulse = if active {
+            self.ready_pulse(tab.focused, window, cx)
+        } else {
+            None
+        };
         let leaves: Rc<[usize]> = tab.layout.pane_ids().collect();
         let activity = self.tab_activity_color(&leaves, cx);
         let protected = self.pane_protected(tab.focused, cx);
@@ -884,7 +984,7 @@ impl Workspace {
                 TabAppearance::Inactive => ui::colors().chrome,
             }))
             .border_b_2()
-            .border_color(if active {
+            .border_color(if active && pulse.is_none() {
                 rgb(ui::colors().accent)
             } else {
                 rgba(0)
@@ -906,17 +1006,8 @@ impl Workspace {
                         .border_color(rgb(ui::colors().accent)),
                 )
             })
-            .child(
-                icon(glyph)
-                    .when(matches!(glyph, Icon::Shield), |icon| {
-                        icon.text_color(rgb(ui::colors().warning))
-                    })
-                    .when(
-                        active
-                            && matches!(glyph, Icon::Terminal | Icon::Ssh | Icon::SplitHorizontal),
-                        |icon| icon.text_color(rgb(ui::colors().accent)),
-                    ),
-            )
+            .when_some(pulse, |tab, pulse| tab.child(pulse.underline()))
+            .child(tab_icon(glyph, active, pulse))
             .child(self.workspace_tab_label(tab, protected && !tab.layout.is_split()))
             .when_some(activity, |d, color| {
                 d.child(
@@ -1298,6 +1389,7 @@ impl Workspace {
                         entry
                             .profile
                             .map(|profile| (profile, owner.tab_group_colors.color(profile))),
+                        window,
                         cx,
                     ),
                 );

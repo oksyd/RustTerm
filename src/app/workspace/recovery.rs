@@ -39,6 +39,11 @@ enum StoppedRetry {
     // Dismissing a notice must not re-arm the retry timer.
     Dismissed,
 }
+
+pub(super) enum RecoveryOverlay {
+    Failure(AnyElement),
+    Progress(AnyElement),
+}
 const MAX_RETRIES: u32 = 5;
 const MAX_STARTING: usize = 3;
 
@@ -241,12 +246,12 @@ impl Workspace {
         }
     }
 
-    pub(super) fn render_reconnect_progress(
+    fn retry_status(
         &self,
         id: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        let pane = self.panes.get(&id)?;
+        pane: &Pane,
+        cx: &gpui::App,
+    ) -> (Option<RetryProgress>, Option<&Message>) {
         let changed = self.pane_profiles.previous_target(id)
             && !pane.is_running(cx)
             && matches!(pane, Pane::Rdp(_) | Pane::Terminal(_))
@@ -264,27 +269,38 @@ impl Workspace {
             _ => None,
         };
         let progress = progress.filter(|_| notice.is_some() || !self.grouped_gateway(id, cx));
-        let target_unchanged = || {
-            self.pane_profiles
-                .change(id, &self.config.profiles)
-                .is_none()
-        };
+        (progress, notice)
+    }
+
+    fn retry_visible(pane: &Pane, progress: RetryProgress, cx: &gpui::App) -> bool {
+        pane.diagnostic_state(cx) != "connected"
+            && !(progress == RetryProgress::Stopped && pane.is_running(cx))
+    }
+
+    pub(super) fn target_unchanged(&self, id: usize) -> bool {
+        self.pane_profiles
+            .change(id, &self.config.profiles)
+            .is_none()
+    }
+
+    pub(super) fn render_reconnect_progress(
+        &self,
+        id: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<RecoveryOverlay> {
+        let pane = self.panes.get(&id)?;
+        let (progress, notice) = self.retry_status(id, pane, cx);
         if let Pane::Rdp(view) = pane {
             use crate::app::rdp_view::DesktopRetry;
-            let retry = progress.and_then(|phase| {
-                if pane.diagnostic_state(cx) == "connected"
-                    || (phase == RetryProgress::Stopped && pane.is_running(cx))
-                {
-                    return None;
-                }
-                Some(match notice {
+            let retry = progress
+                .filter(|phase| Self::retry_visible(pane, *phase, cx))
+                .map(|phase| match notice {
                     Some(message) => DesktopRetry::Paused {
                         reason: message.clone(),
-                        can_retry: target_unchanged(),
+                        can_retry: self.target_unchanged(id),
                     },
                     None => DesktopRetry::Progress(phase),
-                })
-            });
+                });
             let note = self.connection_note(id, cx);
             view.update(cx, |view, cx| {
                 view.set_retry(retry, cx);
@@ -292,25 +308,40 @@ impl Workspace {
             });
             return None;
         }
+        let failure = if notice.is_none() {
+            self.failed_connection_card(id, progress, cx)
+                .map(RecoveryOverlay::Failure)
+        } else {
+            None
+        };
         if let Pane::Terminal(view) = pane
             && view.read(cx).is_ssh()
         {
-            // SSH already renders retry progress in its header. Only show a separate notice.
             view.update(cx, |view, cx| {
                 view.set_retry_progress(progress.filter(|_| notice.is_none()), cx)
             });
-            notice?;
+            if notice.is_none() {
+                return failure;
+            }
         }
-        let progress = progress?;
-        let running = pane.is_running(cx);
-        if pane.diagnostic_state(cx) == "connected"
-            || (running && progress == RetryProgress::Stopped)
-        {
+        failure.or_else(|| self.reconnect_bar(id, pane, progress?, notice, cx))
+    }
+
+    fn reconnect_bar(
+        &self,
+        id: usize,
+        pane: &Pane,
+        progress: RetryProgress,
+        notice: Option<&Message>,
+        cx: &Context<Self>,
+    ) -> Option<RecoveryOverlay> {
+        if !Self::retry_visible(pane, progress, cx) {
             return None;
         }
-        let can_retry = !running
+        let changed = progress == RetryProgress::TargetChanged;
+        let can_retry = !pane.is_running(cx)
             && !progress.in_flight()
-            && (notice.is_none() || (matches!(pane, Pane::Redis(_)) && target_unchanged()));
+            && self.retry_notice_allows_login(id, pane, notice);
         let content = match (notice, pane) {
             (Some(message), _) => ui::copyable_error(message.render()),
             (_, Pane::Redis(_)) => div().child(progress.label()),
@@ -326,7 +357,7 @@ impl Workspace {
                 ),
             _ => return None,
         };
-        Some(
+        Some(RecoveryOverlay::Progress(
             div()
                 .id(("reconnect-progress", id))
                 .map(|bar| match pane {
@@ -399,7 +430,11 @@ impl Workspace {
                     )
                 })
                 .into_any_element(),
-        )
+        ))
+    }
+
+    fn retry_notice_allows_login(&self, id: usize, pane: &Pane, notice: Option<&Message>) -> bool {
+        notice.is_none() || (matches!(pane, Pane::Redis(_)) && self.target_unchanged(id))
     }
 
     fn pause_reconnect_for_authentication(
@@ -851,7 +886,12 @@ impl Workspace {
         }));
     }
 
-    fn retry_window_busy(&self, id: usize, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    pub(super) fn retry_window_busy(
+        &self,
+        id: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         // The profile editor lives in the primary window even for detached panes.
         if self.modal_saving || self.reviewing_connection(id, cx) {
             return true;

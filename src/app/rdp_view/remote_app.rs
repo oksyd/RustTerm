@@ -116,6 +116,8 @@ impl RdpView {
                 if result != 0 {
                     self.presentation_failed(RdpError::RemoteAppLaunch { result, status });
                     self.close_application_windows(cx);
+                } else {
+                    cx.emit(PaneEvent::ConnectionReady);
                 }
             }
             RemoteAppEvent::Window(remote) => {

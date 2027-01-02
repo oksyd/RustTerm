@@ -160,7 +160,17 @@ impl Step {
             return work.await;
         }
         self.begin();
-        let result = work.await?;
+        let result = work.await.inspect_err(|_| {
+            // A proxy can accept the login but fail to reach the SSH endpoint.
+            // The target behind that endpoint has not been contacted yet.
+            if let (Self::Proxy, Some(hop @ (Self::Jump(_) | Self::Ssh))) = (self, parent) {
+                Progress::update(|path| {
+                    if path.current == Some(Self::Destination) {
+                        path.current = Some(hop);
+                    }
+                });
+            }
+        })?;
         self.passed();
         if let Some(parent) = parent {
             parent.begin();

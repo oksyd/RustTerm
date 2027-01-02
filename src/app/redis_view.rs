@@ -238,6 +238,7 @@ pub struct RedisView {
     menu_scroll: gpui::ScrollHandle,
     menu_return_focus: Option<FocusHandle>,
     error: Option<ViewError>,
+    pub(super) failure_card_visible: bool,
     notice: Option<Message>,
     success_notice: Option<Message>,
     success_task: Option<Task<()>>,
@@ -384,6 +385,7 @@ impl RedisView {
             menu_scroll: gpui::ScrollHandle::new(),
             menu_return_focus: None,
             error: None,
+            failure_card_visible: false,
             notice: None,
             success_notice: None,
             success_task: None,
@@ -409,6 +411,10 @@ impl RedisView {
 
     pub(in crate::app) fn connection_failed(&self) -> bool {
         matches!(self.state, ConnectionState::Failed)
+    }
+
+    pub(in crate::app) fn connection_error(&self) -> Option<String> {
+        self.error.as_ref().map(ViewError::render)
     }
 
     pub(in crate::app) fn is_connecting(&self) -> bool {

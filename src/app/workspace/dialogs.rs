@@ -1,6 +1,7 @@
 use super::{LeaveAction, Modal, Workspace};
 use crate::app::connection_kind::ConnectionKind;
-use crate::app::forms::ProbeScope;
+use crate::app::connection_progress::FlowOptions;
+use crate::app::forms::{ProbeScope, ProfileTest};
 use crate::app::text_input::TextInput;
 use crate::app::ui;
 use crate::app::window_frame::WindowFrame;
@@ -104,6 +105,80 @@ impl Workspace {
             SettingsPosition::constrained(event.position - grab, window);
         cx.stop_propagation();
         cx.notify();
+    }
+
+    fn profile_test_result(
+        test: &ProfileTest,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let note = test.note(cx);
+        // Keep the diagnostic and its Copy button in view below a failed route.
+        let max_height = if note.as_ref().is_some_and(|note| note.failed) {
+            144.
+        } else {
+            96.
+        };
+        let message = match &note {
+            Some(stage) => div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(stage.flow(
+                    FlowOptions {
+                        compact: true,
+                        ..Default::default()
+                    },
+                    window,
+                    cx,
+                ))
+                .when(stage.failed, |body| {
+                    let error = test.message();
+                    let detail = format!("{}\n{error}", stage.detail());
+                    body.child(ui::copyable_error_with_detail(error, detail))
+                })
+                .into_any_element(),
+            None if test.failed() => ui::copyable_error(test.message()).into_any_element(),
+            None => test.message().into_any_element(),
+        };
+        let message = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().min_w_0().flex_1().child(message))
+            .when_some(note.filter(|note| note.can_review), |row, note| {
+                let id = test.id;
+                row.child(
+                    ui::text_button(
+                        "review-probe-settings",
+                        i18n_key::CONNECTIONS_REVIEW_SETTINGS,
+                        ui::ButtonStyle::Neutral,
+                    )
+                    .debug_selector(|| "review-probe-settings".into())
+                    .tab_index(0)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if let Some(Modal::Profile { form, .. }) = &this.primary.ui.dialog.modal
+                            && form
+                                .read(cx)
+                                .test
+                                .as_ref()
+                                .is_some_and(|test| test.id == id && test.failed())
+                        {
+                            form.update(cx, |form, cx| form.review_step(note.current, window, cx));
+                        }
+                    })),
+                )
+            });
+        ui::feedback(message, false)
+            .id("profile-test-result")
+            .debug_selector(|| "profile-test-result".into())
+            .mx_4()
+            .mb_2()
+            .max_h(px(max_height))
+            .text_color(rgb(test.color()))
+            .overflow_y_scroll()
+            .map(ui::preserve_scroll_axes)
+            .map(|content| ui::scrollable(content, None))
     }
 
     pub(super) fn render_modal(
@@ -406,61 +481,7 @@ impl Workspace {
         }
         let test = profile_form.and_then(|form| form.test.as_ref());
         if let Some(test) = test {
-            let note = test.note(cx);
-            let text = match &note {
-                Some(stage) if stage.failed => format!("{}\n{}", stage.detail(), test.message()),
-                Some(stage) => stage.detail(),
-                None => test.message(),
-            };
-            let message = if test.failed() {
-                ui::copyable_error(text).into_any_element()
-            } else {
-                text.into_any_element()
-            };
-            let message = div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .child(div().min_w_0().flex_1().child(message))
-                .when_some(note.filter(|note| note.can_review), |row, note| {
-                    let id = test.id;
-                    row.child(
-                        ui::text_button(
-                            "review-probe-settings",
-                            i18n_key::CONNECTIONS_REVIEW_SETTINGS,
-                            ui::ButtonStyle::Neutral,
-                        )
-                        .debug_selector(|| "review-probe-settings".into())
-                        .tab_index(0)
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if let Some(Modal::Profile { form, .. }) =
-                                    &this.primary.ui.dialog.modal
-                                    && form
-                                        .read(cx)
-                                        .test
-                                        .as_ref()
-                                        .is_some_and(|test| test.id == id && test.failed())
-                                {
-                                    form.update(cx, |form, cx| {
-                                        form.review_step(note.current, window, cx)
-                                    });
-                                }
-                            },
-                        )),
-                    )
-                });
-            card = card.child(
-                ui::feedback(message, false)
-                    .id("profile-test-result")
-                    .mx_4()
-                    .mb_2()
-                    .max_h(px(96.))
-                    .text_color(rgb(test.color()))
-                    .overflow_y_scroll()
-                    .map(ui::preserve_scroll_axes)
-                    .map(|content| ui::scrollable(content, None)),
-            );
+            card = card.child(Self::profile_test_result(test, window, cx));
         }
         card = card.child(
             ui::form_actions(&self.ui_for(window).dialog.inputs(cx), window, cx)

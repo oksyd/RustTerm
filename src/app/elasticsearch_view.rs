@@ -65,6 +65,7 @@ pub struct ElasticsearchView {
     connecting: bool,
     waiting_host_key: bool,
     error: Option<Message>,
+    pub(super) failure_card_visible: bool,
     indices: Vec<Index>,
     indices_truncated: bool,
     selected: Option<String>,
@@ -164,6 +165,7 @@ impl ElasticsearchView {
             connecting: true,
             waiting_host_key: false,
             error: None,
+            failure_card_visible: false,
             indices: Vec::new(),
             indices_truncated: false,
             selected: None,
@@ -209,7 +211,7 @@ impl ElasticsearchView {
                     }
                     Err(error) => this.error = Some(Message::from_error(error)),
                 }
-                cx.emit(PaneEvent::Activity);
+                cx.emit(PaneEvent::connection_result(this.client.is_some()));
                 cx.notify();
             });
         }));
@@ -238,6 +240,10 @@ impl ElasticsearchView {
     }
     pub(in crate::app) fn connection_failed(&self) -> bool {
         !self.connecting && self.client.is_none() && self.error.is_some()
+    }
+
+    pub(in crate::app) fn connection_error(&self) -> Option<String> {
+        self.error.as_ref().map(Message::render)
     }
 
     pub(in crate::app) fn is_connecting(&self) -> bool {

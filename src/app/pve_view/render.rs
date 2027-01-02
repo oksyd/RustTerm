@@ -427,8 +427,13 @@ impl Render for PveView {
                 }
             }))
             .child(self.connection_header(cx));
-        if let Some(error) = &self.error {
-            panel = panel.child(ui::feedback(ui::copyable_error(error.render()), true));
+        if let Some(error) = &self.error
+            && !self.failure_card_visible
+        {
+            panel = panel.child(
+                ui::feedback(ui::copyable_error(error.render()), true)
+                    .debug_selector(|| "service-error".into()),
+            );
         }
         if let Some(issue) = &self.operation_error {
             let message = issue.render();

@@ -637,6 +637,9 @@ impl TerminalView {
     }
 
     pub(super) fn recovery_banner(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.failure_card_visible {
+            return None;
+        }
         let state = self.connection_state();
         let progress = self.retry_progress;
         if !ssh_recovery_visible(
@@ -650,19 +653,11 @@ impl TerminalView {
         let review = host_key_changed(state.as_ref());
         let changed = progress == Some(RetryProgress::TargetChanged);
         let plain = self.refused_shell_run().filter(|_| !changed);
-        let message = if plain.is_some() {
-            tr(i18n_key::CONNECTIONS_SSH_SHELL_INTEGRATION_REFUSED).to_owned()
-        } else {
-            state
-                .filter(|state| !state.is_running() || review)
-                .map(state_label)
-                .or_else(|| self.notices.error().map(|error| error.render()))
-                .unwrap_or_default()
-        };
+        let message = self.recovery_message(state, review, plain.is_some());
         let enabled = self.visible && !self.chrome_blocked(cx);
         let reason =
             (!enabled).then_some(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST);
-        let mut bar = div()
+        let bar = div()
             .id(("ssh-recovery", self.index))
             .w_full()
             .min_w_0()
@@ -706,16 +701,37 @@ impl TerminalView {
                 .into_any_element(),
             );
         }
+        Some(self.recovery_actions(bar, plain, reason, cx))
+    }
+
+    fn recovery_message(&self, state: Option<SessionState>, review: bool, plain: bool) -> String {
+        if plain {
+            tr(i18n_key::CONNECTIONS_SSH_SHELL_INTEGRATION_REFUSED).to_owned()
+        } else {
+            state
+                .filter(|state| !state.is_running() || review)
+                .map(state_label)
+                .or_else(|| self.notices.error().map(|error| error.render()))
+                .unwrap_or_default()
+        }
+    }
+
+    fn recovery_actions(
+        &self,
+        mut bar: gpui::Stateful<gpui::Div>,
+        plain: Option<rustterm::config::Uuid>,
+        reason: Option<&'static str>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let progress = self.retry_progress;
         if let Some(progress) = progress {
             bar = bar.child(div().flex_shrink_0().child(progress.label()));
         }
         if !self.is_running() && !progress.is_some_and(RetryProgress::in_flight) {
-            let label = if changed {
-                i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE
-            } else if plain.is_some() {
-                i18n_key::TERMINAL_RETRY_PLAIN_SHELL
-            } else {
-                i18n_key::COMMON_RECONNECT
+            let label = match (progress, plain) {
+                (Some(RetryProgress::TargetChanged), _) => i18n_key::WORKSPACE_OPEN_UPDATED_PROFILE,
+                (_, Some(_)) => i18n_key::TERMINAL_RETRY_PLAIN_SHELL,
+                _ => i18n_key::COMMON_RECONNECT,
             };
             bar = bar.child(
                 ui::text_button_with_reason(
@@ -724,7 +740,8 @@ impl TerminalView {
                     ui::ButtonStyle::Neutral,
                     reason,
                 )
-                .when(enabled && plain.is_some(), |button| {
+                .debug_selector(|| "ssh-retry".into())
+                .when(reason.is_none() && plain.is_some(), |button| {
                     button.tooltip(|_, cx| {
                         cx.new(|_| {
                             ui::Tooltip(tr(i18n_key::TERMINAL_RETRY_PLAIN_SHELL_ONCE).to_owned())
@@ -745,6 +762,7 @@ impl TerminalView {
                     ui::ButtonStyle::Neutral,
                     reason,
                 )
+                .debug_selector(|| "ssh-stop-retry".into())
                 .on_click(cx.listener(|this, _, _, cx| {
                     if this.visible && !this.chrome_blocked(cx) {
                         cx.emit(PaneEvent::StopReconnect(this.index));
@@ -752,12 +770,11 @@ impl TerminalView {
                 })),
             );
         }
-        Some(bar.into_any_element())
+        bar.into_any_element()
     }
 
-    pub(super) fn header_actions(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn session_header_actions(&self, interactive: bool, cx: &Context<Self>) -> gpui::Div {
         let index = self.index;
-        let interactive = !self.chrome_blocked(cx);
         let terminal_visible = self.visible && interactive;
         div()
             .flex()
@@ -792,29 +809,33 @@ impl TerminalView {
                     )
                 },
             )
-            .when(!self.is_ssh() && !self.is_running(), |d| {
-                d.child(
-                    ui::icon_button_enabled(
-                        ("reconnect", index),
-                        Icon::Refresh,
-                        if interactive {
-                            i18n_key::TERMINAL_RECONNECT_IN_THIS_TAB
-                        } else {
-                            i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST
-                        },
-                        terminal_visible,
+            .when(
+                !self.is_ssh() && !self.is_running() && !self.failure_card_visible,
+                |d| {
+                    d.child(
+                        ui::icon_button_enabled(
+                            ("reconnect", index),
+                            Icon::Refresh,
+                            if interactive {
+                                i18n_key::TERMINAL_RECONNECT_IN_THIS_TAB
+                            } else {
+                                i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST
+                            },
+                            terminal_visible,
+                        )
+                        .debug_selector(|| "terminal-header-reconnect".into())
+                        .w_auto()
+                        .px_2()
+                        .gap_1()
+                        .text_size(px(11.))
+                        .text_color(rgb(ui::colors().accent))
+                        .child(tr(i18n_key::COMMON_RECONNECT))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reconnect_ended(None, window, cx);
+                        })),
                     )
-                    .w_auto()
-                    .px_2()
-                    .gap_1()
-                    .text_size(px(11.))
-                    .text_color(rgb(ui::colors().accent))
-                    .child(tr(i18n_key::COMMON_RECONNECT))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.reconnect_ended(None, window, cx);
-                    })),
-                )
-            })
+                },
+            )
             .when(self.viewing_archive(), |d| {
                 d.child(
                     ui::icon_button_with_reason(
@@ -839,6 +860,13 @@ impl TerminalView {
                     })),
                 )
             })
+    }
+
+    pub(super) fn header_actions(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let index = self.index;
+        let interactive = !self.chrome_blocked(cx);
+        let terminal_visible = self.visible && interactive;
+        self.session_header_actions(interactive, cx)
             .child(self.tool_button(SessionTool::Commands, cx))
             .when(self.is_ssh(), |d| {
                 d.child(self.tool_button(SessionTool::Resources, cx))
@@ -847,15 +875,17 @@ impl TerminalView {
                 ui::icon_button_enabled(
                     ("search-open", index),
                     Icon::Search,
-                    if !interactive {
-                        tr(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST).to_owned()
-                    } else if !self.visible {
-                        tr(i18n_key::COMMON_SHOW_THE_TERMINAL_TO_SEARCH_ITS_OUTPUT).to_owned()
-                    } else {
-                        self.settings.shortcuts.hint(
+                    match (interactive, self.visible) {
+                        (false, _) => {
+                            tr(i18n_key::COMMON_FINISH_THE_CURRENT_INPUT_OR_DIALOG_FIRST).to_owned()
+                        }
+                        (_, false) => {
+                            tr(i18n_key::COMMON_SHOW_THE_TERMINAL_TO_SEARCH_ITS_OUTPUT).to_owned()
+                        }
+                        (true, true) => self.settings.shortcuts.hint(
                             rustterm::config::ShortcutAction::Search,
                             i18n_key::WORKSPACE_SEARCH_OUTPUT,
-                        )
+                        ),
                     },
                     terminal_visible,
                 )

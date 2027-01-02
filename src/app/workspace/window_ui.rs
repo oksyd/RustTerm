@@ -263,9 +263,15 @@ impl Workspace {
     pub(super) fn present_pane(&mut self, window: &mut Window, cx: &mut App) {
         let pane = self.window_focus(window);
         self.record_pane_visit(pane, window);
-        let state = self.ui_for_mut(window);
-        state.presented_pane = Some(pane);
-        if let Some(restore) = state.pending_focus.take() {
+        if let Some(previous) = self.ui_for_mut(window).presented_pane.replace(pane)
+            && (previous != pane
+                || !crate::app::connection_progress::animations_allowed(window, cx))
+            && let Some(entry) = self.panes.mounted_mut(previous)
+            && let Some(attempt) = &mut entry.ui.attempt
+        {
+            attempt.stop_quick_feedback();
+        }
+        if let Some(restore) = self.ui_for_mut(window).pending_focus.take() {
             // Defer from render so containment sees the incoming dispatch tree.
             // A newer click or popup always wins over a saved focus request.
             window.defer(cx, move |window, cx| restore.validate(window, cx));

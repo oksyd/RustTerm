@@ -65,7 +65,7 @@ impl DatabaseView {
                         this.fail(error, cx);
                     }
                 }
-                cx.emit(PaneEvent::Activity);
+                cx.emit(PaneEvent::connection_result(this.state == State::Connected));
                 cx.notify();
             });
         }));

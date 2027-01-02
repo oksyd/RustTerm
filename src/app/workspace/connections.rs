@@ -4,6 +4,7 @@ use super::panes::PaneSlot;
 use super::persistence::profile_reference;
 use super::targets::TargetChange;
 use super::{CredentialState, Modal, NoticeSource, Reconnect, TunnelAuth, Workspace};
+use crate::app::connection_progress::{Attempt, Route};
 use crate::app::database_view::DatabaseLaunch;
 use crate::app::elasticsearch_view::ElasticsearchLaunch;
 use crate::app::layout::Axis;
@@ -331,6 +332,7 @@ impl Workspace {
             )
         });
         let authentication = binding.as_ref().map(|auth| auth.prompt.read(cx).sender());
+        let route = Route::to(&profile, tunnel.as_ref().map(|(profile, _)| profile));
         let ssh = if let Some((route, secret)) = tunnel {
             let Connection::Ssh(config) = &route.connection else {
                 self.notices.report_in(
@@ -350,7 +352,7 @@ impl Workspace {
         };
         let id = slot.id;
         let (progress, attempt) = (!matches!(profile.connection, Connection::Local(_)))
-            .then(|| crate::app::connection_progress::Attempt::start(cx))
+            .then(|| Attempt::start(route, cx))
             .unzip();
         let progress = progress.unwrap_or_default();
         progress.enter(|| match &profile.connection {

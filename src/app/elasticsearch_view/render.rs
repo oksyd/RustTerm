@@ -130,11 +130,15 @@ impl Render for ElasticsearchView {
             )
             .child(header)
             .when_some(
-                self.results.error().or(self.error.as_ref()).cloned(),
+                self.results
+                    .error()
+                    .or(self.error.as_ref().filter(|_| !self.failure_card_visible))
+                    .cloned(),
                 |panel, error| {
                     panel.child(
                         ui::feedback(ui::copyable_error(error.render()), true)
                             .id("es-error")
+                            .debug_selector(|| "service-error".into())
                             .max_h(px(96.))
                             .overflow_y_scroll()
                             .map(ui::preserve_scroll_axes)

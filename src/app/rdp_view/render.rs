@@ -418,6 +418,7 @@ impl Render for RdpView {
             self.refresh_images(window);
             if self.has_live_desktop() {
                 self.displays.first_frame = Default::default();
+                cx.emit(PaneEvent::ConnectionReady);
             }
         }
         let index = self.index;

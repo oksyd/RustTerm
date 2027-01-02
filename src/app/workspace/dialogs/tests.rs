@@ -1,5 +1,6 @@
 use super::super::test_support::workspace;
 use super::*;
+use crate::app::connection_progress::{Attempt, Route};
 use crate::app::forms::SettingsSection;
 use crate::app::workspace::NoticeSource;
 use gpui::{Modifiers, TestAppContext, VisualTestContext, point, size};
@@ -189,7 +190,7 @@ fn releasing_cancel_after_the_gateway_test_finishes_keeps_the_result(app: &mut T
 }
 
 fn check_late_cancel(app: &mut TestAppContext, scope: ProbeScope, selector: &'static str) {
-    use crate::app::{connection_progress::Attempt, forms::ProfileTest};
+    use crate::app::forms::ProfileTest;
     let (_dir, owner, ref mut cx) = workspace(app, AppConfig::default());
     cx.simulate_resize(size(px(1024.), px(840.)));
     let form = owner.update_in(cx, |ws, window, cx| {
@@ -215,7 +216,7 @@ fn check_late_cancel(app: &mut TestAppContext, scope: ProbeScope, selector: &'st
             scope,
             Default::default(),
             gpui::Task::ready(()),
-            Attempt::start(cx).1,
+            Attempt::start(Route::direct(form.kind), cx).1,
         ));
         cx.notify();
     });
@@ -242,7 +243,7 @@ fn check_late_cancel(app: &mut TestAppContext, scope: ProbeScope, selector: &'st
 
 #[gpui::test]
 fn ssh_editor_draft_keeps_probes_across_organization_changes(app: &mut TestAppContext) {
-    use crate::app::{connection_progress::Attempt, forms::ProfileTest};
+    use crate::app::forms::ProfileTest;
     use rustterm::connection_probe::{ProbeKind, ProbeOutcome};
     use tokio_util::sync::CancellationToken;
 
@@ -262,7 +263,7 @@ fn ssh_editor_draft_keeps_probes_across_organization_changes(app: &mut TestAppCo
                 ProbeScope::Destination,
                 token.clone(),
                 gpui::Task::ready(()),
-                Attempt::start(cx).1,
+                Attempt::start(Route::direct(form.kind), cx).1,
             ));
             cx.notify();
         });

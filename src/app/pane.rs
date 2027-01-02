@@ -94,6 +94,8 @@ pub enum PaneEvent {
         lock_epoch: u64,
     },
     Activity,
+    /// The shell, service client or first desktop frame is available to the user.
+    ConnectionReady,
     TransferChanged,
     CommandFinished(CommandCompletion),
     DirectoryChanged(usize),
@@ -132,6 +134,16 @@ pub enum PaneEvent {
         index: usize,
         database: String,
     },
+}
+
+impl PaneEvent {
+    pub(super) fn connection_result(ready: bool) -> Self {
+        if ready {
+            Self::ConnectionReady
+        } else {
+            Self::Activity
+        }
+    }
 }
 
 pub enum Pane {
@@ -209,29 +221,49 @@ impl Pane {
         }
     }
 
-    pub fn element(&self, size: (f32, f32), cx: &mut App) -> AnyElement {
+    pub fn element(&self, size: (f32, f32), failure_card: bool, cx: &mut App) -> AnyElement {
         match self {
             Self::Pending(view) => view.clone().into_any_element(),
             Self::Pve(view) => {
-                view.update(cx, |view, cx| view.set_layout_width(size.0, cx));
+                view.update(cx, |view, cx| {
+                    view.failure_card_visible = failure_card;
+                    view.set_layout_width(size.0, cx);
+                });
                 view.clone().into_any_element()
             }
             Self::PveConsole(view) => view.clone().into_any_element(),
-            Self::Terminal(view) => view.clone().into_any_element(),
+            Self::Terminal(view) => {
+                if view.read(cx).failure_card_visible != failure_card {
+                    view.update(cx, |view, cx| {
+                        view.failure_card_visible = failure_card;
+                        cx.notify();
+                    });
+                }
+                view.clone().into_any_element()
+            }
             Self::Rdp(view) => {
                 view.update(cx, |view, cx| view.set_layout_size(size, cx));
                 view.clone().into_any_element()
             }
             Self::Redis(view) => {
-                view.update(cx, |view, cx| view.set_layout_size(size, cx));
+                view.update(cx, |view, cx| {
+                    view.failure_card_visible = failure_card;
+                    view.set_layout_size(size, cx);
+                });
                 view.clone().into_any_element()
             }
             Self::Elasticsearch(view) => {
-                view.update(cx, |view, cx| view.set_layout_size(size, cx));
+                view.update(cx, |view, cx| {
+                    view.failure_card_visible = failure_card;
+                    view.set_layout_size(size, cx);
+                });
                 view.clone().into_any_element()
             }
             Self::Database(view) => {
-                view.update(cx, |view, cx| view.set_layout_size(size, cx));
+                view.update(cx, |view, cx| {
+                    view.failure_card_visible = failure_card;
+                    view.set_layout_size(size, cx);
+                });
                 view.clone().into_any_element()
             }
         }

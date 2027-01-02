@@ -1,6 +1,33 @@
 use crate::app::ui::Icon;
-use rustterm::config::{Connection, SqlEngine};
+use rustterm::config::{Connection, ProxyProtocol, SqlEngine, VpnGateway};
 use rustterm::i18n::{messages as key, tr};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VpnKind {
+    AnyConnect,
+    WireGuard,
+    Proxy(ProxyProtocol),
+}
+
+impl From<&VpnGateway> for VpnKind {
+    fn from(gateway: &VpnGateway) -> Self {
+        match gateway {
+            VpnGateway::AnyConnect(_) => Self::AnyConnect,
+            VpnGateway::WireGuard(_) => Self::WireGuard,
+            VpnGateway::Proxy(proxy) => Self::Proxy(proxy.protocol),
+        }
+    }
+}
+
+impl VpnKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AnyConnect => "CSTP",
+            Self::WireGuard => "WireGuard",
+            Self::Proxy(protocol) => protocol.name(),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ConnectionKind {

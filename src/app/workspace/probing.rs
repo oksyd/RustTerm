@@ -1,5 +1,6 @@
 use super::connections;
 use super::{Modal, Workspace};
+use crate::app::connection_progress::{Attempt, Route};
 use crate::app::forms::{ProbeScope, ProfileForm, ProfileTest};
 use crate::app::ui::prompt::{
     CertificateUse, ServerTrust, TrustChoice, TrustOrigin, pve_certificate_prompt,
@@ -17,6 +18,25 @@ use rustterm::{
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+struct Probe {
+    attempt: Attempt,
+    task: gpui::Task<Result<ProbeOutcome, Message>>,
+}
+
+impl Probe {
+    fn start(
+        route: Route,
+        work: impl Future<Output = Result<ProbeOutcome, Message>> + Send + 'static,
+        cx: &mut Context<Workspace>,
+    ) -> Self {
+        let (progress, attempt) = Attempt::start(route.for_probe(), cx);
+        Self {
+            attempt,
+            task: cx.background_executor().spawn(progress.track(work)),
+        }
+    }
+}
 
 impl Workspace {
     pub(super) fn cancel_profile_test(&self, cx: &mut Context<Self>) {
@@ -110,22 +130,22 @@ impl Workspace {
                 )
             });
         let started = Instant::now();
-        let (progress, attempt) = crate::app::connection_progress::Attempt::start(cx);
-        let prepared = progress.enter(|| {
-            self.start_probe(
-                scope,
-                form.read(cx),
-                worker_cancel,
-                ProbePrompts {
-                    host_keys,
-                    rdp_certificates: certificates,
-                    pve_certificates,
-                    authentication: Some(self.probe_auth.prompt.read(cx).sender()),
-                },
-                cx,
-            )
-        });
-        let mut test = match prepared {
+        let prepared = self.start_probe(
+            scope,
+            &form,
+            worker_cancel,
+            ProbePrompts {
+                host_keys,
+                rdp_certificates: certificates,
+                pve_certificates,
+                authentication: Some(self.probe_auth.prompt.read(cx).sender()),
+            },
+            cx,
+        );
+        let Probe {
+            attempt,
+            task: mut test,
+        } = match prepared {
             Ok(test) => test,
             Err(error) => {
                 let shown = form.update(cx, |form, cx| {
@@ -186,18 +206,20 @@ impl Workspace {
     fn start_probe(
         &self,
         scope: ProbeScope,
-        form: &ProfileForm,
+        form: &gpui::Entity<ProfileForm>,
         cancel: CancellationToken,
         prompts: ProbePrompts,
-        cx: &App,
-    ) -> anyhow::Result<gpui::Task<Result<ProbeOutcome, Message>>> {
+        cx: &mut Context<Self>,
+    ) -> anyhow::Result<Probe> {
+        let form = form.read(cx);
         if scope == ProbeScope::Gateway {
             let (gateway, password) = form.gateway_for_test(&self.config.profiles, cx)?;
             let target = matches!(gateway, VpnGateway::Proxy(_))
                 .then(|| form.proxy_test_target(cx))
                 .transpose()?;
-            return Ok(cx.background_executor().spawn(
-                rustterm::connection_progress::Progress::inherit(async move {
+            return Ok(Probe::start(
+                Route::gateway(&gateway),
+                async move {
                     match target {
                         Some(target) => {
                             connection_probe::test_proxy(gateway, password, cancel, target).await
@@ -205,7 +227,8 @@ impl Workspace {
                         None => connection_probe::test_gateway(gateway, password, cancel).await,
                     }
                     .map_err(Message::from_error)
-                }),
+                },
+                cx,
             ));
         }
         let mut profile = form.profile(&self.config.profiles, cx)?;
@@ -229,32 +252,55 @@ impl Workspace {
             profile.connection.set_credential(None);
         }
         let known_hosts = self.path.join("known_hosts.toml");
-        Ok(cx.background_executor().spawn(rustterm::connection_progress::Progress::inherit(async move {
-            let secret = resolve_secret(reference, provided)?;
-            if required && secret.expose().is_empty() {
-                return Err(i18n_key::CONNECTIONS_THE_SAVED_CREDENTIAL_IS_NO_LONGER_AVAILABLE_CHOOSE_REPLACE_AND.into());
-            }
-            let mut ssh = if let Connection::Ssh(config) = &profile.connection {
-                Some(rustterm::session::SshOptions::from_config(config, &secret, known_hosts))
-            } else if let Some(tunnel) = tunnel {
-                let secret = resolve_secret(tunnel.connection.credential_ref(), None)?;
-                if connections::needs_password(&tunnel) && secret.expose().is_empty() {
-                    return Err(i18n_key::CONNECTIONS_SAVE_A_PASSWORD_IN_THE_SSH_TUNNEL_PROFILE_BEFORE_TESTING.into());
+        let route = Route::to(&profile, tunnel.as_ref());
+        Ok(Probe::start(
+            route,
+            async move {
+                let secret = resolve_secret(reference, provided)?;
+                if required && secret.expose().is_empty() {
+                    return Err(i18n_key::CONNECTIONS_THE_SAVED_CREDENTIAL_IS_NO_LONGER_AVAILABLE_CHOOSE_REPLACE_AND.into());
                 }
-                let Connection::Ssh(config) = &tunnel.connection else {
-                    return Err(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE.into());
+                let mut ssh = if let Connection::Ssh(config) = &profile.connection {
+                    Some(rustterm::session::SshOptions::from_config(
+                        config,
+                        &secret,
+                        known_hosts,
+                    ))
+                } else if let Some(tunnel) = tunnel {
+                    let secret = resolve_secret(tunnel.connection.credential_ref(), None)?;
+                    if connections::needs_password(&tunnel) && secret.expose().is_empty() {
+                        return Err(i18n_key::CONNECTIONS_SAVE_A_PASSWORD_IN_THE_SSH_TUNNEL_PROFILE_BEFORE_TESTING.into());
+                    }
+                    let Connection::Ssh(config) = &tunnel.connection else {
+                        return Err(i18n_key::CONNECTIONS_INVALID_SSH_ROUTE.into());
+                    };
+                    Some(rustterm::session::SshOptions::from_config(
+                        config,
+                        &secret,
+                        known_hosts,
+                    ))
+                } else {
+                    None
                 };
-                Some(rustterm::session::SshOptions::from_config(config, &secret, known_hosts))
-            } else { None };
-            if let Some(options) = &mut ssh {
-                options.authentication = prompts.authentication.clone();
-            }
-            connection_probe::test_with_prompts(
-                ProbeRequest { profile, secret, vpn_secret, sentinel_secret: None, ssh },
-                prompts,
-                cancel,
-            ).await.map_err(Message::from_error)
-        })))
+                if let Some(options) = &mut ssh {
+                    options.authentication = prompts.authentication.clone();
+                }
+                connection_probe::test_with_prompts(
+                    ProbeRequest {
+                        profile,
+                        secret,
+                        vpn_secret,
+                        sentinel_secret: None,
+                        ssh,
+                    },
+                    prompts,
+                    cancel,
+                )
+                .await
+                .map_err(Message::from_error)
+            },
+            cx,
+        ))
     }
 
     fn prompt_probe_trust(id: usize, mut challenge: ServerTrust, cx: &mut Context<Self>) {

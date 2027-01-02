@@ -77,6 +77,7 @@ pub struct TerminalView {
     viewed_run: usize,
     awaiting_reconnect: bool,
     retry_progress: Option<crate::app::pane::RetryProgress>,
+    pub(super) failure_card_visible: bool,
     generation: usize,
     settings: Settings,
     unread: bool,

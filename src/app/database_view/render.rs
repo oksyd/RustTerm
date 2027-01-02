@@ -6,14 +6,8 @@ use gpui::{
 use rustterm::i18n::messages as i18n_key;
 use ui::{ButtonStyle, Icon};
 
-impl Render for DatabaseView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let entity = cx.entity().downgrade();
-        let document_error = if self.page != WorkspacePage::Document {
-            None
-        } else {
-            self.documents[self.active_document].error.clone()
-        };
+impl DatabaseView {
+    fn render_body(&mut self, cx: &mut Context<Self>) -> Div {
         let compact = self.viewport_size.0 < BROWSER_MIN_WIDTH;
         let browser = self.browser_open() && self.page != WorkspacePage::Sessions;
         let mut body = div().flex_1().min_w_0().min_h_0().flex();
@@ -67,6 +61,19 @@ impl Render for DatabaseView {
                     .child(self.render_editor(cx)),
             );
         }
+        body
+    }
+}
+
+impl Render for DatabaseView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity().downgrade();
+        let document_error = if self.page != WorkspacePage::Document {
+            None
+        } else {
+            self.documents[self.active_document].error.clone()
+        };
+        let body = self.render_body(cx);
         div()
             .id(("database-pane", self.index))
             .relative()
@@ -104,11 +111,14 @@ impl Render for DatabaseView {
             .child(self.render_header(cx))
             .child(body)
             .when_some(
-                document_error.clone().or_else(|| self.error.clone()),
+                document_error
+                    .clone()
+                    .or_else(|| self.error.clone().filter(|_| !self.failure_card_visible)),
                 |panel, error| {
                     panel.child(
                         ui::feedback(error.render(), true)
                             .id("database-error")
+                            .debug_selector(|| "service-error".into())
                             .max_h(px(64.))
                             .overflow_y_scroll()
                             .map(ui::preserve_scroll_axes)

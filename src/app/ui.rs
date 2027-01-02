@@ -756,13 +756,21 @@ pub fn copy_error_button(text: String) -> impl IntoElement {
 }
 
 pub fn copyable_error(text: String) -> Div {
+    copyable_error_with_detail(text.clone(), text)
+}
+
+pub fn copyable_error_with_detail(message: String, detail: String) -> Div {
+    copyable_error_row(div().min_w_0().whitespace_normal().child(message), detail)
+}
+
+pub fn copyable_error_row(message: impl IntoElement, detail: String) -> Div {
     div()
         .min_w_0()
         .flex()
         .items_start()
         .gap(px(6.))
-        .child(div().min_w_0().whitespace_normal().child(text.clone()))
-        .child(copy_error_button(text))
+        .child(message)
+        .child(copy_error_button(detail))
 }
 
 #[derive(Clone, PartialEq, Eq, IntoElement)]

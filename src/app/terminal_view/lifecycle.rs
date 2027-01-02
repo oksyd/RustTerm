@@ -175,6 +175,7 @@ impl TerminalView {
             viewed_run: 0,
             awaiting_reconnect: false,
             retry_progress: None,
+            failure_card_visible: false,
             generation: 0,
             settings: settings.clone(),
             unread: false,
@@ -469,8 +470,25 @@ impl TerminalView {
         matches!(self.connection_state(), Some(SessionState::Failed { .. }))
     }
 
+    pub(in crate::app) fn connection_error(&self) -> Option<String> {
+        match self.connection_state()? {
+            SessionState::Failed { kind, message } if message.is_empty() => {
+                Some(failure_label(kind).into())
+            }
+            SessionState::Failed { message, .. } => Some(message),
+            _ => None,
+        }
+    }
+
     pub(in crate::app) fn is_connecting(&self) -> bool {
         matches!(self.connection_state(), Some(SessionState::Connecting))
+    }
+
+    pub(in crate::app) fn is_authenticating(&self) -> bool {
+        matches!(
+            self.connection_state(),
+            Some(SessionState::WaitingAuthentication)
+        )
     }
 
     pub fn is_running(&self) -> bool {
@@ -675,6 +693,11 @@ impl TerminalView {
 
     pub(super) fn viewing_archive(&self) -> bool {
         self.viewed_run + 1 < self.runs.len()
+    }
+
+    /// A pending reconnect keeps the old grid visible until the new one is usable.
+    pub(in crate::app) fn following_connection(&self) -> bool {
+        self.awaiting_reconnect || !self.viewing_archive()
     }
 
     /// A retry action must never toggle an active connection into disconnecting.
@@ -892,7 +915,7 @@ impl TerminalView {
         self.poll_wake.notify_one();
         self.manually_disconnected = false;
         let viewed_id = self.history_run();
-        let following_live = self.awaiting_reconnect || self.viewed_run + 1 >= self.runs.len();
+        let following_live = self.following_connection();
         self.release_input();
         self.show_final_alternate = false;
         if let Some(old) = self.current_run() {
@@ -1147,7 +1170,9 @@ impl TerminalView {
             cx.notify();
         }
         if state_changed || previous_status != self.status_text() {
-            cx.emit(PaneEvent::Activity);
+            cx.emit(PaneEvent::connection_result(
+                state_changed && session_state == SessionState::Connected,
+            ));
         }
         let waiting_for_key = matches!(session_state, SessionState::WaitingHostKey { .. });
         if let SessionState::WaitingHostKey {
@@ -1729,6 +1754,7 @@ mod tests {
             view.reconnect(interrupted, cx);
             view.poll(window, cx);
             assert_eq!(view.viewed_run, 0);
+            assert!(view.following_connection());
             view.reconnect(second, cx);
             view.poll(window, cx);
             assert_eq!(view.viewed_run, 2);
@@ -1736,6 +1762,7 @@ mod tests {
             view.reconnect(third, cx);
             view.poll(window, cx);
             assert_eq!(view.viewed_run, 0);
+            assert!(!view.following_connection());
             view.close(cx);
         });
     }

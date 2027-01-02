@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::connection_progress::FlowOptions;
 use crate::app::pane::RetryProgress;
 use gpui::{AnyElement, Div, MouseButton, div, px, relative, rgb};
 use ui::{ButtonStyle, Icon};
@@ -16,6 +17,19 @@ impl RdpView {
         note: Option<crate::app::connection_progress::Note>,
         cx: &mut Context<Self>,
     ) {
+        // Keep an already visible route between successful login and the first
+        // desktop frame. Never start a new animation or delay a ready frame.
+        if note.is_none()
+            && self.state == State::Connected
+            && !self.has_live_desktop()
+            && !self.first_frame_delayed()
+            && self
+                .connection_note
+                .as_ref()
+                .is_some_and(|note| !note.failed)
+        {
+            return;
+        }
         if self.connection_note != note {
             self.connection_note = note;
             cx.notify();
@@ -69,6 +83,17 @@ impl RdpView {
             State::Failed => i18n_key::RDP_THE_REMOTE_DESKTOP_CONNECTION_COULD_NOT_BE_ESTABLISHED,
         };
         tr(detail).into()
+    }
+
+    fn previous_desktop_hint(&self) -> Option<&'static str> {
+        if self.images.is_empty() {
+            return None;
+        }
+        Some(tr(if self.retry.is_some() {
+            i18n_key::WORKSPACE_RETRY_RDP_DETAIL
+        } else {
+            i18n_key::RDP_PREVIOUS_DESKTOP_READ_ONLY
+        }))
     }
 
     fn first_frame_actions(&self, mut row: Div, cx: &mut Context<Self>) -> Div {
@@ -186,13 +211,56 @@ impl RdpView {
         }
     }
 
+    fn connection_heading(&self, compact: bool) -> Option<Div> {
+        // In a short pane the failed step already names the failure. Reserve
+        // the remaining space for the server message and its Copy button.
+        if compact
+            && self
+                .connection_note
+                .as_ref()
+                .is_some_and(|note| note.failed)
+        {
+            return None;
+        }
+        let (color, text) = if self.is_connecting() {
+            (ui::colors().text, tr(i18n_key::COMMON_CONNECTING).into())
+        } else {
+            (self.status_color(), self.status_text())
+        };
+        Some(
+            div()
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .gap(px(8.))
+                .text_size(px(14.))
+                .text_color(rgb(color))
+                .child(ui::icon(Icon::Desktop).size(px(20.)))
+                .child(text),
+        )
+    }
+
     fn connection_details(
         &self,
+        compact: bool,
         scroll: gpui::ScrollHandle,
         window: &mut Window,
         cx: &mut App,
     ) -> impl IntoElement + use<> {
+        let flow = self
+            .connection_note
+            .as_ref()
+            .filter(|_| !self.first_frame_delayed())
+            .map(|note| {
+                let options = FlowOptions {
+                    compact,
+                    waiting_for_frame: self.state == State::Connected,
+                };
+                note.flow(options, window, cx)
+            });
+        let has_flow = flow.is_some();
         let mut diagnostic = |id: &'static str, row: usize, message: &Message| {
+            let row = usize::from(has_flow) + row;
             // Follow Tab only on focus changes so wheel scrolling stays independent.
             let state = window.use_keyed_state((id, row), cx, |window, cx| {
                 let focus = cx.focus_handle();
@@ -205,6 +273,7 @@ impl RdpView {
             });
             ui::copyable_error(message.render())
                 .id(id)
+                .max_w(relative(1.))
                 .debug_selector(move || id.into())
                 .track_focus(&state.read(cx).0)
         };
@@ -221,13 +290,19 @@ impl RdpView {
             .flex()
             .flex_col()
             .items_start()
-            .gap(px(6.));
+            .when(has_flow, |details| details.items_center())
+            .gap(px(if compact { 2. } else { 6. }))
+            .children(flow);
         // Keep the current failure or progress visible before secondary context
         // when the pane has room for only one line of detail.
         if let Some(error) = &self.error {
-            details = details.child(
-                diagnostic("rdp-connection-error", 0, error).text_color(rgb(ui::colors().danger)),
-            );
+            let color = if has_flow {
+                ui::colors().text
+            } else {
+                ui::colors().danger
+            };
+            details =
+                details.child(diagnostic("rdp-connection-error", 0, error).text_color(rgb(color)));
         }
         match &self.retry {
             Some(DesktopRetry::Paused { reason, .. }) if self.error.as_ref() != Some(reason) => {
@@ -244,42 +319,22 @@ impl RdpView {
                         .child(phase.label()),
                 );
             }
-            _ if self.error.is_none() && self.connection_note.is_none() => {
+            _ if self.error.is_none() && !has_flow => {
                 details = details.child(self.connection_detail())
             }
             _ => {}
         }
-        if let Some(note) = &self.connection_note {
-            details = details.child(
-                div()
-                    .text_color(rgb(ui::colors().text))
-                    .child(note.detail()),
-            );
-        }
-        if !self.images.is_empty() {
-            let hint = if self.retry.is_some() {
-                i18n_key::WORKSPACE_RETRY_RDP_DETAIL
-            } else {
-                i18n_key::RDP_PREVIOUS_DESKTOP_READ_ONLY
-            };
-            details = details.child(tr(hint));
-        }
-        ui::scrollable(details, Some(scroll))
+        ui::scrollable(details.children(self.previous_desktop_hint()), Some(scroll))
     }
 
-    pub(super) fn render_connection_state(
+    fn connection_card(
         &self,
+        compact: bool,
+        scroll: gpui::ScrollHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let previous_desktop = !self.images.is_empty();
-        let scroll = window
-            .use_keyed_state(("rdp-detail-scroll", self.index), cx, |_, _| {
-                gpui::ScrollHandle::new()
-            })
-            .read(cx)
-            .clone();
-        let content = div()
+    ) -> gpui::Stateful<Div> {
+        div()
             .id(("rdp-connection-state", self.index))
             .debug_selector(|| "rdp-connection-state".into())
             .occlude()
@@ -296,18 +351,8 @@ impl RdpView {
             .rounded(px(6.))
             .cursor(gpui::CursorStyle::Arrow)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(14.))
-                    .text_color(rgb(self.status_color()))
-                    .child(ui::icon(Icon::Desktop).size(px(20.)))
-                    .child(self.status_text()),
-            )
-            .child(self.connection_details(scroll.clone(), window, cx))
+            .children(self.connection_heading(compact))
+            .child(self.connection_details(compact, scroll.clone(), window, cx))
             .on_key_down(
                 cx.listener(move |_, event: &gpui::KeyDownEvent, window, cx| {
                     if ui::prompt::scroll_details(&scroll, event) {
@@ -336,7 +381,23 @@ impl RdpView {
             .when(
                 self.first_frame_delayed() || self.retry.is_some() || !self.is_running(),
                 |card| card.child(self.connection_actions(cx)),
-            );
+            )
+    }
+
+    pub(super) fn render_connection_state(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let previous_desktop = !self.images.is_empty();
+        let has_route = self.connection_note.is_some();
+        let view = cx.entity();
+        let scroll = window
+            .use_keyed_state(("rdp-detail-scroll", self.index), cx, |_, _| {
+                gpui::ScrollHandle::new()
+            })
+            .read(cx)
+            .clone();
         div()
             .absolute()
             .inset_0()
@@ -345,12 +406,18 @@ impl RdpView {
             .when(self.fullscreen, |outer| {
                 outer.top(px(super::fullscreen::MAX_BAR_HEIGHT))
             })
-            .child(gpui::container_query(move |available, _, _| {
-                let (margin, padding, gap) = if available.height < px(RdpView::MINIMUM_SIZE.1) {
-                    (4., 6., 4.)
-                } else {
-                    (8., 16., 12.)
-                };
+            .child(gpui::container_query(move |available, window, cx| {
+                // Both the card and its children use this frame's available height.
+                let compact = has_route && available.height < px(260.);
+                let content = view.update(cx, |this, cx| {
+                    this.connection_card(compact, scroll, window, cx)
+                });
+                let (margin, padding, gap) =
+                    if compact || available.height < px(RdpView::MINIMUM_SIZE.1) {
+                        (4., 6., 4.)
+                    } else {
+                        (8., 16., 12.)
+                    };
                 div()
                     .size_full()
                     .p(px(margin))
@@ -537,6 +604,103 @@ mod tests {
         cx.simulate_click(disconnect.center(), Default::default());
         cx.run_until_parked();
         assert!(cx.debug_bounds("rdp-reconnect").is_some());
+    }
+
+    #[gpui::test]
+    fn compact_failed_route_keeps_the_diagnostic_copy_and_retry_visible(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, _connection) = super::super::test_support::connected_desktop(app);
+        let (width, height) = RdpView::MINIMUM_SIZE;
+        view.update_in(cx, |view, _, cx| {
+            view.disconnect_if_running(cx);
+            view.state = State::Failed;
+            view.error = Some(Message::from_error("Access denied"));
+            let mut note = crate::app::connection_progress::Note::desktop_fixture();
+            note.failed = true;
+            note.can_review = true;
+            view.set_connection_note(Some(note), cx);
+        });
+        for h in [320., 296., 260., 232., height] {
+            cx.simulate_resize(gpui::size(px(width), px(h)));
+            cx.run_until_parked();
+            let details = cx.debug_bounds("rdp-state-details").unwrap();
+            let flow = cx.debug_bounds("connection-flow").unwrap();
+            let error = cx.debug_bounds("rdp-connection-error").unwrap();
+            let copy = cx.debug_bounds(i18n_key::COMMON_COPY_ERROR).unwrap();
+            assert!((error.center().x - flow.center().x).abs() <= px(1.));
+            assert!(
+                ui::fully_visible(flow, details),
+                "{h}: {flow:?} in {details:?}"
+            );
+            assert!(
+                ui::fully_visible(copy, details),
+                "{h}: {copy:?} in {details:?}"
+            );
+            assert!(cx.debug_bounds("rdp-reconnect").unwrap().top() >= details.bottom());
+        }
+        let copy = cx.debug_bounds(i18n_key::COMMON_COPY_ERROR).unwrap();
+        cx.simulate_click(copy.center(), Default::default());
+        cx.run_until_parked();
+        let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied.as_deref(), Some("Access denied"));
+
+        let long = "The remote server rejected the supplied credentials. ".repeat(10);
+        view.update(cx, |view, cx| {
+            view.error = Some(Message::from_error(long.clone()));
+            cx.notify();
+        });
+        cx.run_until_parked();
+        let details = cx.debug_bounds("rdp-state-details").unwrap();
+        let error = cx.debug_bounds("rdp-connection-error").unwrap();
+        assert!(error.left() >= details.left() && error.right() <= details.right());
+        assert!(error.size.height > details.size.height);
+        let copy = cx.debug_bounds(i18n_key::COMMON_COPY_ERROR).unwrap();
+        assert!(ui::fully_visible(copy, details));
+        cx.simulate_click(copy.center(), Default::default());
+        cx.run_until_parked();
+        let copied = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+        assert_eq!(copied, Some(long));
+    }
+
+    #[gpui::test]
+    fn compact_route_marks_the_tunnel_then_yields_to_the_first_frame(
+        app: &mut gpui::TestAppContext,
+    ) {
+        let (view, cx, connection) = super::super::test_support::connected_desktop(app);
+        connection.frames.send_replace(None);
+        let (width, height) = RdpView::MINIMUM_SIZE;
+        cx.simulate_resize(gpui::size(px(width), px(height)));
+        view.update_in(cx, |view, window, cx| {
+            view.clear_images(window);
+            view.handle_event(RdpEvent::Connecting, window, cx);
+            view.set_connection_note(
+                Some(crate::app::connection_progress::Note::desktop_fixture()),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let details = cx.debug_bounds("rdp-state-details").unwrap();
+        let flow = cx.debug_bounds("connection-flow").unwrap();
+        assert!(ui::fully_visible(flow, details), "{flow:?} in {details:?}");
+        let tunnel = cx.debug_bounds("connection-flow-ssh-tunnel").unwrap();
+        assert!(tunnel.contains(&cx.debug_bounds("connection-step-active").unwrap().center()));
+        assert!(cx.debug_bounds("rdp-cancel-connection").unwrap().top() >= flow.bottom());
+        view.update_in(cx, |view, window, cx| {
+            view.handle_event(RdpEvent::Connected, window, cx);
+            view.set_connection_note(None, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("connection-flow").is_some());
+        let ready = cx.debug_bounds("connection-flow-ssh-tunnel").unwrap();
+        assert_eq!(ready.size, tunnel.size, "keep the compact layout on login");
+        assert!(cx.debug_bounds("connection-step-complete").is_some());
+        assert!(cx.debug_bounds("connection-step-waiting").is_none());
+        assert!(cx.debug_bounds("connection-step-active").is_none());
+        assert!(cx.debug_bounds("rdp-cancel-connection").is_none());
+        connection.paint_frame(&view, cx, 2, 44);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("connection-flow").is_none());
     }
 
     #[gpui::test]

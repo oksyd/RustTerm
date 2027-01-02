@@ -90,7 +90,10 @@ impl Workspace {
                 {
                     return;
                 }
-                if matches!(event, PaneEvent::Activity)
+                if matches!(event, PaneEvent::ConnectionReady) {
+                    ws.session_ready(id, window, cx);
+                }
+                if matches!(event, PaneEvent::Activity | PaneEvent::ConnectionReady)
                     && let Some(entry) = ws.panes.mounted_mut(id)
                 {
                     let state = entry.pane.diagnostic_state(cx);
@@ -101,6 +104,19 @@ impl Workspace {
                 ws.pane_event(event, window, cx)
             },
         )
+    }
+
+    fn session_ready(&mut self, id: usize, window: &Window, cx: &App) {
+        let foreground = self.window_focus(window) == id
+            && self.host_state(window).content_visible()
+            && crate::app::connection_progress::animations_allowed(window, cx);
+        if let Some(attempt) = self
+            .panes
+            .mounted_mut(id)
+            .and_then(|entry| entry.ui.attempt.as_mut())
+        {
+            attempt.session_ready(foreground, cx.background_executor().now());
+        }
     }
 
     // A pane's lifetime is independent of its window. Subscribe once per instance.
@@ -1320,7 +1336,7 @@ impl Workspace {
                 self.remember_server_certificate(*index, fingerprint, cx);
             }
             PaneEvent::Close(id) => self.confirm_hosted_close(vec![*id], window, cx),
-            PaneEvent::TransferChanged | PaneEvent::Activity => {}
+            PaneEvent::TransferChanged | PaneEvent::Activity | PaneEvent::ConnectionReady => {}
         }
         cx.notify();
     }

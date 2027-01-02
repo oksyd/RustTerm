@@ -93,6 +93,7 @@ pub struct DatabaseView {
     state: State,
     busy: Option<&'static str>,
     error: Option<Message>,
+    pub(super) failure_card_visible: bool,
     notice: Option<rustterm::i18n::Message>,
     success_notice: Option<rustterm::i18n::Message>,
     success_task: Option<Task<()>>,
@@ -235,6 +236,7 @@ impl DatabaseView {
             state: State::Connecting,
             busy: None,
             error: None,
+            failure_card_visible: false,
             notice: None,
             success_notice: None,
             success_task: None,
@@ -298,6 +300,10 @@ impl DatabaseView {
     }
     pub(in crate::app) fn connection_failed(&self) -> bool {
         matches!(self.state, State::Failed)
+    }
+
+    pub(in crate::app) fn connection_error(&self) -> Option<String> {
+        self.error.as_ref().map(Message::render)
     }
 
     pub(in crate::app) fn is_connecting(&self) -> bool {

@@ -127,6 +127,7 @@ pub struct PveView {
     power: Option<PowerTask>,
     poll: Option<Task<()>>,
     error: Option<Message>,
+    pub(super) failure_card_visible: bool,
     operation_error: Option<PowerIssue>,
     visible: bool,
     layout: PanelLayout,
@@ -206,6 +207,7 @@ impl PveView {
             power: None,
             poll: None,
             error: None,
+            failure_card_visible: false,
             operation_error: None,
             visible: true,
             layout: PanelLayout::Regular,
@@ -292,7 +294,7 @@ impl PveView {
                     }
                     Err(error) => this.error = Some(Message::from_error(error)),
                 }
-                cx.emit(PaneEvent::Activity);
+                cx.emit(PaneEvent::connection_result(this.client.is_some()));
                 cx.notify();
             });
         }));
@@ -306,8 +308,17 @@ impl PveView {
         !self.is_running() && self.error.is_some()
     }
 
+    pub(in crate::app) fn connection_error(&self) -> Option<String> {
+        self.error.as_ref().map(Message::render)
+    }
+
     pub(in crate::app) fn is_connecting(&self) -> bool {
-        self.loading.is_some() && self.client.is_none() && self.trust.is_none()
+        self.opening_connection() && self.trust.is_none()
+    }
+
+    /// The SSH trust listener exists for the whole tunnel setup, even before any prompt.
+    pub(in crate::app) fn opening_connection(&self) -> bool {
+        self.loading.is_some() && self.client.is_none()
     }
 
     pub fn is_running(&self) -> bool {

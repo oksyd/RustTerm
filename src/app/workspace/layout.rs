@@ -1,4 +1,4 @@
-use super::{HashSet, Modal, Workspace, tab_windows::SessionWindow};
+use super::{HashSet, Modal, Workspace, recovery::RecoveryOverlay, tab_windows::SessionWindow};
 use crate::app::layout::{Axis, DockPanel, PaneNode, WorkspaceLayout};
 use crate::app::pane::{LayoutActions, Pane, PaneCommand};
 use crate::app::ui;
@@ -857,6 +857,7 @@ impl Workspace {
             .overflow_x_scroll();
         ui::scrollable(strip, Some(scroll)).into_any_element()
     }
+
     pub(super) fn render_node(
         &self,
         node: &PaneNode,
@@ -865,35 +866,45 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match node {
-            PaneNode::Leaf(id) => div()
-                .relative()
-                .size_full()
-                .min_w_0()
-                .min_h_0()
-                .when(matches!(self.panes[id], Pane::Redis(_)), |pane| {
-                    pane.flex().flex_col()
-                })
-                .child(self.panes[id].element(size, cx))
-                .when(
-                    self.host(window)
-                        .selected()
-                        .is_some_and(|tab| tab.layout.is_split()),
-                    |leaf| leaf.child(super::chrome::tab_drag::pane_site(*id, self, window, cx)),
-                )
-                .children(self.render_reconnect_progress(*id, cx))
-                .map(|pane| {
-                    if *id == self.window_focus(window) {
-                        return pane.children(self.session_authentication(window, cx).cloned());
-                    }
-                    // A neighboring pane takes focus on mouse-down, cancelling a pending paste.
-                    pane.capture_any_mouse_down(cx.listener(|this, _, window, cx| {
-                        if this.input_composing(window, cx) {
-                            window.prevent_default();
-                            cx.stop_propagation();
+            PaneNode::Leaf(id) => {
+                let (failure_card, recovery) = match self.render_reconnect_progress(*id, cx) {
+                    Some(RecoveryOverlay::Failure(card)) => (true, Some(card)),
+                    Some(RecoveryOverlay::Progress(bar)) => (false, Some(bar)),
+                    None => (false, None),
+                };
+                div()
+                    .relative()
+                    .size_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .when(matches!(self.panes[id], Pane::Redis(_)), |pane| {
+                        pane.flex().flex_col()
+                    })
+                    .child(self.panes[id].element(size, failure_card, cx))
+                    .when(
+                        self.host(window)
+                            .selected()
+                            .is_some_and(|tab| tab.layout.is_split()),
+                        |leaf| {
+                            leaf.child(super::chrome::tab_drag::pane_site(*id, self, window, cx))
+                        },
+                    )
+                    .children(recovery)
+                    .children(self.pending_connection_card(*id, window, cx))
+                    .map(|pane| {
+                        if *id == self.window_focus(window) {
+                            return pane.children(self.session_authentication(window, cx).cloned());
                         }
-                    }))
-                })
-                .into_any_element(),
+                        // A neighboring pane takes focus on mouse-down, cancelling a pending paste.
+                        pane.capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                            if this.input_composing(window, cx) {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            }
+                        }))
+                    })
+                    .into_any_element()
+            }
             PaneNode::Split {
                 id,
                 axis,
