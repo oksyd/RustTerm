@@ -1,8 +1,17 @@
+## [0.1.65] - 2027-01-02
+
+### 🐛 Bug Fixes
+
+- *(rdp)* Correct channel routing, clipboard fallback, and device I/O
 ## [0.1.64] - 2027-01-01
 
 ### 🐛 Bug Fixes
 
 - *(rdp)* Correct clipboard fallback and protocol interoperability
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.64
 ## [0.1.63] - 2026-12-30
 
 ### ⚙️ Miscellaneous Tasks
