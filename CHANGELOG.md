@@ -1,8 +1,17 @@
+## [0.1.66] - 2027-01-02
+
+### 🚀 Features
+
+- Show connection stages, highlight success, and offer retries
 ## [0.1.65] - 2027-01-02
 
 ### 🐛 Bug Fixes
 
 - *(rdp)* Correct channel routing, clipboard fallback, and device I/O
+
+### ⚙️ Miscellaneous Tasks
+
+- Release rustterm version 0.1.65
 ## [0.1.64] - 2027-01-01
 
 ### 🐛 Bug Fixes
